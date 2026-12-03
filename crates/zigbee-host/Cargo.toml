@@ -3,10 +3,11 @@ name = "zigbee-host"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 authors.workspace = true
-keywords.workspace = true
+keywords = ["ieee802154", "thread", "zigbee", "spinel"]
 categories = ["network-programming", "hardware-support"]
 description = "Pure-Rust Zigbee PRO Coordinator Host speaking OpenThread Multi-IID Spinel (IID 1) with NWK/APS CCM* security and Multi-PAN Storm Shaper"
 
 [dependencies]
-ieee802154-core = { path = "../ieee802154-core" }
+ieee802154-core = { version = "0.1.0", path = "../ieee802154-core" }

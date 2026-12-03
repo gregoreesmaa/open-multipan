@@ -100,6 +100,9 @@ unsafe impl<const N: usize> Send for SpscConsumer<'_, N> {}
 impl<const N: usize> SpscRing<N> {
     /// Creates an empty ring buffer with a default high-water mark at 75% of `N`.
     pub const fn new() -> Self {
+        const {
+            assert!(N <= usize::MAX / 4);
+        }
         let default_hw = (N * 3) / 4;
         Self::with_high_water(if default_hw == 0 && N > 0 {
             N
@@ -112,6 +115,9 @@ impl<const N: usize> SpscRing<N> {
     ///
     /// Threshold values greater than `N` are clamped to `N`.
     pub const fn with_high_water(high_water: usize) -> Self {
+        const {
+            assert!(N <= usize::MAX / 4);
+        }
         let clamped = if high_water > N { N } else { high_water };
         Self {
             head: CachePadded(AtomicUsize::new(0)),

@@ -32,6 +32,20 @@ pub struct Aes128 {
     round_keys: [[u32; 4]; 11],
 }
 
+impl Drop for Aes128 {
+    fn drop(&mut self) {
+        for round in &mut self.round_keys {
+            for word in round {
+                // SAFETY: `word` is a valid, aligned mutable reference to a `u32` owned by `self`.
+                unsafe {
+                    core::ptr::write_volatile(word, 0);
+                }
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl Aes128 {
     /// Expand a 128-bit key into 11 round keys (stored as little-endian column words).
     pub fn new(key: &[u8; 16]) -> Self {

@@ -50,8 +50,20 @@ pub const SPINEL_CAP_802_15_4_2450MHZ_OQPSK: u32 = 18;
 /// Spinel capability: Raw MAC / RCP mode (`SPINEL_CAP_CONFIG_RADIO`).
 pub const SPINEL_CAP_CONFIG_RADIO: u32 = 514;
 
+/// Volatile-zeroizes a 16-byte symmetric key in place to prevent dead-store elimination.
+#[inline]
+fn zeroize_key(key: &mut [u8; 16]) {
+    for byte in key.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned mutable reference to a `u8`.
+        unsafe {
+            core::ptr::write_volatile(byte, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// Per-IID IEEE 802.15.4 PAN configuration and Thread CSL/security state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanConfig {
     pub pan_id: u16,
     pub short_addr: u16,
@@ -66,6 +78,14 @@ pub struct PanConfig {
     pub csl_period: u16,
     /// Reference timestamp (us) of a CSL sample point for computing `csl_phase`.
     pub csl_phase_ref_us: u64,
+}
+
+impl Drop for PanConfig {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.security_key {
+            zeroize_key(key);
+        }
+    }
 }
 
 impl Default for PanConfig {
@@ -452,10 +472,16 @@ impl<H: RadioHal> MultipanRcp<H> {
         self.src_match.clear_iid(iid);
         match iid {
             Iid::Thread => {
+                if let Some(ref mut key) = self.pans[0].security_key {
+                    zeroize_key(key);
+                }
                 self.pans[0].security_key = None;
                 self.cached_aes[0] = None;
             }
             Iid::Zigbee => {
+                if let Some(ref mut key) = self.pans[1].security_key {
+                    zeroize_key(key);
+                }
                 self.pans[1].security_key = None;
                 self.cached_aes[1] = None;
             }
@@ -1048,6 +1074,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                     _ => return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT),
                 };
                 if payload.is_empty() {
+                    if let Some(ref mut key) = self.pans[idx].security_key {
+                        zeroize_key(key);
+                    }
                     self.pans[idx].security_key = None;
                     self.cached_aes[idx] = None;
                     if self.pending_ack.as_ref().is_some_and(|p| p.iid == iid) {
@@ -1339,7 +1368,8 @@ impl<H: RadioHal> MultipanRcp<H> {
                 Addr::None => false,
             }
         } else {
-            false
+            // Per OpenThread RCP spec, disabled source-match conservatively sets FPB = 1.
+            true
         };
 
         let ack_tx_time_us = expected_rx_end_us.map(|e| e.saturating_add(A_TURNAROUND_TIME_US));
@@ -1510,6 +1540,102 @@ mod tests {
         assert_eq!(
             SpinelPacket::from_stream_raw(Iid::Thread, &oversized),
             Err(SpinelError::BufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn src_match_disabled_sets_fpb_true_and_enabled_uses_table() {
+        use ieee802154_core::frame::{build_frame, AddrMode, FrameBuilder, FrameControl};
+
+        struct StubHal;
+        impl RadioHal for StubHal {
+            fn now_us(&self) -> u64 {
+                0
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(StubHal);
+        let pan_id = 0x1234u16;
+        let coord_short = 0x0000u16;
+        let child_matched = 0x2001u16;
+        let child_unmatched = 0x2002u16;
+
+        let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+        pan.pan_id = pan_id;
+        pan.short_addr = coord_short;
+        pan.enabled = true;
+        pan.src_match_enabled = false;
+
+        let build_poll = |src_short: u16, seq: u8| -> ([u8; 32], usize) {
+            let mut buf = [0u8; 32];
+            let len = build_frame(
+                &FrameBuilder {
+                    fcf: FrameControl {
+                        frame_type: FrameType::MacCommand,
+                        security_enabled: false,
+                        frame_pending: false,
+                        ack_request: true,
+                        pan_id_compression: true,
+                        seq_num_suppression: false,
+                        ie_present: false,
+                        dst_addr_mode: AddrMode::Short,
+                        frame_version: FrameVersion::Ieee2006,
+                        src_addr_mode: AddrMode::Short,
+                    },
+                    seq_num: Some(seq),
+                    dst_pan_id: Some(pan_id),
+                    dst_addr: Addr::Short(coord_short),
+                    src_pan_id: None,
+                    src_addr: Addr::Short(src_short),
+                    aux_security: None,
+                    header_ies: &[],
+                    payload: &[0x04], // Data Request
+                },
+                &mut buf,
+            )
+            .unwrap();
+            (buf, len)
+        };
+
+        // When src_match_enabled == false, OpenThread RCP spec requires FPB = 1 conservatively.
+        let (frame_unmatched, len_u) = build_poll(child_unmatched, 1);
+        let plan = rcp
+            .on_header_prefix(&frame_unmatched[..len_u - 2], 1_000, Some(len_u))
+            .expect("ACK plan built");
+        assert!(plan.frame_pending, "src_match_enabled=false must set FPB=1");
+
+        // Enable source-address matching and insert only `child_matched`.
+        rcp.pan_config_mut(Iid::Thread).unwrap().src_match_enabled = true;
+        rcp.src_match_mut()
+            .insert(Iid::Thread, pan_id, MatchAddr::Short(child_matched))
+            .unwrap();
+
+        let (frame_matched, len_m) = build_poll(child_matched, 2);
+        let plan_m = rcp
+            .on_header_prefix(&frame_matched[..len_m - 2], 2_000, Some(len_m))
+            .expect("ACK plan built for matched child");
+        assert!(
+            plan_m.frame_pending,
+            "src_match_enabled=true with matching child must set FPB=1"
+        );
+
+        let plan_u = rcp
+            .on_header_prefix(&frame_unmatched[..len_u - 2], 3_000, Some(len_u))
+            .expect("ACK plan built for unmatched child");
+        assert!(
+            !plan_u.frame_pending,
+            "src_match_enabled=true with unmatched child must set FPB=0"
         );
     }
 }

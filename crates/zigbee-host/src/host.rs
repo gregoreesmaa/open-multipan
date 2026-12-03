@@ -101,6 +101,18 @@ pub struct ZigbeeHostConfig {
     pub shaper: StormShaperConfig,
 }
 
+impl Drop for ZigbeeHostConfig {
+    fn drop(&mut self) {
+        for byte in &mut self.network_key {
+            // SAFETY: `byte` is a valid, aligned mutable reference to a `u8` owned by `self`.
+            unsafe {
+                core::ptr::write_volatile(byte, 0);
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl ZigbeeHostConfig {
     /// Construct a coordinator config with `max_end_device_children = 0` and default storm shaper.
     pub fn new(pan_id: u16, ext_addr: u64, network_key: [u8; 16], channel: u8) -> Self {

@@ -50,10 +50,10 @@ Whenever modifying `ieee802154-core` (AES-128-CCM*, frame parsing/building, CRC)
 
 `multipan-rcp` and `esp32s3-bridge` are deliberately decoupled from vendor SDKs via clean Rust traits (`RadioHal` in `crates/multipan-rcp/src/hal.rs` and byte/frame rings in `crates/esp32s3-bridge`). Contributions implementing hardware backends are especially welcome:
 
-- **Silicon Labs EFR32MG24 (ZBT-2 target)**: `RadioHal` implementation over RAIL / `efr32mg24` PAC with hardware `BCMATCH` ISR wiring (`on_header_prefix` -> `transmit_at(rx_end_us + 192)`).
-- **Espressif ESP32-S3**: TinyUSB dual CDC-ACM (`HostPort::Thread` / `HostPort::Zigbee`) + UART DMA bridge binding to `DualCdcBridge`.
-- **Espressif ESP32-H2**: RISC-V `RadioHal` backend using the ESP32-H2 IEEE 802.15.4 radio peripheral and hardware auto-ACK/Enh-Ack hooks.
-- **Nordic nRF54L15 / nRF52840**: `RadioHal` backend using `RADIO` + `DPPI`/`TIMER` microsecond hardware timestamping and `BCMATCH` event-to-task shortcuts.
+- **Silicon Labs EFR32MG24 (ZBT-2 target)**: `RadioHal` implementation over RAIL / `efr32mg24` PAC with atomic hardware CCA+TX, internal CSMA/MAC retry, hardware AES-ECB, and `BCMATCH` ISR wiring (`on_header_prefix` -> `transmit_at(rx_end_us + 192)`).
+- **Espressif ESP32-S3**: Splitting `DualCdcBridge` into separate USB-core and Radio-core halves over `SpscRing::split()`, wired to TinyUSB / `embassy-usb` dual CDC-ACM (`HostPort::Thread` / `HostPort::Zigbee`) with USB NAK backpressure and UART DMA.
+- **Espressif ESP32-H2**: RISC-V `RadioHal` backend using the ESP32-H2 IEEE 802.15.4 radio peripheral, atomic CCA+TX, and hardware auto-ACK/Enh-Ack hooks.
+- **Nordic nRF54L15 / nRF52840**: `RadioHal` backend using `RADIO` + `DPPI`/`TIMER` microsecond hardware timestamping, atomic CCA+TX, and `BCMATCH` event-to-task shortcuts.
 
 ---
 

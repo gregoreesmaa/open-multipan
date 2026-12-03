@@ -3,13 +3,14 @@ name = "virtual-rf-sim"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 authors.workspace = true
-keywords.workspace = true
+keywords = ["ieee802154", "thread", "zigbee", "spinel"]
 categories = ["simulation", "network-programming"]
 description = "Deterministic microsecond-accurate 2.4 GHz IEEE 802.15.4 virtual RF simulator, stress-test harness, and hot-path benchmark suite for Open-MultiPAN"
 
 [dependencies]
-ieee802154-core = { path = "../ieee802154-core", features = ["std"] }
-esp32s3-bridge = { path = "../esp32s3-bridge" }
-multipan-rcp = { path = "../multipan-rcp" }
-zigbee-host = { path = "../zigbee-host" }
+ieee802154-core = { version = "0.1.0", path = "../ieee802154-core", features = ["std"] }
+esp32s3-bridge = { version = "0.1.0", path = "../esp32s3-bridge" }
+multipan-rcp = { version = "0.1.0", path = "../multipan-rcp" }
+zigbee-host = { version = "0.1.0", path = "../zigbee-host" }

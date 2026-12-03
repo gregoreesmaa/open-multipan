@@ -4,16 +4,17 @@
 //! and exports `target/sim_capture.pcap` (`LINKTYPE_IEEE802_15_4_WITHFCS = 195`).
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use virtual_rf_sim::{
     scenario_csl_window_protection_and_pcap_export, scenario_sed_poll_storm_and_192us_enh_ack,
     scenario_siri_20_bulb_plus_10_thread_burst, scenario_zigbee_crash_hot_restart_zero_thread_loss,
 };
 
-fn main() {
+fn main() -> ExitCode {
     if std::env::args().any(|arg| arg == "--bench") {
         virtual_rf_sim::bench::run_all_benchmarks();
-        return;
+        return ExitCode::SUCCESS;
     }
 
     let pcap_path = PathBuf::from("target/sim_capture.pcap");
@@ -54,4 +55,10 @@ fn main() {
         "Exported Wireshark-compatible IEEE 802.15.4 capture (DLT 195): {}",
         pcap_path.display()
     );
+
+    if results.iter().all(|r| r.passed) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }

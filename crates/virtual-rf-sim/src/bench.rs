@@ -476,8 +476,8 @@ fn bench_virtual_rf_medium_1000_frame_soak() -> BenchRow {
         let mut t = 1_000u64;
 
         // Interleave overlapping/multi-channel transmissions (channels 15, 20, 25, 15)
-        // staggered every 250 us so pending_bcmatch/pending_end heaps hold multiple
-        // concurrent frames and same-channel collision detection executes.
+        // staggered every 1,200 us so channels 20/25 deliver cleanly without collisions
+        // while consecutive channel 15 frames overlap to exercise collision detection.
         for i in 0..FRAMES_PER_SOAK {
             let ch = match i % 4 {
                 0 => SHARED_CHANNEL,
@@ -506,7 +506,7 @@ fn bench_virtual_rf_medium_1000_frame_soak() -> BenchRow {
                     }
                 }
             }
-            t += 250;
+            t += 1_200;
         }
 
         // Drain all remaining in-flight BCMATCH and completion events.
@@ -535,26 +535,26 @@ fn bench_virtual_rf_medium_1000_frame_soak() -> BenchRow {
         (delivered, m.collision_count())
     };
 
-    let mut sink = 0usize;
+    let mut delivered = 0usize;
     let mut collisions = 0u64;
     for _ in 0..WARMUP {
         let (d, c) = run_soak();
-        sink += d;
+        delivered += d;
         collisions += c;
     }
-    black_box((sink, collisions));
+    black_box((delivered, collisions));
 
     let t0 = Instant::now();
     for _ in 0..ITERS {
         let (d, c) = black_box(run_soak());
-        sink += d;
+        delivered += d;
         collisions += c;
     }
     let elapsed = t0.elapsed();
-    black_box(sink);
+    black_box(delivered);
     assert!(
-        collisions > 0,
-        "interleaved multi-channel soak must exercise same-channel collision detection"
+        delivered > 0 && collisions > 0,
+        "interleaved multi-channel soak must exercise both uncollided RX delivery and same-channel collision detection"
     );
 
     let ms_per_soak = elapsed.as_secs_f64() * 1e3 / (ITERS as f64);

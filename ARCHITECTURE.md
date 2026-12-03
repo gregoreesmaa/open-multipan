@@ -1,6 +1,6 @@
 # Open-MultiPAN Architecture
 
-Open-MultiPAN is a zero-dependency, pure-Rust IEEE 802.15.4 Multi-PAN (Thread + Zigbee) stack designed to run both networks concurrently on a single 2.4 GHz radio without host-side `cpcd` indirection.
+Open-MultiPAN is a zero-dependency, pure-Rust IEEE 802.15.4 Multi-PAN (Thread + Zigbee) architecture and virtual-RF simulation prototype designed to run both networks concurrently on a single 2.4 GHz radio without host-side `cpcd` indirection.
 
 ```
   [OTBR / Thread Host (IID 0)]      [zigbee-host (IID 1)]
@@ -52,6 +52,7 @@ Bit:   7   6 | 5   4 | 3   2   1   0
 - **TID (4 bits)**: Transaction ID (`0` for unsolicited notifications such as `PROP_STREAM_RAW`).
 - **Stack-Isolated Soft Reset**: `SPINEL_CMD_RESET` with `SPINEL_RESET_STACK = 0x02` resets only the issuing IID's PAN config, TX queue entries, and `SourceMatchTable` entries (`clear_iid`), leaving the sibling stack uninterrupted (zero Thread packet loss during a Zigbee host crash/restart).
 - **Packed Integers**: Standard Spinel `uint21` (`MAX_UINT21 = 0x001F_FFFF`) for command and property IDs; Spinel protocol version `4.3`.
+- **Prototype Wire Scope vs. Stock `otbr-agent`**: In the current simulation prototype, `PROP_STREAM_RAW` carries bare PSDU bytes. Drop-in interoperability with stock `otbr-agent` requires adding full Spinel `PROP_STREAM_RAW` metadata framing (PSDU length + RSSI/LQI/timestamp), returning `SPINEL_STATUS_UNIMPLEMENTED` for unknown properties, and emitting async TX-done / ACK / FPB confirmation frames.
 
 ### 2.2 HDLC-Lite Transport (RFC 1662 / OpenThread)
 Frames on the bridge-to-RCP link use:
@@ -83,7 +84,7 @@ At `BCMATCH` (once the MAC header prefix is clocked in, up to 23 bytes):
 - **Airtime Reduction**: ZCL commands default to `disable_default_response = true` (~40% Zigbee airtime reduction).
 - **Storm Shaper (`storm_shaper.rs`)**:
   - 2-second token-bucket NWK broadcast limiter.
-  - 100 ms multi-bulb Groupcast coalescer with state-aware deduplication.
+  - 100 ms multi-bulb Groupcast coalescer with state-aware deduplication. Note: APS Groupcast is unacknowledged at L3/L4 (trading per-device ACK certainty for burst relief on the shared 2.4 GHz channel) and pairs best with a staggered verification sweep for stubborn bulbs.
   - Paced APS unicast queue with bounded retries.
 - **Cross-Stack TX Arbitration (`TxArbiter`)**: Protects Thread CSL RX/TX windows, schedules on frame boundaries, enforces anti-starvation (`DEFAULT_MAX_CONSECUTIVE_THREAD_TX`), and separates local CSL deferral from RF CCA failure so local deferrals do not burn CSMA retry budgets.
 
@@ -99,11 +100,11 @@ All embedded crates (`ieee802154-core`, `esp32s3-bridge`, `multipan-rcp`) are st
 | `PendingAckPlan` (`rcp.rs`) | Fixed `ack_frame: [u8; 64]` (`MAX_ACK_LEN = 64`) | Holds worst-case secured Thread 2015 Enh-Ack with CSL IE + MIC + FCS on the stack/struct with no dynamic allocation. |
 | `PendingHeaderCache` (`rcp.rs`) | Fixed `hdr_bytes: [u8; 23]` + PAN/CSL snapshot | Avoids redundant header parsing and CSL phase math between `BCMATCH` and EOF. |
 | `SpinelPacket` (`rcp.rs`) | `[MaybeUninit<u8>; 160]` (`MAX_SPINEL_PACKET_LEN = 160`) + `len: u16` | Skips zero-initializing unused tail bytes on every RX/TX packet path. |
-| `SpscRing<const N: usize>` (`ring.rs`) | `head: CachePadded<AtomicUsize>` + `producer: CachePadded<ProducerMeta>` + `UnsafeCell<[u8; N]>` | `#[repr(align(64))]` `CachePadded` eliminates dual-core false sharing on ESP32-S3. Double-wrapped cursors (`0..2*N`) use 100% of `N` bytes without requiring `N` to be a power of two. |
+| `SpscRing<const N: usize>` (`ring.rs`) | `head: CachePadded<AtomicUsize>` + `producer: CachePadded<ProducerMeta>` + `UnsafeCell<[u8; N]>` | `#[repr(align(64))]` `CachePadded` eliminates dual-core false sharing on ESP32-S3. Double-wrapped cursors (`0..2*N`) use 100% of `N` bytes without requiring `N` to be a power of two. Note: `DualCdcBridge` currently wraps both sides in a single struct for deterministic simulation; on real dual-core ESP32-S3 silicon, it will be split via `SpscRing::split()` into separate USB-core and Radio-core halves with USB NAK backpressure. |
 
 ---
 
-## 4. Safety & Constant-Time Invariants
+## 4. Safety & Cryptographic Invariants
 
 - **Zero External Runtime Dependencies**: Every protocol parser, CRC table, AES-128 block cipher, CCM* mode, SPSC ring, and hash table is clean-room Rust with no third-party crates.
 - **Minimal, Audited `unsafe`**:
@@ -111,6 +112,7 @@ All embedded crates (`ieee802154-core`, `esp32s3-bridge`, `multipan-rcp`) are st
   - `SpscRing<N>` is `Send` and deliberately `!Sync`; concurrent lock-free access is only possible via `split(&mut self) -> (SpscProducer, SpscConsumer)`, where each handle is `Send + !Sync` and uses `Acquire`/`Release` atomic ordering to guarantee disjoint mutable access to ring slots.
   - `SpinelPacket` bounds-checks `total <= MAX_SPINEL_PACKET_LEN` before `copy_nonoverlapping` into `MaybeUninit<u8>` and only exposes `&buf[..len as usize]`.
 - **Cryptographic & Timing Invariants**:
-  - `Aes128::encrypt_state` is a fully unrolled 10-round FIPS-197 implementation with **zero secret-dependent branches** and pre-expanded round keys (`[[u32; 4]; 11]`) reused across frames.
+  - `Aes128::encrypt_state` is a fully unrolled 10-round FIPS-197 implementation using **branchless SWAR `MixColumns` + a 256-byte S-box lookup table** with pre-expanded round keys (`[[u32; 4]; 11]`) reused across frames. It has zero secret-dependent branches and is constant-time on **cacheless Cortex-M33 MCUs**, but is **not** cache-timing-immune on cached desktop CPUs — production silicon should bind hardware AES-ECB peripherals.
+  - Key schedules and sensitive key material use volatile zeroization on `Drop` and per-IID soft-reset.
   - CCM* decryption verifies authentication tags in constant time and never releases unauthenticated plaintext on MIC mismatch.
-  - Frame counters are checked monotonically to prevent replay attacks and reject counter exhaustion (`u32::MAX`).
+  - Frame counters are checked monotonically per sender (with NV persistence hooks) to prevent replay attacks and reject counter exhaustion (`u32::MAX`).
