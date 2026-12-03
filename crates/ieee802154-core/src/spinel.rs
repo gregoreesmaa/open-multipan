@@ -170,6 +170,8 @@ pub enum SpinelProp {
     NcpVersion,
     InterfaceType,
     Caps,
+    /// `SPINEL_PROP_HWADDR` (`8` / `0x08`): factory/hardware IEEE EUI-64 (big-endian `E`).
+    HwAddr,
     PhyEnabled,
     PhyChan,
     PhyTxPower,
@@ -183,6 +185,8 @@ pub enum SpinelProp {
     MacSrcMatchEnabled,
     MacSrcMatchShortEntries,
     MacSrcMatchExtEntries,
+    /// `SPINEL_PROP_RADIO_CAPS` (`104` / `0x68`): OpenThread `OT_RADIO_CAPS_*` bitmask (`i`).
+    RadioCaps,
     StreamRaw,
     /// `SPINEL_PROP_RCP_API_VERSION` (`176` / `0xB0`).
     RcpApiVersion,
@@ -215,6 +219,7 @@ impl SpinelProp {
             2 => Self::NcpVersion,
             3 => Self::InterfaceType,
             5 => Self::Caps,
+            8 => Self::HwAddr,
             32 => Self::PhyEnabled,
             33 => Self::PhyChan,
             37 => Self::PhyTxPower,
@@ -226,6 +231,7 @@ impl SpinelProp {
             57 => Self::MacSrcMatchEnabled,
             58 => Self::MacSrcMatchShortEntries,
             59 => Self::MacSrcMatchExtEntries,
+            104 => Self::RadioCaps,
             113 => Self::StreamRaw,
             176 => Self::RcpApiVersion,
             177 => Self::RcpMinHostApiVersion,
@@ -245,6 +251,7 @@ impl SpinelProp {
             Self::NcpVersion => 2,
             Self::InterfaceType => 3,
             Self::Caps => 5,
+            Self::HwAddr => 8,
             Self::PhyEnabled => 32,
             Self::PhyChan => 33,
             Self::PhyTxPower => 37,
@@ -256,6 +263,7 @@ impl SpinelProp {
             Self::MacSrcMatchEnabled => 57,
             Self::MacSrcMatchShortEntries => 58,
             Self::MacSrcMatchExtEntries => 59,
+            Self::RadioCaps => 104,
             Self::StreamRaw => 113,
             Self::RcpApiVersion => 176,
             Self::RcpMinHostApiVersion => 177,
@@ -269,6 +277,38 @@ impl SpinelProp {
     }
 }
 
+/// OpenThread radio capability: ACK timeout (`OT_RADIO_CAPS_ACK_TIMEOUT`).
+pub const RADIO_CAPS_ACK_TIMEOUT: u32 = 1 << 0;
+/// OpenThread radio capability: energy scan (`OT_RADIO_CAPS_ENERGY_SCAN`).
+pub const RADIO_CAPS_ENERGY_SCAN: u32 = 1 << 1;
+/// OpenThread radio capability: transmit retries (`OT_RADIO_CAPS_TRANSMIT_RETRIES`).
+pub const RADIO_CAPS_TRANSMIT_RETRIES: u32 = 1 << 2;
+/// OpenThread radio capability: CSMA backoff (`OT_RADIO_CAPS_CSMA_BACKOFF`).
+pub const RADIO_CAPS_CSMA_BACKOFF: u32 = 1 << 3;
+/// OpenThread radio capability: sleep-to-TX (`OT_RADIO_CAPS_SLEEP_TO_TX`).
+pub const RADIO_CAPS_SLEEP_TO_TX: u32 = 1 << 4;
+/// OpenThread radio capability: transmit security (`OT_RADIO_CAPS_TRANSMIT_SEC`).
+pub const RADIO_CAPS_TRANSMIT_SEC: u32 = 1 << 5;
+/// OpenThread radio capability: scheduled transmit timing (`OT_RADIO_CAPS_TRANSMIT_TIMING`).
+pub const RADIO_CAPS_TRANSMIT_TIMING: u32 = 1 << 6;
+/// OpenThread radio capability: scheduled receive timing (`OT_RADIO_CAPS_RECEIVE_TIMING`).
+pub const RADIO_CAPS_RECEIVE_TIMING: u32 = 1 << 7;
+
+/// Encodes an IEEE 802.15.4 EUI-64 extended address in Spinel `E` big-endian byte order.
+#[inline]
+pub const fn encode_eui64_be(addr: u64) -> [u8; 8] {
+    addr.to_be_bytes()
+}
+
+/// Decodes an IEEE 802.15.4 EUI-64 extended address from Spinel `E` big-endian byte order.
+///
+/// Returns [`SpinelError::TooShort`] if `data.len() != 8`.
+#[inline]
+pub fn decode_eui64_be(data: &[u8]) -> Result<u64, SpinelError> {
+    let bytes: [u8; 8] = data.try_into().map_err(|_| SpinelError::TooShort)?;
+    Ok(u64::from_be_bytes(bytes))
+}
+
 /// Spinel `PROP_STREAM_RAW` RX metadata flag: packet was transmitted (loopback).
 pub const SPINEL_MD_FLAG_TX: u16 = 0x0001;
 /// Spinel `PROP_STREAM_RAW` RX metadata flag: FCS verification failed.
@@ -280,7 +320,8 @@ pub const SPINEL_MD_FLAG_ACKED_FP: u16 = 0x0010;
 /// Spinel `PROP_STREAM_RAW` RX metadata flag: secured Enh-Ack was sent.
 pub const SPINEL_MD_FLAG_ACKED_SEC: u16 = 0x0020;
 
-/// OpenThread Spinel `PROP_STREAM_RAW` RX metadata (`u16 LE psdu_len || psdu || rssi || noise_floor || flags || channel || lqi || timestamp_us`).
+/// OpenThread Spinel `PROP_STREAM_RAW` RX metadata encoded as Spinel `D c c S t(C C X C)`:
+/// `u16 LE psdu_len || psdu || rssi(i8) || noise_floor(i8) || flags(u16 LE) || u16 LE struct_len(11) || channel(u8) || lqi(u8) || timestamp_us(u64 LE) || rx_error(u8)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamRawRxMeta {
     pub rssi: i8,
@@ -289,12 +330,16 @@ pub struct StreamRawRxMeta {
     pub channel: u8,
     pub lqi: u8,
     pub timestamp_us: u64,
+    pub rx_error: u8,
 }
 
-/// Wire byte length of [`StreamRawRxMeta`] excluding the PSDU bytes (`2 + 1 + 1 + 2 + 1 + 1 + 8 = 16`).
-pub const STREAM_RAW_RX_META_OVERHEAD: usize = 16;
+/// Byte length of the inner Spinel metadata struct `t(C C X C)` (`1 + 1 + 8 + 1 = 11`).
+pub const STREAM_RAW_RX_STRUCT_LEN: usize = 11;
 
-/// Encode an OpenThread Spinel `PROP_STREAM_RAW` RX payload with wire metadata into `out`.
+/// Wire byte length of [`StreamRawRxMeta`] excluding the PSDU bytes (`2 + 1 + 1 + 2 + 2 + 11 = 19`).
+pub const STREAM_RAW_RX_META_OVERHEAD: usize = 2 + 1 + 1 + 2 + 2 + STREAM_RAW_RX_STRUCT_LEN;
+
+/// Encode an OpenThread Spinel `PROP_STREAM_RAW` RX payload (`D c c S t(C C X C)`) into `out`.
 pub fn encode_stream_raw_rx(
     psdu: &[u8],
     meta: &StreamRawRxMeta,
@@ -310,15 +355,20 @@ pub fn encode_stream_raw_rx(
         return Err(SpinelError::BufferTooSmall);
     }
     let mut pos = 0;
+    // Spinel `D`: u16 LE PSDU length prefix + PSDU bytes
     out[pos..pos + 2].copy_from_slice(&(psdu.len() as u16).to_le_bytes());
     pos += 2;
     out[pos..pos + psdu.len()].copy_from_slice(psdu);
     pos += psdu.len();
+    // Spinel `c c S`: rssi, noise_floor, flags
     out[pos] = meta.rssi as u8;
     pos += 1;
     out[pos] = meta.noise_floor as u8;
     pos += 1;
     out[pos..pos + 2].copy_from_slice(&meta.flags.to_le_bytes());
+    pos += 2;
+    // Spinel `t(C C X C)`: u16 LE struct length prefix + channel, lqi, timestamp_us, rx_error
+    out[pos..pos + 2].copy_from_slice(&(STREAM_RAW_RX_STRUCT_LEN as u16).to_le_bytes());
     pos += 2;
     out[pos] = meta.channel;
     pos += 1;
@@ -326,19 +376,22 @@ pub fn encode_stream_raw_rx(
     pos += 1;
     out[pos..pos + 8].copy_from_slice(&meta.timestamp_us.to_le_bytes());
     pos += 8;
+    out[pos] = meta.rx_error;
+    pos += 1;
     Ok(pos)
 }
 
-/// Decode an OpenThread Spinel `PROP_STREAM_RAW` RX payload into `(psdu, StreamRawRxMeta)`.
+/// Decode an OpenThread Spinel `PROP_STREAM_RAW` RX payload (`D c c S t(C C X C)`) into `(psdu, StreamRawRxMeta)`.
 pub fn decode_stream_raw_rx(data: &[u8]) -> Result<(&[u8], StreamRawRxMeta), SpinelError> {
     if data.len() < 2 {
         return Err(SpinelError::TooShort);
     }
     let psdu_len = u16::from_le_bytes([data[0], data[1]]) as usize;
-    let total = STREAM_RAW_RX_META_OVERHEAD
+    let header_end = 2usize
         .checked_add(psdu_len)
+        .and_then(|v| v.checked_add(6)) // rssi(1) + noise_floor(1) + flags(2) + struct_len(2)
         .ok_or(SpinelError::TooShort)?;
-    if data.len() < total {
+    if data.len() < header_end {
         return Err(SpinelError::TooShort);
     }
     let psdu = &data[2..2 + psdu_len];
@@ -346,9 +399,21 @@ pub fn decode_stream_raw_rx(data: &[u8]) -> Result<(&[u8], StreamRawRxMeta), Spi
     let rssi = m[0] as i8;
     let noise_floor = m[1] as i8;
     let flags = u16::from_le_bytes([m[2], m[3]]);
-    let channel = m[4];
-    let lqi = m[5];
-    let timestamp_us = u64::from_le_bytes([m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13]]);
+    let struct_len = u16::from_le_bytes([m[4], m[5]]) as usize;
+    if struct_len < STREAM_RAW_RX_STRUCT_LEN {
+        return Err(SpinelError::TooShort);
+    }
+    let total = header_end
+        .checked_add(struct_len)
+        .ok_or(SpinelError::TooShort)?;
+    if data.len() < total {
+        return Err(SpinelError::TooShort);
+    }
+    let s = &m[6..6 + struct_len];
+    let channel = s[0];
+    let lqi = s[1];
+    let timestamp_us = u64::from_le_bytes([s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9]]);
+    let rx_error = s[10];
     Ok((
         psdu,
         StreamRawRxMeta {
@@ -358,6 +423,7 @@ pub fn decode_stream_raw_rx(data: &[u8]) -> Result<(&[u8], StreamRawRxMeta), Spi
             channel,
             lqi,
             timestamp_us,
+            rx_error,
         },
     ))
 }
@@ -1057,9 +1123,11 @@ mod tests {
         let props = [
             SpinelProp::NcpVersion,
             SpinelProp::InterfaceType,
+            SpinelProp::HwAddr,
             SpinelProp::PhyEnabled,
             SpinelProp::MacRawStreamEnabled,
             SpinelProp::MacPromiscuousMode,
+            SpinelProp::RadioCaps,
             SpinelProp::RcpApiVersion,
             SpinelProp::RcpMinHostApiVersion,
             SpinelProp::Unknown(0x3F01),
@@ -1093,25 +1161,42 @@ mod tests {
             channel: 15,
             lqi: 240,
             timestamp_us: 0x0123_4567_89AB_CDEF,
+            rx_error: 0,
         };
         let mut rx_buf = [0u8; 64];
         let rx_n = encode_stream_raw_rx(&psdu, &rx_meta, &mut rx_buf).unwrap();
         assert_eq!(rx_n, psdu.len() + STREAM_RAW_RX_META_OVERHEAD);
+        // Verify Spinel `D` u16 LE length prefix for PSDU.
         assert_eq!(
             u16::from_le_bytes([rx_buf[0], rx_buf[1]]) as usize,
             psdu.len()
         );
+        // Verify Spinel `t(C C X C)` u16 LE length prefix for metadata struct.
+        let struct_len_off = 2 + psdu.len() + 4; // after D + rssi(1) + noise_floor(1) + flags(2)
+        assert_eq!(
+            u16::from_le_bytes([rx_buf[struct_len_off], rx_buf[struct_len_off + 1]]) as usize,
+            STREAM_RAW_RX_STRUCT_LEN
+        );
+        assert_eq!(rx_buf[struct_len_off + 2], rx_meta.channel);
+        assert_eq!(rx_buf[struct_len_off + 3], rx_meta.lqi);
+        assert_eq!(rx_buf[struct_len_off + 12], rx_meta.rx_error);
 
         let (dec_psdu, dec_rx_meta) = decode_stream_raw_rx(&rx_buf[..rx_n]).unwrap();
         assert_eq!(dec_psdu, &psdu);
         assert_eq!(dec_rx_meta, rx_meta);
 
-        // Truncated RX buffer must fail with TooShort.
+        // Truncated RX buffer or undersized struct_len must fail with TooShort.
         assert_eq!(
             decode_stream_raw_rx(&rx_buf[..rx_n - 1]),
             Err(SpinelError::TooShort)
         );
         assert_eq!(decode_stream_raw_rx(&[0x01]), Err(SpinelError::TooShort));
+        let mut bad_struct = rx_buf;
+        bad_struct[struct_len_off..struct_len_off + 2].copy_from_slice(&10u16.to_le_bytes());
+        assert_eq!(
+            decode_stream_raw_rx(&bad_struct[..rx_n]),
+            Err(SpinelError::TooShort)
+        );
 
         let tx_meta = StreamRawTxMeta {
             channel: 20,
@@ -1145,5 +1230,15 @@ mod tests {
             encode_stream_raw_tx(&psdu, &tx_meta, &mut tx_buf[..tx_n - 1]),
             Err(SpinelError::BufferTooSmall)
         );
+    }
+
+    #[test]
+    fn eui64_be_codec_roundtrip_and_length_checks() {
+        let addr: u64 = 0x0102_0304_0506_0708;
+        let wire = encode_eui64_be(addr);
+        assert_eq!(wire, [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+        assert_eq!(decode_eui64_be(&wire), Ok(addr));
+        assert_eq!(decode_eui64_be(&wire[..7]), Err(SpinelError::TooShort));
+        assert_eq!(decode_eui64_be(&[0u8; 9]), Err(SpinelError::TooShort));
     }
 }

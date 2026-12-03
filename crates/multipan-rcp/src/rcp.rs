@@ -9,9 +9,12 @@ use ieee802154_core::frame::{
     EnhAckParams, EnhAckSecurity, FrameType, FrameVersion, HeaderPrefix, KeyIdentifier,
 };
 use ieee802154_core::spinel::{
-    decode_spinel_frame, decode_stream_raw_tx, encode_stream_raw_rx, encode_uint21, Iid, SpinelCmd,
-    SpinelError, SpinelFrame, SpinelHeader, SpinelProp, StreamRawRxMeta, SPINEL_MD_FLAG_ACKED_FP,
-    SPINEL_MD_FLAG_ACKED_SEC, STREAM_RAW_RX_META_OVERHEAD,
+    decode_eui64_be, decode_spinel_frame, decode_stream_raw_tx, encode_eui64_be,
+    encode_stream_raw_rx, encode_uint21, Iid, SpinelCmd, SpinelError, SpinelFrame, SpinelHeader,
+    SpinelProp, StreamRawRxMeta, RADIO_CAPS_ACK_TIMEOUT, RADIO_CAPS_CSMA_BACKOFF,
+    RADIO_CAPS_RECEIVE_TIMING, RADIO_CAPS_TRANSMIT_RETRIES, RADIO_CAPS_TRANSMIT_SEC,
+    RADIO_CAPS_TRANSMIT_TIMING, SPINEL_MD_FLAG_ACKED_FP, SPINEL_MD_FLAG_ACKED_SEC,
+    STREAM_RAW_RX_META_OVERHEAD,
 };
 
 use crate::arbiter::{
@@ -63,6 +66,14 @@ pub const NCP_VERSION_STRING: &[u8] = b"open-multipan/0.1.0\0";
 pub const SPINEL_CAP_802_15_4_2450MHZ_OQPSK: u32 = 18;
 /// Spinel capability: Raw MAC / RCP mode (`SPINEL_CAP_CONFIG_RADIO`).
 pub const SPINEL_CAP_CONFIG_RADIO: u32 = 514;
+
+/// Default OpenThread radio capabilities advertised via `SPINEL_PROP_RADIO_CAPS` (`104`).
+pub const RCP_RADIO_CAPS: u32 = RADIO_CAPS_ACK_TIMEOUT
+    | RADIO_CAPS_TRANSMIT_RETRIES
+    | RADIO_CAPS_CSMA_BACKOFF
+    | RADIO_CAPS_TRANSMIT_SEC
+    | RADIO_CAPS_TRANSMIT_TIMING
+    | RADIO_CAPS_RECEIVE_TIMING;
 
 /// Volatile-zeroizes a 16-byte symmetric key in place to prevent dead-store elimination.
 #[inline]
@@ -395,6 +406,7 @@ pub struct MultipanRcp<H: RadioHal> {
     hal: H,
     channel: u8,
     tx_power_dbm: i8,
+    hw_addrs: [u64; 2],
     pans: [PanConfig; 2],
     cached_aes: [Option<Aes128>; 2],
     src_match: SourceMatchTable<256>,
@@ -411,6 +423,7 @@ impl<H: RadioHal> MultipanRcp<H> {
             hal,
             channel: 15,
             tx_power_dbm: 0,
+            hw_addrs: [0, 0],
             pans: [PanConfig::new(), PanConfig::new()],
             cached_aes: [None, None],
             src_match: SourceMatchTable::new(),
@@ -494,6 +507,65 @@ impl<H: RadioHal> MultipanRcp<H> {
         }
     }
 
+    /// Configures the factory/hardware IEEE EUI-64 address for `iid` (`SPINEL_PROP_HWADDR`).
+    ///
+    /// Unlike [`PanConfig::ext_addr`], this value is preserved across `CmdReset` and
+    /// `SoftResetIid`.
+    #[inline]
+    pub fn set_hw_addr(&mut self, iid: Iid, hw_addr: u64) {
+        match iid {
+            Iid::Thread => self.hw_addrs[0] = hw_addr,
+            Iid::Zigbee => self.hw_addrs[1] = hw_addr,
+            _ => {}
+        }
+    }
+
+    /// Returns the hardware EUI-64 address for `iid` (`hw_addr` if explicitly configured,
+    /// otherwise falling back to `PanConfig::ext_addr`).
+    #[inline]
+    pub const fn hw_addr(&self, iid: Iid) -> Option<u64> {
+        let idx = match iid {
+            Iid::Thread => 0,
+            Iid::Zigbee => 1,
+            _ => return None,
+        };
+        if self.hw_addrs[idx] != 0 {
+            Some(self.hw_addrs[idx])
+        } else {
+            Some(self.pans[idx].ext_addr)
+        }
+    }
+
+    /// Allocates the next MAC frame counter for `iid` from the unified monotonic counter
+    /// shared with RCP-generated IEEE 802.15.4-2015 Enh-Acks.
+    ///
+    /// Returns `Some(fc)` and increments the stored counter with `checked_add(1)`, or `None`
+    /// if `iid` is unsupported or `frame_counter == u32::MAX` (refusing to wrap).
+    /// Invalidates any pending `BCMATCH` ACK plan for `iid` so it cannot reuse `fc`.
+    pub fn allocate_tx_frame_counter(&mut self, iid: Iid) -> Option<u32> {
+        let pan = self.pan_config_mut(iid)?;
+        let fc = pan.frame_counter;
+        let next = fc.checked_add(1)?;
+        pan.frame_counter = next;
+        if self.pending_ack.as_ref().is_some_and(|p| p.iid == iid) {
+            self.clear_pending_ack();
+        }
+        Some(fc)
+    }
+
+    /// Sets the unified MAC frame counter for `iid` (shared between host TX frames and
+    /// RCP-generated IEEE 802.15.4-2015 Enh-Acks).
+    ///
+    /// Invalidates any pending `BCMATCH` ACK plan for `iid` so it cannot emit a stale counter.
+    pub fn set_mac_frame_counter(&mut self, iid: Iid, fc: u32) {
+        if let Some(pan) = self.pan_config_mut(iid) {
+            pan.frame_counter = fc;
+            if self.pending_ack.as_ref().is_some_and(|p| p.iid == iid) {
+                self.clear_pending_ack();
+            }
+        }
+    }
+
     /// Builds an OpenThread Spinel asynchronous TX-done confirmation packet:
     /// `PropValueIs(LastStatus, [status, frame_pending, header_updated, optional(u16 LE ack_len || ack_psdu)])`.
     ///
@@ -552,8 +624,8 @@ impl<H: RadioHal> MultipanRcp<H> {
     }
 
     /// Performs a stack-isolated soft reset of ONLY `iid`:
-    /// clears its TX queue, clears its source-match entries, clears its security key
-    /// (preserving `frame_counter` monotonically to prevent CCM* nonce reuse),
+    /// clears its TX queue, clears its source-match entries, resets its [`PanConfig`] back to
+    /// clean defaults (zeroizing any security key while preserving factory `hw_addr`),
     /// and cancels any pending ACK plan for `iid`.
     ///
     /// The sibling IID's PAN config, TX queue, source-match entries, and counters
@@ -566,14 +638,14 @@ impl<H: RadioHal> MultipanRcp<H> {
                 if let Some(ref mut key) = self.pans[0].security_key {
                     zeroize_key(key);
                 }
-                self.pans[0].security_key = None;
+                self.pans[0] = PanConfig::default();
                 self.cached_aes[0] = None;
             }
             Iid::Zigbee => {
                 if let Some(ref mut key) = self.pans[1].security_key {
                     zeroize_key(key);
                 }
-                self.pans[1].security_key = None;
+                self.pans[1] = PanConfig::default();
                 self.cached_aes[1] = None;
             }
             _ => {}
@@ -927,8 +999,19 @@ impl<H: RadioHal> MultipanRcp<H> {
 
     /// Polls the cross-stack TX arbiter and executes CCA + radio TX via [`RadioHal`].
     pub fn poll_tx(&mut self) -> TxPollOutcome {
+        self.poll_tx_with_spinel(&mut []).0
+    }
+
+    /// Polls the cross-stack TX arbiter, executes CCA + radio TX via [`RadioHal`], and when a
+    /// TX reaches a terminal completion (`Transmitted`, `ChannelAccessFailure`, or non-retryable
+    /// `HalError`), encodes the `PropValueIs(LastStatus, ...)` TX-done Spinel frame into
+    /// `out_spinel` via [`build_tx_done_spinel`](Self::build_tx_done_spinel).
+    ///
+    /// Returns `(outcome, Some(len))` when a TX-done Spinel frame was written to `out_spinel`,
+    /// or `(outcome, None)` when no TX completed or `out_spinel` was too small.
+    pub fn poll_tx_with_spinel(&mut self, out_spinel: &mut [u8]) -> (TxPollOutcome, Option<usize>) {
         let now = self.hal.now_us();
-        match self.arbiter.poll_next(now) {
+        let outcome = match self.arbiter.poll_next(now) {
             ArbiterDecision::Idle => TxPollOutcome::Idle,
             ArbiterDecision::Busy => TxPollOutcome::Busy,
             ArbiterDecision::ScheduledWait { iid, tx_time_us } => {
@@ -991,7 +1074,36 @@ impl<H: RadioHal> MultipanRcp<H> {
                     }
                 }
             }
-        }
+        };
+
+        let tx_done_pkt = match outcome {
+            TxPollOutcome::Transmitted { iid, tid } => {
+                self.build_tx_done_spinel(iid, tid, SPINEL_STATUS_OK, None)
+            }
+            TxPollOutcome::ChannelAccessFailure { iid, tid } => {
+                self.build_tx_done_spinel(iid, tid, SPINEL_STATUS_CCA_FAILURE, None)
+            }
+            TxPollOutcome::HalError { iid, tid, err } if !matches!(err, HalError::RadioBusy) => {
+                let status = if matches!(err, HalError::ChannelBusy) {
+                    SPINEL_STATUS_CCA_FAILURE
+                } else {
+                    SPINEL_STATUS_FAILURE
+                };
+                self.build_tx_done_spinel(iid, tid, status, None)
+            }
+            _ => None,
+        };
+
+        let written = tx_done_pkt.and_then(|pkt| {
+            if out_spinel.len() >= pkt.len() {
+                out_spinel[..pkt.len()].copy_from_slice(pkt.as_bytes());
+                Some(pkt.len())
+            } else {
+                None
+            }
+        });
+
+        (outcome, written)
     }
 
     /// Processes an incoming Multi-IID Spinel command frame and produces the response packet.
@@ -1065,6 +1177,17 @@ impl<H: RadioHal> MultipanRcp<H> {
                 pos += encode_uint21(SPINEL_CAP_CONFIG_RADIO, &mut payload[pos..])?;
                 self.reply_prop(iid, tid, SpinelProp::Caps, &payload[..pos])
             }
+            SpinelProp::HwAddr => {
+                let Some(hw_addr) = self.hw_addr(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                self.reply_prop(iid, tid, SpinelProp::HwAddr, &encode_eui64_be(hw_addr))
+            }
+            SpinelProp::RadioCaps => {
+                let mut payload = [0u8; 4];
+                let n = encode_uint21(RCP_RADIO_CAPS, &mut payload)?;
+                self.reply_prop(iid, tid, SpinelProp::RadioCaps, &payload[..n])
+            }
             SpinelProp::PhyEnabled => {
                 let Some(pan) = self.pan_config(iid) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
@@ -1122,7 +1245,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                     iid,
                     tid,
                     SpinelProp::Mac154Laddr,
-                    &pan.ext_addr.to_le_bytes(),
+                    &encode_eui64_be(pan.ext_addr),
                 )
             }
             SpinelProp::MacSrcMatchEnabled => {
@@ -1210,17 +1333,14 @@ impl<H: RadioHal> MultipanRcp<H> {
                 self.reply_prop(iid, tid, SpinelProp::Mac154Saddr, &saddr.to_le_bytes())
             }
             SpinelProp::Mac154Laddr => {
-                if payload.len() != 8 {
+                let Ok(laddr) = decode_eui64_be(payload) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
-                }
-                let mut raw = [0u8; 8];
-                raw.copy_from_slice(payload);
-                let laddr = u64::from_le_bytes(raw);
+                };
                 let Some(pan) = self.pan_config_mut(iid) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
                 pan.ext_addr = laddr;
-                self.reply_prop(iid, tid, SpinelProp::Mac154Laddr, &laddr.to_le_bytes())
+                self.reply_prop(iid, tid, SpinelProp::Mac154Laddr, &encode_eui64_be(laddr))
             }
             SpinelProp::MacSrcMatchEnabled => {
                 if payload.len() != 1 {
@@ -1544,6 +1664,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 channel: self.channel,
                 lqi: 255,
                 timestamp_us: rx_end_us,
+                rx_error: 0,
             };
             let mut buf = [0u8; MAX_SPINEL_PACKET_LEN];
             if raw_frame.len().saturating_add(STREAM_RAW_RX_META_OVERHEAD)

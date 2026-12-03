@@ -28,7 +28,7 @@ use crate::aps_zcl::{
     TransportKeyCommand, TransportLinkKeyCommand, UpdateDeviceCommand, UpdateDeviceStatus,
     VerifyKeyCommand, ZclFrameType, ZclHeader, ZclValue, APS_CMD_REQUEST_KEY,
     APS_CMD_UPDATE_DEVICE, APS_CMD_VERIFY_KEY, APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS,
-    CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO, REQUEST_KEY_TYPE_TC_LINK_KEY,
+    CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO, REQUEST_KEY_TYPE_TC_LINK_KEY, ZCL_ATTR_ON_OFF,
     ZCL_CMD_REPORT_ATTRIBUTES, ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP, ZDO_DEVICE_ANNCE,
     ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP, ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP,
     ZDO_STATUS_SUCCESS, ZIGBEE_ALLIANCE_09_KEY,
@@ -536,7 +536,7 @@ impl ZigbeeHost {
     pub fn init_spinel_frames(&mut self) -> Vec<Vec<u8>> {
         let pan = self.config.pan_id.to_le_bytes();
         let saddr = COORDINATOR_SHORT_ADDR.to_le_bytes();
-        let laddr = self.config.ext_addr.to_le_bytes();
+        let laddr = ieee802154_core::spinel::encode_eui64_be(self.config.ext_addr);
         let chan = [self.config.channel];
         let max_children = [self.config.max_end_device_children];
 
@@ -557,6 +557,39 @@ impl ZigbeeHost {
     /// Record a light's known On/Off state for redundant command deduplication.
     pub fn update_light_state(&mut self, short_addr: u16, on: bool) {
         self.shaper.update_light_state(short_addr, on);
+    }
+
+    /// Record a light's known On/Off state with an explicit timestamp for TTL-bounded dedup.
+    pub fn update_light_state_at(&mut self, short_addr: u16, on: bool, now_us: u64) {
+        self.shaper.update_light_state_at(short_addr, on, now_us);
+    }
+
+    /// Evict a light's cached On/Off state so the next command is never deduplicated.
+    pub fn invalidate_light_state(&mut self, short_addr: u16) {
+        self.shaper.invalidate_light_state(short_addr);
+    }
+
+    /// Configure the deduplication state cache TTL in microseconds (`0` disables dedup).
+    pub fn set_state_ttl_us(&mut self, ttl_us: u64) {
+        self.shaper.set_state_ttl_us(ttl_us);
+    }
+
+    /// Enable or disable the optional post-Groupcast staggered unicast verification sweep.
+    pub fn set_verification_sweep(&mut self, enabled: bool, delay_us: u64, stagger_us: u64) {
+        self.shaper
+            .set_verification_sweep(enabled, delay_us, stagger_us);
+    }
+
+    /// Return the number of unconfirmed post-Groupcast verification probes tracked by the shaper.
+    pub fn pending_verifications(&self) -> usize {
+        self.shaper.pending_verifications()
+    }
+
+    /// Report an observed On/Off state for `short_addr`, resolving any pending Groupcast
+    /// verification (or enqueuing a corrective unicast retry on mismatch).
+    pub fn confirm_light_state(&mut self, short_addr: u16, actual_on: bool, now_us: u64) {
+        self.shaper
+            .confirm_light_state(short_addr, actual_on, now_us);
     }
 
     /// High-level API: command a light's `OnOff` state through the storm shaper & coalescer.
@@ -1033,9 +1066,9 @@ impl ZigbeeHost {
                             let (_, reports) = parse_zcl_report_attributes(aps_payload)?;
                             if cluster_id == CLUSTER_ON_OFF {
                                 for r in &reports {
-                                    if r.attr_id == 0x0000 {
+                                    if r.attr_id == ZCL_ATTR_ON_OFF {
                                         if let ZclValue::Bool(on) = r.value {
-                                            self.shaper.update_light_state(src_addr, on);
+                                            self.shaper.confirm_light_state(src_addr, on, now_us);
                                         }
                                     }
                                 }

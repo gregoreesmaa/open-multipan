@@ -74,10 +74,15 @@ pub const CLUSTER_ON_OFF: u16 = 0x0006;
 /// ZCL Cluster ID: Level Control (`0x0008`).
 pub const CLUSTER_LEVEL_CONTROL: u16 = 0x0008;
 
+/// ZCL Global Command: Read Attributes (`0x00`).
+pub const ZCL_CMD_READ_ATTRIBUTES: u8 = 0x00;
 /// ZCL Global Command: Configure Reporting (`0x06`).
 pub const ZCL_CMD_CONFIGURE_REPORTING: u8 = 0x06;
 /// ZCL Global Command: Report Attributes (`0x0A`).
 pub const ZCL_CMD_REPORT_ATTRIBUTES: u8 = 0x0A;
+
+/// ZCL On/Off (`0x0006`) Cluster Attribute ID: `OnOff` (`0x0000`, Boolean).
+pub const ZCL_ATTR_ON_OFF: u16 = 0x0000;
 
 /// ZCL ConfigureReporting `max_interval` sentinel (`0xFFFF`) to disable periodic reporting
 /// and silence chatty plugs/sensors.
@@ -1904,6 +1909,38 @@ impl ReportingConfig {
             reportable_change,
         }
     }
+}
+
+/// Build a ZCL Global `ReadAttributes` (`0x00`) frame (`disable_default_response = true`).
+pub fn build_zcl_read_attributes(tsn: u8, attr_ids: &[u16]) -> Vec<u8> {
+    let mut hdr = [0u8; 5];
+    let hdr_len = ZclHeader::global_cmd(tsn, ZCL_CMD_READ_ATTRIBUTES).encode_into(&mut hdr);
+    let mut out = Vec::with_capacity(hdr_len + attr_ids.len() * 2);
+    out.extend_from_slice(&hdr[..hdr_len]);
+    for &attr_id in attr_ids {
+        out.extend_from_slice(&attr_id.to_le_bytes());
+    }
+    out
+}
+
+/// Parse a ZCL Global `ReadAttributes` (`0x00`) frame into `(ZclHeader, Vec<u16>)`.
+pub fn parse_zcl_read_attributes(bytes: &[u8]) -> Result<(ZclHeader, Vec<u16>), ApsZclError> {
+    let (hdr, mut pos) = ZclHeader::parse(bytes)?;
+    if hdr.frame_type != ZclFrameType::Global {
+        return Err(ApsZclError::InvalidFrameControl);
+    }
+    if hdr.cmd_id != ZCL_CMD_READ_ATTRIBUTES {
+        return Err(ApsZclError::InvalidCommand(hdr.cmd_id));
+    }
+    if !(bytes.len() - pos).is_multiple_of(2) {
+        return Err(ApsZclError::TooShort);
+    }
+    let mut attr_ids = Vec::with_capacity((bytes.len() - pos) / 2);
+    while pos < bytes.len() {
+        attr_ids.push(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
+        pos += 2;
+    }
+    Ok((hdr, attr_ids))
 }
 
 /// Build a ZCL Global `ConfigureReporting` (`0x06`) frame (`disable_default_response = true`).

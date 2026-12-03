@@ -6,8 +6,18 @@
 
 use std::collections::VecDeque;
 
-use crate::aps_zcl::{build_zcl_on_off, OnOffCmd, CLUSTER_ON_OFF, PROFILE_HA};
+use crate::aps_zcl::{
+    build_zcl_on_off, build_zcl_read_attributes, OnOffCmd, CLUSTER_ON_OFF, PROFILE_HA,
+    ZCL_ATTR_ON_OFF,
+};
 use crate::fxhash::FxHashMap;
+
+/// Default TTL for cached light On/Off states used in command deduplication (`30_000_000` us = 30 s).
+pub const DEFAULT_STATE_TTL_US: u64 = 30_000_000;
+/// Default initial delay after a Groupcast before sending the first verification probe (`150_000` us = 150 ms).
+pub const DEFAULT_VERIFICATION_DELAY_US: u64 = 150_000;
+/// Default stagger interval between consecutive member verification probes (`25_000` us = 25 ms).
+pub const DEFAULT_VERIFICATION_STAGGER_US: u64 = 25_000;
 
 /// Configuration for [`StormShaper`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +38,18 @@ pub struct StormShaperConfig {
     pub max_broadcast_queue: usize,
     /// Maximum queued paced unicasts.
     pub max_unicast_queue: usize,
+    /// Time-to-live for cached light states used in command deduplication in microseconds
+    /// (default: `30_000_000` us = 30 s; `0` disables state-based deduplication).
+    pub state_ttl_us: u64,
+    /// When `true`, emitting an APS Groupcast `On`/`Off` schedules staggered unicast
+    /// ZCL `ReadAttributes(OnOff)` verification probes for each group member (default: `false`).
+    pub verification_sweep_enabled: bool,
+    /// Delay after a Groupcast before the first verification probe is due in microseconds
+    /// (default: `150_000` us = 150 ms).
+    pub verification_delay_us: u64,
+    /// Stagger spacing between consecutive member verification probes in microseconds
+    /// (default: `25_000` us = 25 ms).
+    pub verification_stagger_us: u64,
 }
 
 impl Default for StormShaperConfig {
@@ -41,6 +63,10 @@ impl Default for StormShaperConfig {
             max_aps_retries: 3,
             max_broadcast_queue: 16,
             max_unicast_queue: 64,
+            state_ttl_us: DEFAULT_STATE_TTL_US,
+            verification_sweep_enabled: false,
+            verification_delay_us: DEFAULT_VERIFICATION_DELAY_US,
+            verification_stagger_us: DEFAULT_VERIFICATION_STAGGER_US,
         }
     }
 }
@@ -154,6 +180,16 @@ pub struct StormShaperStats {
     pub aps_acks_received: u64,
     pub aps_retries_sent: u64,
     pub aps_tx_failures: u64,
+    pub verification_probes_sent: u64,
+    pub verification_retries_enqueued: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingVerification {
+    dst_addr: u16,
+    expected_on: bool,
+    due_at_us: u64,
+    probe_sent: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -242,12 +278,15 @@ impl SmallGroupList {
 }
 
 /// O(M + T) two-pointer safety check over sorted `members` and sorted `targets`:
-/// every group member must be either in `targets` or already known to be in `target_on`.
+/// every group member must be either in `targets` or freshly known (within `state_ttl_us`)
+/// to be in `target_on`.
 fn group_safe_two_pointer(
     members: &[u16],
     targets: &[u16],
-    known_light_states: &FxHashMap<u16, bool>,
+    known_light_states: &FxHashMap<u16, (bool, u64)>,
     target_on: bool,
+    now_us: u64,
+    state_ttl_us: u64,
 ) -> bool {
     let mut mi = 0;
     let mut ti = 0;
@@ -258,8 +297,16 @@ fn group_safe_two_pointer(
         }
         if ti < targets.len() && targets[ti] == m {
             ti += 1;
-        } else if known_light_states.get(&m) != Some(&target_on) {
-            return false;
+        } else {
+            let fresh_match = state_ttl_us > 0
+                && matches!(
+                    known_light_states.get(&m),
+                    Some(&(state, updated_at_us))
+                        if state == target_on && now_us.saturating_sub(updated_at_us) < state_ttl_us
+                );
+            if !fresh_match {
+                return false;
+            }
         }
         mi += 1;
     }
@@ -296,8 +343,10 @@ pub struct StormShaper {
     groups: FxHashMap<u16, Vec<u16>>,
     /// Reverse index: `member short address -> registered group_ids`.
     member_to_groups: FxHashMap<u16, SmallGroupList>,
-    /// Known light On/Off states for state-based deduplication.
-    known_light_states: FxHashMap<u16, bool>,
+    /// Known light On/Off states `(is_on, updated_at_us)` for TTL-bounded state deduplication.
+    known_light_states: FxHashMap<u16, (bool, u64)>,
+    /// Timestamp of the most recent [`Self::tick_into`] call (used by [`Self::update_light_state`]).
+    last_tick_us: u64,
     /// Pending `OnOff` commands collected in the current coalescing window.
     pending_on_off: FxHashMap<u16, bool>,
     coalesce_window_start_us: Option<u64>,
@@ -306,6 +355,8 @@ pub struct StormShaper {
     last_unicast_tx_us: Option<u64>,
     /// In-flight unicasts awaiting APS ACK, keyed by `(dst_addr, aps_counter)`.
     in_flight: FxHashMap<(u16, u8), UnicastTx>,
+    /// Optional post-Groupcast staggered unicast verification probes.
+    pending_verifications: Vec<PendingVerification>,
     next_aps_counter: u8,
     next_zcl_tsn: u8,
     stats: StormShaperStats,
@@ -329,11 +380,13 @@ impl StormShaper {
             groups: FxHashMap::default(),
             member_to_groups: FxHashMap::default(),
             known_light_states: FxHashMap::default(),
+            last_tick_us: 0,
             pending_on_off: FxHashMap::default(),
             coalesce_window_start_us: None,
             unicast_queue: VecDeque::new(),
             last_unicast_tx_us: None,
             in_flight: FxHashMap::default(),
+            pending_verifications: Vec::new(),
             next_aps_counter: 1,
             next_zcl_tsn: 1,
             stats: StormShaperStats::default(),
@@ -385,27 +438,113 @@ impl StormShaper {
         self.groups.insert(group_id, new_members);
     }
 
-    /// Record a light's known On/Off state (e.g., from `ReportAttributes` or confirmed command)
-    /// so redundant commands (like turning off an already-off bulb) are deduplicated.
-    pub fn update_light_state(&mut self, short_addr: u16, on: bool) {
-        self.known_light_states.insert(short_addr, on);
+    /// Record a light's known On/Off state at `self.last_tick_us` (backwards-compatible wrapper
+    /// around [`Self::update_light_state_at`]).
+    pub fn update_light_state(&mut self, short_addr: u16, is_on: bool) {
+        self.update_light_state_at(short_addr, is_on, self.last_tick_us);
+    }
+
+    /// Record a light's known On/Off state with an explicit timestamp `now_us` for TTL-bounded
+    /// deduplication.
+    pub fn update_light_state_at(&mut self, short_addr: u16, is_on: bool, now_us: u64) {
+        self.known_light_states.insert(short_addr, (is_on, now_us));
+    }
+
+    /// Evict a light's cached On/Off state so the next command is never deduplicated.
+    pub fn invalidate_light_state(&mut self, short_addr: u16) {
+        self.known_light_states.remove(&short_addr);
+    }
+
+    /// Configure the deduplication state cache TTL in microseconds (`0` disables dedup).
+    pub fn set_state_ttl_us(&mut self, ttl_us: u64) {
+        self.config.state_ttl_us = ttl_us;
+    }
+
+    /// Enable or disable the optional post-Groupcast staggered unicast verification sweep.
+    ///
+    /// When enabled, emitting an APS Groupcast `On`/`Off` schedules ZCL `ReadAttributes(OnOff)`
+    /// probes for every member of that group spaced by `delay_us + idx * stagger_us`.
+    /// Disabling clears any pending verifications.
+    pub fn set_verification_sweep(&mut self, enabled: bool, delay_us: u64, stagger_us: u64) {
+        self.config.verification_sweep_enabled = enabled;
+        self.config.verification_delay_us = delay_us;
+        self.config.verification_stagger_us = stagger_us;
+        if !enabled {
+            self.pending_verifications.clear();
+        }
+    }
+
+    /// Return the number of unconfirmed post-Groupcast verification entries currently tracked.
+    pub fn pending_verifications(&self) -> usize {
+        self.pending_verifications.len()
+    }
+
+    /// Report a light's actual observed On/Off state at `now_us` (e.g., from a ZCL
+    /// `ReadAttributesResponse` or `ReportAttributes`).
+    ///
+    /// Updates `known_light_states` and resolves any pending post-Groupcast verification for
+    /// `short_addr`: if `actual_on == expected_on`, the pending verification is cancelled;
+    /// if `actual_on != expected_on`, a corrective unicast `OnOff` command is enqueued.
+    pub fn confirm_light_state(&mut self, short_addr: u16, actual_on: bool, now_us: u64) {
+        self.update_light_state_at(short_addr, actual_on, now_us);
+        if let Some(pos) = self
+            .pending_verifications
+            .iter()
+            .position(|v| v.dst_addr == short_addr)
+        {
+            let pending = self.pending_verifications.swap_remove(pos);
+            if actual_on != pending.expected_on {
+                let tsn = self.alloc_zcl_tsn();
+                let cmd = if pending.expected_on {
+                    OnOffCmd::On
+                } else {
+                    OnOffCmd::Off
+                };
+                let zcl = build_zcl_on_off(tsn, cmd);
+                self.enqueue_unicast(short_addr, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl);
+                self.stats.verification_retries_enqueued += 1;
+            }
+        }
     }
 
     pub fn known_light_state(&self, short_addr: u16) -> Option<bool> {
-        self.known_light_states.get(&short_addr).copied()
+        self.known_light_states.get(&short_addr).map(|&(on, _)| on)
+    }
+
+    #[inline]
+    fn is_fresh_state_match(&self, short_addr: u16, target_on: bool, now_us: u64) -> bool {
+        if self.config.state_ttl_us == 0 {
+            return false;
+        }
+        matches!(
+            self.known_light_states.get(&short_addr),
+            Some(&(state, updated_at_us))
+                if state == target_on
+                    && now_us.saturating_sub(updated_at_us) < self.config.state_ttl_us
+        )
     }
 
     /// Enqueue a light `OnOff` command into the coalescing window.
     ///
-    /// Returns `false` if deduplicated because the light is already known to be in state `on`.
+    /// Returns `false` if deduplicated because the light is freshly known (within `state_ttl_us`)
+    /// to be in state `on`.
     pub fn enqueue_light_on_off(&mut self, short_addr: u16, on: bool, now_us: u64) -> bool {
-        if self.known_light_states.get(&short_addr) == Some(&on) {
+        if self.is_fresh_state_match(short_addr, on, now_us) {
             self.pending_on_off.remove(&short_addr);
             if self.pending_on_off.is_empty() {
                 self.coalesce_window_start_us = None;
             }
             self.stats.deduped_commands += 1;
             return false;
+        }
+        if !self.pending_verifications.is_empty() {
+            if let Some(pos) = self
+                .pending_verifications
+                .iter()
+                .position(|v| v.dst_addr == short_addr && v.expected_on != on)
+            {
+                self.pending_verifications.swap_remove(pos);
+            }
         }
         if self.coalesce_window_start_us.is_none() {
             self.coalesce_window_start_us = Some(now_us);
@@ -479,6 +618,8 @@ impl StormShaper {
 
     /// Advance the shaper to `now_us` and append all frames ready for transmission into `out`.
     pub fn tick_into(&mut self, now_us: u64, out: &mut Vec<ScheduledTx>) {
+        self.last_tick_us = now_us;
+
         // 1. Check in-flight APS unicasts for retry timeouts in a single pass.
         if !self.in_flight.is_empty() {
             let ack_timeout_us = self.config.aps_ack_timeout_us;
@@ -505,7 +646,7 @@ impl StormShaper {
         // 2. Flush multi-bulb coalescing window if elapsed.
         if let Some(start) = self.coalesce_window_start_us {
             if now_us.saturating_sub(start) >= self.config.coalesce_window_us {
-                self.flush_coalescer(out);
+                self.flush_coalescer(now_us, out);
             }
         }
 
@@ -527,7 +668,7 @@ impl StormShaper {
             }
         }
 
-        // 4. Drain paced unicast queue.
+        // 4. Drain paced unicast queue (or emit a due post-Groupcast verification probe).
         let can_send_unicast = match self.last_unicast_tx_us {
             None => true,
             Some(last) => now_us.saturating_sub(last) >= self.config.unicast_pacing_us,
@@ -540,6 +681,43 @@ impl StormShaper {
                 self.in_flight
                     .insert((tx.dst_addr, tx.aps_counter), tx.clone());
                 out.push(ScheduledTx::Unicast(tx));
+            } else if !self.pending_verifications.is_empty() {
+                let mut best_idx: Option<usize> = None;
+                for (i, v) in self.pending_verifications.iter().enumerate() {
+                    if !v.probe_sent && now_us >= v.due_at_us {
+                        match best_idx {
+                            None => best_idx = Some(i),
+                            Some(bi) if v.due_at_us < self.pending_verifications[bi].due_at_us => {
+                                best_idx = Some(i);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(idx) = best_idx {
+                    let dst_addr = self.pending_verifications[idx].dst_addr;
+                    self.pending_verifications[idx].probe_sent = true;
+                    let tsn = self.alloc_zcl_tsn();
+                    let aps_counter = self.alloc_aps_counter();
+                    let payload = build_zcl_read_attributes(tsn, &[ZCL_ATTR_ON_OFF]);
+                    let tx = UnicastTx {
+                        dst_addr,
+                        dst_ep: 1,
+                        src_ep: 1,
+                        cluster_id: CLUSTER_ON_OFF,
+                        profile_id: PROFILE_HA,
+                        aps_counter,
+                        payload,
+                        retries: 0,
+                        last_tx_us: now_us,
+                    };
+                    self.last_unicast_tx_us = Some(now_us);
+                    self.stats.unicasts_sent += 1;
+                    self.stats.verification_probes_sent += 1;
+                    self.in_flight
+                        .insert((tx.dst_addr, tx.aps_counter), tx.clone());
+                    out.push(ScheduledTx::Unicast(tx));
+                }
             }
         }
     }
@@ -551,7 +729,37 @@ impl StormShaper {
         out
     }
 
-    fn flush_coalescer(&mut self, out: &mut Vec<ScheduledTx>) {
+    fn schedule_group_verifications(&mut self, group_id: u16, expected_on: bool, now_us: u64) {
+        if !self.config.verification_sweep_enabled {
+            return;
+        }
+        let Some(members) = self.groups.get(&group_id) else {
+            return;
+        };
+        let base_due = now_us.saturating_add(self.config.verification_delay_us);
+        let stagger = self.config.verification_stagger_us;
+        for (idx, &dst_addr) in members.iter().enumerate() {
+            let due_at_us = base_due.saturating_add((idx as u64).saturating_mul(stagger));
+            if let Some(existing) = self
+                .pending_verifications
+                .iter_mut()
+                .find(|v| v.dst_addr == dst_addr)
+            {
+                existing.expected_on = expected_on;
+                existing.due_at_us = due_at_us;
+                existing.probe_sent = false;
+            } else {
+                self.pending_verifications.push(PendingVerification {
+                    dst_addr,
+                    expected_on,
+                    due_at_us,
+                    probe_sent: false,
+                });
+            }
+        }
+    }
+
+    fn flush_coalescer(&mut self, now_us: u64, out: &mut Vec<ScheduledTx>) {
         self.coalesce_window_start_us = None;
         if self.pending_on_off.is_empty() {
             return;
@@ -569,13 +777,13 @@ impl StormShaper {
 
         if !self.targets_off_scratch.is_empty() {
             let mut targets = std::mem::take(&mut self.targets_off_scratch);
-            self.coalesce_polarity(false, &mut targets, out);
+            self.coalesce_polarity(false, now_us, &mut targets, out);
             targets.clear();
             self.targets_off_scratch = targets;
         }
         if !self.targets_on_scratch.is_empty() {
             let mut targets = std::mem::take(&mut self.targets_on_scratch);
-            self.coalesce_polarity(true, &mut targets, out);
+            self.coalesce_polarity(true, now_us, &mut targets, out);
             targets.clear();
             self.targets_on_scratch = targets;
         }
@@ -584,6 +792,7 @@ impl StormShaper {
     fn coalesce_polarity(
         &mut self,
         target_on: bool,
+        now_us: u64,
         targets: &mut Vec<u16>,
         out: &mut Vec<ScheduledTx>,
     ) {
@@ -631,7 +840,14 @@ impl StormShaper {
                         targets.sort_unstable();
                         targets_sorted = true;
                     }
-                    group_safe_two_pointer(members, targets, &self.known_light_states, target_on)
+                    group_safe_two_pointer(
+                        members,
+                        targets,
+                        &self.known_light_states,
+                        target_on,
+                        now_us,
+                        self.config.state_ttl_us,
+                    )
                 };
                 if safe {
                     best_group = Some((matched, gid));
@@ -646,6 +862,7 @@ impl StormShaper {
                         group_id: gid,
                         on: target_on,
                     });
+                    self.schedule_group_verifications(gid, target_on, now_us);
                     if matched == targets.len() {
                         targets.clear();
                         break;

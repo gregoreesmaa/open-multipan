@@ -26,7 +26,7 @@ pub use hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US, MAX_ACK_GEN_
 pub use rcp::{
     MultipanRcp, PanConfig, PendingAckPlan, RcpTelemetry, RxOutcome, SpinelPacket, TxPollOutcome,
     MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN, NCP_VERSION_STRING, RCP_API_VERSION,
-    RCP_MIN_HOST_API_VERSION, SPINEL_INTERFACE_TYPE_802_15_4, SPINEL_RESET_STACK,
+    RCP_MIN_HOST_API_VERSION, RCP_RADIO_CAPS, SPINEL_INTERFACE_TYPE_802_15_4, SPINEL_RESET_STACK,
     SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_INVALID_ARGUMENT, SPINEL_STATUS_NOMEM,
     SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK, SPINEL_STATUS_RESET_SOFTWARE,
     SPINEL_STATUS_UNIMPLEMENTED,
@@ -629,15 +629,16 @@ mod tests {
         assert_eq!(decoded.prop, Some(SpinelProp::LastStatus));
         assert_eq!(decoded.payload, &[SPINEL_STATUS_RESET_SOFTWARE]);
 
-        // Zigbee queues/src_match/key cleared, frame_counter stays monotonic (999);
+        // Zigbee queues/src_match/PanConfig reset to clean defaults;
         // Thread state completely untouched!
         assert_eq!(rcp.arbiter().pending_count(Iid::Zigbee), 0);
         assert_eq!(rcp.src_match().count_iid(Iid::Zigbee), 0);
-        assert_eq!(rcp.pan_config(Iid::Zigbee).unwrap().security_key, None);
-        assert_eq!(rcp.pan_config(Iid::Zigbee).unwrap().frame_counter, 999);
+        assert_eq!(*rcp.pan_config(Iid::Zigbee).unwrap(), PanConfig::default());
 
         assert_eq!(rcp.arbiter().pending_count(Iid::Thread), 1);
         assert_eq!(rcp.src_match().count_iid(Iid::Thread), 1);
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().pan_id, 0xB18F);
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().short_addr, 0x0400);
         assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 777);
         assert_eq!(
             rcp.pan_config(Iid::Thread).unwrap().security_key,
@@ -1358,8 +1359,15 @@ mod tests {
         .unwrap();
         assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 500);
 
-        // 2. Soft-reset clears security_key but preserves frame_counter = 500 and key_index = 2.
-        rcp.soft_reset_iid(Iid::Thread);
+        // 2. Clearing security_key via empty MacSecurityKey preserves frame_counter = 500 and key_index = 2.
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSecurityKey),
+            &[],
+        ))
+        .unwrap();
         assert_eq!(rcp.pan_config(Iid::Thread).unwrap().security_key, None);
         assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 500);
 
@@ -2432,5 +2440,311 @@ mod tests {
             ArbiterDecision::Transmit(r) => assert_eq!(r.iid, Iid::Zigbee),
             other => panic!("expected Zigbee Transmit after Thread High, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn spinel_eui64_be_hwaddr_and_radio_caps_interop() {
+        use ieee802154_core::spinel::{decode_eui64_be, decode_uint21, encode_eui64_be};
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(1_000));
+        let hw_eui: u64 = 0x0102_0304_0506_0708;
+        let laddr_eui: u64 = 0xAA11_BB22_CC33_DD44;
+        rcp.set_hw_addr(Iid::Thread, hw_eui);
+
+        // 1. GET SPINEL_PROP_HWADDR (8) returns factory EUI-64 in big-endian wire order.
+        let hw_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                1,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::HwAddr),
+                &[],
+            ))
+            .unwrap();
+        let hw_dec = decode_spinel_frame(hw_resp.as_bytes()).unwrap();
+        assert_eq!(hw_dec.prop, Some(SpinelProp::HwAddr));
+        assert_eq!(
+            hw_dec.payload,
+            &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        );
+        assert_eq!(decode_eui64_be(hw_dec.payload), Ok(hw_eui));
+
+        // 2. SET/GET SPINEL_PROP_MAC_15_4_LADDR (52) uses big-endian wire order.
+        let set_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                2,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Mac154Laddr),
+                &encode_eui64_be(laddr_eui),
+            ))
+            .unwrap();
+        let set_dec = decode_spinel_frame(set_resp.as_bytes()).unwrap();
+        assert_eq!(set_dec.prop, Some(SpinelProp::Mac154Laddr));
+        assert_eq!(
+            set_dec.payload,
+            &[0xAA, 0x11, 0xBB, 0x22, 0xCC, 0x33, 0xDD, 0x44]
+        );
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().ext_addr, laddr_eui);
+
+        let get_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                3,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::Mac154Laddr),
+                &[],
+            ))
+            .unwrap();
+        let get_dec = decode_spinel_frame(get_resp.as_bytes()).unwrap();
+        assert_eq!(decode_eui64_be(get_dec.payload), Ok(laddr_eui));
+
+        // 3. GET SPINEL_PROP_RADIO_CAPS (104) returns packed uint21 bitmask.
+        let caps_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                4,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::RadioCaps),
+                &[],
+            ))
+            .unwrap();
+        let caps_dec = decode_spinel_frame(caps_resp.as_bytes()).unwrap();
+        assert_eq!(caps_dec.prop, Some(SpinelProp::RadioCaps));
+        let (caps_val, consumed) = decode_uint21(caps_dec.payload).unwrap();
+        assert_eq!(consumed, caps_dec.payload.len());
+        assert_eq!(caps_val, RCP_RADIO_CAPS);
+    }
+
+    #[test]
+    fn cmd_reset_clears_stale_pan_config_on_target_iid_preserving_hwaddr_and_sibling() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(1_000));
+        rcp.set_hw_addr(Iid::Thread, 0x0011_2233_4455_6677);
+        rcp.set_hw_addr(Iid::Zigbee, 0x8899_AABB_CCDD_EEFF);
+
+        {
+            let th = rcp.pan_config_mut(Iid::Thread).unwrap();
+            th.pan_id = 0xB18F;
+            th.short_addr = 0x0400;
+            th.ext_addr = 0x1111_2222_3333_4444;
+            th.enabled = true;
+            th.src_match_enabled = true;
+            th.security_key = Some([0xAA; 16]);
+            th.frame_counter = 1234;
+            th.csl_period = 3125;
+            th.promiscuous_mode = 2;
+            th.stream_raw_ot_metadata = true;
+        }
+        {
+            let zb = rcp.pan_config_mut(Iid::Zigbee).unwrap();
+            zb.pan_id = 0x1234;
+            zb.short_addr = 0x0000;
+            zb.ext_addr = 0x5555_6666_7777_8888;
+            zb.enabled = true;
+            zb.src_match_enabled = true;
+            zb.security_key = Some([0xBB; 16]);
+            zb.frame_counter = 5678;
+        }
+        rcp.src_match_mut()
+            .insert(Iid::Thread, 0xB18F, MatchAddr::Short(0x1001))
+            .unwrap();
+        rcp.src_match_mut()
+            .insert(Iid::Zigbee, 0x1234, MatchAddr::Short(0x2001))
+            .unwrap();
+        rcp.arbiter_mut()
+            .enqueue_raw(Iid::Thread, TxPriority::Normal, &[0x01; 10], None, 1)
+            .unwrap();
+        rcp.arbiter_mut()
+            .enqueue_raw(Iid::Zigbee, TxPriority::Normal, &[0x02; 10], None, 2)
+            .unwrap();
+
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd(Iid::Thread, 9, SpinelCmd::Reset, None, &[]))
+            .unwrap();
+        let dec = decode_spinel_frame(resp.as_bytes()).unwrap();
+        assert_eq!(dec.header.iid, Iid::Thread);
+        assert_eq!(dec.header.tid, 9);
+        assert_eq!(dec.payload, &[SPINEL_STATUS_RESET_SOFTWARE]);
+
+        // Target IID (Thread) PanConfig, src_match, and arbiter queue are completely reset,
+        // while factory hw_addr is preserved.
+        assert_eq!(*rcp.pan_config(Iid::Thread).unwrap(), PanConfig::default());
+        assert_eq!(rcp.hw_addr(Iid::Thread), Some(0x0011_2233_4455_6677));
+        assert_eq!(rcp.src_match().count_iid(Iid::Thread), 0);
+        assert_eq!(rcp.arbiter().pending_count(Iid::Thread), 0);
+
+        // Sibling IID (Zigbee) PanConfig, src_match, and arbiter queue are untouched.
+        let zb = rcp.pan_config(Iid::Zigbee).unwrap();
+        assert_eq!(zb.pan_id, 0x1234);
+        assert_eq!(zb.short_addr, 0x0000);
+        assert_eq!(zb.ext_addr, 0x5555_6666_7777_8888);
+        assert!(zb.enabled);
+        assert!(zb.src_match_enabled);
+        assert_eq!(zb.security_key, Some([0xBB; 16]));
+        assert_eq!(zb.frame_counter, 5678);
+        assert_eq!(rcp.src_match().count_iid(Iid::Zigbee), 1);
+        assert_eq!(rcp.arbiter().pending_count(Iid::Zigbee), 1);
+    }
+
+    #[test]
+    fn poll_tx_with_spinel_emits_tx_done_status_with_matching_iid_and_tid() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+
+        // Enqueue a Thread frame via PROP_STREAM_RAW with TID = 7.
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            7,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &[
+                0x41, 0x88, 0x01, 0x34, 0x12, 0xFF, 0xFF, 0x00, 0x00, 0xAA, 0xBB,
+            ],
+        ))
+        .unwrap();
+
+        let mut spinel_out = [0u8; MAX_SPINEL_PACKET_LEN];
+        let (outcome, written) = rcp.poll_tx_with_spinel(&mut spinel_out);
+        assert_eq!(
+            outcome,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 7,
+            }
+        );
+        let len = written.expect("TX-done Spinel frame must be emitted on OK");
+        let dec = decode_spinel_frame(&spinel_out[..len]).unwrap();
+        assert_eq!(dec.header.iid, Iid::Thread);
+        assert_eq!(dec.header.tid, 7);
+        assert_eq!(dec.cmd, SpinelCmd::PropValueIs);
+        assert_eq!(dec.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(dec.payload, &[SPINEL_STATUS_OK, 0, 0]);
+
+        // Also verify CCA failure exhaustion emits SPINEL_STATUS_CCA_FAILURE with matching IID/TID.
+        rcp.hal_mut().now_us = 20_000;
+        rcp.hal_mut().cca_is_clear = false;
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Zigbee,
+            11,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &[
+                0x41, 0x88, 0x02, 0x34, 0x12, 0x00, 0x00, 0x01, 0x00, 0xCC, 0xDD,
+            ],
+        ))
+        .unwrap();
+
+        let mut t = 20_000u64;
+        let mut final_written = None;
+        for _ in 0..10 {
+            rcp.hal_mut().now_us = t;
+            let (out, w) = rcp.poll_tx_with_spinel(&mut spinel_out);
+            match out {
+                TxPollOutcome::ChannelAccessFailure { iid, tid } => {
+                    assert_eq!(iid, Iid::Zigbee);
+                    assert_eq!(tid, 11);
+                    final_written = w;
+                    break;
+                }
+                TxPollOutcome::CcaRetryQueued { .. } | TxPollOutcome::ScheduledWait { .. } => {
+                    assert!(w.is_none());
+                    t += 20_000;
+                }
+                other => panic!("unexpected outcome during CCA exhaustion: {other:?}"),
+            }
+        }
+        let cca_len = final_written.expect("TX-done Spinel frame must be emitted on CCA failure");
+        let cca_dec = decode_spinel_frame(&spinel_out[..cca_len]).unwrap();
+        assert_eq!(cca_dec.header.iid, Iid::Zigbee);
+        assert_eq!(cca_dec.header.tid, 11);
+        assert_eq!(cca_dec.cmd, SpinelCmd::PropValueIs);
+        assert_eq!(cca_dec.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(cca_dec.payload, &[SPINEL_STATUS_CCA_FAILURE, 0, 0]);
+    }
+
+    #[test]
+    fn unified_tx_frame_counter_and_enh_ack_are_strictly_monotonic_and_collision_free() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        let key = [0x33u8; 16];
+        let coord_ext: u64 = 0xDEAD_BEEF_CAFE_0001;
+        let child_ext: u64 = 0x1122_3344_5566_7788;
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.ext_addr = coord_ext;
+            pan.enabled = true;
+            pan.security_key = Some(key);
+            pan.key_index = 1;
+        }
+        rcp.set_mac_frame_counter(Iid::Thread, 100);
+
+        let build_secured_data = |seq: u8| -> ([u8; 64], usize) {
+            let mut buf = [0u8; 64];
+            let len = build_frame(
+                &FrameBuilder {
+                    fcf: FrameControl {
+                        frame_type: FrameType::Data,
+                        security_enabled: true,
+                        frame_pending: false,
+                        ack_request: true,
+                        pan_id_compression: true,
+                        seq_num_suppression: false,
+                        ie_present: false,
+                        dst_addr_mode: AddrMode::Extended,
+                        frame_version: FrameVersion::Ieee2015,
+                        src_addr_mode: AddrMode::Extended,
+                    },
+                    seq_num: Some(seq),
+                    dst_pan_id: None,
+                    dst_addr: Addr::Extended(coord_ext),
+                    src_pan_id: None,
+                    src_addr: Addr::Extended(child_ext),
+                    aux_security: Some(AuxSecurityHeader {
+                        sec_level: SecurityLevel::EncMic32,
+                        key_id: KeyIdentifier::KeyIndex(1),
+                        frame_counter: Some(seq as u32),
+                        asn_in_nonce: false,
+                    }),
+                    header_ies: &[],
+                    payload: b"ping",
+                },
+                &mut buf,
+            )
+            .unwrap();
+            (buf, len)
+        };
+
+        // Interleave host TX counter allocations with RCP-generated 2015 Enh-Acks.
+        let mut observed_fcs = Vec::new();
+
+        // Host TX #1 -> FC 100
+        observed_fcs.push(rcp.allocate_tx_frame_counter(Iid::Thread).unwrap());
+
+        // Enh-Ack #1 -> FC 101
+        let (f1, l1) = build_secured_data(1);
+        let _ = rcp.on_frame_received(&f1[..l1], 20_000);
+        let ack1 = parse_frame(&rcp.hal().tx_log[0].frame).unwrap();
+        observed_fcs.push(ack1.aux_security.unwrap().frame_counter.unwrap());
+
+        // Host TX #2 -> FC 102 (even if a BCMATCH plan was pre-built for f2 first,
+        // allocate_tx_frame_counter must invalidate it so Enh-Ack #2 uses FC 103!)
+        let (f2, l2) = build_secured_data(2);
+        let _ = rcp.on_header_prefix(&f2[..l2 - 2], 30_000, Some(l2));
+        observed_fcs.push(rcp.allocate_tx_frame_counter(Iid::Thread).unwrap());
+
+        // Enh-Ack #2 -> FC 103
+        let _ = rcp.on_frame_received(&f2[..l2], 32_000);
+        let ack2 = parse_frame(&rcp.hal().tx_log[1].frame).unwrap();
+        observed_fcs.push(ack2.aux_security.unwrap().frame_counter.unwrap());
+
+        // Host TX #3 -> FC 104
+        observed_fcs.push(rcp.allocate_tx_frame_counter(Iid::Thread).unwrap());
+
+        assert_eq!(observed_fcs, vec![100, 101, 102, 103, 104]);
+
+        // Verify u32::MAX exhaustion returns None and refuses to wrap.
+        rcp.set_mac_frame_counter(Iid::Thread, u32::MAX);
+        assert_eq!(rcp.allocate_tx_frame_counter(Iid::Thread), None);
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, u32::MAX);
     }
 }

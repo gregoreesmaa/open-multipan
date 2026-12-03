@@ -15,18 +15,20 @@ pub mod storm_shaper;
 
 pub use aps_zcl::{
     build_aps_ack_into, build_node_desc_req, build_transport_link_key_aps,
-    derive_install_code_link_key, derive_key_verify_hash, parse_node_desc_req,
-    parse_transport_link_key_aps, zigbee_alliance_09_key_transport_key, zigbee_install_code_crc16,
-    ActiveEpRsp, ApsDeliveryMode, ApsFrameType, ApsHeader, ApsZclError, AttributeReport,
-    ConfirmKeyCommand, DeviceAnnce, MatchDescReq, MatchDescRsp, MoveToLevelWithOnOff, NodeDescRsp,
-    NodeDescriptor, OnOffCmd, ReportingConfig, RequestKeyCommand, TransportKeyCommand,
-    TransportLinkKeyCommand, UpdateDeviceCommand, UpdateDeviceStatus, VerifyKeyCommand,
-    ZclDirection, ZclFrameType, ZclHeader, ZclValue, APS_CMD_CONFIRM_KEY, APS_CMD_REQUEST_KEY,
-    APS_CMD_UPDATE_DEVICE, APS_CMD_VERIFY_KEY, APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS,
-    CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO,
-    REPORTING_DISABLED_INTERVAL, REQUEST_KEY_TYPE_TC_LINK_KEY, TRANSPORT_KEY_TYPE_TC_LINK_KEY,
-    ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP, ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP,
-    ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP, ZDO_STATUS_SUCCESS, ZIGBEE_ALLIANCE_09_KEY,
+    build_zcl_read_attributes, derive_install_code_link_key, derive_key_verify_hash,
+    parse_node_desc_req, parse_transport_link_key_aps, parse_zcl_read_attributes,
+    zigbee_alliance_09_key_transport_key, zigbee_install_code_crc16, ActiveEpRsp, ApsDeliveryMode,
+    ApsFrameType, ApsHeader, ApsZclError, AttributeReport, ConfirmKeyCommand, DeviceAnnce,
+    MatchDescReq, MatchDescRsp, MoveToLevelWithOnOff, NodeDescRsp, NodeDescriptor, OnOffCmd,
+    ReportingConfig, RequestKeyCommand, TransportKeyCommand, TransportLinkKeyCommand,
+    UpdateDeviceCommand, UpdateDeviceStatus, VerifyKeyCommand, ZclDirection, ZclFrameType,
+    ZclHeader, ZclValue, APS_CMD_CONFIRM_KEY, APS_CMD_REQUEST_KEY, APS_CMD_UPDATE_DEVICE,
+    APS_CMD_VERIFY_KEY, APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS, CLUSTER_GROUPS,
+    CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO, REPORTING_DISABLED_INTERVAL,
+    REQUEST_KEY_TYPE_TC_LINK_KEY, TRANSPORT_KEY_TYPE_TC_LINK_KEY, ZCL_ATTR_ON_OFF,
+    ZCL_CMD_READ_ATTRIBUTES, ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP, ZDO_MATCH_DESC_REQ,
+    ZDO_MATCH_DESC_RSP, ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP, ZDO_STATUS_SUCCESS,
+    ZIGBEE_ALLIANCE_09_KEY,
 };
 pub use host::{HostError, HostEvent, ZigbeeHost, ZigbeeHostConfig};
 pub use nwk::{
@@ -40,7 +42,8 @@ pub use nwk::{
 };
 pub use storm_shaper::{
     BroadcastTokenBucket, BroadcastTx, ScheduledTx, StormShaper, StormShaperConfig,
-    StormShaperStats, UnicastTx,
+    StormShaperStats, UnicastTx, DEFAULT_STATE_TTL_US, DEFAULT_VERIFICATION_DELAY_US,
+    DEFAULT_VERIFICATION_STAGGER_US,
 };
 
 #[cfg(test)]
@@ -2467,5 +2470,196 @@ mod tests {
         let host_tclk_err = HostError::MissingPendingTclk(DEVICE_IEEE);
         assert!(host_tclk_err.to_string().contains("TCLK"));
         assert!(StdError::source(&host_tclk_err).is_none());
+    }
+
+    #[test]
+    fn dedup_state_cache_ttl_expiration_invalidation_and_zero_ttl() {
+        let mut shaper = StormShaper::new(StormShaperConfig::default());
+        assert_eq!(shaper.config().state_ttl_us, DEFAULT_STATE_TTL_US);
+
+        // Configure a 5-second TTL for deterministic testing.
+        shaper.set_state_ttl_us(5_000_000);
+        shaper.update_light_state_at(0x2001, true, 1_000_000);
+
+        // Within TTL (elapsed = 4,999,999 us < 5,000,000 us) -> deduplicated!
+        assert!(!shaper.enqueue_light_on_off(0x2001, true, 5_999_999));
+        assert_eq!(shaper.stats().deduped_commands, 1);
+
+        // At TTL boundary (elapsed = 5,000,000 us >= 5,000,000 us) -> cache stale, command accepted!
+        assert!(shaper.enqueue_light_on_off(0x2001, true, 6_000_000));
+        // Flush so pending_on_off is empty before next checks.
+        let _ = shaper.tick(6_200_000);
+
+        // Backwards-compatible update_light_state uses last_tick_us (6,200,000).
+        shaper.update_light_state(0x2002, false);
+        assert!(!shaper.enqueue_light_on_off(0x2002, false, 11_199_999));
+        // Explicit invalidation immediately bypasses dedup even within TTL.
+        shaper.invalidate_light_state(0x2002);
+        assert!(shaper.enqueue_light_on_off(0x2002, false, 11_199_999));
+        let _ = shaper.tick(11_400_000);
+
+        // TTL == 0 disables state-based deduplication completely.
+        shaper.set_state_ttl_us(0);
+        shaper.update_light_state_at(0x2003, true, 12_000_000);
+        assert!(shaper.enqueue_light_on_off(0x2003, true, 12_000_000));
+
+        // Partial-group coalescing must NOT trust an expired cached state for an omitted member.
+        shaper.set_state_ttl_us(5_000_000);
+        shaper.register_group(0x1010, [0x3001, 0x3002, 0x3003]);
+        // 0x3003 was last known OFF at t = 20_000_000; at t = 26_000_000 it is stale (> 5s).
+        shaper.update_light_state_at(0x3003, false, 20_000_000);
+        let _ = shaper.tick(25_900_000);
+        assert!(shaper.enqueue_light_on_off(0x3001, false, 26_000_000));
+        assert!(shaper.enqueue_light_on_off(0x3002, false, 26_001_000));
+        let flushed = shaper.tick(26_150_000);
+        assert!(
+            !flushed
+                .iter()
+                .any(|tx| matches!(tx, ScheduledTx::GroupcastOnOff { .. })),
+            "expired cached state must not authorize a partial groupcast"
+        );
+    }
+
+    #[test]
+    fn post_groupcast_verification_sweep_stagger_cancel_and_corrective_retry() {
+        // 1. Disabled by default: Groupcast schedules zero verifications.
+        let mut shaper = StormShaper::new(StormShaperConfig::default());
+        shaper.register_group(0x1001, [0x2001, 0x2002, 0x2003]);
+        assert!(shaper.enqueue_light_on_off(0x2001, true, 0));
+        assert!(shaper.enqueue_light_on_off(0x2002, true, 1_000));
+        assert!(shaper.enqueue_light_on_off(0x2003, true, 2_000));
+        let gc = shaper.tick(100_000);
+        assert_eq!(
+            gc,
+            vec![ScheduledTx::GroupcastOnOff {
+                group_id: 0x1001,
+                on: true,
+            }]
+        );
+        assert_eq!(shaper.pending_verifications(), 0);
+        assert!(shaper.tick(500_000).is_empty());
+
+        // 2. Enable verification sweep (delay = 150 ms, stagger = 25 ms) and verify all 3 probes fire staggered.
+        shaper.set_verification_sweep(true, 150_000, 25_000);
+        assert!(shaper.enqueue_light_on_off(0x2001, false, 1_000_000));
+        assert!(shaper.enqueue_light_on_off(0x2002, false, 1_001_000));
+        assert!(shaper.enqueue_light_on_off(0x2003, false, 1_002_000));
+        let gc2 = shaper.tick(1_100_000);
+        assert_eq!(
+            gc2,
+            vec![ScheduledTx::GroupcastOnOff {
+                group_id: 0x1001,
+                on: false,
+            }]
+        );
+        assert_eq!(shaper.pending_verifications(), 3);
+
+        // Before delay (1,100,000 + 150,000 = 1,250,000) -> no probes yet.
+        assert!(shaper.tick(1_249_999).is_empty());
+
+        // Probe 1 at 1,250,000 -> 0x2001 ZCL ReadAttributes(OnOff 0x0000).
+        let p1 = shaper.tick(1_250_000);
+        assert_eq!(p1.len(), 1);
+        match &p1[0] {
+            ScheduledTx::Unicast(u) => {
+                assert_eq!(u.dst_addr, 0x2001);
+                assert_eq!(u.cluster_id, CLUSTER_ON_OFF);
+                let (hdr, attrs) = parse_zcl_read_attributes(&u.payload).unwrap();
+                assert_eq!(hdr.cmd_id, ZCL_CMD_READ_ATTRIBUTES);
+                assert_eq!(attrs, vec![ZCL_ATTR_ON_OFF]);
+                assert!(shaper.on_aps_ack(u.dst_addr, u.aps_counter));
+            }
+            other => panic!("expected Unicast ReadAttributes probe, got {other:?}"),
+        }
+
+        // Probe 2 at 1,275,000 -> 0x2002.
+        assert!(shaper.tick(1_274_999).is_empty());
+        let p2 = shaper.tick(1_275_000);
+        assert_eq!(p2.len(), 1);
+        match &p2[0] {
+            ScheduledTx::Unicast(u) => {
+                assert_eq!(u.dst_addr, 0x2002);
+                let (_, attrs) = parse_zcl_read_attributes(&u.payload).unwrap();
+                assert_eq!(attrs, vec![ZCL_ATTR_ON_OFF]);
+                assert!(shaper.on_aps_ack(u.dst_addr, u.aps_counter));
+            }
+            other => panic!("expected Unicast ReadAttributes probe, got {other:?}"),
+        }
+
+        // Probe 3 at 1,300,000 -> 0x2003.
+        assert!(shaper.tick(1_299_999).is_empty());
+        let p3 = shaper.tick(1_300_000);
+        assert_eq!(p3.len(), 1);
+        match &p3[0] {
+            ScheduledTx::Unicast(u) => {
+                assert_eq!(u.dst_addr, 0x2003);
+                let (_, attrs) = parse_zcl_read_attributes(&u.payload).unwrap();
+                assert_eq!(attrs, vec![ZCL_ATTR_ON_OFF]);
+                assert!(shaper.on_aps_ack(u.dst_addr, u.aps_counter));
+            }
+            other => panic!("expected Unicast ReadAttributes probe, got {other:?}"),
+        }
+        assert_eq!(shaper.stats().verification_probes_sent, 3);
+
+        // Confirm all 3 bulbs converged to OFF.
+        shaper.confirm_light_state(0x2001, false, 1_310_000);
+        shaper.confirm_light_state(0x2002, false, 1_311_000);
+        shaper.confirm_light_state(0x2003, false, 1_312_000);
+        assert_eq!(shaper.pending_verifications(), 0);
+
+        // 3. Confirming 2 bulbs cancels their probes; mismatch on 3rd triggers corrective unicast retry!
+        assert!(shaper.enqueue_light_on_off(0x2001, true, 2_000_000));
+        assert!(shaper.enqueue_light_on_off(0x2002, true, 2_001_000));
+        assert!(shaper.enqueue_light_on_off(0x2003, true, 2_002_000));
+        let gc3 = shaper.tick(2_100_000);
+        assert_eq!(
+            gc3,
+            vec![ScheduledTx::GroupcastOnOff {
+                group_id: 0x1001,
+                on: true,
+            }]
+        );
+        assert_eq!(shaper.pending_verifications(), 3);
+
+        // Confirm bulbs 0x2001 and 0x2002 before their probes are due -> cancels their probes!
+        shaper.confirm_light_state(0x2001, true, 2_150_000);
+        shaper.confirm_light_state(0x2002, true, 2_160_000);
+        assert_eq!(shaper.pending_verifications(), 1);
+
+        // At 0x2001 and 0x2002 due times (2,250,000 and 2,275,000) -> nothing emitted!
+        assert!(shaper.tick(2_250_000).is_empty());
+        assert!(shaper.tick(2_275_000).is_empty());
+
+        // At 0x2003 due time (2,300,000) -> ReadAttributes probe emitted for 0x2003!
+        let probe3 = shaper.tick(2_300_000);
+        assert_eq!(probe3.len(), 1);
+        match &probe3[0] {
+            ScheduledTx::Unicast(u) => {
+                assert_eq!(u.dst_addr, 0x2003);
+                let (_, attrs) = parse_zcl_read_attributes(&u.payload).unwrap();
+                assert_eq!(attrs, vec![ZCL_ATTR_ON_OFF]);
+                assert!(shaper.on_aps_ack(u.dst_addr, u.aps_counter));
+            }
+            other => panic!("expected ReadAttributes probe for 0x2003, got {other:?}"),
+        }
+
+        // 0x2003 replies that it is still OFF (mismatch vs expected ON) -> corrective unicast OnOff::On!
+        shaper.confirm_light_state(0x2003, false, 2_310_000);
+        assert_eq!(shaper.pending_verifications(), 0);
+        assert_eq!(shaper.known_light_state(0x2003), Some(false));
+        assert_eq!(shaper.stats().verification_retries_enqueued, 1);
+
+        // Once unicast pacing (20 ms after 2,300,000) elapses, corrective unicast OnOff::On fires!
+        let retry = shaper.tick(2_320_000);
+        assert_eq!(retry.len(), 1);
+        match &retry[0] {
+            ScheduledTx::Unicast(u) => {
+                assert_eq!(u.dst_addr, 0x2003);
+                assert_eq!(u.cluster_id, CLUSTER_ON_OFF);
+                let (_, cmd) = parse_zcl_on_off(&u.payload).unwrap();
+                assert_eq!(cmd, OnOffCmd::On);
+            }
+            other => panic!("expected corrective unicast OnOff::On, got {other:?}"),
+        }
     }
 }
