@@ -248,6 +248,18 @@ impl<const N: usize> BoundedTxQueue<N> {
         }
     }
 
+    unsafe fn init_in_place(dst: *mut Self) {
+        const {
+            assert!(N > 0);
+        }
+        let slots_ptr = core::ptr::addr_of_mut!((*dst).slots).cast::<TxRequest>();
+        for i in 0..N {
+            slots_ptr.add(i).write(TxRequest::EMPTY);
+        }
+        core::ptr::addr_of_mut!((*dst).head).write(0);
+        core::ptr::addr_of_mut!((*dst).len).write(0);
+    }
+
     #[inline]
     const fn wrap(x: usize) -> usize {
         if N.is_power_of_two() {
@@ -375,6 +387,41 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             rng_state: DEFAULT_RNG_SEED,
             csma_guard_us: 0,
         }
+    }
+
+    /// Initializes a [`TxArbiter`] in place at `dst` with default anti-starvation cap (`4`)
+    /// without constructing the multi-kilobyte TX queues on the stack.
+    ///
+    /// # Safety
+    ///
+    /// - `dst` must be valid for writes and properly aligned for `TxArbiter<QCAP>`.
+    /// - `dst` must point to uninitialized or already-dropped memory.
+    pub unsafe fn init_in_place(dst: *mut Self) {
+        Self::init_in_place_with_max_consecutive_thread_tx(dst, DEFAULT_MAX_CONSECUTIVE_THREAD_TX);
+    }
+
+    /// Initializes a [`TxArbiter`] in place at `dst` with a custom anti-starvation cap
+    /// without constructing the multi-kilobyte TX queues on the stack.
+    ///
+    /// # Safety
+    ///
+    /// - `dst` must be valid for writes and properly aligned for `TxArbiter<QCAP>`.
+    /// - `dst` must point to uninitialized or already-dropped memory.
+    pub unsafe fn init_in_place_with_max_consecutive_thread_tx(
+        dst: *mut Self,
+        max_consecutive_thread_tx: u8,
+    ) {
+        BoundedTxQueue::init_in_place(core::ptr::addr_of_mut!((*dst).thread_high));
+        BoundedTxQueue::init_in_place(core::ptr::addr_of_mut!((*dst).thread_normal));
+        BoundedTxQueue::init_in_place(core::ptr::addr_of_mut!((*dst).zigbee_normal));
+        core::ptr::addr_of_mut!((*dst).csl_windows).write([CslWindow::EMPTY; MAX_CSL_WINDOWS]);
+        core::ptr::addr_of_mut!((*dst).csl_window_count).write(0);
+        core::ptr::addr_of_mut!((*dst).active_tx).write(None);
+        core::ptr::addr_of_mut!((*dst).max_consecutive_thread_tx).write(max_consecutive_thread_tx);
+        core::ptr::addr_of_mut!((*dst).consecutive_thread_tx).write(0);
+        core::ptr::addr_of_mut!((*dst).backoff_until_us).write(0);
+        core::ptr::addr_of_mut!((*dst).rng_state).write(DEFAULT_RNG_SEED);
+        core::ptr::addr_of_mut!((*dst).csma_guard_us).write(0);
     }
 
     /// Over-the-air duration for a frame of `frame_len` PSDU bytes

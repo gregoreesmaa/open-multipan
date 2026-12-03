@@ -146,6 +146,56 @@ impl<const N: usize> SpscRing<N> {
         }
     }
 
+    /// Initializes an [`SpscRing`] in place at `dst` with the default high-water mark
+    /// (75% of `N`) without constructing a temporary `[u8; N]` buffer on the stack.
+    ///
+    /// # Safety
+    ///
+    /// - `dst` must be valid for writes and properly aligned for `SpscRing<N>`.
+    /// - `dst` must point to uninitialized or already-dropped memory.
+    pub unsafe fn init_in_place(dst: *mut Self) {
+        const {
+            assert!(N <= usize::MAX / 4);
+        }
+        let default_hw = (N * 3) / 4;
+        let hw = if default_hw == 0 && N > 0 {
+            N
+        } else {
+            default_hw
+        };
+        // SAFETY: Caller guarantees `dst` is valid for writes, properly aligned,
+        // and points to uninitialized or already-dropped memory.
+        unsafe {
+            Self::init_in_place_with_high_water(dst, hw);
+        }
+    }
+
+    /// Initializes an [`SpscRing`] in place at `dst` with an explicit high-water-mark
+    /// threshold in bytes (clamped to `N`) without constructing `[u8; N]` on the stack.
+    ///
+    /// # Safety
+    ///
+    /// - `dst` must be valid for writes and properly aligned for `SpscRing<N>`.
+    /// - `dst` must point to uninitialized or already-dropped memory.
+    pub unsafe fn init_in_place_with_high_water(dst: *mut Self, high_water: usize) {
+        const {
+            assert!(N <= usize::MAX / 4);
+        }
+        let clamped = if high_water > N { N } else { high_water };
+        // SAFETY: Caller guarantees `dst` is valid for writes, properly aligned, and points to
+        // uninitialized or already-dropped memory. Each field is initialized exactly once via
+        // `addr_of_mut!` without materializing `&mut Self` or `[0u8; N]` on the stack.
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).head).write(CachePadded(AtomicUsize::new(0)));
+            core::ptr::addr_of_mut!((*dst).producer).write(CachePadded(ProducerMeta {
+                tail: AtomicUsize::new(0),
+                peak_used: AtomicUsize::new(0),
+            }));
+            core::ptr::addr_of_mut!((*dst).high_water).write(clamped);
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).buf).cast::<u8>(), 0, N);
+        }
+    }
+
     /// Total byte capacity `N`.
     #[inline]
     pub const fn capacity(&self) -> usize {

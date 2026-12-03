@@ -160,6 +160,22 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
         }
     }
 
+    /// Initializes an empty [`SourceMatchTable`] in place at `dst` without placing
+    /// `[PackedSlot; CAP]` on the stack.
+    ///
+    /// # Safety
+    ///
+    /// - `dst` must be valid for writes and properly aligned for `SourceMatchTable<CAP>`.
+    /// - `dst` must point to uninitialized or already-dropped memory.
+    pub unsafe fn init_in_place(dst: *mut Self) {
+        let slots_ptr = core::ptr::addr_of_mut!((*dst).slots).cast::<PackedSlot>();
+        for i in 0..CAP {
+            slots_ptr.add(i).write(PackedSlot::EMPTY);
+        }
+        core::ptr::addr_of_mut!((*dst).counts).write([0; 4]);
+        core::ptr::addr_of_mut!((*dst).total_len).write(0);
+    }
+
     #[inline]
     const fn mask(x: usize) -> usize {
         if CAP.is_power_of_two() {

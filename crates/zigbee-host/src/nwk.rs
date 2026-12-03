@@ -32,10 +32,21 @@ pub const NWK_BROADCAST_ALL: u16 = 0xFFFF;
 
 /// NWK Command ID: Route Request (also used for MTORR).
 pub const NWK_CMD_ROUTE_REQUEST: u8 = 0x01;
+/// NWK Command ID: Route Reply.
+pub const NWK_CMD_ROUTE_REPLY: u8 = 0x02;
+/// NWK Command ID: Network Status.
+pub const NWK_CMD_NETWORK_STATUS: u8 = 0x03;
 /// NWK Command ID: Route Record (for Many-to-One source routing).
 pub const NWK_CMD_ROUTE_RECORD: u8 = 0x05;
 /// NWK Command ID: Link Status.
 pub const NWK_CMD_LINK_STATUS: u8 = 0x08;
+
+/// NWK Network Status Code: No Route Available (`0x00`).
+pub const NWK_STATUS_NO_ROUTE_AVAILABLE: u8 = 0x00;
+/// NWK Network Status Code: Source Route Failure (`0x0B`).
+pub const NWK_STATUS_SOURCE_ROUTE_FAILURE: u8 = 0x0B;
+/// NWK Network Status Code: Many-to-One Route Failure (`0x0C`).
+pub const NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE: u8 = 0x0C;
 
 /// Errors returned by Zigbee NWK layer operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1183,4 +1194,175 @@ pub fn parse_route_record_cmd(bytes: &[u8]) -> Result<Vec<u16>, NwkError> {
         relays.push(u16::from_le_bytes([bytes[base], bytes[base + 1]]));
     }
     Ok(relays)
+}
+
+/// Decoded Zigbee NWK `Route Request` (`0x01`) command payload (Zigbee PRO r22 §3.4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteRequestCmd {
+    pub options: u8,
+    pub route_req_id: u8,
+    pub dst_addr: u16,
+    pub path_cost: u8,
+    pub dst_ieee: Option<u64>,
+}
+
+/// Build a Zigbee NWK `Route Request` (`0x01`) command payload.
+pub fn build_route_request_cmd(cmd: &RouteRequestCmd) -> Vec<u8> {
+    let mut opts = cmd.options & !(1 << 5);
+    if cmd.dst_ieee.is_some() {
+        opts |= 1 << 5;
+    }
+    let mut out = Vec::with_capacity(if cmd.dst_ieee.is_some() { 14 } else { 6 });
+    out.push(NWK_CMD_ROUTE_REQUEST);
+    out.push(opts);
+    out.push(cmd.route_req_id);
+    out.extend_from_slice(&cmd.dst_addr.to_le_bytes());
+    out.push(cmd.path_cost);
+    if let Some(ieee) = cmd.dst_ieee {
+        out.extend_from_slice(&ieee.to_le_bytes());
+    }
+    out
+}
+
+/// Parse a Zigbee NWK `Route Request` (`0x01`) command payload.
+pub fn parse_route_request_cmd(bytes: &[u8]) -> Result<RouteRequestCmd, NwkError> {
+    if bytes.len() < 6 {
+        return Err(NwkError::TooShort);
+    }
+    if bytes[0] != NWK_CMD_ROUTE_REQUEST {
+        return Err(NwkError::InvalidCommand(bytes[0]));
+    }
+    let options = bytes[1];
+    let route_req_id = bytes[2];
+    let dst_addr = u16::from_le_bytes([bytes[3], bytes[4]]);
+    let path_cost = bytes[5];
+    let dst_ieee = if (options & (1 << 5)) != 0 {
+        if bytes.len() < 14 {
+            return Err(NwkError::TooShort);
+        }
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&bytes[6..14]);
+        Some(u64::from_le_bytes(raw))
+    } else {
+        None
+    };
+    Ok(RouteRequestCmd {
+        options,
+        route_req_id,
+        dst_addr,
+        path_cost,
+        dst_ieee,
+    })
+}
+
+/// Decoded Zigbee NWK `Route Reply` (`0x02`) command payload (Zigbee PRO r22 §3.4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteReplyCmd {
+    pub options: u8,
+    pub route_req_id: u8,
+    pub originator_addr: u16,
+    pub responder_addr: u16,
+    pub path_cost: u8,
+    pub originator_ieee: Option<u64>,
+    pub responder_ieee: Option<u64>,
+}
+
+/// Build a Zigbee NWK `Route Reply` (`0x02`) command payload.
+pub fn build_route_reply_cmd(cmd: &RouteReplyCmd) -> Vec<u8> {
+    let mut opts = cmd.options & !((1 << 4) | (1 << 5));
+    if cmd.originator_ieee.is_some() {
+        opts |= 1 << 4;
+    }
+    if cmd.responder_ieee.is_some() {
+        opts |= 1 << 5;
+    }
+    let extra = (if cmd.originator_ieee.is_some() { 8 } else { 0 })
+        + (if cmd.responder_ieee.is_some() { 8 } else { 0 });
+    let mut out = Vec::with_capacity(8 + extra);
+    out.push(NWK_CMD_ROUTE_REPLY);
+    out.push(opts);
+    out.push(cmd.route_req_id);
+    out.extend_from_slice(&cmd.originator_addr.to_le_bytes());
+    out.extend_from_slice(&cmd.responder_addr.to_le_bytes());
+    out.push(cmd.path_cost);
+    if let Some(orig) = cmd.originator_ieee {
+        out.extend_from_slice(&orig.to_le_bytes());
+    }
+    if let Some(resp) = cmd.responder_ieee {
+        out.extend_from_slice(&resp.to_le_bytes());
+    }
+    out
+}
+
+/// Parse a Zigbee NWK `Route Reply` (`0x02`) command payload.
+pub fn parse_route_reply_cmd(bytes: &[u8]) -> Result<RouteReplyCmd, NwkError> {
+    if bytes.len() < 8 {
+        return Err(NwkError::TooShort);
+    }
+    if bytes[0] != NWK_CMD_ROUTE_REPLY {
+        return Err(NwkError::InvalidCommand(bytes[0]));
+    }
+    let options = bytes[1];
+    let route_req_id = bytes[2];
+    let originator_addr = u16::from_le_bytes([bytes[3], bytes[4]]);
+    let responder_addr = u16::from_le_bytes([bytes[5], bytes[6]]);
+    let path_cost = bytes[7];
+    let mut pos = 8;
+    let originator_ieee = if (options & (1 << 4)) != 0 {
+        if bytes.len() < pos + 8 {
+            return Err(NwkError::TooShort);
+        }
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&bytes[pos..pos + 8]);
+        pos += 8;
+        Some(u64::from_le_bytes(raw))
+    } else {
+        None
+    };
+    let responder_ieee = if (options & (1 << 5)) != 0 {
+        if bytes.len() < pos + 8 {
+            return Err(NwkError::TooShort);
+        }
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&bytes[pos..pos + 8]);
+        Some(u64::from_le_bytes(raw))
+    } else {
+        None
+    };
+    Ok(RouteReplyCmd {
+        options,
+        route_req_id,
+        originator_addr,
+        responder_addr,
+        path_cost,
+        originator_ieee,
+        responder_ieee,
+    })
+}
+
+/// Decoded Zigbee NWK `Network Status` (`0x03`) command payload (Zigbee PRO r22 §3.4.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetworkStatusCmd {
+    pub status_code: u8,
+    pub target_addr: u16,
+}
+
+/// Build a 4-byte Zigbee NWK `Network Status` (`0x03`) command payload.
+pub fn build_network_status_cmd(cmd: &NetworkStatusCmd) -> [u8; 4] {
+    let addr = cmd.target_addr.to_le_bytes();
+    [NWK_CMD_NETWORK_STATUS, cmd.status_code, addr[0], addr[1]]
+}
+
+/// Parse a 4-byte Zigbee NWK `Network Status` (`0x03`) command payload.
+pub fn parse_network_status_cmd(bytes: &[u8]) -> Result<NetworkStatusCmd, NwkError> {
+    if bytes.len() < 4 {
+        return Err(NwkError::TooShort);
+    }
+    if bytes[0] != NWK_CMD_NETWORK_STATUS {
+        return Err(NwkError::InvalidCommand(bytes[0]));
+    }
+    Ok(NetworkStatusCmd {
+        status_code: bytes[1],
+        target_addr: u16::from_le_bytes([bytes[2], bytes[3]]),
+    })
 }

@@ -29,6 +29,8 @@ pub const APS_CMD_TRANSPORT_KEY: u8 = 0x05;
 pub const APS_CMD_UPDATE_DEVICE: u8 = 0x06;
 /// APS Command ID: Request-Key (`0x08`).
 pub const APS_CMD_REQUEST_KEY: u8 = 0x08;
+/// APS Command ID: Tunnel-Data (`0x0E`).
+pub const APS_CMD_TUNNEL_DATA: u8 = 0x0E;
 /// APS Command ID: Verify-Key (`0x0F`).
 pub const APS_CMD_VERIFY_KEY: u8 = 0x0F;
 /// APS Command ID: Confirm-Key (`0x10`).
@@ -1233,6 +1235,53 @@ impl ConfirmKeyCommand {
             dst_ieee: u64::from_le_bytes(dst),
         })
     }
+}
+
+/// Payload of a Zigbee APS `Tunnel-Data` (`0x0E`) command (Zigbee PRO r22 §4.4.9.6),
+/// used by the Trust Center to tunnel APS-encrypted `Transport-Key` frames through a
+/// parent router to a joining/rejoining device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApsTunnelData {
+    pub dst_ieee: u64,
+    pub inner_aps_frame: Vec<u8>,
+}
+
+impl ApsTunnelData {
+    /// Encode the `Tunnel-Data` command payload: `[0x0E, dst_ieee_le(8), inner_aps_frame...]`.
+    pub fn encode(&self) -> Vec<u8> {
+        build_aps_tunnel_data(self.dst_ieee, &self.inner_aps_frame)
+    }
+
+    /// Parse a `Tunnel-Data` command payload.
+    pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        parse_aps_tunnel_data(bytes)
+    }
+}
+
+/// Build a Zigbee APS `Tunnel-Data` (`0x0E`) command payload:
+/// `[0x0E, dst_ieee_le(8), inner_aps_frame...]`.
+pub fn build_aps_tunnel_data(dst_ieee: u64, inner_aps_frame: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9 + inner_aps_frame.len());
+    out.push(APS_CMD_TUNNEL_DATA);
+    out.extend_from_slice(&dst_ieee.to_le_bytes());
+    out.extend_from_slice(inner_aps_frame);
+    out
+}
+
+/// Parse a Zigbee APS `Tunnel-Data` (`0x0E`) command payload.
+pub fn parse_aps_tunnel_data(bytes: &[u8]) -> Result<ApsTunnelData, ApsZclError> {
+    if bytes.len() < 9 {
+        return Err(ApsZclError::TooShort);
+    }
+    if bytes[0] != APS_CMD_TUNNEL_DATA {
+        return Err(ApsZclError::InvalidCommand(bytes[0]));
+    }
+    let mut dst = [0u8; 8];
+    dst.copy_from_slice(&bytes[1..9]);
+    Ok(ApsTunnelData {
+        dst_ieee: u64::from_le_bytes(dst),
+        inner_aps_frame: bytes[9..].to_vec(),
+    })
 }
 
 /// ZDO `Device_annce` (`0x0013`) payload.

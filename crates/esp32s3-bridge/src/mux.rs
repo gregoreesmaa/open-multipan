@@ -330,6 +330,64 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
         }
     }
 
+    /// Initializes a [`DualCdcBridge`] in place at `dst` with default [`SchedulerConfig`]
+    /// without constructing the ~11 KB bridge struct by value on the stack.
+    ///
+    /// # Safety
+    ///
+    /// - `dst` must be valid for writes and properly aligned for `Self`.
+    /// - `dst` must point to uninitialized or already-dropped memory.
+    pub unsafe fn init_in_place(dst: *mut Self) {
+        // SAFETY: Caller guarantees `dst` is valid for writes, properly aligned,
+        // and points to uninitialized or already-dropped memory.
+        unsafe {
+            Self::init_in_place_with_config(
+                dst,
+                SchedulerConfig {
+                    max_consecutive_thread: 4,
+                },
+            );
+        }
+    }
+
+    /// Initializes a [`DualCdcBridge`] in place at `dst` with custom [`SchedulerConfig`]
+    /// without constructing the ~11 KB bridge struct by value on the stack.
+    ///
+    /// # Safety
+    ///
+    /// - `dst` must be valid for writes and properly aligned for `Self`.
+    /// - `dst` must point to uninitialized or already-dropped memory.
+    pub unsafe fn init_in_place_with_config(dst: *mut Self, config: SchedulerConfig) {
+        // SAFETY: Caller guarantees `dst` is valid for writes, properly aligned, and points to
+        // uninitialized or already-dropped memory. Each field is initialized exactly once via
+        // `addr_of_mut!` and sub-field in-place initializers so no large array temporaries are
+        // materialized on the stack.
+        unsafe {
+            let host_decoders =
+                core::ptr::addr_of_mut!((*dst).host_decoders).cast::<HdlcDecoder<MAX_FRAME>>();
+            HdlcDecoder::init_in_place(host_decoders);
+            HdlcDecoder::init_in_place(host_decoders.add(1));
+
+            HdlcDecoder::init_in_place(core::ptr::addr_of_mut!((*dst).radio_decoder));
+
+            let tx_rings =
+                core::ptr::addr_of_mut!((*dst).host_tx_rings).cast::<SpscRing<HOST_TX_CAP>>();
+            SpscRing::init_in_place(tx_rings);
+            SpscRing::init_in_place(tx_rings.add(1));
+
+            let rx_rings =
+                core::ptr::addr_of_mut!((*dst).host_rx_rings).cast::<SpscRing<HOST_RX_CAP>>();
+            SpscRing::init_in_place(rx_rings);
+            SpscRing::init_in_place(rx_rings.add(1));
+
+            core::ptr::addr_of_mut!((*dst).host_dtr).write([false, false]);
+            core::ptr::addr_of_mut!((*dst).host_rts).write([false, false]);
+            core::ptr::addr_of_mut!((*dst).config).write(config);
+            core::ptr::addr_of_mut!((*dst).consecutive_thread).write(0);
+            core::ptr::addr_of_mut!((*dst).telemetry).write(BridgeTelemetry::default());
+        }
+    }
+
     /// Returns a snapshot reference to bridge telemetry counters.
     #[inline]
     pub const fn telemetry(&self) -> &BridgeTelemetry {
@@ -1660,5 +1718,79 @@ mod tests {
         assert_eq!(radio_tel.radio_crc_errors, 0);
         assert_eq!(radio_tel.radio_framing_errors, 0);
         assert_eq!(radio_tel.unknown_iid_drops, 0);
+    }
+
+    #[test]
+    fn init_in_place_matches_new_behavior() {
+        let mut uninit = core::mem::MaybeUninit::<DualCdcBridge>::uninit();
+        // SAFETY: `uninit.as_mut_ptr()` is valid for writes, properly aligned, and uninitialized.
+        let mut in_place = unsafe {
+            DualCdcBridge::init_in_place(uninit.as_mut_ptr());
+            uninit.assume_init()
+        };
+        let mut by_val: DualCdcBridge = DualCdcBridge::new();
+
+        assert_eq!(in_place.config(), by_val.config());
+        assert_eq!(in_place.telemetry(), by_val.telemetry());
+        assert_eq!(
+            in_place.is_host_connected(HostPort::Thread),
+            by_val.is_host_connected(HostPort::Thread)
+        );
+        assert_eq!(
+            in_place.is_host_connected(HostPort::Zigbee),
+            by_val.is_host_connected(HostPort::Zigbee)
+        );
+        assert_eq!(
+            in_place.host_tx_backpressure(HostPort::Thread),
+            BackpressureState::Normal
+        );
+        assert_eq!(
+            in_place.host_rx_backpressure(HostPort::Zigbee),
+            BackpressureState::Normal
+        );
+
+        let thread_payload = [0x81u8, 0x02, 0x01, 0xAA, 0xBB];
+        let zigbee_payload = [0x81u8, 0x02, 0x02, 0xCC, 0xDD];
+        let mut w_t = [0u8; 32];
+        let mut w_z = [0u8; 32];
+        let nt = HdlcEncoder::encode(&thread_payload, &mut w_t).unwrap();
+        let nz = HdlcEncoder::encode(&zigbee_payload, &mut w_z).unwrap();
+
+        assert_eq!(
+            in_place.feed_host_bytes(HostPort::Thread, &w_t[..nt]),
+            by_val.feed_host_bytes(HostPort::Thread, &w_t[..nt])
+        );
+        assert_eq!(
+            in_place.feed_host_bytes(HostPort::Zigbee, &w_z[..nz]),
+            by_val.feed_host_bytes(HostPort::Zigbee, &w_z[..nz])
+        );
+
+        for _ in 0..2 {
+            let mut out_ip = [0u8; 64];
+            let mut out_bv = [0u8; 64];
+            let r_ip = in_place.poll_radio_tx_hdlc(&mut out_ip).unwrap().unwrap();
+            let r_bv = by_val.poll_radio_tx_hdlc(&mut out_bv).unwrap().unwrap();
+            assert_eq!(r_ip, r_bv);
+            assert_eq!(&out_ip[..r_ip.1], &out_bv[..r_bv.1]);
+
+            assert_eq!(
+                in_place.feed_radio_bytes(&out_ip[..r_ip.1]),
+                by_val.feed_radio_bytes(&out_bv[..r_bv.1])
+            );
+        }
+
+        for port in [HostPort::Thread, HostPort::Zigbee] {
+            let mut rx_ip = [0u8; 64];
+            let mut rx_bv = [0u8; 64];
+            let n_ip = in_place
+                .pop_host_rx_frame(port, &mut rx_ip)
+                .unwrap()
+                .unwrap();
+            let n_bv = by_val.pop_host_rx_frame(port, &mut rx_bv).unwrap().unwrap();
+            assert_eq!(n_ip, n_bv);
+            assert_eq!(&rx_ip[..n_ip], &rx_bv[..n_bv]);
+        }
+
+        assert_eq!(in_place.telemetry(), by_val.telemetry());
     }
 }

@@ -63,7 +63,24 @@ impl CsmaParams {
 }
 
 /// Hardware abstraction trait for an IEEE 802.15.4 2.4 GHz radio transceiver
-/// (e.g., Silicon Labs EFR32MG24 RAIL or Nordic nRF52840/nRF5340).
+/// (e.g., Silicon Labs EFR32MG24 RAIL, ESP32-H2, or Nordic nRF52840/nRF5340/nRF54L15).
+///
+/// # Embedded ISR vs Main-Loop Concurrency Boundary
+///
+/// On bare-metal and RTOS targets, radio RX callbacks execute at high interrupt priority
+/// to meet the 192 us IEEE 802.15.4 `aTurnaroundTime` deadline, while Spinel command
+/// handling and TX arbitration execute in the main loop (or a lower-priority task):
+///
+/// - **Radio ISR priority** (critical-section or single-owner discipline):
+///   [`RadioHal::on_rx_frame_start`], [`crate::MultipanRcp::on_header_prefix`] (`BCMATCH`),
+///   [`crate::MultipanRcp::on_frame_received`] (RX EOF), [`crate::MultipanRcp::on_rx_abort`],
+///   [`RadioHal::on_rx_frame_end`], and [`RadioHal::transmit_at`] for pre-built Imm-Ack /
+///   Enh-Ack replies.
+/// - **Main-loop / task priority** (synchronized with the radio ISR via critical section,
+///   RTIC resource lock, or SPSC queue so `&mut MultipanRcp<H>` is never aliased):
+///   [`crate::MultipanRcp::handle_spinel_frame`], [`crate::MultipanRcp::poll_tx`],
+///   [`crate::MultipanRcp::poll_tx_with_spinel`], and [`RadioHal::poll_tx_complete`] for
+///   asynchronous DMA TX completion polling.
 pub trait RadioHal {
     /// Returns the monotonic hardware radio timer in microseconds.
     fn now_us(&self) -> u64;
@@ -102,5 +119,23 @@ pub trait RadioHal {
             Some(ts) => self.transmit_at(ts, frame),
             None => self.transmit_immediate(frame),
         }
+    }
+
+    /// Optional radio ISR lifecycle hook invoked when frame reception starts
+    /// (e.g., SFD/PHR detected), allowing DMA RX descriptor or coexistence pin setup.
+    fn on_rx_frame_start(&mut self) {}
+
+    /// Optional radio ISR lifecycle hook invoked when frame reception ends
+    /// (EOF or abort), allowing the HAL to recycle DMA RX buffers or re-arm RX.
+    fn on_rx_frame_end(&mut self) {}
+
+    /// Non-blocking poll for asynchronous DMA TX completion.
+    ///
+    /// Returns:
+    /// - `None` if TX is still in flight or the HAL transmits synchronously,
+    /// - `Some(Ok(()))` when an asynchronous DMA TX has completed cleanly,
+    /// - `Some(Err(err))` if the hardware reported a TX fault.
+    fn poll_tx_complete(&mut self) -> Option<Result<(), HalError>> {
+        None
     }
 }

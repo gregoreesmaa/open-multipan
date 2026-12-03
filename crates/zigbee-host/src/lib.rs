@@ -14,15 +14,16 @@ pub mod nwk;
 pub mod storm_shaper;
 
 pub use aps_zcl::{
-    build_aps_ack_into, build_node_desc_req, build_transport_link_key_aps,
+    build_aps_ack_into, build_aps_tunnel_data, build_node_desc_req, build_transport_link_key_aps,
     build_zcl_read_attributes, derive_install_code_link_key, derive_key_verify_hash,
-    parse_node_desc_req, parse_transport_link_key_aps, parse_zcl_read_attributes,
-    zigbee_alliance_09_key_transport_key, zigbee_install_code_crc16, ActiveEpRsp, ApsDeliveryMode,
-    ApsFrameType, ApsHeader, ApsZclError, AttributeReport, ConfirmKeyCommand, DeviceAnnce,
-    MatchDescReq, MatchDescRsp, MoveToLevelWithOnOff, NodeDescRsp, NodeDescriptor, OnOffCmd,
-    ReportingConfig, RequestKeyCommand, TransportKeyCommand, TransportLinkKeyCommand,
-    UpdateDeviceCommand, UpdateDeviceStatus, VerifyKeyCommand, ZclDirection, ZclFrameType,
-    ZclHeader, ZclValue, APS_CMD_CONFIRM_KEY, APS_CMD_REQUEST_KEY, APS_CMD_UPDATE_DEVICE,
+    parse_aps_tunnel_data, parse_node_desc_req, parse_transport_link_key_aps,
+    parse_zcl_read_attributes, zigbee_alliance_09_key_transport_key, zigbee_install_code_crc16,
+    ActiveEpRsp, ApsDeliveryMode, ApsFrameType, ApsHeader, ApsTunnelData, ApsZclError,
+    AttributeReport, ConfirmKeyCommand, DeviceAnnce, MatchDescReq, MatchDescRsp,
+    MoveToLevelWithOnOff, NodeDescRsp, NodeDescriptor, OnOffCmd, ReportingConfig,
+    RequestKeyCommand, TransportKeyCommand, TransportLinkKeyCommand, UpdateDeviceCommand,
+    UpdateDeviceStatus, VerifyKeyCommand, ZclDirection, ZclFrameType, ZclHeader, ZclValue,
+    APS_CMD_CONFIRM_KEY, APS_CMD_REQUEST_KEY, APS_CMD_TUNNEL_DATA, APS_CMD_UPDATE_DEVICE,
     APS_CMD_VERIFY_KEY, APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS, CLUSTER_GROUPS,
     CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO, REPORTING_DISABLED_INTERVAL,
     REQUEST_KEY_TYPE_TC_LINK_KEY, TRANSPORT_KEY_TYPE_TC_LINK_KEY, ZCL_ATTR_ON_OFF,
@@ -30,15 +31,24 @@ pub use aps_zcl::{
     ZDO_MATCH_DESC_RSP, ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP, ZDO_STATUS_SUCCESS,
     ZIGBEE_ALLIANCE_09_KEY,
 };
-pub use host::{HostError, HostEvent, ZigbeeHost, ZigbeeHostConfig};
+pub use host::{
+    HostError, HostEvent, ZigbeeHost, ZigbeeHostConfig, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED,
+    MAC_ASSOC_STATUS_PAN_AT_CAPACITY, MAC_ASSOC_STATUS_SUCCESS, MAC_CMD_ASSOCIATION_REQUEST,
+    MAC_CMD_ASSOCIATION_RESPONSE,
+};
 pub use nwk::{
-    build_link_status_cmd, build_mtorr_cmd, build_zigbee_nonce, decrypt_nwk_frame,
-    decrypt_nwk_frame_into, decrypt_nwk_frame_with_cipher, encode_zigbee_beacon_payload,
-    encrypt_nwk_frame, encrypt_nwk_frame_into, encrypt_nwk_frame_with_cipher,
+    build_link_status_cmd, build_mtorr_cmd, build_network_status_cmd, build_route_reply_cmd,
+    build_route_request_cmd, build_zigbee_nonce, decrypt_nwk_frame, decrypt_nwk_frame_into,
+    decrypt_nwk_frame_with_cipher, encode_zigbee_beacon_payload, encrypt_nwk_frame,
+    encrypt_nwk_frame_into, encrypt_nwk_frame_with_cipher, parse_link_status_cmd,
+    parse_network_status_cmd, parse_route_reply_cmd, parse_route_request_cmd,
     parse_zigbee_beacon_payload, DeviceType, LinkStatusEntry, NeighborEntry, NeighborTable,
-    NwkAuxSecHeader, NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType, NwkHeader,
-    SourceRouteCache, SourceRouteSubframe, ZigbeeBeaconPayload, ZigbeeKeyType,
-    MAX_END_DEVICE_CHILDREN,
+    NetworkStatusCmd, NwkAuxSecHeader, NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType,
+    NwkHeader, RouteReplyCmd, RouteRequestCmd, SourceRouteCache, SourceRouteSubframe,
+    ZigbeeBeaconPayload, ZigbeeKeyType, MAX_END_DEVICE_CHILDREN, NWK_CMD_LINK_STATUS,
+    NWK_CMD_NETWORK_STATUS, NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REPLY, NWK_CMD_ROUTE_REQUEST,
+    NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE, NWK_STATUS_NO_ROUTE_AVAILABLE,
+    NWK_STATUS_SOURCE_ROUTE_FAILURE,
 };
 pub use storm_shaper::{
     BroadcastTokenBucket, BroadcastTx, ScheduledTx, StormShaper, StormShaperConfig,
@@ -60,7 +70,7 @@ mod tests {
         ZDO_DEVICE_ANNCE,
     };
     use crate::host::{COORDINATOR_SHORT_ADDR, MAC_CMD_BEACON_REQUEST};
-    use crate::nwk::{parse_link_status_cmd, parse_route_record_cmd, NWK_CMD_ROUTE_RECORD};
+    use crate::nwk::parse_route_record_cmd;
     use ieee802154_core::aes_ccm::CcmError;
     use ieee802154_core::frame::{
         build_frame, parse_frame, Addr, AddrMode, FrameBuilder, FrameControl, FrameType,
@@ -2009,8 +2019,14 @@ mod tests {
         let tk_mac = parse_frame(decode_spinel_frame(&tk_frames[0]).unwrap().payload).unwrap();
         let tk_nwk = decrypt_nwk_frame(tk_mac.payload, &TEST_NWK_KEY, None).unwrap();
         assert_eq!(tk_nwk.header.dst_addr, router_short);
+        // Router-mediated Transport-Key MUST be wrapped in APS Tunnel-Data (0x0E).
+        let (outer_aps, outer_aps_len) = ApsHeader::parse(&tk_nwk.payload).unwrap();
+        assert_eq!(outer_aps.frame_type, ApsFrameType::Command);
+        assert!(!outer_aps.security);
+        let tunnel = parse_aps_tunnel_data(&tk_nwk.payload[outer_aps_len..]).unwrap();
+        assert_eq!(tunnel.dst_ieee, child_ieee);
         let (_, _, tk_cmd) =
-            parse_transport_key_aps(&tk_nwk.payload, &child_key, Some(COORD_IEEE)).unwrap();
+            parse_transport_key_aps(&tunnel.inner_aps_frame, &child_key, Some(COORD_IEEE)).unwrap();
         assert_eq!(tk_cmd.network_key, TEST_NWK_KEY);
         assert_eq!(tk_cmd.dst_ieee, child_ieee);
 
@@ -2661,5 +2677,576 @@ mod tests {
             }
             other => panic!("expected corrective unicast OnOff::On, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn aps_tunnel_data_router_join_trust_center_rejoin_and_device_left_cleanup() {
+        // 1. ApsTunnelData codec roundtrip & error cases.
+        let inner = vec![0x21, 0x05, 0xAA, 0xBB, 0xCC];
+        let encoded = build_aps_tunnel_data(DEVICE_IEEE, &inner);
+        assert_eq!(encoded[0], APS_CMD_TUNNEL_DATA);
+        assert_eq!(&encoded[1..9], &DEVICE_IEEE.to_le_bytes());
+        assert_eq!(&encoded[9..], inner.as_slice());
+        let decoded = parse_aps_tunnel_data(&encoded).unwrap();
+        assert_eq!(decoded.dst_ieee, DEVICE_IEEE);
+        assert_eq!(decoded.inner_aps_frame, inner);
+        assert_eq!(
+            parse_aps_tunnel_data(&[0x0E; 8]),
+            Err(ApsZclError::TooShort)
+        );
+        assert_eq!(
+            parse_aps_tunnel_data(&[0x05; 10]),
+            Err(ApsZclError::InvalidCommand(0x05))
+        );
+
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        let router_short = 0x2222u16;
+        let router_ieee = 0x0015_8D00_AAAA_2222u64;
+        let child_short = 0x7777u16;
+        let child_ieee = DEVICE_IEEE;
+
+        // Provision a verified unique TCLK for child_ieee.
+        let unique_tclk: [u8; 16] = [
+            0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22,
+            0x33, 0x44,
+        ];
+        host.register_pending_tclk(child_ieee, unique_tclk);
+        let verify_cmd = VerifyKeyCommand::for_tclk(child_ieee, &unique_tclk);
+        let (ok, _) = host
+            .handle_tclk_verify_key(child_short, &verify_cmd)
+            .unwrap();
+        assert!(ok);
+        assert_eq!(host.device_link_key(child_ieee), unique_tclk);
+
+        // Seed source route and incoming frame counter for child_ieee so we can verify DeviceLeft purges all of them.
+        let rr_payload = [NWK_CMD_ROUTE_RECORD, 1, 0x22, 0x22];
+        let rr_rx = wrap_device_spinel_data(
+            0x1A62,
+            child_short,
+            child_ieee,
+            &TEST_NWK_KEY,
+            5,
+            NwkFrameType::Command,
+            &rr_payload,
+        );
+        host.handle_spinel_rx(&rr_rx, 1_000).unwrap();
+        assert!(host.source_routes().get(child_short).is_some());
+        assert_eq!(host.export_incoming_frame_counters(), vec![(child_ieee, 5)]);
+
+        // 2. TrustCenterRejoin (0x03) while permit_join is CLOSED: allowed for already-known device,
+        //    tunneled in APS_CMD_TUNNEL_DATA to parent router using the device's verified TCLK!
+        assert!(!host.is_permit_join_open(2_000));
+        let tcr = UpdateDeviceCommand {
+            device_ieee: child_ieee,
+            device_short: child_short,
+            status: UpdateDeviceStatus::TrustCenterRejoin,
+        };
+        let mut tcr_aps = ApsHeader::command(1, false, false).encode();
+        tcr_aps.extend_from_slice(&tcr.encode());
+        let tcr_rx = wrap_device_spinel_data(
+            0x1A62,
+            router_short,
+            router_ieee,
+            &TEST_NWK_KEY,
+            10,
+            NwkFrameType::Data,
+            &tcr_aps,
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&tcr_rx, 2_000).unwrap(),
+            HostEvent::UpdateDevice(tcr)
+        );
+        let tcr_tx = host.tick(2_000);
+        assert_eq!(tcr_tx.len(), 1);
+        let tcr_mac = parse_frame(decode_spinel_frame(&tcr_tx[0]).unwrap().payload).unwrap();
+        let tcr_nwk = decrypt_nwk_frame(tcr_mac.payload, &TEST_NWK_KEY, None).unwrap();
+        assert_eq!(tcr_nwk.header.dst_addr, router_short);
+        let (_, outer_len) = ApsHeader::parse(&tcr_nwk.payload).unwrap();
+        let tunnel = parse_aps_tunnel_data(&tcr_nwk.payload[outer_len..]).unwrap();
+        assert_eq!(tunnel.dst_ieee, child_ieee);
+        let (_, _, tk_cmd) =
+            parse_transport_key_aps(&tunnel.inner_aps_frame, &unique_tclk, Some(COORD_IEEE))
+                .unwrap();
+        assert_eq!(tk_cmd.network_key, TEST_NWK_KEY);
+        assert_eq!(tk_cmd.dst_ieee, child_ieee);
+
+        // Unknown device TrustCenterRejoin while permit_join is CLOSED MUST NOT receive NWK key.
+        let unknown_ieee = 0x0015_8D00_DEAD_BEEFu64;
+        let unknown_tcr = UpdateDeviceCommand {
+            device_ieee: unknown_ieee,
+            device_short: 0x7778,
+            status: UpdateDeviceStatus::TrustCenterRejoin,
+        };
+        let mut unk_aps = ApsHeader::command(2, false, false).encode();
+        unk_aps.extend_from_slice(&unknown_tcr.encode());
+        let unk_rx = wrap_device_spinel_data(
+            0x1A62,
+            router_short,
+            router_ieee,
+            &TEST_NWK_KEY,
+            11,
+            NwkFrameType::Data,
+            &unk_aps,
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&unk_rx, 2_500).unwrap(),
+            HostEvent::UpdateDevice(unknown_tcr)
+        );
+        assert!(host.tick(2_500).is_empty());
+
+        // 3. DeviceLeft (0x02): removes device from short_to_ieee, device_link_keys,
+        //    pending_tclk_keys, source_routes, and incoming_frame_counters!
+        host.register_pending_tclk(child_ieee, [0x99; 16]);
+        let left = UpdateDeviceCommand {
+            device_ieee: child_ieee,
+            device_short: child_short,
+            status: UpdateDeviceStatus::DeviceLeft,
+        };
+        let mut left_aps = ApsHeader::command(3, false, false).encode();
+        left_aps.extend_from_slice(&left.encode());
+        let left_rx = wrap_device_spinel_data(
+            0x1A62,
+            router_short,
+            router_ieee,
+            &TEST_NWK_KEY,
+            12,
+            NwkFrameType::Data,
+            &left_aps,
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&left_rx, 3_000).unwrap(),
+            HostEvent::DeviceLeft {
+                short_addr: child_short,
+                ieee: child_ieee,
+            }
+        );
+        assert_eq!(host.short_to_ieee(child_short), None);
+        // Active link key was purged & zeroized -> falls back to ZIGBEE_ALLIANCE_09_KEY.
+        assert_eq!(host.device_link_key(child_ieee), ZIGBEE_ALLIANCE_09_KEY);
+        assert!(host.source_routes().get(child_short).is_none());
+        assert!(!host
+            .export_incoming_frame_counters()
+            .iter()
+            .any(|&(ieee, _)| ieee == child_ieee));
+    }
+
+    #[test]
+    fn multihop_relayed_tclk_exchange_uses_originator_ieee_not_relay_aux_ieee() {
+        use ieee802154_core::aes_ccm::{ccm_star_encrypt, SecurityLevel};
+
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        let relay_short = 0x2222u16;
+        let relay_ieee = 0xAAAA_AAAA_AAAA_AAAAu64;
+        let orig_short = 0x5555u16;
+        let orig_ieee = 0xBBBB_BBBB_BBBB_BBBBu64;
+
+        // Register install code + staged CSPRNG TCLK for the originator (0xBBBB...).
+        let install_code: [u8; 18] = [
+            0x83, 0xFE, 0xD3, 0x40, 0x7A, 0x93, 0x97, 0x23, 0xA5, 0xC6, 0x39, 0xB2, 0x69, 0x16,
+            0xD5, 0x05, 0xC3, 0xB5,
+        ];
+        let orig_install_key = host
+            .register_install_code(orig_ieee, &install_code)
+            .unwrap();
+        let new_tclk: [u8; 16] = [
+            0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED,
+            0xFE, 0x0F,
+        ];
+        host.register_pending_tclk(orig_ieee, new_tclk);
+
+        // Helper to build a 2-hop relayed NWK frame:
+        // MAC src = relay_short, NWK aux.source_ieee = relay_ieee (0xAAAA...),
+        // NWK header src_addr = orig_short, optional nwk_src_ieee = Some(orig_ieee).
+        let wrap_relayed = |nwk_fc: u32, nwk_src_ieee: Option<u64>, aps_bytes: &[u8]| -> Vec<u8> {
+            let mut nwk_fcf = NwkFrameControl::data_secured();
+            nwk_fcf.src_ieee = nwk_src_ieee.is_some();
+            let nwk_hdr = NwkHeader {
+                frame_ctrl: nwk_fcf,
+                dst_addr: COORDINATOR_SHORT_ADDR,
+                src_addr: orig_short,
+                radius: 9,
+                seq_num: nwk_fc as u8,
+                dst_ieee: None,
+                src_ieee: nwk_src_ieee,
+                multicast_ctrl: None,
+                source_route: None,
+            };
+            let nwk_aux = NwkAuxSecHeader::network_key(nwk_fc, relay_ieee, 0);
+            let enc_nwk = encrypt_nwk_frame(&nwk_hdr, &nwk_aux, aps_bytes, &TEST_NWK_KEY).unwrap();
+            wrap_raw_nwk_spinel(0x1A62, relay_short, &enc_nwk)
+        };
+
+        // 1. Build an APS-encrypted Request-Key encrypted under orig_install_key with nonce src = orig_ieee
+        //    (and extended_nonce = false so decryption relies on fallback aps_originator_ieee!).
+        let req_aps_hdr = ApsHeader::command(1, true, false).encode();
+        let aps_aux = NwkAuxSecHeader {
+            key_type: ZigbeeKeyType::DataKey,
+            extended_nonce: false,
+            frame_counter: 1,
+            source_ieee: None,
+            key_seq_num: None,
+        };
+        let mut aps_aad = Vec::new();
+        aps_aad.extend_from_slice(&req_aps_hdr);
+        aps_aad.extend_from_slice(&aps_aux.encode_crypto());
+        let mut req_ct = RequestKeyCommand::trust_center_link_key().encode();
+        let aps_nonce = build_zigbee_nonce(orig_ieee, 1, aps_aux.sec_ctrl_crypto());
+        let mut mic = [0u8; 4];
+        ccm_star_encrypt(
+            &orig_install_key,
+            &aps_nonce,
+            &aps_aad,
+            &mut req_ct,
+            SecurityLevel::EncMic32,
+            &mut mic,
+        )
+        .unwrap();
+        let mut aps_req_frame = req_aps_hdr;
+        aps_req_frame.extend_from_slice(&aps_aux.encode_wire());
+        aps_req_frame.extend_from_slice(&req_ct);
+        aps_req_frame.extend_from_slice(&mic);
+
+        // Relayed with nwk.header.src_ieee = Some(orig_ieee) while nwk_aux.source_ieee = relay_ieee!
+        let req_rx = wrap_relayed(10, Some(orig_ieee), &aps_req_frame);
+        assert_eq!(
+            host.handle_spinel_rx(&req_rx, 1_000).unwrap(),
+            HostEvent::TclkRequested {
+                src_addr: orig_short,
+                device_ieee: orig_ieee,
+            }
+        );
+
+        // Coordinator emits Transport-Key (0x04 TCLK) encrypted under orig_install_key for orig_ieee.
+        let tk_frames = host.tick(1_000);
+        assert_eq!(tk_frames.len(), 1);
+        let tk_mac = parse_frame(decode_spinel_frame(&tk_frames[0]).unwrap().payload).unwrap();
+        let tk_nwk = decrypt_nwk_frame(tk_mac.payload, &TEST_NWK_KEY, None).unwrap();
+        assert_eq!(tk_nwk.header.dst_addr, orig_short);
+        let (_, _, tk_cmd) =
+            parse_transport_link_key_aps(&tk_nwk.payload, &orig_install_key, Some(COORD_IEEE))
+                .unwrap();
+        assert_eq!(tk_cmd.dst_ieee, orig_ieee);
+        assert_eq!(tk_cmd.link_key, new_tclk);
+
+        // 2. Relayed Verify-Key WITHOUT nwk.header.src_ieee (resolves orig_ieee via short_to_ieee[orig_short]!),
+        //    while nwk_aux.source_ieee is still relay_ieee (0xAAAA...)!
+        let verify = VerifyKeyCommand::for_tclk(orig_ieee, &new_tclk);
+        let mut verify_aps = ApsHeader::command(2, false, false).encode();
+        verify_aps.extend_from_slice(&verify.encode());
+        let verify_rx = wrap_relayed(11, None, &verify_aps);
+        assert_eq!(
+            host.handle_spinel_rx(&verify_rx, 2_000).unwrap(),
+            HostEvent::TclkVerified {
+                device_ieee: orig_ieee,
+            }
+        );
+        assert_eq!(host.device_link_key(orig_ieee), new_tclk);
+        // Relay router's link key was NOT modified!
+        assert_eq!(host.device_link_key(relay_ieee), ZIGBEE_ALLIANCE_09_KEY);
+
+        let confirm_frames = host.tick(2_000);
+        assert_eq!(confirm_frames.len(), 1);
+        let c_mac = parse_frame(decode_spinel_frame(&confirm_frames[0]).unwrap().payload).unwrap();
+        let c_nwk = decrypt_nwk_frame(c_mac.payload, &TEST_NWK_KEY, None).unwrap();
+        let (_, c_aps_len) = ApsHeader::parse(&c_nwk.payload).unwrap();
+        let confirm = ConfirmKeyCommand::parse(&c_nwk.payload[c_aps_len..]).unwrap();
+        assert_eq!(confirm.status, APS_STATUS_SUCCESS);
+        assert_eq!(confirm.dst_ieee, orig_ieee);
+    }
+
+    #[test]
+    fn mac_association_accepts_ffd_router_and_rejects_rfd_end_device() {
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        let build_assoc_req = |device_ieee: u64, capability: u8| -> Vec<u8> {
+            let payload = [MAC_CMD_ASSOCIATION_REQUEST, capability];
+            let builder = FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::MacCommand,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: false,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2003,
+                    src_addr_mode: AddrMode::Extended,
+                },
+                seq_num: Some(1),
+                dst_pan_id: Some(0x1A62),
+                dst_addr: Addr::Short(COORDINATOR_SHORT_ADDR),
+                src_pan_id: Some(0xFFFF),
+                src_addr: Addr::Extended(device_ieee),
+                aux_security: None,
+                header_ies: &[],
+                payload: &payload,
+            };
+            let mut psdu = [0u8; MAX_PSDU_LEN];
+            let len = build_frame(&builder, &mut psdu).unwrap();
+            let sp = SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &psdu[..len],
+            };
+            let mut raw = vec![0u8; len + 16];
+            let sp_len = encode_spinel_frame(&sp, &mut raw).unwrap();
+            raw.truncate(sp_len);
+            raw
+        };
+
+        let rfd_ieee = 0x0015_8D00_1111_0001u64;
+        let ffd1_ieee = 0x0015_8D00_2222_0001u64;
+        let ffd2_ieee = 0x0015_8D00_2222_0002u64;
+
+        // 1. While permit_join is CLOSED -> rejected with PAN_ACCESS_DENIED (0x02).
+        let closed_req = build_assoc_req(ffd1_ieee, 0b1000_1110);
+        assert_eq!(
+            host.handle_spinel_rx(&closed_req, 500).unwrap(),
+            HostEvent::AssociationResponded {
+                device_ieee: ffd1_ieee,
+                assigned_short: 0xFFFF,
+                status: MAC_ASSOC_STATUS_PAN_ACCESS_DENIED,
+            }
+        );
+        let _ = host.tick(500);
+
+        // 2. Open permit_join.
+        host.permit_join(60, 1_000);
+
+        // 3. RFD End Device (bit 1 = 0) -> rejected with PAN_AT_CAPACITY (0x01) (MAX_END_DEVICE_CHILDREN = 0).
+        let rfd_req = build_assoc_req(rfd_ieee, 0b1000_0000);
+        assert_eq!(
+            host.handle_spinel_rx(&rfd_req, 2_000).unwrap(),
+            HostEvent::AssociationResponded {
+                device_ieee: rfd_ieee,
+                assigned_short: 0xFFFF,
+                status: MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
+            }
+        );
+        let rfd_tx = host.tick(2_000);
+        assert_eq!(rfd_tx.len(), 1);
+        let rfd_mac = parse_frame(decode_spinel_frame(&rfd_tx[0]).unwrap().payload).unwrap();
+        assert_eq!(rfd_mac.prefix.fcf.frame_type, FrameType::MacCommand);
+        assert_eq!(rfd_mac.prefix.dst_addr, Addr::Extended(rfd_ieee));
+        assert_eq!(
+            rfd_mac.payload,
+            &[
+                MAC_CMD_ASSOCIATION_RESPONSE,
+                0xFF,
+                0xFF,
+                MAC_ASSOC_STATUS_PAN_AT_CAPACITY
+            ]
+        );
+
+        // 4. FFD Routers (bit 1 = 1) -> accepted with unique short addresses starting at 0x1000.
+        let ffd1_req = build_assoc_req(ffd1_ieee, 0b1000_1110);
+        assert_eq!(
+            host.handle_spinel_rx(&ffd1_req, 3_000).unwrap(),
+            HostEvent::AssociationResponded {
+                device_ieee: ffd1_ieee,
+                assigned_short: 0x1000,
+                status: MAC_ASSOC_STATUS_SUCCESS,
+            }
+        );
+        assert_eq!(host.short_to_ieee(0x1000), Some(ffd1_ieee));
+        let ffd1_tx = host.tick(3_000);
+        assert_eq!(ffd1_tx.len(), 1);
+        let ffd1_mac = parse_frame(decode_spinel_frame(&ffd1_tx[0]).unwrap().payload).unwrap();
+        assert_eq!(
+            ffd1_mac.payload,
+            &[
+                MAC_CMD_ASSOCIATION_RESPONSE,
+                0x00,
+                0x10,
+                MAC_ASSOC_STATUS_SUCCESS
+            ]
+        );
+
+        let ffd2_req = build_assoc_req(ffd2_ieee, 0b1000_1110);
+        assert_eq!(
+            host.handle_spinel_rx(&ffd2_req, 4_000).unwrap(),
+            HostEvent::AssociationResponded {
+                device_ieee: ffd2_ieee,
+                assigned_short: 0x1001,
+                status: MAC_ASSOC_STATUS_SUCCESS,
+            }
+        );
+        assert_eq!(host.short_to_ieee(0x1001), Some(ffd2_ieee));
+        let _ = host.tick(4_000);
+    }
+
+    #[test]
+    fn nwk_route_request_reply_network_status_invalidation_and_link_status_rx() {
+        // 1. Codec roundtrips for RouteRequestCmd, RouteReplyCmd, NetworkStatusCmd.
+        let rreq = RouteRequestCmd {
+            options: 0x00,
+            route_req_id: 0x42,
+            dst_addr: COORDINATOR_SHORT_ADDR,
+            path_cost: 3,
+            dst_ieee: Some(COORD_IEEE),
+        };
+        let rreq_wire = build_route_request_cmd(&rreq);
+        let rreq_parsed = parse_route_request_cmd(&rreq_wire).unwrap();
+        assert_eq!(rreq_parsed.route_req_id, 0x42);
+        assert_eq!(rreq_parsed.dst_addr, COORDINATOR_SHORT_ADDR);
+        assert_eq!(rreq_parsed.path_cost, 3);
+        assert_eq!(rreq_parsed.dst_ieee, Some(COORD_IEEE));
+
+        let rrep = RouteReplyCmd {
+            options: 0x00,
+            route_req_id: 0x42,
+            originator_addr: 0x3333,
+            responder_addr: COORDINATOR_SHORT_ADDR,
+            path_cost: 2,
+            originator_ieee: Some(DEVICE_IEEE),
+            responder_ieee: Some(COORD_IEEE),
+        };
+        let rrep_wire = build_route_reply_cmd(&rrep);
+        let rrep_parsed = parse_route_reply_cmd(&rrep_wire).unwrap();
+        assert_eq!(rrep_parsed.route_req_id, 0x42);
+        assert_eq!(rrep_parsed.originator_addr, 0x3333);
+        assert_eq!(rrep_parsed.responder_addr, COORDINATOR_SHORT_ADDR);
+        assert_eq!(rrep_parsed.originator_ieee, Some(DEVICE_IEEE));
+        assert_eq!(rrep_parsed.responder_ieee, Some(COORD_IEEE));
+
+        let ns = NetworkStatusCmd {
+            status_code: NWK_STATUS_SOURCE_ROUTE_FAILURE,
+            target_addr: 0x4567,
+        };
+        let ns_wire = build_network_status_cmd(&ns);
+        assert_eq!(parse_network_status_cmd(&ns_wire).unwrap(), ns);
+
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        // 2. Incoming NWK Route Request targeting coordinator -> auto-replies with Route Reply.
+        let rreq_no_ieee = RouteRequestCmd {
+            options: 0x00,
+            route_req_id: 0x77,
+            dst_addr: COORDINATOR_SHORT_ADDR,
+            path_cost: 1,
+            dst_ieee: None,
+        };
+        let rreq_rx = wrap_device_spinel_data(
+            0x1A62,
+            0x3333,
+            DEVICE_IEEE,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Command,
+            &build_route_request_cmd(&rreq_no_ieee),
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&rreq_rx, 1_000).unwrap(),
+            HostEvent::NwkCommand {
+                src_addr: 0x3333,
+                cmd_id: NWK_CMD_ROUTE_REQUEST,
+            }
+        );
+        let rrep_tx = host.tick(1_000);
+        assert_eq!(rrep_tx.len(), 1);
+        let rrep_mac = parse_frame(decode_spinel_frame(&rrep_tx[0]).unwrap().payload).unwrap();
+        let rrep_nwk = decrypt_nwk_frame(rrep_mac.payload, &TEST_NWK_KEY, None).unwrap();
+        assert_eq!(rrep_nwk.header.frame_ctrl.frame_type, NwkFrameType::Command);
+        assert_eq!(rrep_nwk.header.dst_addr, 0x3333);
+        let parsed_reply = parse_route_reply_cmd(&rrep_nwk.payload).unwrap();
+        assert_eq!(parsed_reply.route_req_id, 0x77);
+        assert_eq!(parsed_reply.originator_addr, 0x3333);
+        assert_eq!(parsed_reply.responder_addr, COORDINATOR_SHORT_ADDR);
+
+        // 3. Incoming NWK Network Status invalidates cached source route on 0x00, 0x0B, 0x0C.
+        for (i, &code) in [
+            NWK_STATUS_NO_ROUTE_AVAILABLE,
+            NWK_STATUS_SOURCE_ROUTE_FAILURE,
+            NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let target = 0x5000 + (i as u16);
+            let rr_payload = [NWK_CMD_ROUTE_RECORD, 1, 0x33, 0x33];
+            let rr_rx = wrap_device_spinel_data(
+                0x1A62,
+                target,
+                0x0015_8D00_5000_0000 + (i as u64),
+                &TEST_NWK_KEY,
+                1,
+                NwkFrameType::Command,
+                &rr_payload,
+            );
+            host.handle_spinel_rx(&rr_rx, 2_000 + (i as u64) * 100)
+                .unwrap();
+            assert!(host.source_routes().get(target).is_some());
+
+            let ns_cmd = build_network_status_cmd(&NetworkStatusCmd {
+                status_code: code,
+                target_addr: target,
+            });
+            let ns_rx = wrap_device_spinel_data(
+                0x1A62,
+                0x3333,
+                DEVICE_IEEE,
+                &TEST_NWK_KEY,
+                2 + (i as u32),
+                NwkFrameType::Command,
+                &ns_cmd,
+            );
+            assert_eq!(
+                host.handle_spinel_rx(&ns_rx, 2_050 + (i as u64) * 100)
+                    .unwrap(),
+                HostEvent::NwkCommand {
+                    src_addr: 0x3333,
+                    cmd_id: NWK_CMD_NETWORK_STATUS,
+                }
+            );
+            assert!(
+                host.source_routes().get(target).is_none(),
+                "status 0x{code:02X} must invalidate cached source route"
+            );
+        }
+
+        // 4. Incoming NWK Link Status (0x08) updates neighbor_link_costs table.
+        let ls_payload = build_link_status_cmd(
+            &[
+                LinkStatusEntry {
+                    neighbor_addr: COORDINATOR_SHORT_ADDR,
+                    incoming_cost: 1,
+                    outgoing_cost: 2,
+                },
+                LinkStatusEntry {
+                    neighbor_addr: 0x4444,
+                    incoming_cost: 3,
+                    outgoing_cost: 5,
+                },
+            ],
+            true,
+            true,
+        );
+        let ls_rx = wrap_device_spinel_data(
+            0x1A62,
+            0x3333,
+            DEVICE_IEEE,
+            &TEST_NWK_KEY,
+            10,
+            NwkFrameType::Command,
+            &ls_payload,
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&ls_rx, 4_000).unwrap(),
+            HostEvent::NwkCommand {
+                src_addr: 0x3333,
+                cmd_id: NWK_CMD_LINK_STATUS,
+            }
+        );
+        assert_eq!(host.neighbor_link_cost(0x3333), Some((1, 2)));
+        assert_eq!(host.neighbor_link_cost(0x4444), Some((3, 5)));
+        assert_eq!(host.neighbor_link_cost(0x9999), None);
     }
 }

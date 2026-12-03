@@ -54,3 +54,11 @@ jobs:
 
       - name: Run hot-path micro-benchmarks
         run: cargo run --release -p virtual-rf-sim -- --bench
+
+      - name: Package manifest check
+        run: |
+          cargo package --list --allow-dirty -p ieee802154-core
+          cargo package --list --allow-dirty -p esp32s3-bridge
+          cargo package --list --allow-dirty -p multipan-rcp
+          cargo package --list --allow-dirty -p zigbee-host
+          cargo package --list --allow-dirty -p virtual-rf-sim

@@ -270,6 +270,29 @@ impl<const MAX_FRAME: usize> HdlcDecoder<MAX_FRAME> {
         }
     }
 
+    /// Initializes an [`HdlcDecoder`] in place at `dst` without constructing
+    /// `[u8; MAX_FRAME]` on the stack.
+    ///
+    /// # Safety
+    ///
+    /// - `dst` must be valid for writes and properly aligned for `HdlcDecoder<MAX_FRAME>`.
+    /// - `dst` must point to uninitialized or already-dropped memory.
+    pub unsafe fn init_in_place(dst: *mut Self) {
+        // SAFETY: Caller guarantees `dst` is valid for writes, properly aligned, and points to
+        // uninitialized or already-dropped memory. Every field is initialized in place.
+        unsafe {
+            core::ptr::write_bytes(
+                core::ptr::addr_of_mut!((*dst).buf).cast::<u8>(),
+                0,
+                MAX_FRAME,
+            );
+            core::ptr::addr_of_mut!((*dst).len).write(0);
+            core::ptr::addr_of_mut!((*dst).fcs).write(HDLC_FCS_INIT);
+            core::ptr::addr_of_mut!((*dst).escaped).write(false);
+            core::ptr::addr_of_mut!((*dst).overflowed).write(false);
+        }
+    }
+
     /// Resets decoder state, discarding any partially received frame.
     pub fn reset(&mut self) {
         self.len = 0;

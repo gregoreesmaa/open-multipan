@@ -402,6 +402,25 @@ impl PendingHeaderCache {
 }
 
 /// Multi-PAN IEEE 802.15.4 Radio Co-Processor state machine.
+///
+/// # Embedded ISR vs Main-Loop Concurrency Boundary
+///
+/// `MultipanRcp` is a single-owner state machine designed for bare-metal or RTOS
+/// radio MCUs (e.g., EFR32MG24, ESP32-H2, nRF54L15):
+///
+/// - **Radio ISR priority**: [`on_header_prefix`](Self::on_header_prefix) (`BCMATCH`
+///   mid-frame interrupt), [`on_frame_received`](Self::on_frame_received) (RX EOF
+///   interrupt), and [`on_rx_abort`](Self::on_rx_abort) (RX abort interrupt) run at
+///   radio interrupt priority to satisfy the 192 us `aTurnaroundTime` ACK deadline.
+/// - **Main-loop / task priority**: [`handle_spinel_frame`](Self::handle_spinel_frame),
+///   [`poll_tx`](Self::poll_tx), and [`poll_tx_with_spinel`](Self::poll_tx_with_spinel)
+///   run in the main loop (or RTOS task) and must serialize `&mut MultipanRcp<H>`
+///   access against the radio ISR via a critical section, RTIC resource lock, or
+///   dedicated SPSC command/event queues.
+///
+/// On stack-constrained MCUs, prefer [`MultipanRcp::init_in_place`] over
+/// [`MultipanRcp::new`] to initialize the multi-kilobyte state machine directly in
+/// static SRAM without placing a temporary copy on the stack.
 pub struct MultipanRcp<H: RadioHal> {
     hal: H,
     channel: u8,
@@ -441,6 +460,27 @@ impl<H: RadioHal> MultipanRcp<H> {
                 pan_filter_drops: 0,
             },
         }
+    }
+
+    /// Initializes a [`MultipanRcp`] in place at `dst` without constructing the
+    /// multi-kilobyte RCP state machine by value on the stack.
+    ///
+    /// # Safety
+    ///
+    /// - `dst` must be valid for writes and properly aligned for `MultipanRcp<H>`.
+    /// - `dst` must point to uninitialized or already-dropped memory.
+    pub unsafe fn init_in_place(dst: *mut Self, hal: H) {
+        core::ptr::addr_of_mut!((*dst).hal).write(hal);
+        core::ptr::addr_of_mut!((*dst).channel).write(15);
+        core::ptr::addr_of_mut!((*dst).tx_power_dbm).write(0);
+        core::ptr::addr_of_mut!((*dst).hw_addrs).write([0, 0]);
+        core::ptr::addr_of_mut!((*dst).pans).write([PanConfig::new(), PanConfig::new()]);
+        core::ptr::addr_of_mut!((*dst).cached_aes).write([None, None]);
+        SourceMatchTable::init_in_place(core::ptr::addr_of_mut!((*dst).src_match));
+        TxArbiter::init_in_place(core::ptr::addr_of_mut!((*dst).arbiter));
+        core::ptr::addr_of_mut!((*dst).pending_ack).write(None);
+        core::ptr::addr_of_mut!((*dst).pending_hdr_cache).write(PendingHeaderCache::EMPTY);
+        core::ptr::addr_of_mut!((*dst).telemetry).write(RcpTelemetry::default());
     }
 
     #[inline]
@@ -1494,10 +1534,11 @@ impl<H: RadioHal> MultipanRcp<H> {
                         return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                     };
                     let scheduled = if meta.tx_delay_us > 0 {
-                        Some(
-                            (meta.tx_delay_base_time_us as u64)
-                                .wrapping_add(meta.tx_delay_us as u64),
-                        )
+                        Some(resolve_tx_delay_time_us(
+                            self.hal.now_us(),
+                            meta.tx_delay_base_time_us,
+                            meta.tx_delay_us,
+                        ))
                     } else {
                         None
                     };
@@ -1886,6 +1927,21 @@ impl<H: RadioHal> MultipanRcp<H> {
     }
 }
 
+/// Resolves an OpenThread Spinel 32-bit `tx_delay_base_time_us` + `tx_delay_us` pair
+/// against the 64-bit monotonic hardware clock `now_us` using signed 32-bit modular
+/// arithmetic, ensuring exact wraparound across `0xFFFF_FFFF -> 0x0000_0000` (71.58 min).
+#[inline]
+pub const fn resolve_tx_delay_time_us(now_us: u64, base_time_u32: u32, delay_us: u32) -> u64 {
+    let base_delta = base_time_u32.wrapping_sub(now_us as u32) as i32;
+    let base_64 = (now_us as i64).saturating_add(base_delta as i64);
+    let target = base_64.saturating_add(delay_us as i64);
+    if target < 0 {
+        0
+    } else {
+        target as u64
+    }
+}
+
 /// Computes the IEEE 802.15.4-2015 CSL Phase (in 160 us units) from `ack_mhr_tx_us` to the
 /// next CSL sample point, using a 32-bit `UDIV` fast path when the timestamp delta fits in `u32`.
 #[inline]
@@ -2162,5 +2218,119 @@ mod tests {
         let dbg = format!("{cfg:?}");
         assert!(dbg.contains("security_key: Some(\"[REDACTED]\")"));
         assert!(!dbg.contains("222")); // 0xDE
+    }
+
+    #[test]
+    fn resolve_tx_delay_time_us_handles_32bit_wraparound() {
+        // Case 1: now_us near 2^32 - 1, delay crosses 0xFFFF_FFFF -> 0x0000_0000.
+        let now_before_wrap: u64 = 0xFFFF_F000;
+        let base_before_wrap: u32 = 0xFFFF_F000;
+        let delay: u32 = 10_000;
+        assert_eq!(
+            resolve_tx_delay_time_us(now_before_wrap, base_before_wrap, delay),
+            0xFFFF_F000u64 + 10_000
+        );
+
+        // Case 2: now_us slightly after 2^32 wrap, base_time_u32 slightly before wrap.
+        let now_after_wrap: u64 = 0x1_0000_0500;
+        let base_just_before_wrap: u32 = 0xFFFF_FF00;
+        assert_eq!(
+            resolve_tx_delay_time_us(now_after_wrap, base_just_before_wrap, 5_000),
+            0xFFFF_FF00u64 + 5_000
+        );
+
+        // Case 3: now_us slightly before 2^32 wrap, base_time_u32 slightly after wrap.
+        assert_eq!(
+            resolve_tx_delay_time_us(0xFFFF_FF00, 0x0000_0100, 1_000),
+            0x1_0000_0100u64 + 1_000
+        );
+
+        // Case 4: high upper 32-bit epoch preserved across wrap.
+        let high_now: u64 = 0x0005_0000_0500;
+        assert_eq!(
+            resolve_tx_delay_time_us(high_now, 0xFFFF_FF00, 2_000),
+            0x0004_FFFF_FF00u64 + 2_000
+        );
+    }
+
+    #[test]
+    fn init_in_place_matches_new_behavior() {
+        struct StubHal {
+            now: u64,
+            channel: u8,
+        }
+        impl RadioHal for StubHal {
+            fn now_us(&self) -> u64 {
+                self.now
+            }
+            fn set_channel(&mut self, channel: u8) {
+                self.channel = channel;
+            }
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+        }
+
+        let mut uninit = core::mem::MaybeUninit::<MultipanRcp<StubHal>>::uninit();
+        // SAFETY: `uninit.as_mut_ptr()` is valid for writes, properly aligned, and uninitialized.
+        let mut in_place = unsafe {
+            MultipanRcp::init_in_place(
+                uninit.as_mut_ptr(),
+                StubHal {
+                    now: 42_000,
+                    channel: 15,
+                },
+            );
+            uninit.assume_init()
+        };
+        let mut by_val = MultipanRcp::new(StubHal {
+            now: 42_000,
+            channel: 15,
+        });
+
+        assert_eq!(in_place.channel(), by_val.channel());
+        assert_eq!(in_place.tx_power_dbm(), by_val.tx_power_dbm());
+        assert_eq!(in_place.telemetry(), by_val.telemetry());
+        assert_eq!(
+            in_place.pan_config(Iid::Thread),
+            by_val.pan_config(Iid::Thread)
+        );
+        assert_eq!(
+            in_place.pan_config(Iid::Zigbee),
+            by_val.pan_config(Iid::Zigbee)
+        );
+        assert_eq!(in_place.src_match().len(), by_val.src_match().len());
+        assert_eq!(
+            in_place.arbiter().pending_count(Iid::Thread),
+            by_val.arbiter().pending_count(Iid::Thread)
+        );
+
+        // Verify Spinel command handling & TX polling behave identically.
+        let frame = SpinelFrame {
+            header: SpinelHeader::new(Iid::Thread, 1),
+            cmd: SpinelCmd::PropValueSet,
+            prop: Some(SpinelProp::PhyChan),
+            payload: &[25],
+        };
+        let mut raw = [0u8; 32];
+        let n = encode_spinel_frame(&frame, &mut raw).unwrap();
+        let resp_ip = in_place.handle_spinel_frame(&raw[..n]).unwrap();
+        let resp_bv = by_val.handle_spinel_frame(&raw[..n]).unwrap();
+        assert_eq!(resp_ip, resp_bv);
+        assert_eq!(in_place.channel(), 25);
+        assert_eq!(in_place.hal().channel, 25);
+        assert_eq!(in_place.poll_tx(), by_val.poll_tx());
+
+        // Exercise default RadioHal lifecycle hooks for backwards compatibility.
+        in_place.hal_mut().on_rx_frame_start();
+        in_place.hal_mut().on_rx_frame_end();
+        assert_eq!(in_place.hal_mut().poll_tx_complete(), None);
     }
 }
