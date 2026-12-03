@@ -146,59 +146,290 @@ impl SpinelCmd {
 
 /// Spinel Property IDs (matching OpenThread `spinel.h`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
 pub enum SpinelProp {
-    LastStatus = 0,
-    ProtocolVersion = 1,
-    Caps = 5,
-    PhyChan = 33,
-    PhyTxPower = 37,
-    Mac154Laddr = 52,
-    Mac154Saddr = 53,
-    Mac154PanId = 54,
-    MacSrcMatchEnabled = 57,
-    MacSrcMatchShortEntries = 58,
-    MacSrcMatchExtEntries = 59,
-    StreamRaw = 113,
+    LastStatus,
+    ProtocolVersion,
+    NcpVersion,
+    InterfaceType,
+    Caps,
+    PhyEnabled,
+    PhyChan,
+    PhyTxPower,
+    Mac154Laddr,
+    Mac154Saddr,
+    Mac154PanId,
+    /// `SPINEL_PROP_MAC_RAW_STREAM_ENABLED` (`55` / `0x37`).
+    MacRawStreamEnabled,
+    /// `SPINEL_PROP_MAC_PROMISCUOUS_MODE` (`56` / `0x38`).
+    MacPromiscuousMode,
+    MacSrcMatchEnabled,
+    MacSrcMatchShortEntries,
+    MacSrcMatchExtEntries,
+    StreamRaw,
+    /// `SPINEL_PROP_RCP_API_VERSION` (`176` / `0xB0`).
+    RcpApiVersion,
+    /// `SPINEL_PROP_RCP_MIN_HOST_API_VERSION` (`177` / `0xB1`).
+    RcpMinHostApiVersion,
     /// `SPINEL_PROP_THREAD_CHILD_COUNT_MAX` (`0x1508`).
-    MaxChildren = 0x1508,
+    MaxChildren,
     /// Vendor property (`0x3C10`): configure MAC security key
     /// (`[key_index: u8, key: [u8; 16], initial_fc: u32 LE]`, 21 bytes; empty clears key).
-    MacSecurityKey = 0x3C10,
+    MacSecurityKey,
     /// Vendor property (`0x3C11`): configure Thread CSL
     /// (`[csl_period: u16 LE, csl_phase_ref_us: u64 LE]`, 10 bytes).
-    MacCslConfig = 0x3C11,
+    MacCslConfig,
     /// Vendor property (`0x3C12`): reserve a Thread CSL window
     /// (`[start_us: u64 LE, end_us: u64 LE]`, 16 bytes; empty clears windows).
-    MacCslWindowReserve = 0x3C12,
+    MacCslWindowReserve,
     /// Vendor property (`0x3C13`): scheduled TX
     /// (`[tx_time_us: u64 LE, priority: u8 (0=Normal, 1=High), psdu_with_fcs..]`).
-    StreamRawScheduled = 0x3C13,
+    StreamRawScheduled,
+    /// Any unrecognized Spinel property ID, preserved so the RCP can reply with
+    /// `SPINEL_STATUS_UNIMPLEMENTED` instead of dropping the frame.
+    Unknown(u32),
 }
 
 impl SpinelProp {
-    pub const fn from_u32(v: u32) -> Result<Self, SpinelError> {
+    pub const fn from_u32(v: u32) -> Self {
         match v {
-            0 => Ok(Self::LastStatus),
-            1 => Ok(Self::ProtocolVersion),
-            5 => Ok(Self::Caps),
-            33 => Ok(Self::PhyChan),
-            37 => Ok(Self::PhyTxPower),
-            52 => Ok(Self::Mac154Laddr),
-            53 => Ok(Self::Mac154Saddr),
-            54 => Ok(Self::Mac154PanId),
-            57 => Ok(Self::MacSrcMatchEnabled),
-            58 => Ok(Self::MacSrcMatchShortEntries),
-            59 => Ok(Self::MacSrcMatchExtEntries),
-            113 => Ok(Self::StreamRaw),
-            0x1508 => Ok(Self::MaxChildren),
-            0x3C10 => Ok(Self::MacSecurityKey),
-            0x3C11 => Ok(Self::MacCslConfig),
-            0x3C12 => Ok(Self::MacCslWindowReserve),
-            0x3C13 => Ok(Self::StreamRawScheduled),
-            _ => Err(SpinelError::UnknownProp(v)),
+            0 => Self::LastStatus,
+            1 => Self::ProtocolVersion,
+            2 => Self::NcpVersion,
+            3 => Self::InterfaceType,
+            5 => Self::Caps,
+            32 => Self::PhyEnabled,
+            33 => Self::PhyChan,
+            37 => Self::PhyTxPower,
+            52 => Self::Mac154Laddr,
+            53 => Self::Mac154Saddr,
+            54 => Self::Mac154PanId,
+            55 => Self::MacRawStreamEnabled,
+            56 => Self::MacPromiscuousMode,
+            57 => Self::MacSrcMatchEnabled,
+            58 => Self::MacSrcMatchShortEntries,
+            59 => Self::MacSrcMatchExtEntries,
+            113 => Self::StreamRaw,
+            176 => Self::RcpApiVersion,
+            177 => Self::RcpMinHostApiVersion,
+            0x1508 => Self::MaxChildren,
+            0x3C10 => Self::MacSecurityKey,
+            0x3C11 => Self::MacCslConfig,
+            0x3C12 => Self::MacCslWindowReserve,
+            0x3C13 => Self::StreamRawScheduled,
+            other => Self::Unknown(other),
         }
     }
+
+    pub const fn to_u32(self) -> u32 {
+        match self {
+            Self::LastStatus => 0,
+            Self::ProtocolVersion => 1,
+            Self::NcpVersion => 2,
+            Self::InterfaceType => 3,
+            Self::Caps => 5,
+            Self::PhyEnabled => 32,
+            Self::PhyChan => 33,
+            Self::PhyTxPower => 37,
+            Self::Mac154Laddr => 52,
+            Self::Mac154Saddr => 53,
+            Self::Mac154PanId => 54,
+            Self::MacRawStreamEnabled => 55,
+            Self::MacPromiscuousMode => 56,
+            Self::MacSrcMatchEnabled => 57,
+            Self::MacSrcMatchShortEntries => 58,
+            Self::MacSrcMatchExtEntries => 59,
+            Self::StreamRaw => 113,
+            Self::RcpApiVersion => 176,
+            Self::RcpMinHostApiVersion => 177,
+            Self::MaxChildren => 0x1508,
+            Self::MacSecurityKey => 0x3C10,
+            Self::MacCslConfig => 0x3C11,
+            Self::MacCslWindowReserve => 0x3C12,
+            Self::StreamRawScheduled => 0x3C13,
+            Self::Unknown(v) => v,
+        }
+    }
+}
+
+/// Spinel `PROP_STREAM_RAW` RX metadata flag: packet was transmitted (loopback).
+pub const SPINEL_MD_FLAG_TX: u16 = 0x0001;
+/// Spinel `PROP_STREAM_RAW` RX metadata flag: FCS verification failed.
+pub const SPINEL_MD_FLAG_BAD_FCS: u16 = 0x0004;
+/// Spinel `PROP_STREAM_RAW` RX metadata flag: duplicate frame.
+pub const SPINEL_MD_FLAG_DUPE: u16 = 0x0008;
+/// Spinel `PROP_STREAM_RAW` RX metadata flag: ACK was sent with Frame Pending = 1.
+pub const SPINEL_MD_FLAG_ACKED_FP: u16 = 0x0010;
+/// Spinel `PROP_STREAM_RAW` RX metadata flag: secured Enh-Ack was sent.
+pub const SPINEL_MD_FLAG_ACKED_SEC: u16 = 0x0020;
+
+/// OpenThread Spinel `PROP_STREAM_RAW` RX metadata (`u16 LE psdu_len || psdu || rssi || noise_floor || flags || channel || lqi || timestamp_us`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamRawRxMeta {
+    pub rssi: i8,
+    pub noise_floor: i8,
+    pub flags: u16,
+    pub channel: u8,
+    pub lqi: u8,
+    pub timestamp_us: u64,
+}
+
+/// Wire byte length of [`StreamRawRxMeta`] excluding the PSDU bytes (`2 + 1 + 1 + 2 + 1 + 1 + 8 = 16`).
+pub const STREAM_RAW_RX_META_OVERHEAD: usize = 16;
+
+/// Encode an OpenThread Spinel `PROP_STREAM_RAW` RX payload with wire metadata into `out`.
+pub fn encode_stream_raw_rx(
+    psdu: &[u8],
+    meta: &StreamRawRxMeta,
+    out: &mut [u8],
+) -> Result<usize, SpinelError> {
+    if psdu.len() > u16::MAX as usize {
+        return Err(SpinelError::FrameTooLong);
+    }
+    let total = STREAM_RAW_RX_META_OVERHEAD
+        .checked_add(psdu.len())
+        .ok_or(SpinelError::BufferTooSmall)?;
+    if out.len() < total {
+        return Err(SpinelError::BufferTooSmall);
+    }
+    let mut pos = 0;
+    out[pos..pos + 2].copy_from_slice(&(psdu.len() as u16).to_le_bytes());
+    pos += 2;
+    out[pos..pos + psdu.len()].copy_from_slice(psdu);
+    pos += psdu.len();
+    out[pos] = meta.rssi as u8;
+    pos += 1;
+    out[pos] = meta.noise_floor as u8;
+    pos += 1;
+    out[pos..pos + 2].copy_from_slice(&meta.flags.to_le_bytes());
+    pos += 2;
+    out[pos] = meta.channel;
+    pos += 1;
+    out[pos] = meta.lqi;
+    pos += 1;
+    out[pos..pos + 8].copy_from_slice(&meta.timestamp_us.to_le_bytes());
+    pos += 8;
+    Ok(pos)
+}
+
+/// Decode an OpenThread Spinel `PROP_STREAM_RAW` RX payload into `(psdu, StreamRawRxMeta)`.
+pub fn decode_stream_raw_rx(data: &[u8]) -> Result<(&[u8], StreamRawRxMeta), SpinelError> {
+    if data.len() < 2 {
+        return Err(SpinelError::TooShort);
+    }
+    let psdu_len = u16::from_le_bytes([data[0], data[1]]) as usize;
+    let total = STREAM_RAW_RX_META_OVERHEAD
+        .checked_add(psdu_len)
+        .ok_or(SpinelError::TooShort)?;
+    if data.len() < total {
+        return Err(SpinelError::TooShort);
+    }
+    let psdu = &data[2..2 + psdu_len];
+    let m = &data[2 + psdu_len..];
+    let rssi = m[0] as i8;
+    let noise_floor = m[1] as i8;
+    let flags = u16::from_le_bytes([m[2], m[3]]);
+    let channel = m[4];
+    let lqi = m[5];
+    let timestamp_us = u64::from_le_bytes([m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13]]);
+    Ok((
+        psdu,
+        StreamRawRxMeta {
+            rssi,
+            noise_floor,
+            flags,
+            channel,
+            lqi,
+            timestamp_us,
+        },
+    ))
+}
+
+/// OpenThread Spinel `PROP_STREAM_RAW` TX metadata (`u16 LE psdu_len || psdu || channel || max_csma_backoffs || max_frame_retries || 4x bool || tx_delay_us || tx_delay_base_time_us`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamRawTxMeta {
+    pub channel: u8,
+    pub max_csma_backoffs: u8,
+    pub max_frame_retries: u8,
+    pub csma_ca_enabled: bool,
+    pub is_header_updated: bool,
+    pub is_a_retransmit: bool,
+    pub is_security_processed: bool,
+    pub tx_delay_us: u32,
+    pub tx_delay_base_time_us: u32,
+}
+
+/// Wire byte length of [`StreamRawTxMeta`] excluding the PSDU bytes (`2 + 3 + 4 + 4 + 4 = 17`).
+pub const STREAM_RAW_TX_META_OVERHEAD: usize = 17;
+
+/// Encode an OpenThread Spinel `PROP_STREAM_RAW` TX payload with wire metadata into `out`.
+pub fn encode_stream_raw_tx(
+    psdu: &[u8],
+    meta: &StreamRawTxMeta,
+    out: &mut [u8],
+) -> Result<usize, SpinelError> {
+    if psdu.len() > u16::MAX as usize {
+        return Err(SpinelError::FrameTooLong);
+    }
+    let total = STREAM_RAW_TX_META_OVERHEAD
+        .checked_add(psdu.len())
+        .ok_or(SpinelError::BufferTooSmall)?;
+    if out.len() < total {
+        return Err(SpinelError::BufferTooSmall);
+    }
+    let mut pos = 0;
+    out[pos..pos + 2].copy_from_slice(&(psdu.len() as u16).to_le_bytes());
+    pos += 2;
+    out[pos..pos + psdu.len()].copy_from_slice(psdu);
+    pos += psdu.len();
+    out[pos] = meta.channel;
+    pos += 1;
+    out[pos] = meta.max_csma_backoffs;
+    pos += 1;
+    out[pos] = meta.max_frame_retries;
+    pos += 1;
+    out[pos] = meta.csma_ca_enabled as u8;
+    pos += 1;
+    out[pos] = meta.is_header_updated as u8;
+    pos += 1;
+    out[pos] = meta.is_a_retransmit as u8;
+    pos += 1;
+    out[pos] = meta.is_security_processed as u8;
+    pos += 1;
+    out[pos..pos + 4].copy_from_slice(&meta.tx_delay_us.to_le_bytes());
+    pos += 4;
+    out[pos..pos + 4].copy_from_slice(&meta.tx_delay_base_time_us.to_le_bytes());
+    pos += 4;
+    Ok(pos)
+}
+
+/// Decode an OpenThread Spinel `PROP_STREAM_RAW` TX payload into `(psdu, StreamRawTxMeta)`.
+pub fn decode_stream_raw_tx(data: &[u8]) -> Result<(&[u8], StreamRawTxMeta), SpinelError> {
+    if data.len() < 2 {
+        return Err(SpinelError::TooShort);
+    }
+    let psdu_len = u16::from_le_bytes([data[0], data[1]]) as usize;
+    let total = STREAM_RAW_TX_META_OVERHEAD
+        .checked_add(psdu_len)
+        .ok_or(SpinelError::TooShort)?;
+    if data.len() < total {
+        return Err(SpinelError::TooShort);
+    }
+    let psdu = &data[2..2 + psdu_len];
+    let m = &data[2 + psdu_len..];
+    Ok((
+        psdu,
+        StreamRawTxMeta {
+            channel: m[0],
+            max_csma_backoffs: m[1],
+            max_frame_retries: m[2],
+            csma_ca_enabled: m[3] != 0,
+            is_header_updated: m[4] != 0,
+            is_a_retransmit: m[5] != 0,
+            is_security_processed: m[6] != 0,
+            tx_delay_us: u32::from_le_bytes([m[7], m[8], m[9], m[10]]),
+            tx_delay_base_time_us: u32::from_le_bytes([m[11], m[12], m[13], m[14]]),
+        },
+    ))
 }
 
 /// Encode a Spinel packed unsigned integer (`uint21`, 1..3 bytes) into `out`.
@@ -269,7 +500,7 @@ pub fn encode_spinel_frame(frame: &SpinelFrame<'_>, out: &mut [u8]) -> Result<us
     pos += encode_uint21(frame.cmd as u32, &mut out[pos..])?;
 
     if let Some(prop) = frame.prop {
-        pos += encode_uint21(prop as u32, &mut out[pos..])?;
+        pos += encode_uint21(prop.to_u32(), &mut out[pos..])?;
     }
 
     if out.len() < pos + frame.payload.len() {
@@ -295,7 +526,7 @@ pub fn decode_spinel_frame(data: &[u8]) -> Result<SpinelFrame<'_>, SpinelError> 
     let prop = if cmd.has_prop() {
         let (prop_raw, m) = decode_uint21(&data[pos..])?;
         pos += m;
-        Some(SpinelProp::from_u32(prop_raw)?)
+        Some(SpinelProp::from_u32(prop_raw))
     } else {
         None
     };
@@ -801,5 +1032,100 @@ mod tests {
         let (used2, res2) = small_dec.push_slice(&wire[used1..total]);
         assert_eq!(res2.unwrap().unwrap(), &p2);
         assert_eq!(used1 + used2, total);
+    }
+
+    #[test]
+    fn spinel_startup_and_unknown_properties_roundtrip() {
+        let props = [
+            SpinelProp::NcpVersion,
+            SpinelProp::InterfaceType,
+            SpinelProp::PhyEnabled,
+            SpinelProp::MacRawStreamEnabled,
+            SpinelProp::MacPromiscuousMode,
+            SpinelProp::RcpApiVersion,
+            SpinelProp::RcpMinHostApiVersion,
+            SpinelProp::Unknown(0x3F01),
+            SpinelProp::Unknown(0x001F_1234),
+        ];
+        for prop in props {
+            let frame = SpinelFrame {
+                header: SpinelHeader::new(Iid::Thread, 9),
+                cmd: SpinelCmd::PropValueGet,
+                prop: Some(prop),
+                payload: &[],
+            };
+            let mut raw = [0u8; 32];
+            let len = encode_spinel_frame(&frame, &mut raw).unwrap();
+            let decoded = decode_spinel_frame(&raw[..len]).unwrap();
+            assert_eq!(decoded, frame);
+            assert_eq!(SpinelProp::from_u32(prop.to_u32()), prop);
+        }
+    }
+
+    #[test]
+    fn stream_raw_rx_and_tx_metadata_wire_roundtrip() {
+        let psdu = [
+            0x61u8, 0x88, 0x42, 0x34, 0x12, 0x00, 0x00, 0xCD, 0xAB, 0x11, 0x22,
+        ];
+
+        let rx_meta = StreamRawRxMeta {
+            rssi: -63,
+            noise_floor: -98,
+            flags: SPINEL_MD_FLAG_ACKED_FP | SPINEL_MD_FLAG_ACKED_SEC,
+            channel: 15,
+            lqi: 240,
+            timestamp_us: 0x0123_4567_89AB_CDEF,
+        };
+        let mut rx_buf = [0u8; 64];
+        let rx_n = encode_stream_raw_rx(&psdu, &rx_meta, &mut rx_buf).unwrap();
+        assert_eq!(rx_n, psdu.len() + STREAM_RAW_RX_META_OVERHEAD);
+        assert_eq!(
+            u16::from_le_bytes([rx_buf[0], rx_buf[1]]) as usize,
+            psdu.len()
+        );
+
+        let (dec_psdu, dec_rx_meta) = decode_stream_raw_rx(&rx_buf[..rx_n]).unwrap();
+        assert_eq!(dec_psdu, &psdu);
+        assert_eq!(dec_rx_meta, rx_meta);
+
+        // Truncated RX buffer must fail with TooShort.
+        assert_eq!(
+            decode_stream_raw_rx(&rx_buf[..rx_n - 1]),
+            Err(SpinelError::TooShort)
+        );
+        assert_eq!(decode_stream_raw_rx(&[0x01]), Err(SpinelError::TooShort));
+
+        let tx_meta = StreamRawTxMeta {
+            channel: 20,
+            max_csma_backoffs: 4,
+            max_frame_retries: 3,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: true,
+            is_security_processed: true,
+            tx_delay_us: 12_500,
+            tx_delay_base_time_us: 1_000_000,
+        };
+        let mut tx_buf = [0u8; 64];
+        let tx_n = encode_stream_raw_tx(&psdu, &tx_meta, &mut tx_buf).unwrap();
+        assert_eq!(tx_n, psdu.len() + STREAM_RAW_TX_META_OVERHEAD);
+        assert_eq!(
+            u16::from_le_bytes([tx_buf[0], tx_buf[1]]) as usize,
+            psdu.len()
+        );
+
+        let (dec_tx_psdu, dec_tx_meta) = decode_stream_raw_tx(&tx_buf[..tx_n]).unwrap();
+        assert_eq!(dec_tx_psdu, &psdu);
+        assert_eq!(dec_tx_meta, tx_meta);
+
+        // Truncated TX buffer must fail with TooShort.
+        assert_eq!(
+            decode_stream_raw_tx(&tx_buf[..tx_n - 1]),
+            Err(SpinelError::TooShort)
+        );
+        assert_eq!(
+            encode_stream_raw_tx(&psdu, &tx_meta, &mut tx_buf[..tx_n - 1]),
+            Err(SpinelError::BufferTooSmall)
+        );
     }
 }

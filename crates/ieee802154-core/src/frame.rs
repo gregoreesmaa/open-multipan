@@ -890,9 +890,12 @@ pub struct EnhAckSecurity {
 }
 
 /// Parameters for building an IEEE 802.15.4-2015 Enhanced Acknowledgment (Enh-Ack).
+///
+/// `seq_num` defaults to `Option<u8>` (`None` sets `fcf.seq_num_suppression = true` and omits
+/// the sequence number byte per IEEE 802.15.4-2015); callers may also pass a bare `u8` directly.
 #[derive(Clone, Debug)]
-pub struct EnhAckParams<'a> {
-    pub seq_num: u8,
+pub struct EnhAckParams<'a, S = Option<u8>> {
+    pub seq_num: S,
     pub frame_pending: bool,
     pub dst_pan_id: Option<u16>,
     pub dst_addr: Addr,
@@ -905,7 +908,10 @@ pub struct EnhAckParams<'a> {
 ///
 /// Supports optional Thread CSL IE (`0x1A`) and AES-128-CCM* authentication/encryption,
 /// appending the MIC (if secured) and trailing 2-byte IEEE 802.15.4 FCS.
-pub fn build_enh_ack(params: &EnhAckParams<'_>, out: &mut [u8]) -> Result<usize, FrameError> {
+pub fn build_enh_ack<S: Copy + Into<Option<u8>>>(
+    params: &EnhAckParams<'_, S>,
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
     build_enh_ack_with_cipher(params, None, out)
 }
 
@@ -914,11 +920,14 @@ pub fn build_enh_ack(params: &EnhAckParams<'_>, out: &mut [u8]) -> Result<usize,
 ///
 /// When `aes` is `Some` and `params.security` is `Some`, uses `aes` directly without
 /// re-expanding `sec.key`. When `aes` is `None`, expands `sec.key` on demand.
-pub fn build_enh_ack_with_cipher(
-    params: &EnhAckParams<'_>,
+pub fn build_enh_ack_with_cipher<S: Copy + Into<Option<u8>>>(
+    params: &EnhAckParams<'_, S>,
     aes: Option<&Aes128>,
     out: &mut [u8],
 ) -> Result<usize, FrameError> {
+    let seq_num: Option<u8> = params.seq_num.into();
+    let seq_num_suppression = seq_num.is_none();
+
     let sec_fc = if let Some(ref sec) = params.security {
         Some(
             sec.aux_security
@@ -944,13 +953,14 @@ pub fn build_enh_ack_with_cipher(
         frame_pending: params.frame_pending,
         ack_request: false,
         pan_id_compression,
-        seq_num_suppression: false,
+        seq_num_suppression,
         ie_present,
         dst_addr_mode: params.dst_addr.mode(),
         frame_version: FrameVersion::Ieee2015,
         src_addr_mode: AddrMode::None,
     };
 
+    let seq_len = if seq_num_suppression { 0 } else { 1 };
     let dst_pan_len = if params.dst_pan_id.is_some() { 2 } else { 0 };
     let dst_addr_len = match params.dst_addr {
         Addr::None => 0,
@@ -973,7 +983,7 @@ pub fn build_enh_ack_with_cipher(
     } else {
         0
     };
-    let mhr_len: usize = 3 + dst_pan_len + dst_addr_len + aux_len + ie_len;
+    let mhr_len: usize = 2 + seq_len + dst_pan_len + dst_addr_len + aux_len + ie_len;
     let mic_len = params
         .security
         .as_ref()
@@ -988,11 +998,14 @@ pub fn build_enh_ack_with_cipher(
     }
     let out = &mut out[..total_len];
 
-    // Build MHR (FCF + Seq + DstPAN + DstAddr + AuxSec + Header IEs)
+    // Build MHR (FCF + optional Seq + optional DstPAN + DstAddr + AuxSec + Header IEs)
     let mut pos = 0;
     out[0..2].copy_from_slice(&fcf.to_u16().to_le_bytes());
-    out[2] = params.seq_num;
-    pos += 3;
+    pos += 2;
+    if let Some(seq) = seq_num {
+        out[pos] = seq;
+        pos += 1;
+    }
 
     if let Some(pan) = params.dst_pan_id {
         out[pos..pos + 2].copy_from_slice(&pan.to_le_bytes());
@@ -1279,5 +1292,112 @@ mod tests {
             })
         );
         assert_eq!(parsed.payload, b"thread-6lowpan");
+    }
+
+    #[test]
+    fn enh_ack_2015_seq_num_suppression_and_pan_id_compression() {
+        let key = [0x42u8; 16];
+        let src_ext: u64 = 0x1122_3344_5566_7788;
+        let aux = AuxSecurityHeader {
+            sec_level: SecurityLevel::EncMic32,
+            key_id: KeyIdentifier::KeyIndex(3),
+            frame_counter: Some(0x0000_0007),
+            asn_in_nonce: false,
+        };
+        let params: EnhAckParams<'_> = EnhAckParams {
+            seq_num: None,
+            frame_pending: false,
+            dst_pan_id: None,
+            dst_addr: Addr::Extended(0xAABB_CCDD_EEFF_0011),
+            csl_ie: Some(CslIe {
+                csl_phase: 100,
+                csl_period: 500,
+            }),
+            security: Some(EnhAckSecurity {
+                key,
+                source_ext_addr: src_ext,
+                aux_security: aux,
+            }),
+            payload: &[],
+        };
+        let mut buf = [0u8; 64];
+        let len = build_enh_ack(&params, &mut buf).unwrap();
+        let parsed = parse_frame(&buf[..len]).unwrap();
+        assert_eq!(parsed.prefix.fcf.frame_type, FrameType::Ack);
+        assert_eq!(parsed.prefix.fcf.frame_version, FrameVersion::Ieee2015);
+        assert!(parsed.prefix.fcf.seq_num_suppression);
+        assert!(parsed.prefix.fcf.pan_id_compression);
+        assert_eq!(parsed.prefix.seq_num, None);
+        assert_eq!(parsed.prefix.dst_pan_id, None);
+        assert_eq!(
+            parsed.prefix.dst_addr,
+            Addr::Extended(0xAABB_CCDD_EEFF_0011)
+        );
+        assert_eq!(parsed.mic.len(), 4);
+
+        // Verify CCM* MIC with suppressed seq_num and compressed PAN ID.
+        let nonce = build_nonce(src_ext, 7, SecurityLevel::EncMic32);
+        let mut empty = [];
+        ccm_star_decrypt(
+            &key,
+            &nonce,
+            &buf[..parsed.mhr_len],
+            &mut empty,
+            parsed.mic,
+            SecurityLevel::EncMic32,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn enh_ack_2015_supports_multiple_security_levels() {
+        let key = [0x99u8; 16];
+        let src_ext: u64 = 0xCAFE_BABE_0000_0001;
+        for level in [
+            SecurityLevel::Mic32,
+            SecurityLevel::Mic64,
+            SecurityLevel::EncMic32,
+            SecurityLevel::EncMic64,
+            SecurityLevel::EncMic128,
+        ] {
+            let aux = AuxSecurityHeader {
+                sec_level: level,
+                key_id: KeyIdentifier::KeyIndex(1),
+                frame_counter: Some(55),
+                asn_in_nonce: false,
+            };
+            let params: EnhAckParams<'_> = EnhAckParams {
+                seq_num: Some(0x33),
+                frame_pending: true,
+                dst_pan_id: None,
+                dst_addr: Addr::Short(0x1234),
+                csl_ie: None,
+                security: Some(EnhAckSecurity {
+                    key,
+                    source_ext_addr: src_ext,
+                    aux_security: aux,
+                }),
+                payload: &[],
+            };
+            let mut buf = [0u8; 64];
+            let len = build_enh_ack(&params, &mut buf).unwrap();
+            let parsed = parse_frame(&buf[..len]).unwrap();
+            assert_eq!(parsed.aux_security.unwrap().sec_level, level);
+            assert_eq!(parsed.mic.len(), level.mic_len());
+            assert_eq!(parsed.prefix.dst_pan_id, None);
+            assert!(parsed.prefix.fcf.pan_id_compression);
+
+            let nonce = build_nonce(src_ext, 55, level);
+            let mut empty = [];
+            ccm_star_decrypt(
+                &key,
+                &nonce,
+                &buf[..parsed.mhr_len],
+                &mut empty,
+                parsed.mic,
+                level,
+            )
+            .unwrap();
+        }
     }
 }

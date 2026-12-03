@@ -24,8 +24,11 @@ pub use arbiter::{
 pub use hal::{HalError, RadioHal, A_TURNAROUND_TIME_US, MAX_ACK_GEN_BUDGET_US};
 pub use rcp::{
     MultipanRcp, PanConfig, PendingAckPlan, RcpTelemetry, RxOutcome, SpinelPacket, TxPollOutcome,
-    MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN, SPINEL_RESET_STACK, SPINEL_STATUS_INVALID_ARGUMENT,
-    SPINEL_STATUS_NOMEM, SPINEL_STATUS_OK, SPINEL_STATUS_RESET_SOFTWARE,
+    MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN, NCP_VERSION_STRING, RCP_API_VERSION,
+    RCP_MIN_HOST_API_VERSION, SPINEL_INTERFACE_TYPE_802_15_4, SPINEL_RESET_STACK,
+    SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_INVALID_ARGUMENT, SPINEL_STATUS_NOMEM,
+    SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK, SPINEL_STATUS_RESET_SOFTWARE,
+    SPINEL_STATUS_UNIMPLEMENTED,
 };
 pub use src_match::{MatchAddr, MatchKey, SourceMatchTable, SrcMatchError};
 
@@ -1805,5 +1808,369 @@ mod tests {
                 other
             ),
         }
+    }
+
+    #[test]
+    fn radio_spinel_init_startup_handshake_and_unknown_prop_unimplemented() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(1_000));
+
+        // 1. Reset -> PropValueIs(LastStatus, [SPINEL_STATUS_RESET_SOFTWARE])
+        let reset_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(Iid::Thread, 0, SpinelCmd::Reset, None, &[]))
+            .unwrap();
+        let reset_dec = decode_spinel_frame(reset_resp.as_bytes()).unwrap();
+        assert_eq!(reset_dec.cmd, SpinelCmd::PropValueIs);
+        assert_eq!(reset_dec.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(reset_dec.payload, &[SPINEL_STATUS_RESET_SOFTWARE]);
+
+        // 2. ProtocolVersion -> [4, 3]
+        let pv = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                1,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::ProtocolVersion),
+                &[],
+            ))
+            .unwrap();
+        assert_eq!(decode_spinel_frame(pv.as_bytes()).unwrap().payload, &[4, 3]);
+
+        // 3. InterfaceType -> [SPINEL_INTERFACE_TYPE_802_15_4 = 3]
+        let itype = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                2,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::InterfaceType),
+                &[],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(itype.as_bytes()).unwrap().payload,
+            &[SPINEL_INTERFACE_TYPE_802_15_4]
+        );
+
+        // 4. NcpVersion -> NUL-terminated "open-multipan/0.1.0\0"
+        let ncp_ver = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                3,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::NcpVersion),
+                &[],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(ncp_ver.as_bytes()).unwrap().payload,
+            NCP_VERSION_STRING
+        );
+
+        // 5. RcpApiVersion & RcpMinHostApiVersion
+        let api_ver = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                4,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::RcpApiVersion),
+                &[],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(api_ver.as_bytes()).unwrap().payload,
+            &[RCP_API_VERSION]
+        );
+
+        let min_host = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                5,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::RcpMinHostApiVersion),
+                &[],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(min_host.as_bytes()).unwrap().payload,
+            &[RCP_MIN_HOST_API_VERSION]
+        );
+
+        // 6. Caps
+        let caps = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                6,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::Caps),
+                &[],
+            ))
+            .unwrap();
+        assert!(!decode_spinel_frame(caps.as_bytes())
+            .unwrap()
+            .payload
+            .is_empty());
+
+        // 7. PhyEnabled, MacPromiscuousMode, MacRawStreamEnabled SET + GET
+        let phy_set = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                7,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::PhyEnabled),
+                &[1],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(phy_set.as_bytes()).unwrap().payload,
+            &[1]
+        );
+
+        let prom_set = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                8,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacPromiscuousMode),
+                &[2],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(prom_set.as_bytes()).unwrap().payload,
+            &[2]
+        );
+
+        let raw_set = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                9,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacRawStreamEnabled),
+                &[1],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(raw_set.as_bytes()).unwrap().payload,
+            &[1]
+        );
+        assert!(rcp.pan_config(Iid::Thread).unwrap().stream_raw_ot_metadata);
+
+        // 8. Unknown Spinel property MUST return SPINEL_STATUS_UNIMPLEMENTED (never drop!)
+        let unk = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                10,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::Unknown(0x3FFF)),
+                &[],
+            ))
+            .unwrap();
+        let unk_dec = decode_spinel_frame(unk.as_bytes()).unwrap();
+        assert_eq!(unk_dec.header.iid, Iid::Thread);
+        assert_eq!(unk_dec.header.tid, 10);
+        assert_eq!(unk_dec.cmd, SpinelCmd::PropValueIs);
+        assert_eq!(unk_dec.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(unk_dec.payload, &[SPINEL_STATUS_UNIMPLEMENTED]);
+    }
+
+    #[test]
+    fn stream_raw_ot_metadata_rx_tx_and_build_tx_done_spinel() {
+        use ieee802154_core::frame::build_imm_ack;
+        use ieee802154_core::spinel::{
+            decode_stream_raw_rx, encode_stream_raw_tx, StreamRawTxMeta, SPINEL_MD_FLAG_ACKED_FP,
+        };
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.enabled = true;
+            pan.src_match_enabled = false; // FPB = 1 conservatively
+        }
+        rcp.set_stream_raw_ot_metadata(Iid::Thread, true);
+
+        // 1. RX with ot_metadata = true produces u16 LE psdu_len || psdu || StreamRawRxMeta
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x2A),
+            dst_pan_id: Some(0xB18F),
+            dst_addr: Addr::Short(0x0400),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x2001),
+            aux_security: None,
+            header_ies: &[],
+            payload: b"ot-meta-rx",
+        };
+        let mut raw = [0u8; 64];
+        let len = build_frame(&fb, &mut raw).unwrap();
+
+        let outcome = rcp.on_frame_received(&raw[..len], 55_000);
+        let rx_pkt = outcome.iter_packets().next().unwrap();
+        let sp = decode_spinel_frame(rx_pkt.as_bytes()).unwrap();
+        assert_eq!(sp.prop, Some(SpinelProp::StreamRaw));
+        let (rx_psdu, rx_meta) = decode_stream_raw_rx(sp.payload).unwrap();
+        assert_eq!(rx_psdu, &raw[..len]);
+        assert_eq!(rx_meta.channel, rcp.channel());
+        assert_eq!(rx_meta.timestamp_us, 55_000);
+        assert_ne!(rx_meta.flags & SPINEL_MD_FLAG_ACKED_FP, 0);
+
+        // 2. TX PROP_STREAM_RAW with ot_metadata = true decodes StreamRawTxMeta and schedules TX
+        let tx_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 3,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: false,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut tx_payload = [0u8; 128];
+        let tx_n = encode_stream_raw_tx(&raw[..len], &tx_meta, &mut tx_payload).unwrap();
+        let set_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                4,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &tx_payload[..tx_n],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(set_resp.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_OK]
+        );
+        rcp.hal_mut().now_us = 70_000;
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 4,
+            }
+        );
+        assert_eq!(rcp.hal().tx_log.last().unwrap().frame, raw[..len]);
+
+        // 3. build_tx_done_spinel with and without ACK PSDU
+        let ack = build_imm_ack(0x2A, true);
+        let done_with_ack = rcp
+            .build_tx_done_spinel(Iid::Thread, 4, SPINEL_STATUS_OK, Some(&ack))
+            .unwrap();
+        let done_dec = decode_spinel_frame(done_with_ack.as_bytes()).unwrap();
+        assert_eq!(done_dec.header.iid, Iid::Thread);
+        assert_eq!(done_dec.header.tid, 4);
+        assert_eq!(done_dec.cmd, SpinelCmd::PropValueIs);
+        assert_eq!(done_dec.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(done_dec.payload[0], SPINEL_STATUS_OK);
+        assert_eq!(done_dec.payload[1], 1); // frame_pending extracted from ACK FCF
+        assert_eq!(done_dec.payload[2], 0); // header_updated
+        assert_eq!(
+            u16::from_le_bytes([done_dec.payload[3], done_dec.payload[4]]),
+            5
+        );
+        assert_eq!(&done_dec.payload[5..10], &ack);
+
+        let done_no_ack = rcp
+            .build_tx_done_spinel(Iid::Thread, 5, SPINEL_STATUS_NO_ACK, None)
+            .unwrap();
+        let no_ack_dec = decode_spinel_frame(done_no_ack.as_bytes()).unwrap();
+        assert_eq!(no_ack_dec.payload, &[SPINEL_STATUS_NO_ACK, 0, 0]);
+    }
+
+    #[test]
+    fn enh_ack_2015_seq_suppression_and_mirrored_security_levels_e2e() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        let key = [0x5Au8; 16];
+        let coord_ext: u64 = 0xDEAD_BEEF_0000_0001;
+        let child_ext: u64 = 0x1122_3344_5566_7788;
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.ext_addr = coord_ext;
+            pan.enabled = true;
+            pan.src_match_enabled = true;
+            pan.security_key = Some(key);
+            pan.key_index = 1;
+            pan.frame_counter = 10;
+        }
+
+        // Incoming 2015 frame with seq_num_suppression = true and SecurityLevel::EncMic64 (8-byte MIC).
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: true,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Extended,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: None,
+            dst_pan_id: None,
+            dst_addr: Addr::Extended(coord_ext),
+            src_pan_id: None,
+            src_addr: Addr::Extended(child_ext),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic64,
+                key_id: KeyIdentifier::KeyIndex(1),
+                frame_counter: Some(99),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: b"seq-suppressed-encmic64",
+        };
+        let mut raw = [0u8; 127];
+        let len = build_frame(&fb, &mut raw).unwrap();
+
+        // BCMATCH prefix without AuxSec byte (18 bytes = FCF(2)+DstExt(8)+SrcExt(8)), then EOF
+        // must detect EncMic64 mismatch and rebuild the Enh-Ack with EncMic64 + seq_num_suppression!
+        let rx_start_us = 20_000;
+        let rx_end_us = rx_start_us + 192 + (len as u64) * 32;
+        let _ = rcp.on_header_prefix(&raw[..18], rx_start_us, Some(len));
+        let outcome = rcp.on_frame_received(&raw[..len], rx_end_us);
+        assert!(matches!(
+            outcome,
+            RxOutcome::Received {
+                ack_sent: true,
+                ack_was_enh: true,
+                ..
+            }
+        ));
+
+        let ack_bytes = &rcp.hal().tx_log[0].frame;
+        let parsed_ack = parse_frame(ack_bytes).unwrap();
+        assert!(parsed_ack.prefix.fcf.seq_num_suppression);
+        assert_eq!(parsed_ack.prefix.seq_num, None);
+        assert_eq!(
+            parsed_ack.aux_security.unwrap().sec_level,
+            SecurityLevel::EncMic64
+        );
+        assert_eq!(parsed_ack.mic.len(), 8);
+
+        let nonce = build_nonce(coord_ext, 10, SecurityLevel::EncMic64);
+        let mut empty = [];
+        ccm_star_decrypt(
+            &key,
+            &nonce,
+            &ack_bytes[..parsed_ack.mhr_len],
+            &mut empty,
+            parsed_ack.mic,
+            SecurityLevel::EncMic64,
+        )
+        .unwrap();
     }
 }
