@@ -23,7 +23,7 @@ pub use devices::{
 pub use medium::{
     frame_airtime_us, verify_ack_timing, AckTimingError, NodeId, OnAirFrame, PsduBuf, SimRadioHal,
     VirtualRfMedium, ACK_TURNAROUND_TOLERANCE_US, ACK_TURNAROUND_US, BYTE_AIRTIME_US,
-    PHY_OVERHEAD_BYTES, PHY_OVERHEAD_US,
+    MAX_COLLIDING_SENDERS, PHY_OVERHEAD_BYTES, PHY_OVERHEAD_US,
 };
 pub use pcap::{
     PcapWriter, LINKTYPE_IEEE802_15_4_WITHFCS, PCAP_MAGIC_USEC, PCAP_VERSION_MAJOR,

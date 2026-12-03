@@ -62,6 +62,8 @@ pub const ZDO_ACTIVE_EP_REQ: u16 = 0x0005;
 pub const ZDO_MATCH_DESC_REQ: u16 = 0x0006;
 /// ZDO Cluster ID: Device_annce (`0x0013`).
 pub const ZDO_DEVICE_ANNCE: u16 = 0x0013;
+/// ZDO Cluster ID: Mgmt_Permit_Joining_req (`0x0036`).
+pub const ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ: u16 = 0x0036;
 /// ZDO Cluster ID: Node_Desc_rsp (`0x8002`).
 pub const ZDO_NODE_DESC_RSP: u16 = 0x8002;
 /// ZDO Cluster ID: Active_EP_rsp (`0x8005`).
@@ -135,6 +137,7 @@ pub enum ApsZclError {
     UnsupportedExtendedHeader,
     SecurityNotEnabled,
     MissingSourceIeee,
+    ReplayDetected,
     Nwk(NwkError),
     Crypto(CcmError),
 }
@@ -158,8 +161,9 @@ impl core::fmt::Display for ApsZclError {
             Self::UnsupportedExtendedHeader => f.write_str("unsupported APS extended header"),
             Self::SecurityNotEnabled => f.write_str("APS security not enabled"),
             Self::MissingSourceIeee => f.write_str("missing APS source IEEE address"),
+            Self::ReplayDetected => f.write_str("APS frame counter replay detected"),
             Self::Nwk(e) => write!(f, "NWK error in APS: {e}"),
-            Self::Crypto(e) => write!(f, "APS crypto error: {e:?}"),
+            Self::Crypto(e) => write!(f, "APS crypto error: {e}"),
         }
     }
 }
@@ -168,6 +172,7 @@ impl std::error::Error for ApsZclError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Nwk(e) => Some(e),
+            Self::Crypto(e) => Some(e),
             _ => None,
         }
     }
@@ -1647,6 +1652,23 @@ pub fn parse_simple_desc_req(bytes: &[u8]) -> Result<(u8, u16, u8), ApsZclError>
         return Err(ApsZclError::TooShort);
     }
     Ok((bytes[0], u16::from_le_bytes([bytes[1], bytes[2]]), bytes[3]))
+}
+
+/// Build a ZDO `Mgmt_Permit_Joining_req` (`0x0036`) payload (Zigbee PRO r22 §2.4.3.3.7).
+pub fn build_zdo_mgmt_permit_joining_req(
+    tsn: u8,
+    duration_secs: u8,
+    tc_significance: bool,
+) -> Vec<u8> {
+    vec![tsn, duration_secs, u8::from(tc_significance)]
+}
+
+/// Parse a ZDO `Mgmt_Permit_Joining_req` (`0x0036`) payload -> `(tsn, duration_secs, tc_significance)`.
+pub fn parse_zdo_mgmt_permit_joining_req(bytes: &[u8]) -> Result<(u8, u8, bool), ApsZclError> {
+    if bytes.len() < 3 {
+        return Err(ApsZclError::TooShort);
+    }
+    Ok((bytes[0], bytes[1], bytes[2] != 0))
 }
 
 /// ZCL Frame Type (bits 0..2 of ZCL Frame Control).

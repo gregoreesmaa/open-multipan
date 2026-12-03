@@ -168,12 +168,17 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
     /// - `dst` must be valid for writes and properly aligned for `SourceMatchTable<CAP>`.
     /// - `dst` must point to uninitialized or already-dropped memory.
     pub unsafe fn init_in_place(dst: *mut Self) {
-        let slots_ptr = core::ptr::addr_of_mut!((*dst).slots).cast::<PackedSlot>();
-        for i in 0..CAP {
-            slots_ptr.add(i).write(PackedSlot::EMPTY);
+        // SAFETY: Caller guarantees `dst` is valid for writes, properly aligned, and points to
+        // uninitialized or already-dropped memory. Each field is initialized exactly once via
+        // `addr_of_mut!` without materializing `[PackedSlot; CAP]` on the stack.
+        unsafe {
+            let slots_ptr = core::ptr::addr_of_mut!((*dst).slots).cast::<PackedSlot>();
+            for i in 0..CAP {
+                slots_ptr.add(i).write(PackedSlot::EMPTY);
+            }
+            core::ptr::addr_of_mut!((*dst).counts).write([0; 4]);
+            core::ptr::addr_of_mut!((*dst).total_len).write(0);
         }
-        core::ptr::addr_of_mut!((*dst).counts).write([0; 4]);
-        core::ptr::addr_of_mut!((*dst).total_len).write(0);
     }
 
     #[inline]

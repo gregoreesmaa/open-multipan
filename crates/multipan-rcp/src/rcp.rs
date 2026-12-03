@@ -9,16 +9,16 @@ use ieee802154_core::frame::{
     EnhAckParams, EnhAckSecurity, FrameType, FrameVersion, HeaderPrefix, KeyIdentifier,
 };
 use ieee802154_core::spinel::{
-    decode_eui64_be, decode_spinel_frame, decode_stream_raw_tx, encode_eui64_be,
-    encode_stream_raw_rx, encode_uint21, Iid, SpinelCmd, SpinelError, SpinelFrame, SpinelHeader,
-    SpinelProp, StreamRawRxMeta, RADIO_CAPS_ACK_TIMEOUT, RADIO_CAPS_CSMA_BACKOFF,
-    RADIO_CAPS_RECEIVE_TIMING, RADIO_CAPS_TRANSMIT_RETRIES, RADIO_CAPS_TRANSMIT_SEC,
+    decode_spinel_frame, decode_stream_raw_tx, encode_eui64_be, encode_stream_raw_rx,
+    encode_uint21, Iid, SpinelCmd, SpinelError, SpinelFrame, SpinelHeader, SpinelProp,
+    StreamRawRxMeta, RADIO_CAPS_ACK_TIMEOUT, RADIO_CAPS_CSMA_BACKOFF, RADIO_CAPS_RECEIVE_TIMING,
     RADIO_CAPS_TRANSMIT_TIMING, SPINEL_MD_FLAG_ACKED_FP, SPINEL_MD_FLAG_ACKED_SEC,
     STREAM_RAW_RX_META_OVERHEAD,
 };
 
 use crate::arbiter::{
-    ArbiterDecision, ArbiterError, CcaFailureOutcome, TxArbiter, TxPriority, DEFAULT_QUEUE_CAP,
+    ArbiterDecision, ArbiterError, CcaFailureOutcome, TxArbiter, TxPriority,
+    DEFAULT_MAX_CSMA_RETRIES, DEFAULT_QUEUE_CAP,
 };
 use crate::hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US};
 use crate::src_match::{MatchAddr, SourceMatchTable};
@@ -64,14 +64,17 @@ pub const NCP_VERSION_STRING: &[u8] = b"open-multipan/0.1.0\0";
 
 /// Spinel capability: IEEE 802.15.4 2.4 GHz O-QPSK (`SPINEL_CAP_802_15_4_2450MHZ_OQPSK`).
 pub const SPINEL_CAP_802_15_4_2450MHZ_OQPSK: u32 = 18;
-/// Spinel capability: Raw MAC / RCP mode (`SPINEL_CAP_CONFIG_RADIO`).
-pub const SPINEL_CAP_CONFIG_RADIO: u32 = 514;
+/// Spinel capability: Radio-only RCP configuration (`SPINEL_CAP_CONFIG_RADIO`).
+pub const SPINEL_CAP_CONFIG_RADIO: u32 = 34;
+/// Spinel capability: Raw IEEE 802.15.4 MAC stream (`SPINEL_CAP_MAC_RAW`).
+pub const SPINEL_CAP_MAC_RAW: u32 = 513;
 
 /// Default OpenThread radio capabilities advertised via `SPINEL_PROP_RADIO_CAPS` (`104`).
+///
+/// Only advertises capabilities implemented on the TX/RX path so `otbr-agent` performs
+/// host-side MAC encryption (`!TRANSMIT_SEC`) and frame retries (`!TRANSMIT_RETRIES`).
 pub const RCP_RADIO_CAPS: u32 = RADIO_CAPS_ACK_TIMEOUT
-    | RADIO_CAPS_TRANSMIT_RETRIES
     | RADIO_CAPS_CSMA_BACKOFF
-    | RADIO_CAPS_TRANSMIT_SEC
     | RADIO_CAPS_TRANSMIT_TIMING
     | RADIO_CAPS_RECEIVE_TIMING;
 
@@ -470,17 +473,22 @@ impl<H: RadioHal> MultipanRcp<H> {
     /// - `dst` must be valid for writes and properly aligned for `MultipanRcp<H>`.
     /// - `dst` must point to uninitialized or already-dropped memory.
     pub unsafe fn init_in_place(dst: *mut Self, hal: H) {
-        core::ptr::addr_of_mut!((*dst).hal).write(hal);
-        core::ptr::addr_of_mut!((*dst).channel).write(15);
-        core::ptr::addr_of_mut!((*dst).tx_power_dbm).write(0);
-        core::ptr::addr_of_mut!((*dst).hw_addrs).write([0, 0]);
-        core::ptr::addr_of_mut!((*dst).pans).write([PanConfig::new(), PanConfig::new()]);
-        core::ptr::addr_of_mut!((*dst).cached_aes).write([None, None]);
-        SourceMatchTable::init_in_place(core::ptr::addr_of_mut!((*dst).src_match));
-        TxArbiter::init_in_place(core::ptr::addr_of_mut!((*dst).arbiter));
-        core::ptr::addr_of_mut!((*dst).pending_ack).write(None);
-        core::ptr::addr_of_mut!((*dst).pending_hdr_cache).write(PendingHeaderCache::EMPTY);
-        core::ptr::addr_of_mut!((*dst).telemetry).write(RcpTelemetry::default());
+        // SAFETY: Caller guarantees `dst` is valid for writes, properly aligned, and points to
+        // uninitialized or already-dropped memory. Each field is initialized exactly once via
+        // `addr_of_mut!` and sub-field in-place initializers without large stack temporaries.
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).hal).write(hal);
+            core::ptr::addr_of_mut!((*dst).channel).write(15);
+            core::ptr::addr_of_mut!((*dst).tx_power_dbm).write(0);
+            core::ptr::addr_of_mut!((*dst).hw_addrs).write([0, 0]);
+            core::ptr::addr_of_mut!((*dst).pans).write([PanConfig::new(), PanConfig::new()]);
+            core::ptr::addr_of_mut!((*dst).cached_aes).write([None, None]);
+            SourceMatchTable::init_in_place(core::ptr::addr_of_mut!((*dst).src_match));
+            TxArbiter::init_in_place(core::ptr::addr_of_mut!((*dst).arbiter));
+            core::ptr::addr_of_mut!((*dst).pending_ack).write(None);
+            core::ptr::addr_of_mut!((*dst).pending_hdr_cache).write(PendingHeaderCache::EMPTY);
+            core::ptr::addr_of_mut!((*dst).telemetry).write(RcpTelemetry::default());
+        }
     }
 
     #[inline]
@@ -720,7 +728,7 @@ impl<H: RadioHal> MultipanRcp<H> {
 
         let prefix = parse_header_prefix(prefix_bytes).ok()?;
         let (matches, count) = self.match_pan(&prefix, rx_start_us);
-        if count != 1 {
+        if count == 0 {
             return None;
         }
         let (iid, is_unicast) = matches[0]?;
@@ -794,6 +802,8 @@ impl<H: RadioHal> MultipanRcp<H> {
                 _ => 0,
             };
             let pan = &self.pans[idx];
+            let sibling = &self.pans[1 - idx];
+            let sibling_promisc = sibling.phy_enabled && sibling.promiscuous_mode != 0;
             let sec_level_ok = !plan.security_enabled
                 || (body.len() > hdr_len
                     && SecurityLevel::from_u8(body[hdr_len] & 0x07) == plan.sec_level);
@@ -802,7 +812,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                 && body.len() >= hdr_len
                 && body[..hdr_len] == self.pending_hdr_cache.hdr_bytes[..hdr_len]
                 && sec_level_ok
+                && pan.phy_enabled
                 && pan.enabled
+                && !sibling_promisc
                 && pan.pan_id == self.pending_hdr_cache.pan_id
                 && pan.short_addr == self.pending_hdr_cache.short_addr
                 && pan.ext_addr == self.pending_hdr_cache.ext_addr
@@ -894,10 +906,8 @@ impl<H: RadioHal> MultipanRcp<H> {
             None
         };
 
-        let needs_ack = count == 1
-            && is_unicast
-            && prefix.fcf.ack_request
-            && prefix.fcf.frame_type != FrameType::Ack;
+        let needs_ack =
+            is_unicast && prefix.fcf.ack_request && prefix.fcf.frame_type != FrameType::Ack;
         if needs_ack {
             let tx_time = rx_end_us.saturating_add(A_TURNAROUND_TIME_US);
             let idx = match iid {
@@ -1070,6 +1080,7 @@ impl<H: RadioHal> MultipanRcp<H> {
             ArbiterDecision::Transmit(req) => {
                 let csma = CsmaParams {
                     max_backoffs: req.max_csma_retries,
+                    cca_enabled: req.csma_ca_enabled,
                     ..CsmaParams::DEFAULT_802154
                 };
                 let tx_res = self
@@ -1215,6 +1226,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 let mut pos = 0;
                 pos += encode_uint21(SPINEL_CAP_802_15_4_2450MHZ_OQPSK, &mut payload[pos..])?;
                 pos += encode_uint21(SPINEL_CAP_CONFIG_RADIO, &mut payload[pos..])?;
+                pos += encode_uint21(SPINEL_CAP_MAC_RAW, &mut payload[pos..])?;
                 self.reply_prop(iid, tid, SpinelProp::Caps, &payload[..pos])
             }
             SpinelProp::HwAddr => {
@@ -1285,7 +1297,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                     iid,
                     tid,
                     SpinelProp::Mac154Laddr,
-                    &encode_eui64_be(pan.ext_addr),
+                    &pan.ext_addr.to_le_bytes(),
                 )
             }
             SpinelProp::MacSrcMatchEnabled => {
@@ -1373,14 +1385,17 @@ impl<H: RadioHal> MultipanRcp<H> {
                 self.reply_prop(iid, tid, SpinelProp::Mac154Saddr, &saddr.to_le_bytes())
             }
             SpinelProp::Mac154Laddr => {
-                let Ok(laddr) = decode_eui64_be(payload) else {
+                if payload.len() != 8 {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
-                };
+                }
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(payload);
+                let laddr = u64::from_le_bytes(raw);
                 let Some(pan) = self.pan_config_mut(iid) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
                 pan.ext_addr = laddr;
-                self.reply_prop(iid, tid, SpinelProp::Mac154Laddr, &encode_eui64_be(laddr))
+                self.reply_prop(iid, tid, SpinelProp::Mac154Laddr, &laddr.to_le_bytes())
             }
             SpinelProp::MacSrcMatchEnabled => {
                 if payload.len() != 1 {
@@ -1529,7 +1544,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 let ot_meta = self
                     .pan_config(iid)
                     .is_some_and(|p| p.stream_raw_ot_metadata);
-                let (psdu, tx_time_us) = if ot_meta {
+                let (psdu, tx_time_us, csma_ca_enabled, max_csma_backoffs) = if ot_meta {
                     let Ok((frame, meta)) = decode_stream_raw_tx(payload) else {
                         return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                     };
@@ -1542,14 +1557,24 @@ impl<H: RadioHal> MultipanRcp<H> {
                     } else {
                         None
                     };
-                    (frame, scheduled)
+                    (
+                        frame,
+                        scheduled,
+                        meta.csma_ca_enabled,
+                        meta.max_csma_backoffs,
+                    )
                 } else {
-                    (payload, None)
+                    (payload, None, true, DEFAULT_MAX_CSMA_RETRIES)
                 };
-                match self
-                    .arbiter
-                    .enqueue_raw(iid, TxPriority::Normal, psdu, tx_time_us, tid)
-                {
+                match self.arbiter.enqueue_raw_with_csma(
+                    iid,
+                    TxPriority::Normal,
+                    psdu,
+                    tx_time_us,
+                    tid,
+                    csma_ca_enabled,
+                    max_csma_backoffs,
+                ) {
                     Ok(()) => self.reply_status(iid, tid, SPINEL_STATUS_OK),
                     Err(ArbiterError::EmptyFrame | ArbiterError::InvalidFrameLen) => {
                         self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
@@ -1723,32 +1748,47 @@ impl<H: RadioHal> MultipanRcp<H> {
     /// Matches `(dst_pan_id, dst_addr)` against active `PanConfig`s.
     ///
     /// Returns `([Option<(Iid, bool)>; 2], count)` where `bool` is `is_unicast`.
-    /// Wildcard-PAN (`0xFFFF`) broadcast frames fan out to every enabled IID.
+    /// - PANs with `phy_enabled == false` are skipped.
+    /// - Wildcard-PAN (`0xFFFF`) broadcasts and `FrameType::Beacon` frames fan out to
+    ///   every active PAN (`enabled && phy_enabled`).
+    /// - PANs with `promiscuous_mode != 0` and `phy_enabled == true` receive all valid-FCS
+    ///   frames as non-unicast observers without suppressing a sibling PAN's unicast ACK.
     fn match_pan(&self, prefix: &HeaderPrefix, now_us: u64) -> ([Option<(Iid, bool)>; 2], usize) {
         let candidates = [(Iid::Thread, &self.pans[0]), (Iid::Zigbee, &self.pans[1])];
+        let mut out = [None; 2];
+        let mut count = 0usize;
 
-        // Incoming 2006 Imm-Ack carries no PAN ID or addresses: route to the active TX's IID.
+        // Incoming 2006 Imm-Ack carries no PAN ID or addresses: route to the active TX's IID
+        // (and any promiscuous sibling PAN with PHY enabled).
         if prefix.fcf.frame_type == FrameType::Ack
             && prefix.dst_pan_id.is_none()
             && matches!(prefix.dst_addr, Addr::None)
         {
-            if let Some(active_iid) = self.arbiter.active_tx_iid_at(now_us) {
-                if self.pan_config(active_iid).is_some_and(|p| p.enabled) {
-                    return ([Some((active_iid, false)), None], 1);
+            let active_iid = self.arbiter.active_tx_iid_at(now_us);
+            for (iid, cfg) in candidates {
+                if !cfg.phy_enabled {
+                    continue;
                 }
+                let is_active_tx = active_iid == Some(iid) && cfg.enabled;
+                if is_active_tx || cfg.promiscuous_mode != 0 {
+                    out[count] = Some((iid, false));
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                return (out, count);
             }
         }
 
         // First pass: exact unicast match (short or extended address).
+        let mut unicast_iid: Option<Iid> = None;
         for (iid, cfg) in candidates {
-            if !cfg.enabled {
+            if !cfg.phy_enabled || !cfg.enabled {
                 continue;
             }
-            match prefix.dst_addr {
+            let matched = match prefix.dst_addr {
                 Addr::Short(dst) if dst != 0xFFFF && dst != 0xFFFE && dst == cfg.short_addr => {
-                    if prefix.dst_pan_id == Some(cfg.pan_id) || prefix.dst_pan_id == Some(0xFFFF) {
-                        return ([Some((iid, true)), None], 1);
-                    }
+                    prefix.dst_pan_id == Some(cfg.pan_id) || prefix.dst_pan_id == Some(0xFFFF)
                 }
                 Addr::Extended(dst)
                     if dst != 0
@@ -1757,18 +1797,44 @@ impl<H: RadioHal> MultipanRcp<H> {
                             || prefix.dst_pan_id == Some(0xFFFF)
                             || prefix.dst_pan_id.is_none()) =>
                 {
-                    return ([Some((iid, true)), None], 1);
+                    true
                 }
-                _ => {}
+                _ => false,
+            };
+            if matched {
+                unicast_iid = Some(iid);
+                out[0] = Some((iid, true));
+                count = 1;
+                break;
             }
         }
 
-        // Second pass: broadcast or PAN-directed frame without unicast destination.
-        // Wildcard PAN (0xFFFF) broadcasts fan out to EVERY enabled IID.
-        let mut out = [None; 2];
-        let mut count = 0usize;
+        if let Some(matched_iid) = unicast_iid {
+            for (iid, cfg) in candidates {
+                if iid != matched_iid && cfg.phy_enabled && cfg.promiscuous_mode != 0 {
+                    out[count] = Some((iid, false));
+                    count += 1;
+                }
+            }
+            return (out, count);
+        }
+
+        // Second pass: beacons, broadcast / PAN-directed frames, or promiscuous PANs.
         for (iid, cfg) in candidates {
+            if !cfg.phy_enabled {
+                continue;
+            }
+            if cfg.promiscuous_mode != 0 {
+                out[count] = Some((iid, false));
+                count += 1;
+                continue;
+            }
             if !cfg.enabled {
+                continue;
+            }
+            if prefix.fcf.frame_type == FrameType::Beacon {
+                out[count] = Some((iid, false));
+                count += 1;
                 continue;
             }
             let pan_matches =

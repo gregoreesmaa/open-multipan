@@ -1124,7 +1124,7 @@ impl SimThreadHost {
         let chan = [self.channel];
         let pan = self.pan_id.to_le_bytes();
         let saddr = self.short_addr.to_le_bytes();
-        let laddr = ieee802154_core::spinel::encode_eui64_be(self.ext_addr);
+        let laddr = self.ext_addr.to_le_bytes();
         vec![
             self.encode_spinel(SpinelCmd::PropValueSet, Some(SpinelProp::PhyChan), &chan),
             self.encode_spinel(SpinelCmd::PropValueSet, Some(SpinelProp::Mac154PanId), &pan),

@@ -78,6 +78,8 @@ pub struct TxRequest {
     pub csma_retries: u8,
     /// Maximum hardware CCA retries before reporting `ChannelAccessFailure`.
     pub max_csma_retries: u8,
+    /// Whether CSMA-CA / CCA is enabled for this transmission (`true` by default).
+    pub csma_ca_enabled: bool,
     /// Spinel Transaction ID (TID) for reporting TX status back to the host.
     pub tid: u8,
     pub frame: [u8; MAX_PSDU_LEN],
@@ -93,6 +95,7 @@ impl TxRequest {
         len: 0,
         csma_retries: 0,
         max_csma_retries: DEFAULT_MAX_CSMA_RETRIES,
+        csma_ca_enabled: true,
         tid: 0,
         frame: [0u8; MAX_PSDU_LEN],
     };
@@ -122,6 +125,7 @@ impl TxRequest {
             len: raw_frame.len() as u8,
             csma_retries: 0,
             max_csma_retries: DEFAULT_MAX_CSMA_RETRIES,
+            csma_ca_enabled: true,
             tid,
             frame,
         })
@@ -176,6 +180,7 @@ impl PartialEq for TxRequest {
             && self.backoff_until_us == other.backoff_until_us
             && self.csma_retries == other.csma_retries
             && self.max_csma_retries == other.max_csma_retries
+            && self.csma_ca_enabled == other.csma_ca_enabled
             && self.tid == other.tid
             && self.frame_bytes() == other.frame_bytes()
     }
@@ -252,12 +257,17 @@ impl<const N: usize> BoundedTxQueue<N> {
         const {
             assert!(N > 0);
         }
-        let slots_ptr = core::ptr::addr_of_mut!((*dst).slots).cast::<TxRequest>();
-        for i in 0..N {
-            slots_ptr.add(i).write(TxRequest::EMPTY);
+        // SAFETY: Caller guarantees `dst` is valid for writes, properly aligned, and points to
+        // uninitialized or already-dropped memory. Each field is initialized exactly once via
+        // `addr_of_mut!` without materializing `[TxRequest; N]` on the stack.
+        unsafe {
+            let slots_ptr = core::ptr::addr_of_mut!((*dst).slots).cast::<TxRequest>();
+            for i in 0..N {
+                slots_ptr.add(i).write(TxRequest::EMPTY);
+            }
+            core::ptr::addr_of_mut!((*dst).head).write(0);
+            core::ptr::addr_of_mut!((*dst).len).write(0);
         }
-        core::ptr::addr_of_mut!((*dst).head).write(0);
-        core::ptr::addr_of_mut!((*dst).len).write(0);
     }
 
     #[inline]
@@ -284,6 +294,7 @@ impl<const N: usize> BoundedTxQueue<N> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_back_raw(
         &mut self,
         iid: Iid,
@@ -291,6 +302,8 @@ impl<const N: usize> BoundedTxQueue<N> {
         raw_frame: &[u8],
         tx_time_us: Option<u64>,
         tid: u8,
+        csma_ca_enabled: bool,
+        max_csma_retries: u8,
     ) -> Result<(), ArbiterError> {
         if self.len >= N {
             return Err(ArbiterError::QueueFull);
@@ -305,7 +318,8 @@ impl<const N: usize> BoundedTxQueue<N> {
         slot.priority = priority;
         slot.len = raw_frame.len() as u8;
         slot.csma_retries = 0;
-        slot.max_csma_retries = DEFAULT_MAX_CSMA_RETRIES;
+        slot.max_csma_retries = max_csma_retries;
+        slot.csma_ca_enabled = csma_ca_enabled;
         slot.tid = tid;
         slot.frame[..raw_frame.len()].copy_from_slice(raw_frame);
         if prev_len > raw_frame.len() {
@@ -397,7 +411,14 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     /// - `dst` must be valid for writes and properly aligned for `TxArbiter<QCAP>`.
     /// - `dst` must point to uninitialized or already-dropped memory.
     pub unsafe fn init_in_place(dst: *mut Self) {
-        Self::init_in_place_with_max_consecutive_thread_tx(dst, DEFAULT_MAX_CONSECUTIVE_THREAD_TX);
+        // SAFETY: Caller guarantees `dst` is valid for writes, properly aligned,
+        // and points to uninitialized or already-dropped memory.
+        unsafe {
+            Self::init_in_place_with_max_consecutive_thread_tx(
+                dst,
+                DEFAULT_MAX_CONSECUTIVE_THREAD_TX,
+            );
+        }
     }
 
     /// Initializes a [`TxArbiter`] in place at `dst` with a custom anti-starvation cap
@@ -411,17 +432,23 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         dst: *mut Self,
         max_consecutive_thread_tx: u8,
     ) {
-        BoundedTxQueue::init_in_place(core::ptr::addr_of_mut!((*dst).thread_high));
-        BoundedTxQueue::init_in_place(core::ptr::addr_of_mut!((*dst).thread_normal));
-        BoundedTxQueue::init_in_place(core::ptr::addr_of_mut!((*dst).zigbee_normal));
-        core::ptr::addr_of_mut!((*dst).csl_windows).write([CslWindow::EMPTY; MAX_CSL_WINDOWS]);
-        core::ptr::addr_of_mut!((*dst).csl_window_count).write(0);
-        core::ptr::addr_of_mut!((*dst).active_tx).write(None);
-        core::ptr::addr_of_mut!((*dst).max_consecutive_thread_tx).write(max_consecutive_thread_tx);
-        core::ptr::addr_of_mut!((*dst).consecutive_thread_tx).write(0);
-        core::ptr::addr_of_mut!((*dst).backoff_until_us).write(0);
-        core::ptr::addr_of_mut!((*dst).rng_state).write(DEFAULT_RNG_SEED);
-        core::ptr::addr_of_mut!((*dst).csma_guard_us).write(0);
+        // SAFETY: Caller guarantees `dst` is valid for writes, properly aligned, and points to
+        // uninitialized or already-dropped memory. Each field is initialized exactly once via
+        // `addr_of_mut!` and sub-queue in-place initializers without large stack temporaries.
+        unsafe {
+            BoundedTxQueue::init_in_place(core::ptr::addr_of_mut!((*dst).thread_high));
+            BoundedTxQueue::init_in_place(core::ptr::addr_of_mut!((*dst).thread_normal));
+            BoundedTxQueue::init_in_place(core::ptr::addr_of_mut!((*dst).zigbee_normal));
+            core::ptr::addr_of_mut!((*dst).csl_windows).write([CslWindow::EMPTY; MAX_CSL_WINDOWS]);
+            core::ptr::addr_of_mut!((*dst).csl_window_count).write(0);
+            core::ptr::addr_of_mut!((*dst).active_tx).write(None);
+            core::ptr::addr_of_mut!((*dst).max_consecutive_thread_tx)
+                .write(max_consecutive_thread_tx);
+            core::ptr::addr_of_mut!((*dst).consecutive_thread_tx).write(0);
+            core::ptr::addr_of_mut!((*dst).backoff_until_us).write(0);
+            core::ptr::addr_of_mut!((*dst).rng_state).write(DEFAULT_RNG_SEED);
+            core::ptr::addr_of_mut!((*dst).csma_guard_us).write(0);
+        }
     }
 
     /// Over-the-air duration for a frame of `frame_len` PSDU bytes
@@ -519,7 +546,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     }
 
     /// Enqueues a raw IEEE 802.15.4 frame directly into the target bounded queue slot
-    /// without constructing an intermediate stack [`TxRequest`].
+    /// without constructing an intermediate stack [`TxRequest`], using default CSMA-CA parameters.
     pub fn enqueue_raw(
         &mut self,
         iid: Iid,
@@ -528,6 +555,30 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         tx_time_us: Option<u64>,
         tid: u8,
     ) -> Result<(), ArbiterError> {
+        self.enqueue_raw_with_csma(
+            iid,
+            priority,
+            raw_frame,
+            tx_time_us,
+            tid,
+            true,
+            DEFAULT_MAX_CSMA_RETRIES,
+        )
+    }
+
+    /// Enqueues a raw IEEE 802.15.4 frame directly into the target bounded queue slot
+    /// with explicit per-frame CSMA-CA settings (`csma_ca_enabled` and `max_csma_retries`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_raw_with_csma(
+        &mut self,
+        iid: Iid,
+        priority: TxPriority,
+        raw_frame: &[u8],
+        tx_time_us: Option<u64>,
+        tid: u8,
+        csma_ca_enabled: bool,
+        max_csma_retries: u8,
+    ) -> Result<(), ArbiterError> {
         if raw_frame.is_empty() {
             return Err(ArbiterError::EmptyFrame);
         }
@@ -535,15 +586,33 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             return Err(ArbiterError::InvalidFrameLen);
         }
         match (iid, priority) {
-            (Iid::Thread, TxPriority::High) => self
-                .thread_high
-                .push_back_raw(iid, priority, raw_frame, tx_time_us, tid),
-            (Iid::Thread, TxPriority::Normal) => self
-                .thread_normal
-                .push_back_raw(iid, priority, raw_frame, tx_time_us, tid),
-            (Iid::Zigbee, _) => self
-                .zigbee_normal
-                .push_back_raw(iid, priority, raw_frame, tx_time_us, tid),
+            (Iid::Thread, TxPriority::High) => self.thread_high.push_back_raw(
+                iid,
+                priority,
+                raw_frame,
+                tx_time_us,
+                tid,
+                csma_ca_enabled,
+                max_csma_retries,
+            ),
+            (Iid::Thread, TxPriority::Normal) => self.thread_normal.push_back_raw(
+                iid,
+                priority,
+                raw_frame,
+                tx_time_us,
+                tid,
+                csma_ca_enabled,
+                max_csma_retries,
+            ),
+            (Iid::Zigbee, _) => self.zigbee_normal.push_back_raw(
+                iid,
+                priority,
+                raw_frame,
+                tx_time_us,
+                tid,
+                csma_ca_enabled,
+                max_csma_retries,
+            ),
             _ => Err(ArbiterError::UnsupportedIid),
         }
     }

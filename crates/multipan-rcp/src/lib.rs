@@ -11,6 +11,7 @@
 //!   encrypted Thread 2015 Enh-Ack generation and Multi-IID Spinel command handling
 
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod arbiter;
 pub mod hal;
@@ -26,7 +27,8 @@ pub use hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US, MAX_ACK_GEN_
 pub use rcp::{
     resolve_tx_delay_time_us, MultipanRcp, PanConfig, PendingAckPlan, RcpTelemetry, RxOutcome,
     SpinelPacket, TxPollOutcome, MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN, NCP_VERSION_STRING,
-    RCP_API_VERSION, RCP_MIN_HOST_API_VERSION, RCP_RADIO_CAPS, SPINEL_INTERFACE_TYPE_802_15_4,
+    RCP_API_VERSION, RCP_MIN_HOST_API_VERSION, RCP_RADIO_CAPS, SPINEL_CAP_802_15_4_2450MHZ_OQPSK,
+    SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW, SPINEL_INTERFACE_TYPE_802_15_4,
     SPINEL_RESET_STACK, SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_INVALID_ARGUMENT,
     SPINEL_STATUS_NOMEM, SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK, SPINEL_STATUS_RESET_SOFTWARE,
     SPINEL_STATUS_UNIMPLEMENTED,
@@ -2444,7 +2446,11 @@ mod tests {
 
     #[test]
     fn spinel_eui64_be_hwaddr_and_radio_caps_interop() {
-        use ieee802154_core::spinel::{decode_eui64_be, decode_uint21, encode_eui64_be};
+        use ieee802154_core::spinel::{
+            decode_eui64_be, decode_uint21, RADIO_CAPS_ACK_TIMEOUT, RADIO_CAPS_CSMA_BACKOFF,
+            RADIO_CAPS_RECEIVE_TIMING, RADIO_CAPS_TRANSMIT_RETRIES, RADIO_CAPS_TRANSMIT_SEC,
+            RADIO_CAPS_TRANSMIT_TIMING,
+        };
 
         let mut rcp = MultipanRcp::new(MockRadioHal::new(1_000));
         let hw_eui: u64 = 0x0102_0304_0506_0708;
@@ -2469,21 +2475,22 @@ mod tests {
         );
         assert_eq!(decode_eui64_be(hw_dec.payload), Ok(hw_eui));
 
-        // 2. SET/GET SPINEL_PROP_MAC_15_4_LADDR (52) uses big-endian wire order.
+        // 2. SET/GET SPINEL_PROP_MAC_15_4_LADDR (52) uses little-endian wire order
+        //    to match MacSrcMatchExtEntries and OTA frame.rs extended addresses.
         let set_resp = rcp
             .handle_spinel_frame(&spinel_cmd(
                 Iid::Thread,
                 2,
                 SpinelCmd::PropValueSet,
                 Some(SpinelProp::Mac154Laddr),
-                &encode_eui64_be(laddr_eui),
+                &laddr_eui.to_le_bytes(),
             ))
             .unwrap();
         let set_dec = decode_spinel_frame(set_resp.as_bytes()).unwrap();
         assert_eq!(set_dec.prop, Some(SpinelProp::Mac154Laddr));
         assert_eq!(
             set_dec.payload,
-            &[0xAA, 0x11, 0xBB, 0x22, 0xCC, 0x33, 0xDD, 0x44]
+            &[0x44, 0xDD, 0x33, 0xCC, 0x22, 0xBB, 0x11, 0xAA]
         );
         assert_eq!(rcp.pan_config(Iid::Thread).unwrap().ext_addr, laddr_eui);
 
@@ -2497,13 +2504,44 @@ mod tests {
             ))
             .unwrap();
         let get_dec = decode_spinel_frame(get_resp.as_bytes()).unwrap();
-        assert_eq!(decode_eui64_be(get_dec.payload), Ok(laddr_eui));
+        assert_eq!(get_dec.payload, &laddr_eui.to_le_bytes());
 
-        // 3. GET SPINEL_PROP_RADIO_CAPS (104) returns packed uint21 bitmask.
-        let caps_resp = rcp
+        // 3. GET SPINEL_PROP_CAPS (5) advertises 2.4GHz O-QPSK (18), CONFIG_RADIO (34), MAC_RAW (513).
+        assert_eq!(SPINEL_CAP_CONFIG_RADIO, 34);
+        assert_eq!(SPINEL_CAP_MAC_RAW, 513);
+        let prop_caps_resp = rcp
             .handle_spinel_frame(&spinel_cmd(
                 Iid::Thread,
                 4,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::Caps),
+                &[],
+            ))
+            .unwrap();
+        let prop_caps_dec = decode_spinel_frame(prop_caps_resp.as_bytes()).unwrap();
+        assert_eq!(prop_caps_dec.prop, Some(SpinelProp::Caps));
+        let mut decoded_caps = Vec::new();
+        let mut off = 0;
+        while off < prop_caps_dec.payload.len() {
+            let (cap, n) = decode_uint21(&prop_caps_dec.payload[off..]).unwrap();
+            decoded_caps.push(cap);
+            off += n;
+        }
+        assert_eq!(
+            decoded_caps,
+            vec![
+                SPINEL_CAP_802_15_4_2450MHZ_OQPSK,
+                SPINEL_CAP_CONFIG_RADIO,
+                SPINEL_CAP_MAC_RAW,
+            ]
+        );
+
+        // 4. GET SPINEL_PROP_RADIO_CAPS (104) returns honest capabilities only
+        //    (no TRANSMIT_SEC or TRANSMIT_RETRIES).
+        let caps_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                5,
                 SpinelCmd::PropValueGet,
                 Some(SpinelProp::RadioCaps),
                 &[],
@@ -2513,6 +2551,15 @@ mod tests {
         assert_eq!(caps_dec.prop, Some(SpinelProp::RadioCaps));
         let (caps_val, consumed) = decode_uint21(caps_dec.payload).unwrap();
         assert_eq!(consumed, caps_dec.payload.len());
+        assert_eq!(
+            caps_val,
+            RADIO_CAPS_ACK_TIMEOUT
+                | RADIO_CAPS_CSMA_BACKOFF
+                | RADIO_CAPS_TRANSMIT_TIMING
+                | RADIO_CAPS_RECEIVE_TIMING
+        );
+        assert_eq!(caps_val & RADIO_CAPS_TRANSMIT_SEC, 0);
+        assert_eq!(caps_val & RADIO_CAPS_TRANSMIT_RETRIES, 0);
         assert_eq!(caps_val, RCP_RADIO_CAPS);
     }
 
@@ -2746,5 +2793,262 @@ mod tests {
         rcp.set_mac_frame_counter(Iid::Thread, u32::MAX);
         assert_eq!(rcp.allocate_tx_frame_counter(Iid::Thread), None);
         assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, u32::MAX);
+    }
+
+    #[test]
+    fn stream_raw_tx_meta_propagates_csma_enabled_and_max_backoffs() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        struct RecordingCsmaHal {
+            now_us: u64,
+            calls: Vec<CsmaParams>,
+        }
+
+        impl RadioHal for RecordingCsmaHal {
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_with_cca(
+                &mut self,
+                _tx_time_us: Option<u64>,
+                _frame: &[u8],
+                csma: CsmaParams,
+            ) -> Result<(), HalError> {
+                self.calls.push(csma);
+                Ok(())
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(RecordingCsmaHal {
+            now_us: 10_000,
+            calls: Vec::new(),
+        });
+        rcp.set_stream_raw_ot_metadata(Iid::Thread, true);
+
+        let psdu = [
+            0x41u8, 0x88, 0x01, 0x34, 0x12, 0xFF, 0xFF, 0x00, 0x00, 0xAA, 0xBB,
+        ];
+        let meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 2,
+            max_frame_retries: 0,
+            csma_ca_enabled: false,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: false,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut tx_payload = [0u8; 64];
+        let n = encode_stream_raw_tx(&psdu, &meta, &mut tx_payload).unwrap();
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                6,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &tx_payload[..n],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(resp.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_OK]
+        );
+
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 6,
+            }
+        );
+        assert_eq!(rcp.hal().calls.len(), 1);
+        assert!(!rcp.hal().calls[0].cca_enabled);
+        assert_eq!(rcp.hal().calls[0].max_backoffs, 2);
+    }
+
+    #[test]
+    fn match_pan_passes_beacons_and_honors_phy_enabled_and_promiscuous_mode() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+
+        // Configure Thread (PAN 0xB18F, short 0x0400) and Zigbee (PAN 0x1234, short 0x0000).
+        {
+            let th = rcp.pan_config_mut(Iid::Thread).unwrap();
+            th.pan_id = 0xB18F;
+            th.short_addr = 0x0400;
+            th.enabled = true;
+            th.phy_enabled = true;
+        }
+        {
+            let zb = rcp.pan_config_mut(Iid::Zigbee).unwrap();
+            zb.pan_id = 0x1234;
+            zb.short_addr = 0x0000;
+            zb.enabled = true;
+            zb.phy_enabled = true;
+        }
+
+        // 1. IEEE 802.15.4 Beacon frame (dst_pan_id = None, dst_addr = None, src_pan_id = 0x5678).
+        let beacon_fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Beacon,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: false,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::None,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x11),
+            dst_pan_id: None,
+            dst_addr: Addr::None,
+            src_pan_id: Some(0x5678),
+            src_addr: Addr::Short(0x0000),
+            aux_security: None,
+            header_ies: &[],
+            payload: &[0xFF, 0xCF, 0x00, 0x00],
+        };
+        let mut beacon_raw = [0u8; 64];
+        let beacon_len = build_frame(&beacon_fb, &mut beacon_raw).unwrap();
+
+        // Both active PANs receive the Beacon frame (not dropped!).
+        let outcome = rcp.on_frame_received(&beacon_raw[..beacon_len], 20_000);
+        match outcome {
+            RxOutcome::Received {
+                ack_sent, count, ..
+            } => {
+                assert!(!ack_sent);
+                assert_eq!(count, 2);
+                let iids: Vec<Iid> = outcome
+                    .iter_packets()
+                    .map(|p| decode_spinel_frame(p.as_bytes()).unwrap().header.iid)
+                    .collect();
+                assert_eq!(iids, vec![Iid::Thread, Iid::Zigbee]);
+            }
+            other => panic!("expected Beacon Received by both active PANs, got {other:?}"),
+        }
+
+        // 2. Disable Zigbee PHY (`phy_enabled = false`) -> only Thread receives Beacon.
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().phy_enabled = false;
+        let outcome2 = rcp.on_frame_received(&beacon_raw[..beacon_len], 25_000);
+        match outcome2 {
+            RxOutcome::Received { iid, count, .. } => {
+                assert_eq!(count, 1);
+                assert_eq!(iid, Iid::Thread);
+            }
+            other => panic!("expected Beacon Received by Thread only, got {other:?}"),
+        }
+
+        // 3. Disable Thread PHY too -> Beacon is dropped.
+        rcp.pan_config_mut(Iid::Thread).unwrap().phy_enabled = false;
+        assert_eq!(
+            rcp.on_frame_received(&beacon_raw[..beacon_len], 30_000),
+            RxOutcome::DroppedPanFilter
+        );
+
+        // 4. Foreign unicast frame (PAN 0x9999, dst 0x7777): dropped when promiscuous_mode == 0,
+        //    received when promiscuous_mode == 1 and phy_enabled == true (without sending ACK).
+        rcp.pan_config_mut(Iid::Thread).unwrap().phy_enabled = true;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().phy_enabled = true;
+        let foreign_fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x22),
+            dst_pan_id: Some(0x9999),
+            dst_addr: Addr::Short(0x7777),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x8888),
+            aux_security: None,
+            header_ies: &[],
+            payload: b"foreign",
+        };
+        let mut foreign_raw = [0u8; 64];
+        let foreign_len = build_frame(&foreign_fb, &mut foreign_raw).unwrap();
+        assert_eq!(
+            rcp.on_frame_received(&foreign_raw[..foreign_len], 35_000),
+            RxOutcome::DroppedPanFilter
+        );
+
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().promiscuous_mode = 1;
+        let promisc_out = rcp.on_frame_received(&foreign_raw[..foreign_len], 40_000);
+        match promisc_out {
+            RxOutcome::Received {
+                iid,
+                ack_sent,
+                count,
+                ..
+            } => {
+                assert_eq!(iid, Iid::Zigbee);
+                assert!(!ack_sent, "promiscuous observer must not ACK foreign frame");
+                assert_eq!(count, 1);
+            }
+            other => panic!("expected promiscuous Received for Zigbee, got {other:?}"),
+        }
+
+        // 5. Unicast frame to Thread while Zigbee is promiscuous: Thread still ACKs AND Zigbee observes.
+        let thread_unicast_fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x33),
+            dst_pan_id: Some(0xB18F),
+            dst_addr: Addr::Short(0x0400),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x1111),
+            aux_security: None,
+            header_ies: &[],
+            payload: b"to-thread",
+        };
+        let mut tu_raw = [0u8; 64];
+        let tu_len = build_frame(&thread_unicast_fb, &mut tu_raw).unwrap();
+        let tu_out = rcp.on_frame_received(&tu_raw[..tu_len], 45_000);
+        match tu_out {
+            RxOutcome::Received {
+                iid,
+                ack_sent,
+                count,
+                ..
+            } => {
+                assert_eq!(iid, Iid::Thread);
+                assert!(
+                    ack_sent,
+                    "Thread must still ACK while Zigbee is promiscuous"
+                );
+                assert_eq!(count, 2);
+            }
+            other => panic!("expected Thread ACK + Zigbee promiscuous copy, got {other:?}"),
+        }
     }
 }

@@ -36,6 +36,8 @@ pub const NWK_CMD_ROUTE_REQUEST: u8 = 0x01;
 pub const NWK_CMD_ROUTE_REPLY: u8 = 0x02;
 /// NWK Command ID: Network Status.
 pub const NWK_CMD_NETWORK_STATUS: u8 = 0x03;
+/// NWK Command ID: Leave.
+pub const NWK_CMD_LEAVE: u8 = 0x04;
 /// NWK Command ID: Route Record (for Many-to-One source routing).
 pub const NWK_CMD_ROUTE_RECORD: u8 = 0x05;
 /// NWK Command ID: Link Status.
@@ -81,12 +83,19 @@ impl core::fmt::Display for NwkError {
             Self::SecurityNotEnabled => f.write_str("NWK security not enabled"),
             Self::ReplayDetected => f.write_str("NWK frame counter replay detected"),
             Self::FrameCounterExhausted => f.write_str("NWK frame counter exhausted"),
-            Self::Crypto(e) => write!(f, "NWK crypto error: {e:?}"),
+            Self::Crypto(e) => write!(f, "NWK crypto error: {e}"),
         }
     }
 }
 
-impl std::error::Error for NwkError {}
+impl std::error::Error for NwkError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Crypto(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<CcmError> for NwkError {
     fn from(e: CcmError) -> Self {
@@ -1364,5 +1373,36 @@ pub fn parse_network_status_cmd(bytes: &[u8]) -> Result<NetworkStatusCmd, NwkErr
     Ok(NetworkStatusCmd {
         status_code: bytes[1],
         target_addr: u16::from_le_bytes([bytes[2], bytes[3]]),
+    })
+}
+
+/// Decoded Zigbee NWK `Leave` (`0x04`) command payload (Zigbee PRO r22 §3.4.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaveCmd {
+    pub remove_children: bool,
+    pub request: bool,
+    pub rejoin: bool,
+}
+
+/// Build a 2-byte Zigbee NWK `Leave` (`0x04`) command payload.
+pub fn build_leave_cmd(cmd: &LeaveCmd) -> [u8; 2] {
+    let opts =
+        ((cmd.rejoin as u8) << 5) | ((cmd.request as u8) << 6) | ((cmd.remove_children as u8) << 7);
+    [NWK_CMD_LEAVE, opts]
+}
+
+/// Parse a 2-byte Zigbee NWK `Leave` (`0x04`) command payload.
+pub fn parse_leave_cmd(bytes: &[u8]) -> Result<LeaveCmd, NwkError> {
+    if bytes.len() < 2 {
+        return Err(NwkError::TooShort);
+    }
+    if bytes[0] != NWK_CMD_LEAVE {
+        return Err(NwkError::InvalidCommand(bytes[0]));
+    }
+    let opts = bytes[1];
+    Ok(LeaveCmd {
+        rejoin: (opts & (1 << 5)) != 0,
+        request: (opts & (1 << 6)) != 0,
+        remove_children: (opts & (1 << 7)) != 0,
     })
 }

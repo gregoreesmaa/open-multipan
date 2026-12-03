@@ -154,6 +154,10 @@ impl From<&[u8]> for PsduBuf {
     }
 }
 
+/// Maximum number of distinct overlapping interferer [`NodeId`]s tracked inline per [`OnAirFrame`]
+/// for per-receiver spatial-reuse collision evaluation.
+pub const MAX_COLLIDING_SENDERS: usize = 8;
+
 /// An IEEE 802.15.4 frame transmitted onto the virtual RF medium.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OnAirFrame {
@@ -164,6 +168,14 @@ pub struct OnAirFrame {
     pub channel: u8,
     pub bytes: PsduBuf,
     pub collided: bool,
+    /// Inline set of distinct same-channel overlapping interferer senders for per-receiver
+    /// spatial-reuse collision evaluation.
+    pub colliding_senders: [NodeId; MAX_COLLIDING_SENDERS],
+    /// Number of valid entries in `colliding_senders` (`0..=MAX_COLLIDING_SENDERS`).
+    pub colliding_sender_count: u8,
+    /// Set if more than [`MAX_COLLIDING_SENDERS`] distinct interferers overlapped this frame
+    /// (conservatively treated as collided for all receivers).
+    pub collision_overflow: bool,
     pub delivered: bool,
     /// Discrete mid-frame `BCMATCH` timestamp (`tx_start_us + PHY_OVERHEAD_US + prefix_len * BYTE_AIRTIME_US`).
     pub bcmatch_us: Option<u64>,
@@ -171,6 +183,25 @@ pub struct OnAirFrame {
     pub bcmatch_prefix_len: usize,
     /// Whether the discrete `BCMATCH` event has already fired.
     pub bcmatch_delivered: bool,
+}
+
+impl OnAirFrame {
+    /// Records an overlapping same-channel `interferer` on this frame for per-receiver
+    /// spatial-reuse collision evaluation.
+    #[inline]
+    pub(crate) fn record_collision(&mut self, interferer: NodeId) {
+        self.collided = true;
+        let count = self.colliding_sender_count as usize;
+        if self.colliding_senders[..count].contains(&interferer) {
+            return;
+        }
+        if count < MAX_COLLIDING_SENDERS {
+            self.colliding_senders[count] = interferer;
+            self.colliding_sender_count = (count + 1) as u8;
+        } else {
+            self.collision_overflow = true;
+        }
+    }
 }
 
 /// Compact L1-resident metadata entry for active on-air transmissions (40 bytes/entry).
@@ -272,6 +303,12 @@ impl VirtualRfMedium {
         }
     }
 
+    /// Returns `true` if any RF link has been blocked via [`Self::block_link`].
+    #[inline]
+    pub fn has_blocked_links(&self) -> bool {
+        !self.blocked_links.is_empty()
+    }
+
     /// Returns `true` if `receiver` is within direct RF range of `sender` (i.e. their link
     /// has not been blocked via [`Self::block_link`]).
     #[inline]
@@ -368,6 +405,23 @@ impl VirtualRfMedium {
         let psdu = PsduBuf::from_slice(bytes);
         let tx_end_us = tx_start_us.saturating_add(frame_airtime_us(bytes.len()));
         let mut collided = false;
+        let mut colliding_senders = [NodeId::Rcp; MAX_COLLIDING_SENDERS];
+        let mut colliding_sender_count: u8 = 0;
+        let mut collision_overflow = false;
+
+        let mut record_new_collision = |interferer: NodeId| {
+            collided = true;
+            let count = colliding_sender_count as usize;
+            if colliding_senders[..count].contains(&interferer) {
+                return;
+            }
+            if count < MAX_COLLIDING_SENDERS {
+                colliding_senders[count] = interferer;
+                colliding_sender_count = (count + 1) as u8;
+            } else {
+                collision_overflow = true;
+            }
+        };
 
         if tx_start_us >= self.window_floor_us {
             for entry in &self.active_window {
@@ -375,8 +429,8 @@ impl VirtualRfMedium {
                     && entry.tx_start_us < tx_end_us
                     && tx_start_us < entry.tx_end_us
                 {
-                    self.transmissions[entry.idx as usize].collided = true;
-                    collided = true;
+                    self.transmissions[entry.idx as usize].record_collision(sender);
+                    record_new_collision(entry.sender);
                     self.collision_events += 1;
                 }
             }
@@ -386,8 +440,8 @@ impl VirtualRfMedium {
                     && existing.tx_start_us < tx_end_us
                     && tx_start_us < existing.tx_end_us
                 {
-                    existing.collided = true;
-                    collided = true;
+                    existing.record_collision(sender);
+                    record_new_collision(existing.sender);
                     self.collision_events += 1;
                 }
             }
@@ -420,6 +474,9 @@ impl VirtualRfMedium {
             channel,
             bytes: psdu,
             collided,
+            colliding_senders,
+            colliding_sender_count,
+            collision_overflow,
             delivered: false,
             bcmatch_us,
             bcmatch_prefix_len,
@@ -537,9 +594,31 @@ impl VirtualRfMedium {
         }
     }
 
+    /// Returns `true` if `frame` overlapped a same-channel interferer that is audible to
+    /// `receiver` (or if the inline interferer list overflowed).
+    ///
+    /// Enables per-receiver spatial reuse: when node A and node B collide at a mutual receiver C,
+    /// a fourth node D that can hear A but cannot hear B still sees `has_audible_collision == false`.
+    #[inline]
+    pub fn has_audible_collision(&self, receiver: NodeId, frame: &OnAirFrame) -> bool {
+        if !frame.collided {
+            return false;
+        }
+        if frame.collision_overflow || self.blocked_links.is_empty() {
+            return true;
+        }
+        let count = (frame.colliding_sender_count as usize).min(MAX_COLLIDING_SENDERS);
+        if count == 0 {
+            return true;
+        }
+        frame.colliding_senders[..count]
+            .iter()
+            .any(|&interferer| self.can_hear(interferer, receiver))
+    }
+
     /// Returns `true` if `receiver` tuned to `receiver_channel` can cleanly receive `frame`
-    /// without self-reception, blocked RF link, channel mismatch, RF collision, or half-duplex
-    /// TX-blinds-RX deafness.
+    /// without self-reception, blocked RF link, channel mismatch, audible RF collision, or
+    /// half-duplex TX-blinds-RX deafness.
     pub fn can_node_receive(
         &self,
         receiver: NodeId,
@@ -547,9 +626,9 @@ impl VirtualRfMedium {
         frame: &OnAirFrame,
     ) -> bool {
         if frame.sender == receiver
-            || frame.collided
             || frame.channel != receiver_channel
             || !self.can_hear(frame.sender, receiver)
+            || self.has_audible_collision(receiver, frame)
         {
             return false;
         }
@@ -932,5 +1011,55 @@ mod tests {
         assert_eq!(m.collision_count(), 1);
         assert!(!m.can_node_receive(NodeId::Rcp, 15, &m.transmissions()[0]));
         assert!(!m.can_node_receive(NodeId::Rcp, 15, &fb));
+    }
+
+    #[test]
+    fn spatial_reuse_per_receiver_collision_evaluation() {
+        let mut m = VirtualRfMedium::new();
+        let node_a = NodeId::Custom(100);
+        let node_b = NodeId::Custom(200);
+        let node_c = NodeId::Rcp;
+        let node_d = NodeId::Custom(400);
+
+        // Topology:
+        // - C can hear both A and B (collision zone).
+        // - D can hear A, CANNOT hear B (spatial reuse).
+        // - A and B cannot hear each other (hidden nodes).
+        m.block_link(node_a, node_b);
+        m.block_link(node_b, node_d);
+
+        // A transmits [1000, 1512) and B transmits overlapping [1200, 1712) on channel 15.
+        let _ = m.transmit(node_a, 15, 1_000, &[0xAA; 10]);
+        let _ = m.transmit(node_b, 15, 1_200, &[0xBB; 10]);
+        let frame_a = m.transmissions()[0];
+        let frame_b = m.transmissions()[1];
+
+        assert!(frame_a.collided && frame_b.collided);
+        assert_eq!(frame_a.colliding_sender_count, 1);
+        assert_eq!(frame_a.colliding_senders[0], node_b);
+        assert_eq!(frame_b.colliding_sender_count, 1);
+        assert_eq!(frame_b.colliding_senders[0], node_a);
+
+        // Mutual receiver C hears both A and B -> both frames collide at C!
+        assert!(m.has_audible_collision(node_c, &frame_a));
+        assert!(m.has_audible_collision(node_c, &frame_b));
+        assert!(!m.can_node_receive(node_c, 15, &frame_a));
+        assert!(!m.can_node_receive(node_c, 15, &frame_b));
+        assert!(!m.can_node_receive_header(node_c, 15, &frame_a, 1_300));
+
+        // Node D hears A, does NOT hear B -> D receives A cleanly despite B colliding with A at C!
+        assert!(!m.has_audible_collision(node_d, &frame_a));
+        assert!(m.can_node_receive(node_d, 15, &frame_a));
+        assert!(m.can_node_receive_header(node_d, 15, &frame_a, 1_300));
+        // D cannot hear B at all.
+        assert!(!m.can_node_receive(node_d, 15, &frame_b));
+
+        // If a third node E (audible to D) also collides with A, D must now see a collision!
+        let node_e = NodeId::Custom(500);
+        let _ = m.transmit(node_e, 15, 1_250, &[0xEE; 10]);
+        let frame_a_after = m.transmissions()[0];
+        assert_eq!(frame_a_after.colliding_sender_count, 2);
+        assert!(m.has_audible_collision(node_d, &frame_a_after));
+        assert!(!m.can_node_receive(node_d, 15, &frame_a_after));
     }
 }

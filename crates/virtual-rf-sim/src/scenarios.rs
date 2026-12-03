@@ -493,7 +493,7 @@ impl SimHarness {
             } else {
                 let abort = frame.sender != NodeId::Rcp
                     && frame.channel == rcp_ch
-                    && frame.collided
+                    && medium.has_audible_collision(NodeId::Rcp, frame)
                     && medium.can_hear(frame.sender, NodeId::Rcp);
                 (false, abort, frame.tx_end_us, 0)
             }
@@ -524,7 +524,7 @@ impl SimHarness {
 
         let medium = self.medium.borrow();
         let frame = medium.frame(frame_idx);
-        if frame.collided || frame.channel != SHARED_CHANNEL {
+        if (frame.collided && !medium.has_blocked_links()) || frame.channel != SHARED_CHANNEL {
             return;
         }
         let Ok(parsed) = parse_frame(&frame.bytes) else {
@@ -1737,6 +1737,9 @@ mod tests {
             channel: SHARED_CHANNEL,
             bytes: crate::medium::PsduBuf::from_slice(&ack_buf[..ack_len]),
             collided: false,
+            colliding_senders: [NodeId::Rcp; crate::medium::MAX_COLLIDING_SENDERS],
+            colliding_sender_count: 0,
+            collision_overflow: false,
             delivered: false,
             bcmatch_us: None,
             bcmatch_prefix_len: 0,
@@ -1823,6 +1826,9 @@ mod tests {
             channel: SHARED_CHANNEL,
             bytes: crate::medium::PsduBuf::from_slice(&bytes),
             collided: false,
+            colliding_senders: [NodeId::Rcp; crate::medium::MAX_COLLIDING_SENDERS],
+            colliding_sender_count: 0,
+            collision_overflow: false,
             delivered: false,
             bcmatch_us: None,
             bcmatch_prefix_len: 0,
@@ -2113,6 +2119,9 @@ mod tests {
             channel: SHARED_CHANNEL,
             bytes: crate::medium::PsduBuf::from_slice(&bytes),
             collided: false,
+            colliding_senders: [NodeId::Rcp; crate::medium::MAX_COLLIDING_SENDERS],
+            colliding_sender_count: 0,
+            collision_overflow: false,
             delivered: false,
             bcmatch_us: None,
             bcmatch_prefix_len: 0,

@@ -7,6 +7,8 @@
 //! - Per-port backpressure isolation (a stalled Zigbee host never blocks Thread)
 //! - Stack-isolated DTR/RTS disconnect recovery injecting Spinel `SoftResetIid`
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use crate::hdlc::{HdlcDecodeError, HdlcDecoder, HdlcEncodeError, HdlcEncoder};
 use crate::ring::{BackpressureState, RingError, SpscConsumer, SpscProducer, SpscRing};
 
@@ -235,6 +237,7 @@ pub struct UsbCoreHalf<
     host_rx_consumers: [SpscConsumer<'a, HOST_RX_CAP>; 2],
     host_dtr: &'a mut [bool; 2],
     host_rts: &'a mut [bool; 2],
+    pending_soft_reset: &'a [AtomicBool; 2],
     telemetry: UsbCoreTelemetry,
 }
 
@@ -256,6 +259,7 @@ pub struct RadioCoreHalf<
     host_rx_producers: [SpscProducer<'a, HOST_RX_CAP>; 2],
     config: SchedulerConfig,
     consecutive_thread: &'a mut u8,
+    pending_soft_reset: &'a [AtomicBool; 2],
     telemetry: RadioCoreTelemetry,
 }
 
@@ -275,6 +279,7 @@ pub struct DualCdcBridge<
     host_rx_rings: [SpscRing<HOST_RX_CAP>; 2],
     host_dtr: [bool; 2],
     host_rts: [bool; 2],
+    pending_soft_reset: [AtomicBool; 2],
     config: SchedulerConfig,
     consecutive_thread: u8,
     telemetry: BridgeTelemetry,
@@ -299,6 +304,7 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
             host_rx_rings: [SpscRing::new(), SpscRing::new()],
             host_dtr: [false, false],
             host_rts: [false, false],
+            pending_soft_reset: [AtomicBool::new(false), AtomicBool::new(false)],
             config,
             consecutive_thread: 0,
             telemetry: BridgeTelemetry {
@@ -382,6 +388,8 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
 
             core::ptr::addr_of_mut!((*dst).host_dtr).write([false, false]);
             core::ptr::addr_of_mut!((*dst).host_rts).write([false, false]);
+            core::ptr::addr_of_mut!((*dst).pending_soft_reset)
+                .write([AtomicBool::new(false), AtomicBool::new(false)]);
             core::ptr::addr_of_mut!((*dst).config).write(config);
             core::ptr::addr_of_mut!((*dst).consecutive_thread).write(0);
             core::ptr::addr_of_mut!((*dst).telemetry).write(BridgeTelemetry::default());
@@ -452,6 +460,7 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
             host_rx_consumers: [rx_thread_cons, rx_zigbee_cons],
             host_dtr: &mut self.host_dtr,
             host_rts: &mut self.host_rts,
+            pending_soft_reset: &self.pending_soft_reset,
             telemetry: UsbCoreTelemetry::default(),
         };
 
@@ -461,6 +470,7 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
             host_rx_producers: [rx_thread_prod, rx_zigbee_prod],
             config: self.config,
             consecutive_thread: &mut self.consecutive_thread,
+            pending_soft_reset: &self.pending_soft_reset,
             telemetry: RadioCoreTelemetry::default(),
         };
 
@@ -502,11 +512,10 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
         self.host_dtr[idx] = false;
 
         let reset_frame = port.soft_reset_frame();
-        if self.host_tx_rings[idx].push_frame(&reset_frame).is_ok() {
-            self.telemetry.ports[idx].soft_resets_injected += 1;
-        } else {
-            self.telemetry.ports[idx].tx_drops += 1;
+        if self.host_tx_rings[idx].push_frame(&reset_frame).is_err() {
+            self.pending_soft_reset[idx].store(true, Ordering::Release);
         }
+        self.telemetry.ports[idx].soft_resets_injected += 1;
     }
 
     /// Feeds raw HDLC-Lite bytes arriving from a virtual USB CDC-ACM host endpoint.
@@ -566,6 +575,11 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
         &mut self,
         out: &mut [u8],
     ) -> Result<Option<(HostPort, usize)>, RingError> {
+        if let Some((port, len)) = poll_pending_soft_reset_frame(&self.pending_soft_reset, out)? {
+            self.telemetry.ports[port.index()].frames_tx += 1;
+            return Ok(Some((port, len)));
+        }
+
         let Some((port, yielded, zigbee_ready)) = self.select_next_tx_port() else {
             return Ok(None);
         };
@@ -585,6 +599,12 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
         &mut self,
         out: &mut [u8],
     ) -> Result<Option<(HostPort, usize)>, HdlcEncodeError> {
+        if let Some((port, encoded)) = poll_pending_soft_reset_hdlc(&self.pending_soft_reset, out)?
+        {
+            self.telemetry.ports[port.index()].frames_tx += 1;
+            return Ok(Some((port, encoded)));
+        }
+
         let Some((port, yielded, zigbee_ready)) = self.select_next_tx_port() else {
             return Ok(None);
         };
@@ -729,11 +749,13 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
         self.host_dtr[idx] = false;
 
         let reset_frame = port.soft_reset_frame();
-        if self.host_tx_producers[idx].push_frame(&reset_frame).is_ok() {
-            self.telemetry.ports[idx].soft_resets_injected += 1;
-        } else {
-            self.telemetry.ports[idx].tx_drops += 1;
+        if self.host_tx_producers[idx]
+            .push_frame(&reset_frame)
+            .is_err()
+        {
+            self.pending_soft_reset[idx].store(true, Ordering::Release);
         }
+        self.telemetry.ports[idx].soft_resets_injected += 1;
     }
 
     /// Feeds raw HDLC-Lite bytes arriving from a virtual USB CDC-ACM host endpoint.
@@ -842,6 +864,11 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
         &mut self,
         out: &mut [u8],
     ) -> Result<Option<(HostPort, usize)>, RingError> {
+        if let Some((port, len)) = poll_pending_soft_reset_frame(self.pending_soft_reset, out)? {
+            self.telemetry.ports[port.index()].frames_tx += 1;
+            return Ok(Some((port, len)));
+        }
+
         let Some((port, yielded, zigbee_ready)) = self.select_next_tx_port() else {
             return Ok(None);
         };
@@ -857,6 +884,11 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
         &mut self,
         out: &mut [u8],
     ) -> Result<Option<(HostPort, usize)>, HdlcEncodeError> {
+        if let Some((port, encoded)) = poll_pending_soft_reset_hdlc(self.pending_soft_reset, out)? {
+            self.telemetry.ports[port.index()].frames_tx += 1;
+            return Ok(Some((port, encoded)));
+        }
+
         let Some((port, yielded, zigbee_ready)) = self.select_next_tx_port() else {
             return Ok(None);
         };
@@ -1010,6 +1042,49 @@ fn feed_radio_bytes_impl<const MAX_FRAME: usize>(
     });
 
     routed
+}
+
+#[inline]
+fn poll_pending_soft_reset_frame(
+    pending_soft_reset: &[AtomicBool; 2],
+    out: &mut [u8],
+) -> Result<Option<(HostPort, usize)>, RingError> {
+    for port in [HostPort::Thread, HostPort::Zigbee] {
+        let idx = port.index();
+        if pending_soft_reset[idx].swap(false, Ordering::AcqRel) {
+            let reset_frame = port.soft_reset_frame();
+            if out.len() < reset_frame.len() {
+                pending_soft_reset[idx].store(true, Ordering::Release);
+                return Err(RingError::BufferTooSmall {
+                    needed: reset_frame.len(),
+                });
+            }
+            out[..reset_frame.len()].copy_from_slice(&reset_frame);
+            return Ok(Some((port, reset_frame.len())));
+        }
+    }
+    Ok(None)
+}
+
+#[inline]
+fn poll_pending_soft_reset_hdlc(
+    pending_soft_reset: &[AtomicBool; 2],
+    out: &mut [u8],
+) -> Result<Option<(HostPort, usize)>, HdlcEncodeError> {
+    for port in [HostPort::Thread, HostPort::Zigbee] {
+        let idx = port.index();
+        if pending_soft_reset[idx].swap(false, Ordering::AcqRel) {
+            let reset_frame = port.soft_reset_frame();
+            match HdlcEncoder::encode(&reset_frame, out) {
+                Ok(encoded) => return Ok(Some((port, encoded))),
+                Err(err) => {
+                    pending_soft_reset[idx].store(true, Ordering::Release);
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[inline]
@@ -1792,5 +1867,78 @@ mod tests {
         }
 
         assert_eq!(in_place.telemetry(), by_val.telemetry());
+    }
+
+    #[test]
+    fn pending_soft_reset_mailbox_guarantees_delivery_under_full_tx_ring() {
+        // 32-byte TX ring: each 14-byte Spinel frame occupies 2 + 14 = 16 bytes -> 2 frames fill it.
+        let mut bridge: DualCdcBridge<32, 32, 32> = DualCdcBridge::new();
+        let (mut usb, mut radio) = bridge.split();
+
+        let payload = [0x81, 0x02, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let wire = encode_frame(&payload);
+
+        // Fill Zigbee TX ring to 100% capacity.
+        assert_eq!(usb.feed_host_bytes(HostPort::Zigbee, &wire), 1);
+        assert_eq!(usb.feed_host_bytes(HostPort::Zigbee, &wire), 1);
+        assert_eq!(
+            usb.host_tx_backpressure(HostPort::Zigbee),
+            BackpressureState::Full
+        );
+
+        // Disconnect Zigbee while its TX ring is completely full: push_frame fails,
+        // so the atomic pending_soft_reset mailbox MUST arm with zero tx_drops!
+        usb.on_host_disconnect(HostPort::Zigbee);
+        assert_eq!(
+            usb.telemetry().port(HostPort::Zigbee).soft_resets_injected,
+            1
+        );
+        assert_eq!(usb.telemetry().port(HostPort::Zigbee).tx_drops, 0);
+
+        // 1. poll_radio_tx_frame with too-small buffer must fail AND re-arm the flag.
+        let mut tiny = [0u8; 2];
+        assert_eq!(
+            radio.poll_radio_tx_frame(&mut tiny),
+            Err(RingError::BufferTooSmall { needed: 3 })
+        );
+
+        // 2. Subsequent poll_radio_tx_frame emits SoftResetIid directly BEFORE draining the ring.
+        let mut buf = [0u8; 32];
+        let (port, n) = radio.poll_radio_tx_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(port, HostPort::Zigbee);
+        assert_eq!(&buf[..n], &HostPort::Zigbee.soft_reset_frame());
+        assert_eq!(radio.telemetry().port(HostPort::Zigbee).frames_tx, 1);
+
+        // 3. Test HDLC path too: trigger another disconnect on full ring (Thread this time).
+        assert_eq!(usb.feed_host_bytes(HostPort::Thread, &wire), 1);
+        assert_eq!(usb.feed_host_bytes(HostPort::Thread, &wire), 1);
+        assert_eq!(
+            usb.host_tx_backpressure(HostPort::Thread),
+            BackpressureState::Full
+        );
+        usb.on_host_disconnect(HostPort::Thread);
+        assert_eq!(
+            usb.telemetry().port(HostPort::Thread).soft_resets_injected,
+            1
+        );
+        assert_eq!(usb.telemetry().port(HostPort::Thread).tx_drops, 0);
+
+        // Too-small HDLC buffer re-arms the flag.
+        let mut tiny_hdlc = [0u8; 4];
+        assert_eq!(
+            radio.poll_radio_tx_hdlc(&mut tiny_hdlc),
+            Err(HdlcEncodeError::BufferTooSmall)
+        );
+
+        // Full HDLC buffer emits valid HDLC-encoded SoftResetIid for Thread.
+        let mut hdlc_out = [0u8; 32];
+        let (port, hdlc_n) = radio.poll_radio_tx_hdlc(&mut hdlc_out).unwrap().unwrap();
+        assert_eq!(port, HostPort::Thread);
+        let mut dec: HdlcDecoder<32> = HdlcDecoder::new();
+        let mut decoded = Vec::new();
+        dec.feed_slice(&hdlc_out[..hdlc_n], |res| {
+            decoded.push(res.unwrap().to_vec());
+        });
+        assert_eq!(decoded, vec![HostPort::Thread.soft_reset_frame().to_vec()]);
     }
 }
