@@ -1,0 +1,57 @@
+name: Bug Report
+description: Report a protocol, simulation, or firmware bug in Open-MultiPAN
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: crate
+    attributes:
+      label: Affected Crate
+      description: Which workspace crate exhibits the issue?
+      options:
+        - ieee802154-core
+        - multipan-rcp
+        - esp32s3-bridge
+        - zigbee-host
+        - virtual-rf-sim
+        - Multiple / Workspace
+    validations:
+      required: true
+
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Execution Environment
+      description: Did this occur in the virtual RF simulator or on physical hardware?
+      options:
+        - Virtual RF Simulator (virtual-rf-sim)
+        - Physical Hardware (ESP32-H2 / nRF54L15 / EFR32 / ESP32-S3)
+        - Unit / Integration Test
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Clear, concise description of the bug and the expected IEEE 802.15.4 / Thread / Zigbee / Spinel behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction Steps / Test Case
+      description: Commands, minimal test case, or `virtual-rf-sim` scenario to reproduce.
+      placeholder: |
+        RUSTFLAGS="-D warnings" cargo test --workspace
+        cargo run --release -p virtual-rf-sim
+    validations:
+      required: true
+
+  - type: textarea
+    id: pcap_logs
+    attributes:
+      label: PCAP / Frame Hex / Logs
+      description: Optional 802.15.4 PCAP excerpts, raw frame hex, Spinel/HDLC traces, or panic backtraces.
+      render: text

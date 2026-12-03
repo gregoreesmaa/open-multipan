@@ -1,0 +1,16 @@
+[package]
+name = "multipan-rcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Pure-Rust no_std Multi-PAN IEEE 802.15.4 Radio Co-Processor with BCMATCH Enh-Ack, O(1) source-match, and CSL-aware TX arbiter"
+
+[features]
+default = []
+std = ["ieee802154-core/std"]
+
+[dependencies]
+ieee802154-core = { path = "../ieee802154-core" }

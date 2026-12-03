@@ -1,0 +1,1515 @@
+//! Multi-PAN Radio Co-Processor (`MultipanRcp`) implementing promiscuous same-channel RX,
+//! `BCMATCH` pre-EOF Imm-Ack/Enh-Ack preparation, 192 us turnaround enforcement,
+//! Multi-IID Spinel command handling, and stack-isolated per-IID soft reset.
+
+use ieee802154_core::aes_ccm::{Aes128, SecurityLevel};
+use ieee802154_core::crc::verify_ieee802154_fcs;
+use ieee802154_core::frame::{
+    build_enh_ack_with_cipher, build_imm_ack, parse_header_prefix, Addr, AuxSecurityHeader, CslIe,
+    EnhAckParams, EnhAckSecurity, FrameType, FrameVersion, HeaderPrefix, KeyIdentifier,
+};
+use ieee802154_core::spinel::{
+    decode_spinel_frame, encode_uint21, Iid, SpinelCmd, SpinelError, SpinelFrame, SpinelHeader,
+    SpinelProp,
+};
+
+use crate::arbiter::{
+    ArbiterDecision, ArbiterError, CcaFailureOutcome, TxArbiter, TxPriority, DEFAULT_QUEUE_CAP,
+};
+use crate::hal::{HalError, RadioHal, A_TURNAROUND_TIME_US};
+use crate::src_match::{MatchAddr, SourceMatchTable};
+
+/// Maximum encoded Spinel packet length emitted by [`MultipanRcp`].
+pub const MAX_SPINEL_PACKET_LEN: usize = 160;
+
+/// Maximum IEEE 802.15.4 ACK PSDU length (5-byte Imm-Ack or secured Enh-Ack with CSL IE).
+pub const MAX_ACK_LEN: usize = 64;
+
+/// Spinel `SPINEL_STATUS_OK`.
+pub const SPINEL_STATUS_OK: u8 = 0;
+/// Spinel `SPINEL_STATUS_FAILURE`.
+pub const SPINEL_STATUS_FAILURE: u8 = 1;
+/// Spinel `SPINEL_STATUS_UNIMPLEMENTED`.
+pub const SPINEL_STATUS_UNIMPLEMENTED: u8 = 2;
+/// Spinel `SPINEL_STATUS_INVALID_ARGUMENT`.
+pub const SPINEL_STATUS_INVALID_ARGUMENT: u8 = 3;
+/// Spinel `SPINEL_STATUS_NOMEM`.
+pub const SPINEL_STATUS_NOMEM: u8 = 13;
+/// Spinel `SPINEL_STATUS_RESET_SOFTWARE`.
+pub const SPINEL_STATUS_RESET_SOFTWARE: u8 = 114;
+
+/// Spinel `RESET_STACK` argument (`0x02`) for stack-isolated soft reset.
+pub const SPINEL_RESET_STACK: u8 = 0x02;
+
+/// Spinel protocol version (4.3).
+pub const SPINEL_PROTOCOL_VERSION_MAJOR: u8 = 4;
+pub const SPINEL_PROTOCOL_VERSION_MINOR: u8 = 3;
+
+/// Spinel capability: IEEE 802.15.4 2.4 GHz O-QPSK (`SPINEL_CAP_802_15_4_2450MHZ_OQPSK`).
+pub const SPINEL_CAP_802_15_4_2450MHZ_OQPSK: u32 = 18;
+/// Spinel capability: Raw MAC / RCP mode (`SPINEL_CAP_CONFIG_RADIO`).
+pub const SPINEL_CAP_CONFIG_RADIO: u32 = 514;
+
+/// Per-IID IEEE 802.15.4 PAN configuration and Thread CSL/security state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanConfig {
+    pub pan_id: u16,
+    pub short_addr: u16,
+    pub ext_addr: u64,
+    pub enabled: bool,
+    pub src_match_enabled: bool,
+    pub max_children: u8,
+    pub security_key: Option<[u8; 16]>,
+    pub key_index: u8,
+    pub frame_counter: u32,
+    /// Thread CSL period in units of 10 symbol periods (160 us). `0` disables CSL IE.
+    pub csl_period: u16,
+    /// Reference timestamp (us) of a CSL sample point for computing `csl_phase`.
+    pub csl_phase_ref_us: u64,
+}
+
+impl Default for PanConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PanConfig {
+    /// Creates a disabled default PAN configuration.
+    pub const fn new() -> Self {
+        Self {
+            pan_id: 0xFFFF,
+            short_addr: 0xFFFF,
+            ext_addr: 0,
+            enabled: false,
+            src_match_enabled: false,
+            max_children: 32,
+            security_key: None,
+            key_index: 1,
+            frame_counter: 0,
+            csl_period: 0,
+            csl_phase_ref_us: 0,
+        }
+    }
+}
+
+/// Fixed-size `no_std` buffer holding a raw Spinel frame (before HDLC-Lite framing).
+///
+/// Uses `MaybeUninit<u8>` so hot-path packet creation avoids zero-initializing unused tail bytes.
+pub struct SpinelPacket {
+    buf: [core::mem::MaybeUninit<u8>; MAX_SPINEL_PACKET_LEN],
+    len: u16,
+}
+
+impl Copy for SpinelPacket {}
+
+impl Clone for SpinelPacket {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl PartialEq for SpinelPacket {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for SpinelPacket {}
+
+impl core::fmt::Debug for SpinelPacket {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SpinelPacket")
+            .field("len", &self.len)
+            .field("bytes", &self.as_bytes())
+            .finish()
+    }
+}
+
+impl SpinelPacket {
+    #[inline]
+    const fn uninit() -> Self {
+        Self {
+            buf: [core::mem::MaybeUninit::uninit(); MAX_SPINEL_PACKET_LEN],
+            len: 0,
+        }
+    }
+
+    /// Returns the encoded Spinel frame bytes.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: All constructors initialize `0..self.len as usize` before setting `self.len`,
+        // and enforce `self.len as usize <= MAX_SPINEL_PACKET_LEN`.
+        unsafe { core::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), self.len as usize) }
+    }
+
+    /// Returns the length in bytes.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Returns `true` if empty.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Directly encodes a Spinel `PROP_VALUE_IS(STREAM_RAW)` packet for `iid` with TID `0`,
+    /// writing `[0x80 | ((iid as u8) << 4), 0x06, 0x71]` followed by `raw_frame` into `buf`
+    /// without zero-initializing unused tail bytes or invoking varint encoding.
+    #[inline]
+    pub fn from_stream_raw(iid: Iid, raw_frame: &[u8]) -> Result<Self, SpinelError> {
+        let total = 3usize.saturating_add(raw_frame.len());
+        if total > MAX_SPINEL_PACKET_LEN {
+            return Err(SpinelError::BufferTooSmall);
+        }
+        let mut pkt = Self::uninit();
+        let ptr = pkt.buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `total <= MAX_SPINEL_PACKET_LEN`, so writing 3 header bytes and copying
+        // `raw_frame.len()` bytes at offset 3 is strictly in-bounds and non-overlapping.
+        unsafe {
+            *ptr = 0x80 | ((iid as u8) << 4);
+            *ptr.add(1) = 0x06;
+            *ptr.add(2) = 0x71;
+            core::ptr::copy_nonoverlapping(raw_frame.as_ptr(), ptr.add(3), raw_frame.len());
+        }
+        pkt.len = total as u16;
+        Ok(pkt)
+    }
+
+    fn from_frame(frame: &SpinelFrame<'_>) -> Result<Self, SpinelError> {
+        let mut hdr = [0u8; 7];
+        let mut pos = 0;
+        hdr[pos] = frame.header.to_byte();
+        pos += 1;
+        pos += encode_uint21(frame.cmd as u32, &mut hdr[pos..])?;
+        if let Some(prop) = frame.prop {
+            pos += encode_uint21(prop as u32, &mut hdr[pos..])?;
+        }
+        let total = pos.saturating_add(frame.payload.len());
+        if total > MAX_SPINEL_PACKET_LEN {
+            return Err(SpinelError::BufferTooSmall);
+        }
+        let mut pkt = Self::uninit();
+        let ptr = pkt.buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `total == pos + frame.payload.len() <= MAX_SPINEL_PACKET_LEN`, and
+        // `hdr` and `frame.payload` do not overlap `pkt.buf`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(hdr.as_ptr(), ptr, pos);
+            core::ptr::copy_nonoverlapping(
+                frame.payload.as_ptr(),
+                ptr.add(pos),
+                frame.payload.len(),
+            );
+        }
+        pkt.len = total as u16;
+        Ok(pkt)
+    }
+}
+
+/// Pre-built ACK frame prepared during the `BCMATCH` mid-frame interrupt before EOF arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingAckPlan {
+    pub iid: Iid,
+    pub seq_num: Option<u8>,
+    pub src_addr: Addr,
+    pub frame_version: FrameVersion,
+    pub security_enabled: bool,
+    pub frame_pending: bool,
+    pub is_enh_ack: bool,
+    pub used_fc: Option<u32>,
+    pub ack_frame: [u8; MAX_ACK_LEN],
+    pub ack_len: u8,
+    pub ack_tx_time_us: Option<u64>,
+    pub csl_phase: Option<u16>,
+}
+
+impl PendingAckPlan {
+    /// Returns the pre-built ACK frame bytes (including trailing 2-byte FCS).
+    #[inline]
+    pub fn ack_bytes(&self) -> &[u8] {
+        &self.ack_frame[..self.ack_len as usize]
+    }
+}
+
+/// Outcome of processing a completed RX frame in [`MultipanRcp::on_frame_received`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RxOutcome {
+    /// Frame passed FCS and PAN filtering, optional ACK was scheduled, and one or more
+    /// Spinel `PROP_STREAM_RAW` notifications were emitted (wildcard-PAN `0xFFFF` broadcasts
+    /// fan out to every enabled IID).
+    Received {
+        iid: Iid,
+        ack_sent: bool,
+        ack_was_enh: bool,
+        ack_tx_time_us: Option<u64>,
+        packets: [Option<SpinelPacket>; 2],
+        count: usize,
+    },
+    /// Frame failed trailing 2-byte IEEE 802.15.4 FCS check.
+    DroppedFcs,
+    /// Frame had valid FCS but did not match any enabled PAN configuration.
+    DroppedPanFilter,
+    /// Frame had malformed MAC header or Spinel encoding failed.
+    DroppedInvalidFrame,
+}
+
+impl RxOutcome {
+    /// Iterates over all emitted Spinel `PROP_STREAM_RAW` packets.
+    pub fn iter_packets(&self) -> impl Iterator<Item = &SpinelPacket> {
+        let slice: &[Option<SpinelPacket>] = match self {
+            Self::Received { packets, count, .. } => &packets[..*count],
+            _ => &[],
+        };
+        slice.iter().flatten()
+    }
+}
+
+/// Outcome of polling the TX arbiter and radio in [`MultipanRcp::poll_tx`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxPollOutcome {
+    Idle,
+    Busy,
+    ScheduledWait { iid: Iid, tx_time_us: u64 },
+    DeferredLocal { iid: Iid, retry_after_us: u64 },
+    Transmitted { iid: Iid, tid: u8 },
+    CcaRetryQueued { iid: Iid, retries: u8 },
+    ChannelAccessFailure { iid: Iid, tid: u8 },
+    HalError { iid: Iid, tid: u8, err: HalError },
+}
+
+/// RCP telemetry counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RcpTelemetry {
+    pub rx_frames: u64,
+    pub tx_frames: u64,
+    pub imm_acks_sent: u64,
+    pub enh_acks_sent: u64,
+    pub csl_deferrals: u64,
+    pub soft_resets: u64,
+    pub fcs_drops: u64,
+    pub pan_filter_drops: u64,
+}
+
+/// Snapshot of the MAC header prefix bytes and PAN/CSL config captured during `BCMATCH`
+/// (`on_header_prefix`) so `on_frame_received` can skip redundant `parse_header_prefix`,
+/// `match_pan`, and `compute_csl_phase` when EOF arrives on schedule.
+#[derive(Clone, Copy)]
+struct PendingHeaderCache {
+    hdr_bytes: [u8; 23],
+    hdr_len: u8,
+    pan_id: u16,
+    short_addr: u16,
+    ext_addr: u64,
+    csl_period: u16,
+    csl_phase_ref_us: u64,
+}
+
+impl PendingHeaderCache {
+    const EMPTY: Self = Self {
+        hdr_bytes: [0u8; 23],
+        hdr_len: 0,
+        pan_id: 0,
+        short_addr: 0,
+        ext_addr: 0,
+        csl_period: 0,
+        csl_phase_ref_us: 0,
+    };
+}
+
+/// Multi-PAN IEEE 802.15.4 Radio Co-Processor state machine.
+pub struct MultipanRcp<H: RadioHal> {
+    hal: H,
+    channel: u8,
+    tx_power_dbm: i8,
+    pans: [PanConfig; 2],
+    cached_aes: [Option<Aes128>; 2],
+    src_match: SourceMatchTable<256>,
+    arbiter: TxArbiter,
+    pending_ack: Option<PendingAckPlan>,
+    pending_hdr_cache: PendingHeaderCache,
+    telemetry: RcpTelemetry,
+}
+
+impl<H: RadioHal> MultipanRcp<H> {
+    /// Creates a new [`MultipanRcp`] wrapping `hal`.
+    pub const fn new(hal: H) -> Self {
+        Self {
+            hal,
+            channel: 15,
+            tx_power_dbm: 0,
+            pans: [PanConfig::new(), PanConfig::new()],
+            cached_aes: [None, None],
+            src_match: SourceMatchTable::new(),
+            arbiter: TxArbiter::new(),
+            pending_ack: None,
+            pending_hdr_cache: PendingHeaderCache::EMPTY,
+            telemetry: RcpTelemetry {
+                rx_frames: 0,
+                tx_frames: 0,
+                imm_acks_sent: 0,
+                enh_acks_sent: 0,
+                csl_deferrals: 0,
+                soft_resets: 0,
+                fcs_drops: 0,
+                pan_filter_drops: 0,
+            },
+        }
+    }
+
+    #[inline]
+    fn clear_pending_ack(&mut self) {
+        self.pending_ack = None;
+        self.pending_hdr_cache.hdr_len = 0;
+    }
+
+    /// Returns a shared reference to the underlying [`RadioHal`].
+    #[inline]
+    pub const fn hal(&self) -> &H {
+        &self.hal
+    }
+
+    /// Returns a mutable reference to the underlying [`RadioHal`].
+    #[inline]
+    pub fn hal_mut(&mut self) -> &mut H {
+        &mut self.hal
+    }
+
+    /// Returns the active IEEE 802.15.4 channel (`11..=26`).
+    #[inline]
+    pub const fn channel(&self) -> u8 {
+        self.channel
+    }
+
+    /// Returns the active radio TX power in dBm.
+    #[inline]
+    pub const fn tx_power_dbm(&self) -> i8 {
+        self.tx_power_dbm
+    }
+
+    /// Returns a snapshot reference to [`RcpTelemetry`].
+    #[inline]
+    pub const fn telemetry(&self) -> &RcpTelemetry {
+        &self.telemetry
+    }
+
+    /// Returns the [`PanConfig`] for `iid` (`Thread` or `Zigbee`).
+    #[inline]
+    pub const fn pan_config(&self, iid: Iid) -> Option<&PanConfig> {
+        match iid {
+            Iid::Thread => Some(&self.pans[0]),
+            Iid::Zigbee => Some(&self.pans[1]),
+            _ => None,
+        }
+    }
+
+    /// Returns a mutable [`PanConfig`] for `iid` (`Thread` or `Zigbee`).
+    #[inline]
+    pub fn pan_config_mut(&mut self, iid: Iid) -> Option<&mut PanConfig> {
+        match iid {
+            Iid::Thread => Some(&mut self.pans[0]),
+            Iid::Zigbee => Some(&mut self.pans[1]),
+            _ => None,
+        }
+    }
+
+    /// Returns a shared reference to the O(1) source-match table.
+    #[inline]
+    pub const fn src_match(&self) -> &SourceMatchTable<256> {
+        &self.src_match
+    }
+
+    /// Returns a mutable reference to the O(1) source-match table.
+    #[inline]
+    pub fn src_match_mut(&mut self) -> &mut SourceMatchTable<256> {
+        &mut self.src_match
+    }
+
+    /// Returns a shared reference to the cross-stack TX arbiter.
+    #[inline]
+    pub const fn arbiter(&self) -> &TxArbiter {
+        &self.arbiter
+    }
+
+    /// Returns a mutable reference to the cross-stack TX arbiter.
+    #[inline]
+    pub fn arbiter_mut(&mut self) -> &mut TxArbiter {
+        &mut self.arbiter
+    }
+
+    /// Performs a stack-isolated soft reset of ONLY `iid`:
+    /// clears its TX queue, clears its source-match entries, clears its security key
+    /// (preserving `frame_counter` monotonically to prevent CCM* nonce reuse),
+    /// and cancels any pending ACK plan for `iid`.
+    ///
+    /// The sibling IID's PAN config, TX queue, source-match entries, and counters
+    /// remain completely untouched.
+    pub fn soft_reset_iid(&mut self, iid: Iid) {
+        self.arbiter.clear_iid(iid);
+        self.src_match.clear_iid(iid);
+        match iid {
+            Iid::Thread => {
+                self.pans[0].security_key = None;
+                self.cached_aes[0] = None;
+            }
+            Iid::Zigbee => {
+                self.pans[1].security_key = None;
+                self.cached_aes[1] = None;
+            }
+            _ => {}
+        }
+        if let Some(ref plan) = self.pending_ack {
+            if plan.iid == iid {
+                self.clear_pending_ack();
+            }
+        }
+        self.telemetry.soft_resets += 1;
+    }
+
+    /// Cancels any pre-built `BCMATCH` ACK plan when an RX frame is aborted mid-air.
+    #[inline]
+    pub fn on_rx_abort(&mut self) {
+        self.clear_pending_ack();
+    }
+
+    /// `BCMATCH` mid-frame ISR hook: parses the arriving MAC header prefix BEFORE EOF,
+    /// matches `(dst_pan_id, dst_addr)` against active PANs, performs O(1) source-match
+    /// FPB lookup, and pre-builds the Imm-Ack or encrypted Thread 2015 Enh-Ack (with CSL IE).
+    ///
+    /// When `phr_psdu_len` is `Some(len)`, computes exact `expected_rx_end_us = rx_start_us + 192 + len * 32`
+    /// so `csl_phase` reflects the exact Enh-Ack MHR transmission timestamp (`expected_rx_end_us + 192 + 192`).
+    pub fn on_header_prefix(
+        &mut self,
+        prefix_bytes: &[u8],
+        rx_start_us: u64,
+        phr_psdu_len: Option<usize>,
+    ) -> Option<PendingAckPlan> {
+        self.clear_pending_ack();
+
+        let prefix = parse_header_prefix(prefix_bytes).ok()?;
+        let (matches, count) = self.match_pan(&prefix, rx_start_us);
+        if count != 1 {
+            return None;
+        }
+        let (iid, is_unicast) = matches[0]?;
+
+        if !is_unicast || !prefix.fcf.ack_request || prefix.fcf.frame_type == FrameType::Ack {
+            return None;
+        }
+
+        let expected_rx_end_us = phr_psdu_len.map(|len| {
+            rx_start_us
+                .saturating_add(192)
+                .saturating_add((len as u64) * 32)
+        });
+        if !self.build_ack_plan_into(iid, &prefix, rx_start_us, expected_rx_end_us) {
+            return None;
+        }
+
+        let hdr_len = prefix.header_len;
+        if hdr_len > 0 && hdr_len <= 23 && prefix_bytes.len() >= hdr_len {
+            let idx = match iid {
+                Iid::Thread => 0,
+                Iid::Zigbee => 1,
+                _ => 0,
+            };
+            let pan = &self.pans[idx];
+            self.pending_hdr_cache.hdr_bytes[..hdr_len].copy_from_slice(&prefix_bytes[..hdr_len]);
+            self.pending_hdr_cache.hdr_len = hdr_len as u8;
+            self.pending_hdr_cache.pan_id = pan.pan_id;
+            self.pending_hdr_cache.short_addr = pan.short_addr;
+            self.pending_hdr_cache.ext_addr = pan.ext_addr;
+            self.pending_hdr_cache.csl_period = pan.csl_period;
+            self.pending_hdr_cache.csl_phase_ref_us = pan.csl_phase_ref_us;
+        }
+
+        self.pending_ack
+    }
+
+    /// EOF RX handler: verifies FCS, fires the pre-built Imm-Ack or Enh-Ack at exact
+    /// hardware timestamp `rx_end_us + 192` us (`A_TURNAROUND_TIME_US`), and emits one or
+    /// more Spinel `PROP_STREAM_RAW` `PropValueIs` frames tagged with each matching `Iid`.
+    pub fn on_frame_received(&mut self, raw_frame: &[u8], rx_end_us: u64) -> RxOutcome {
+        if raw_frame.len() < 4 || !verify_ieee802154_fcs(raw_frame) {
+            self.clear_pending_ack();
+            self.telemetry.fcs_drops += 1;
+            return RxOutcome::DroppedFcs;
+        }
+
+        let body = &raw_frame[..raw_frame.len() - 2];
+
+        // BCMATCH -> EOF fast path: skip redundant `parse_header_prefix`, `match_pan`, and
+        // `compute_csl_phase` when the pre-built ACK plan matches exact header bytes, exact
+        // scheduled TX timestamp, and unchanged PAN/CSL parameters.
+        if let Some(plan) = self.pending_ack.as_ref() {
+            let tx_time = rx_end_us.saturating_add(A_TURNAROUND_TIME_US);
+            let hdr_len = self.pending_hdr_cache.hdr_len as usize;
+            let idx = match plan.iid {
+                Iid::Thread => 0,
+                Iid::Zigbee => 1,
+                _ => 0,
+            };
+            let pan = &self.pans[idx];
+            if plan.ack_tx_time_us == Some(tx_time)
+                && hdr_len > 0
+                && body.len() >= hdr_len
+                && body[..hdr_len] == self.pending_hdr_cache.hdr_bytes[..hdr_len]
+                && pan.enabled
+                && pan.pan_id == self.pending_hdr_cache.pan_id
+                && pan.short_addr == self.pending_hdr_cache.short_addr
+                && pan.ext_addr == self.pending_hdr_cache.ext_addr
+                && pan.csl_period == self.pending_hdr_cache.csl_period
+                && pan.csl_phase_ref_us == self.pending_hdr_cache.csl_phase_ref_us
+            {
+                let iid = plan.iid;
+                let tx_ok = if self.hal.transmit_at(tx_time, plan.ack_bytes()).is_ok() {
+                    Some((plan.used_fc, plan.ack_len, plan.is_enh_ack))
+                } else {
+                    None
+                };
+                self.clear_pending_ack();
+
+                let (ack_sent, ack_was_enh, ack_tx_time_us) =
+                    if let Some((used_fc, ack_len, is_enh_ack)) = tx_ok {
+                        if let Some(fc) = used_fc {
+                            self.pans[idx].frame_counter = fc + 1;
+                        }
+                        self.arbiter.mark_tx_started(
+                            iid,
+                            tx_time.saturating_add(TxArbiter::<DEFAULT_QUEUE_CAP>::ack_airtime_us(
+                                ack_len as usize,
+                            )),
+                        );
+                        if is_enh_ack {
+                            self.telemetry.enh_acks_sent += 1;
+                        } else {
+                            self.telemetry.imm_acks_sent += 1;
+                        }
+                        (true, is_enh_ack, Some(tx_time))
+                    } else {
+                        (false, false, None)
+                    };
+
+                let Ok(pkt) = SpinelPacket::from_stream_raw(iid, raw_frame) else {
+                    return RxOutcome::DroppedInvalidFrame;
+                };
+                self.telemetry.rx_frames += 1;
+                return RxOutcome::Received {
+                    iid,
+                    ack_sent,
+                    ack_was_enh,
+                    ack_tx_time_us,
+                    packets: [Some(pkt), None],
+                    count: 1,
+                };
+            }
+        }
+
+        let Ok(prefix) = parse_header_prefix(body) else {
+            self.clear_pending_ack();
+            return RxOutcome::DroppedInvalidFrame;
+        };
+
+        let (matches, count) = self.match_pan(&prefix, rx_end_us);
+        if count == 0 {
+            self.clear_pending_ack();
+            self.telemetry.pan_filter_drops += 1;
+            return RxOutcome::DroppedPanFilter;
+        }
+
+        let (iid, is_unicast) = matches[0].unwrap();
+
+        if prefix.fcf.frame_type == FrameType::Ack {
+            for entry in matches[..count].iter().flatten() {
+                if self.arbiter.active_tx_iid_at(rx_end_us) == Some(entry.0) {
+                    self.arbiter.mark_tx_complete();
+                }
+            }
+        }
+
+        let mut ack_sent = false;
+        let mut ack_was_enh = false;
+        let mut ack_tx_time_us = None;
+
+        let needs_ack = count == 1
+            && is_unicast
+            && prefix.fcf.ack_request
+            && prefix.fcf.frame_type != FrameType::Ack;
+        if needs_ack {
+            let tx_time = rx_end_us.saturating_add(A_TURNAROUND_TIME_US);
+            let idx = match iid {
+                Iid::Thread => 0,
+                Iid::Zigbee => 1,
+                _ => 0,
+            };
+            let actual_csl_phase = if prefix.fcf.frame_version == FrameVersion::Ieee2015
+                && self.pans[idx].csl_period > 0
+            {
+                Some(compute_csl_phase(
+                    &self.pans[idx],
+                    tx_time.saturating_add(192),
+                ))
+            } else {
+                None
+            };
+
+            let reuse_pending = self.pending_ack.as_ref().is_some_and(|p| {
+                p.iid == iid
+                    && p.seq_num == prefix.seq_num
+                    && p.src_addr == prefix.src_addr
+                    && p.frame_version == prefix.fcf.frame_version
+                    && p.security_enabled == prefix.fcf.security_enabled
+                    && p.csl_phase == actual_csl_phase
+            });
+
+            if reuse_pending {
+                let tx_ok = {
+                    let plan = self.pending_ack.as_ref().unwrap();
+                    if self.hal.transmit_at(tx_time, plan.ack_bytes()).is_ok() {
+                        Some((plan.used_fc, plan.ack_len, plan.is_enh_ack))
+                    } else {
+                        None
+                    }
+                };
+                self.clear_pending_ack();
+                if let Some((used_fc, ack_len, is_enh_ack)) = tx_ok {
+                    if let Some(fc) = used_fc {
+                        self.pans[idx].frame_counter = fc + 1;
+                    }
+                    self.arbiter.mark_tx_started(
+                        iid,
+                        tx_time.saturating_add(TxArbiter::<DEFAULT_QUEUE_CAP>::ack_airtime_us(
+                            ack_len as usize,
+                        )),
+                    );
+                    ack_sent = true;
+                    ack_was_enh = is_enh_ack;
+                    ack_tx_time_us = Some(tx_time);
+                    if is_enh_ack {
+                        self.telemetry.enh_acks_sent += 1;
+                    } else {
+                        self.telemetry.imm_acks_sent += 1;
+                    }
+                }
+            } else {
+                self.clear_pending_ack();
+                if self.build_ack_plan_into(iid, &prefix, rx_end_us, Some(rx_end_us)) {
+                    let tx_ok = {
+                        let plan = self.pending_ack.as_ref().unwrap();
+                        if self.hal.transmit_at(tx_time, plan.ack_bytes()).is_ok() {
+                            Some((plan.used_fc, plan.ack_len, plan.is_enh_ack))
+                        } else {
+                            None
+                        }
+                    };
+                    self.clear_pending_ack();
+                    if let Some((used_fc, ack_len, is_enh_ack)) = tx_ok {
+                        if let Some(fc) = used_fc {
+                            self.pans[idx].frame_counter = fc + 1;
+                        }
+                        self.arbiter.mark_tx_started(
+                            iid,
+                            tx_time.saturating_add(TxArbiter::<DEFAULT_QUEUE_CAP>::ack_airtime_us(
+                                ack_len as usize,
+                            )),
+                        );
+                        ack_sent = true;
+                        ack_was_enh = is_enh_ack;
+                        ack_tx_time_us = Some(tx_time);
+                        if is_enh_ack {
+                            self.telemetry.enh_acks_sent += 1;
+                        } else {
+                            self.telemetry.imm_acks_sent += 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            self.clear_pending_ack();
+        }
+
+        let mut packets = [None; 2];
+        for (slot, entry) in packets.iter_mut().zip(matches[..count].iter().flatten()) {
+            let Ok(pkt) = SpinelPacket::from_stream_raw(entry.0, raw_frame) else {
+                return RxOutcome::DroppedInvalidFrame;
+            };
+            *slot = Some(pkt);
+        }
+
+        self.telemetry.rx_frames += 1;
+        RxOutcome::Received {
+            iid,
+            ack_sent,
+            ack_was_enh,
+            ack_tx_time_us,
+            packets,
+            count,
+        }
+    }
+
+    /// Polls the cross-stack TX arbiter and executes CCA + radio TX via [`RadioHal`].
+    pub fn poll_tx(&mut self) -> TxPollOutcome {
+        let now = self.hal.now_us();
+        match self.arbiter.poll_next(now) {
+            ArbiterDecision::Idle => TxPollOutcome::Idle,
+            ArbiterDecision::Busy => TxPollOutcome::Busy,
+            ArbiterDecision::ScheduledWait { iid, tx_time_us } => {
+                TxPollOutcome::ScheduledWait { iid, tx_time_us }
+            }
+            ArbiterDecision::DeferredLocal {
+                iid,
+                retry_after_us,
+            } => {
+                self.telemetry.csl_deferrals += 1;
+                TxPollOutcome::DeferredLocal {
+                    iid,
+                    retry_after_us,
+                }
+            }
+            ArbiterDecision::Transmit(req) => {
+                if !self.hal.cca_clear() {
+                    return match self.arbiter.on_cca_failure(req) {
+                        CcaFailureOutcome::RetryQueued { retries } => {
+                            TxPollOutcome::CcaRetryQueued {
+                                iid: req.iid,
+                                retries,
+                            }
+                        }
+                        CcaFailureOutcome::RetriesExhausted { iid, tid } => {
+                            TxPollOutcome::ChannelAccessFailure { iid, tid }
+                        }
+                    };
+                }
+
+                let tx_res = match req.tx_time_us() {
+                    Some(ts) => self.hal.transmit_at(ts, req.frame_bytes()),
+                    None => self.hal.transmit_immediate(req.frame_bytes()),
+                };
+
+                match tx_res {
+                    Ok(()) => {
+                        let start = req.tx_time_us().map_or(now, |ts| ts.max(now));
+                        let until = start.saturating_add(
+                            TxArbiter::<DEFAULT_QUEUE_CAP>::airtime_us_for_frame(
+                                req.len as usize,
+                                req.ack_requested(),
+                                req.is_2015_frame(),
+                            ),
+                        );
+                        self.arbiter.mark_tx_started(req.iid, until);
+                        self.telemetry.tx_frames += 1;
+                        TxPollOutcome::Transmitted {
+                            iid: req.iid,
+                            tid: req.tid,
+                        }
+                    }
+                    Err(HalError::ChannelBusy) => match self.arbiter.on_cca_failure(req) {
+                        CcaFailureOutcome::RetryQueued { retries } => {
+                            TxPollOutcome::CcaRetryQueued {
+                                iid: req.iid,
+                                retries,
+                            }
+                        }
+                        CcaFailureOutcome::RetriesExhausted { iid, tid } => {
+                            TxPollOutcome::ChannelAccessFailure { iid, tid }
+                        }
+                    },
+                    Err(err) => {
+                        let iid = req.iid;
+                        let tid = req.tid;
+                        if matches!(err, HalError::RadioBusy) {
+                            let _ = self.arbiter.requeue_front(req);
+                        }
+                        TxPollOutcome::HalError { iid, tid, err }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Processes an incoming Multi-IID Spinel command frame and produces the response packet.
+    pub fn handle_spinel_frame(&mut self, raw_spinel: &[u8]) -> Result<SpinelPacket, SpinelError> {
+        let frame = decode_spinel_frame(raw_spinel)?;
+        let iid = frame.header.iid;
+        let tid = frame.header.tid;
+
+        match frame.cmd {
+            SpinelCmd::SoftResetIid => {
+                if !frame.payload.is_empty() && frame.payload[0] != iid as u8 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                self.soft_reset_iid(iid);
+                self.reply_status(iid, tid, SPINEL_STATUS_RESET_SOFTWARE)
+            }
+            SpinelCmd::Reset => {
+                // Always stack-isolated: never allow one IID to reset its sibling.
+                self.soft_reset_iid(iid);
+                self.reply_status(iid, tid, SPINEL_STATUS_RESET_SOFTWARE)
+            }
+            SpinelCmd::PropValueGet => self.handle_prop_get(iid, tid, frame.prop),
+            SpinelCmd::PropValueSet => self.handle_prop_set(iid, tid, frame.prop, frame.payload),
+            SpinelCmd::PropValueInsert => {
+                self.handle_prop_insert(iid, tid, frame.prop, frame.payload)
+            }
+            SpinelCmd::PropValueRemove => {
+                self.handle_prop_remove(iid, tid, frame.prop, frame.payload)
+            }
+            SpinelCmd::PropValueIs => self.reply_status(iid, tid, SPINEL_STATUS_UNIMPLEMENTED),
+        }
+    }
+
+    fn handle_prop_get(
+        &self,
+        iid: Iid,
+        tid: u8,
+        prop: Option<SpinelProp>,
+    ) -> Result<SpinelPacket, SpinelError> {
+        let Some(prop) = prop else {
+            return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+        };
+
+        match prop {
+            SpinelProp::ProtocolVersion => {
+                let payload = [SPINEL_PROTOCOL_VERSION_MAJOR, SPINEL_PROTOCOL_VERSION_MINOR];
+                self.reply_prop(iid, tid, SpinelProp::ProtocolVersion, &payload)
+            }
+            SpinelProp::Caps => {
+                let mut payload = [0u8; 16];
+                let mut pos = 0;
+                pos += encode_uint21(SPINEL_CAP_802_15_4_2450MHZ_OQPSK, &mut payload[pos..])?;
+                pos += encode_uint21(SPINEL_CAP_CONFIG_RADIO, &mut payload[pos..])?;
+                self.reply_prop(iid, tid, SpinelProp::Caps, &payload[..pos])
+            }
+            SpinelProp::PhyChan => self.reply_prop(iid, tid, SpinelProp::PhyChan, &[self.channel]),
+            SpinelProp::PhyTxPower => {
+                self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[self.tx_power_dbm as u8])
+            }
+            SpinelProp::Mac154PanId => {
+                let Some(pan) = self.pan_config(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                self.reply_prop(iid, tid, SpinelProp::Mac154PanId, &pan.pan_id.to_le_bytes())
+            }
+            SpinelProp::Mac154Saddr => {
+                let Some(pan) = self.pan_config(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::Mac154Saddr,
+                    &pan.short_addr.to_le_bytes(),
+                )
+            }
+            SpinelProp::Mac154Laddr => {
+                let Some(pan) = self.pan_config(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::Mac154Laddr,
+                    &pan.ext_addr.to_le_bytes(),
+                )
+            }
+            SpinelProp::MacSrcMatchEnabled => {
+                let Some(pan) = self.pan_config(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::MacSrcMatchEnabled,
+                    &[pan.src_match_enabled as u8],
+                )
+            }
+            SpinelProp::MaxChildren => {
+                let Some(pan) = self.pan_config(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                self.reply_prop(iid, tid, SpinelProp::MaxChildren, &[pan.max_children])
+            }
+            _ => self.reply_status(iid, tid, SPINEL_STATUS_UNIMPLEMENTED),
+        }
+    }
+
+    fn handle_prop_set(
+        &mut self,
+        iid: Iid,
+        tid: u8,
+        prop: Option<SpinelProp>,
+        payload: &[u8],
+    ) -> Result<SpinelPacket, SpinelError> {
+        let Some(prop) = prop else {
+            return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+        };
+
+        match prop {
+            SpinelProp::PhyChan => {
+                if payload.len() != 1 || !(11..=26).contains(&payload[0]) {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                self.channel = payload[0];
+                self.hal.set_channel(self.channel);
+                self.reply_prop(iid, tid, SpinelProp::PhyChan, &[self.channel])
+            }
+            SpinelProp::PhyTxPower => {
+                if payload.len() != 1 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                self.tx_power_dbm = payload[0] as i8;
+                self.hal.set_tx_power(self.tx_power_dbm);
+                self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[self.tx_power_dbm as u8])
+            }
+            SpinelProp::Mac154PanId => {
+                if payload.len() != 2 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let pan_id = u16::from_le_bytes([payload[0], payload[1]]);
+                let Some(pan) = self.pan_config_mut(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                pan.pan_id = pan_id;
+                pan.enabled = pan_id != 0xFFFF;
+                self.src_match.clear_iid(iid);
+                self.reply_prop(iid, tid, SpinelProp::Mac154PanId, &pan_id.to_le_bytes())
+            }
+            SpinelProp::Mac154Saddr => {
+                if payload.len() != 2 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let saddr = u16::from_le_bytes([payload[0], payload[1]]);
+                let Some(pan) = self.pan_config_mut(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                pan.short_addr = saddr;
+                self.reply_prop(iid, tid, SpinelProp::Mac154Saddr, &saddr.to_le_bytes())
+            }
+            SpinelProp::Mac154Laddr => {
+                if payload.len() != 8 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(payload);
+                let laddr = u64::from_le_bytes(raw);
+                let Some(pan) = self.pan_config_mut(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                pan.ext_addr = laddr;
+                self.reply_prop(iid, tid, SpinelProp::Mac154Laddr, &laddr.to_le_bytes())
+            }
+            SpinelProp::MacSrcMatchEnabled => {
+                if payload.len() != 1 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let enabled = payload[0] != 0;
+                let Some(pan) = self.pan_config_mut(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                pan.src_match_enabled = enabled;
+                self.reply_prop(iid, tid, SpinelProp::MacSrcMatchEnabled, &[enabled as u8])
+            }
+            SpinelProp::MacSrcMatchShortEntries => {
+                // OpenThread Spinel: setting entries with empty payload clears only short entries.
+                if payload.is_empty() {
+                    self.src_match.clear_iid_short(iid);
+                    self.reply_status(iid, tid, SPINEL_STATUS_OK)
+                } else {
+                    self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
+                }
+            }
+            SpinelProp::MacSrcMatchExtEntries => {
+                // OpenThread Spinel: setting entries with empty payload clears only extended entries.
+                if payload.is_empty() {
+                    self.src_match.clear_iid_ext(iid);
+                    self.reply_status(iid, tid, SPINEL_STATUS_OK)
+                } else {
+                    self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
+                }
+            }
+            SpinelProp::MaxChildren => {
+                if payload.len() != 1 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let max_children = payload[0];
+                let Some(pan) = self.pan_config_mut(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                pan.max_children = max_children;
+                self.reply_prop(iid, tid, SpinelProp::MaxChildren, &[max_children])
+            }
+            SpinelProp::MacSecurityKey => {
+                let idx = match iid {
+                    Iid::Thread => 0,
+                    Iid::Zigbee => 1,
+                    _ => return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT),
+                };
+                if payload.is_empty() {
+                    self.pans[idx].security_key = None;
+                    self.cached_aes[idx] = None;
+                    if self.pending_ack.as_ref().is_some_and(|p| p.iid == iid) {
+                        self.clear_pending_ack();
+                    }
+                    return self.reply_status(iid, tid, SPINEL_STATUS_OK);
+                }
+                if payload.len() != 21 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let key_index = payload[0];
+                let mut key = [0u8; 16];
+                key.copy_from_slice(&payload[1..17]);
+                let initial_fc =
+                    u32::from_le_bytes([payload[17], payload[18], payload[19], payload[20]]);
+                let pan = &mut self.pans[idx];
+                let same_key_or_index = pan.security_key == Some(key)
+                    || (pan.frame_counter > 0 && pan.key_index == key_index);
+                pan.key_index = key_index;
+                pan.security_key = Some(key);
+                pan.frame_counter = if same_key_or_index {
+                    pan.frame_counter.max(initial_fc)
+                } else {
+                    initial_fc
+                };
+                self.cached_aes[idx] = Some(Aes128::new(&key));
+                if self.pending_ack.as_ref().is_some_and(|p| p.iid == iid) {
+                    self.clear_pending_ack();
+                }
+                self.reply_status(iid, tid, SPINEL_STATUS_OK)
+            }
+            SpinelProp::MacCslConfig => {
+                if payload.len() != 10 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let csl_period = u16::from_le_bytes([payload[0], payload[1]]);
+                let mut ref_bytes = [0u8; 8];
+                ref_bytes.copy_from_slice(&payload[2..10]);
+                let csl_phase_ref_us = u64::from_le_bytes(ref_bytes);
+                let Some(pan) = self.pan_config_mut(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                pan.csl_period = csl_period;
+                pan.csl_phase_ref_us = csl_phase_ref_us;
+                self.reply_status(iid, tid, SPINEL_STATUS_OK)
+            }
+            SpinelProp::MacCslWindowReserve => {
+                if iid != Iid::Thread {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                if payload.is_empty() {
+                    self.arbiter.clear_csl_windows();
+                    return self.reply_status(iid, tid, SPINEL_STATUS_OK);
+                }
+                if payload.len() != 16 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let mut start_bytes = [0u8; 8];
+                let mut end_bytes = [0u8; 8];
+                start_bytes.copy_from_slice(&payload[0..8]);
+                end_bytes.copy_from_slice(&payload[8..16]);
+                let start_us = u64::from_le_bytes(start_bytes);
+                let end_us = u64::from_le_bytes(end_bytes);
+                if end_us <= start_us {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                match self.arbiter.reserve_csl_window(start_us, end_us) {
+                    Ok(()) => self.reply_status(iid, tid, SPINEL_STATUS_OK),
+                    Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_NOMEM),
+                }
+            }
+            SpinelProp::StreamRaw => {
+                match self
+                    .arbiter
+                    .enqueue_raw(iid, TxPriority::Normal, payload, None, tid)
+                {
+                    Ok(()) => self.reply_status(iid, tid, SPINEL_STATUS_OK),
+                    Err(ArbiterError::EmptyFrame | ArbiterError::InvalidFrameLen) => {
+                        self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
+                    }
+                    Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_NOMEM),
+                }
+            }
+            SpinelProp::StreamRawScheduled => {
+                if payload.len() < 9 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let frame = &payload[9..];
+                if frame.is_empty() {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let mut ts_bytes = [0u8; 8];
+                ts_bytes.copy_from_slice(&payload[0..8]);
+                let tx_time_us = u64::from_le_bytes(ts_bytes);
+                let priority = match payload[8] {
+                    0 => TxPriority::Normal,
+                    1 => TxPriority::High,
+                    _ => return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT),
+                };
+                match self
+                    .arbiter
+                    .enqueue_raw(iid, priority, frame, Some(tx_time_us), tid)
+                {
+                    Ok(()) => self.reply_status(iid, tid, SPINEL_STATUS_OK),
+                    Err(ArbiterError::EmptyFrame | ArbiterError::InvalidFrameLen) => {
+                        self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
+                    }
+                    Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_NOMEM),
+                }
+            }
+            _ => self.reply_status(iid, tid, SPINEL_STATUS_UNIMPLEMENTED),
+        }
+    }
+
+    fn handle_prop_insert(
+        &mut self,
+        iid: Iid,
+        tid: u8,
+        prop: Option<SpinelProp>,
+        payload: &[u8],
+    ) -> Result<SpinelPacket, SpinelError> {
+        let Some(pan_id) = self.pan_config(iid).map(|p| p.pan_id) else {
+            return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+        };
+        match prop {
+            Some(SpinelProp::MacSrcMatchShortEntries) => {
+                if payload.len() != 2 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let addr = u16::from_le_bytes([payload[0], payload[1]]);
+                match self.src_match.insert(iid, pan_id, MatchAddr::Short(addr)) {
+                    Ok(_) => self.reply_status(iid, tid, SPINEL_STATUS_OK),
+                    Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_NOMEM),
+                }
+            }
+            Some(SpinelProp::MacSrcMatchExtEntries) => {
+                if payload.len() != 8 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(payload);
+                let addr = u64::from_le_bytes(raw);
+                match self.src_match.insert(iid, pan_id, MatchAddr::Ext(addr)) {
+                    Ok(_) => self.reply_status(iid, tid, SPINEL_STATUS_OK),
+                    Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_NOMEM),
+                }
+            }
+            _ => self.reply_status(iid, tid, SPINEL_STATUS_UNIMPLEMENTED),
+        }
+    }
+
+    fn handle_prop_remove(
+        &mut self,
+        iid: Iid,
+        tid: u8,
+        prop: Option<SpinelProp>,
+        payload: &[u8],
+    ) -> Result<SpinelPacket, SpinelError> {
+        let Some(pan_id) = self.pan_config(iid).map(|p| p.pan_id) else {
+            return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+        };
+        match prop {
+            Some(SpinelProp::MacSrcMatchShortEntries) => {
+                if payload.len() != 2 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let addr = u16::from_le_bytes([payload[0], payload[1]]);
+                let _ = self.src_match.remove(iid, pan_id, MatchAddr::Short(addr));
+                self.reply_status(iid, tid, SPINEL_STATUS_OK)
+            }
+            Some(SpinelProp::MacSrcMatchExtEntries) => {
+                if payload.len() != 8 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(payload);
+                let addr = u64::from_le_bytes(raw);
+                let _ = self.src_match.remove(iid, pan_id, MatchAddr::Ext(addr));
+                self.reply_status(iid, tid, SPINEL_STATUS_OK)
+            }
+            _ => self.reply_status(iid, tid, SPINEL_STATUS_UNIMPLEMENTED),
+        }
+    }
+
+    fn reply_prop(
+        &self,
+        iid: Iid,
+        tid: u8,
+        prop: SpinelProp,
+        payload: &[u8],
+    ) -> Result<SpinelPacket, SpinelError> {
+        SpinelPacket::from_frame(&SpinelFrame {
+            header: SpinelHeader::new(iid, tid),
+            cmd: SpinelCmd::PropValueIs,
+            prop: Some(prop),
+            payload,
+        })
+    }
+
+    fn reply_status(&self, iid: Iid, tid: u8, status: u8) -> Result<SpinelPacket, SpinelError> {
+        self.reply_prop(iid, tid, SpinelProp::LastStatus, &[status])
+    }
+
+    /// Matches `(dst_pan_id, dst_addr)` against active `PanConfig`s.
+    ///
+    /// Returns `([Option<(Iid, bool)>; 2], count)` where `bool` is `is_unicast`.
+    /// Wildcard-PAN (`0xFFFF`) broadcast frames fan out to every enabled IID.
+    fn match_pan(&self, prefix: &HeaderPrefix, now_us: u64) -> ([Option<(Iid, bool)>; 2], usize) {
+        let candidates = [(Iid::Thread, &self.pans[0]), (Iid::Zigbee, &self.pans[1])];
+
+        // Incoming 2006 Imm-Ack carries no PAN ID or addresses: route to the active TX's IID.
+        if prefix.fcf.frame_type == FrameType::Ack
+            && prefix.dst_pan_id.is_none()
+            && matches!(prefix.dst_addr, Addr::None)
+        {
+            if let Some(active_iid) = self.arbiter.active_tx_iid_at(now_us) {
+                if self.pan_config(active_iid).is_some_and(|p| p.enabled) {
+                    return ([Some((active_iid, false)), None], 1);
+                }
+            }
+        }
+
+        // First pass: exact unicast match (short or extended address).
+        for (iid, cfg) in candidates {
+            if !cfg.enabled {
+                continue;
+            }
+            match prefix.dst_addr {
+                Addr::Short(dst) if dst != 0xFFFF && dst != 0xFFFE && dst == cfg.short_addr => {
+                    if prefix.dst_pan_id == Some(cfg.pan_id) || prefix.dst_pan_id == Some(0xFFFF) {
+                        return ([Some((iid, true)), None], 1);
+                    }
+                }
+                Addr::Extended(dst) if dst != 0 && dst == cfg.ext_addr => {
+                    if prefix.dst_pan_id == Some(cfg.pan_id)
+                        || prefix.dst_pan_id == Some(0xFFFF)
+                        || prefix.dst_pan_id.is_none()
+                    {
+                        return ([Some((iid, true)), None], 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Second pass: broadcast or PAN-directed frame without unicast destination.
+        // Wildcard PAN (0xFFFF) broadcasts fan out to EVERY enabled IID.
+        let mut out = [None; 2];
+        let mut count = 0usize;
+        for (iid, cfg) in candidates {
+            if !cfg.enabled {
+                continue;
+            }
+            let pan_matches =
+                prefix.dst_pan_id == Some(cfg.pan_id) || prefix.dst_pan_id == Some(0xFFFF);
+            let is_bcast_or_none = matches!(prefix.dst_addr, Addr::Short(0xFFFF) | Addr::None);
+            if pan_matches && is_bcast_or_none {
+                out[count] = Some((iid, false));
+                count += 1;
+            }
+        }
+
+        (out, count)
+    }
+
+    #[inline]
+    fn build_ack_plan_into(
+        &mut self,
+        iid: Iid,
+        prefix: &HeaderPrefix,
+        rx_start_us: u64,
+        expected_rx_end_us: Option<u64>,
+    ) -> bool {
+        let seq_num = prefix.seq_num.unwrap_or(0);
+        let idx = match iid {
+            Iid::Thread => 0,
+            Iid::Zigbee => 1,
+            _ => return false,
+        };
+
+        let cfg_pan_id = self.pans[idx].pan_id;
+        let src_match_enabled = self.pans[idx].src_match_enabled;
+        let frame_pending = if src_match_enabled {
+            match prefix.src_addr {
+                Addr::Short(s) => self
+                    .src_match
+                    .contains(iid, cfg_pan_id, MatchAddr::Short(s)),
+                Addr::Extended(e) => self.src_match.contains(iid, cfg_pan_id, MatchAddr::Ext(e)),
+                Addr::None => false,
+            }
+        } else {
+            false
+        };
+
+        let ack_tx_time_us = expected_rx_end_us.map(|e| e.saturating_add(A_TURNAROUND_TIME_US));
+
+        if prefix.fcf.frame_version == FrameVersion::Ieee2015 {
+            // IEEE 802.15.4-2015 §7.4.2.3: CSL Phase is measured from the first symbol of the
+            // Enh-Ack MHR (`rx_end_us + A_TURNAROUND_TIME_US (192) + PHY SHR/PHR (192)`).
+            let ack_mhr_tx_us = expected_rx_end_us
+                .unwrap_or(rx_start_us)
+                .saturating_add(A_TURNAROUND_TIME_US)
+                .saturating_add(192);
+
+            let (csl_ie, csl_phase) = if self.pans[idx].csl_period > 0 {
+                let phase = compute_csl_phase(&self.pans[idx], ack_mhr_tx_us);
+                (
+                    Some(CslIe {
+                        csl_phase: phase,
+                        csl_period: self.pans[idx].csl_period,
+                    }),
+                    Some(phase),
+                )
+            } else {
+                (None, None)
+            };
+
+            let (security, cached_cipher, used_fc) = if prefix.fcf.security_enabled {
+                // Never silently downgrade a secured frame to an unsecured Enh-Ack.
+                let Some(key) = self.pans[idx].security_key else {
+                    return false;
+                };
+                let fc = self.pans[idx].frame_counter;
+                if fc == u32::MAX {
+                    return false;
+                }
+                let cached = self.cached_aes[idx].as_ref().filter(|c| c.raw_key() == key);
+                (
+                    Some(EnhAckSecurity {
+                        key,
+                        source_ext_addr: self.pans[idx].ext_addr,
+                        aux_security: AuxSecurityHeader {
+                            sec_level: SecurityLevel::EncMic32,
+                            key_id: KeyIdentifier::KeyIndex(self.pans[idx].key_index),
+                            frame_counter: Some(fc),
+                            asn_in_nonce: false,
+                        },
+                    }),
+                    cached,
+                    Some(fc),
+                )
+            } else {
+                (None, None, None)
+            };
+
+            let params = EnhAckParams {
+                seq_num,
+                frame_pending,
+                dst_pan_id: Some(cfg_pan_id),
+                dst_addr: prefix.src_addr,
+                csl_ie,
+                security,
+                payload: &[],
+            };
+
+            let slot = self.pending_ack.insert(PendingAckPlan {
+                iid,
+                seq_num: prefix.seq_num,
+                src_addr: prefix.src_addr,
+                frame_version: prefix.fcf.frame_version,
+                security_enabled: prefix.fcf.security_enabled,
+                frame_pending,
+                is_enh_ack: true,
+                used_fc,
+                ack_frame: [0u8; MAX_ACK_LEN],
+                ack_len: 0,
+                ack_tx_time_us,
+                csl_phase,
+            });
+            match build_enh_ack_with_cipher(&params, cached_cipher, &mut slot.ack_frame) {
+                Ok(ack_len) => {
+                    slot.ack_len = ack_len as u8;
+                    true
+                }
+                Err(_) => {
+                    self.pending_ack = None;
+                    false
+                }
+            }
+        } else {
+            let imm = build_imm_ack(seq_num, frame_pending);
+            let slot = self.pending_ack.insert(PendingAckPlan {
+                iid,
+                seq_num: prefix.seq_num,
+                src_addr: prefix.src_addr,
+                frame_version: prefix.fcf.frame_version,
+                security_enabled: prefix.fcf.security_enabled,
+                frame_pending,
+                is_enh_ack: false,
+                used_fc: None,
+                ack_frame: [0u8; MAX_ACK_LEN],
+                ack_len: 5,
+                ack_tx_time_us,
+                csl_phase: None,
+            });
+            slot.ack_frame[..5].copy_from_slice(&imm);
+            true
+        }
+    }
+}
+
+/// Computes the IEEE 802.15.4-2015 CSL Phase (in 160 us units) from `ack_mhr_tx_us` to the
+/// next CSL sample point, using a 32-bit `UDIV` fast path when the timestamp delta fits in `u32`.
+#[inline]
+fn compute_csl_phase(pan: &PanConfig, ack_mhr_tx_us: u64) -> u16 {
+    let period_us = (pan.csl_period as u32) * 160;
+    let ref_us = pan.csl_phase_ref_us;
+    let delta_us: u32 = if ref_us >= ack_mhr_tx_us {
+        let diff = ref_us - ack_mhr_tx_us;
+        if diff <= u32::MAX as u64 {
+            (diff as u32) % period_us
+        } else {
+            (diff % (period_us as u64)) as u32
+        }
+    } else {
+        let diff = ack_mhr_tx_us - ref_us;
+        let elapsed = if diff <= u32::MAX as u64 {
+            (diff as u32) % period_us
+        } else {
+            (diff % (period_us as u64)) as u32
+        };
+        if elapsed == 0 {
+            0
+        } else {
+            period_us - elapsed
+        }
+    };
+    (delta_us / 160) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ieee802154_core::spinel::encode_spinel_frame;
+
+    #[test]
+    fn spinel_packet_from_stream_raw_matches_encode_spinel_frame() {
+        let payload = [0x61u8, 0x88, 0x55, 0x34, 0x12, 0x00, 0x00, 0xCD, 0xAB];
+        for iid in [Iid::Thread, Iid::Zigbee, Iid::Control, Iid::Reserved] {
+            let direct = SpinelPacket::from_stream_raw(iid, &payload).unwrap();
+            let frame = SpinelFrame {
+                header: SpinelHeader::new(iid, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &payload,
+            };
+            let mut expected = [0u8; MAX_SPINEL_PACKET_LEN];
+            let n = encode_spinel_frame(&frame, &mut expected).unwrap();
+            assert_eq!(direct.as_bytes(), &expected[..n]);
+            assert_eq!(direct.len(), n);
+            assert!(!direct.is_empty());
+
+            let via_frame = SpinelPacket::from_frame(&frame).unwrap();
+            assert_eq!(direct, via_frame);
+            assert_eq!(direct.clone(), direct);
+        }
+
+        // Rejects oversized raw frames (> MAX_SPINEL_PACKET_LEN - 3).
+        let oversized = [0xAAu8; MAX_SPINEL_PACKET_LEN - 2];
+        assert_eq!(
+            SpinelPacket::from_stream_raw(Iid::Thread, &oversized),
+            Err(SpinelError::BufferTooSmall)
+        );
+    }
+}

@@ -1,0 +1,20 @@
+## Summary
+
+<!-- Briefly describe what this PR changes and why. -->
+
+## Affected Crates
+
+- [ ] `ieee802154-core` (`no_std`, zero alloc)
+- [ ] `multipan-rcp` (`no_std`, zero alloc)
+- [ ] `esp32s3-bridge` (`no_std`, zero alloc)
+- [ ] `zigbee-host` (`std`)
+- [ ] `virtual-rf-sim` (`std`)
+- [ ] Docs / CI / Tooling
+
+## Verification Checklist
+
+- [ ] Firmware crates (`ieee802154-core`, `multipan-rcp`, `esp32s3-bridge`) remain `#![no_std]` with zero heap allocation
+- [ ] Zero external crate dependencies added across the workspace
+- [ ] `cargo fmt --all -- --check` passes cleanly
+- [ ] `RUSTFLAGS="-D warnings" cargo test --workspace` passes with 0 warnings
+- [ ] `cargo run --release -p virtual-rf-sim -- --bench` passes without hot-path regression

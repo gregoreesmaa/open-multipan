@@ -1,0 +1,15 @@
+[package]
+name = "ieee802154-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Pure-Rust no_std IEEE 802.15.4-2015 MAC, AES-128-CCM*, CRC, and OpenThread Multi-IID Spinel/HDLC-Lite codec"
+
+[features]
+default = []
+std = []
+
+[dependencies]

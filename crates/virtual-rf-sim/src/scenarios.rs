@@ -1,0 +1,1923 @@
+//! Full end-to-end MultiPAN simulation harness and 4 stress-test scenarios wiring:
+//! `ZigbeeHost (IID 1)` + `SimThreadHost (IID 0)` <-> `DualCdcBridge` (HDLC over dual USB-CDC)
+//! <-> `MultipanRcp<SimRadioHal>` <-> `VirtualRfMedium` <-> 35 simulated COTS devices.
+
+use std::cell::RefCell;
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
+use std::path::Path;
+use std::rc::Rc;
+
+use esp32s3_bridge::{DualCdcBridge, HdlcDecoder, HdlcEncoder, HostPort};
+use ieee802154_core::crc::verify_ieee802154_fcs;
+use ieee802154_core::frame::{
+    parse_frame, parse_header_prefix, Addr, FrameType, FrameVersion, MAX_PSDU_LEN,
+};
+use ieee802154_core::spinel::{
+    encode_spinel_frame, Iid, SpinelCmd, SpinelFrame, SpinelHeader, SpinelProp,
+};
+use multipan_rcp::{MultipanRcp, RxOutcome, TxPollOutcome};
+use zigbee_host::{ZigbeeHost, ZigbeeHostConfig};
+
+use crate::devices::{SimSleepyDevice, SimThreadHost, SimThreadNode, SimZigbeeBulb};
+use crate::medium::{NodeId, SimRadioHal, VirtualRfMedium};
+use crate::pcap::{
+    LINKTYPE_IEEE802_15_4_WITHFCS, PCAP_MAGIC_USEC, PCAP_VERSION_MAJOR, PCAP_VERSION_MINOR,
+};
+
+pub const SHARED_CHANNEL: u8 = 15;
+pub const THREAD_PAN_ID: u16 = 0xB18F;
+pub const THREAD_COORD_SHORT: u16 = 0x0400;
+pub const THREAD_COORD_EXT: u64 = 0xDEAD_BEEF_CAFE_0001;
+pub const THREAD_KEY_INDEX: u8 = 2;
+pub const THREAD_CSL_PERIOD: u16 = 3125; // 500 ms in 160 us units
+pub const THREAD_CSL_PHASE_REF_US: u64 = 500_000;
+pub const THREAD_KEY: [u8; 16] = [
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10,
+];
+
+pub const ZIGBEE_PAN_ID: u16 = 0x1A62;
+pub const ZIGBEE_COORD_EXT: u64 = 0x0012_4B00_14A5_0001;
+pub const ZIGBEE_GROUP_ID: u16 = 0x0001;
+pub const ZIGBEE_NWK_KEY: [u8; 16] = [
+    0x01, 0x03, 0x05, 0x07, 0x09, 0x0B, 0x0D, 0x0F, 0x00, 0x02, 0x04, 0x06, 0x08, 0x0A, 0x0C, 0x0D,
+];
+
+/// Summary metrics produced by each end-to-end stress scenario.
+#[derive(Clone, Debug)]
+pub struct ScenarioMetrics {
+    pub name: &'static str,
+    pub passed: bool,
+    pub total_air_frames: usize,
+    pub rf_collisions: u64,
+    pub thread_enh_acks: u64,
+    pub imm_acks: u64,
+    pub csl_deferrals: u64,
+    pub soft_resets: u64,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScheduledDeviceTx {
+    tx_start_us: u64,
+    seq_id: u64,
+    sender: NodeId,
+    bytes: Vec<u8>,
+    expect_ack_seq: Option<u8>,
+}
+
+impl Ord for ScheduledDeviceTx {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.tx_start_us, self.seq_id).cmp(&(other.tx_start_us, other.seq_id))
+    }
+}
+
+impl PartialOrd for ScheduledDeviceTx {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Complete end-to-end virtual RF simulation harness with 35 simulated devices:
+/// - 20 IKEA Zigbee bulbs (`0x1001..=0x1014`, Group `0x0001`)
+/// - 10 Thread KAJPLATS/Matter devices (`0x2001..=0x200A`)
+/// - 5 Sleepy End Devices (`0x3001..=0x3005`)
+pub struct SimHarness {
+    pub medium: Rc<RefCell<VirtualRfMedium>>,
+    pub rcp: MultipanRcp<SimRadioHal>,
+    pub bridge: DualCdcBridge<4096, 4096, 512>,
+    pub thread_host: SimThreadHost,
+    pub zigbee_host: ZigbeeHost,
+    pub bulbs: Vec<SimZigbeeBulb>,
+    pub thread_nodes: Vec<SimThreadNode>,
+    pub sleepy_devices: Vec<SimSleepyDevice>,
+    rcp_hdlc_dec: HdlcDecoder<512>,
+    thread_hdlc_dec: HdlcDecoder<512>,
+    zigbee_hdlc_dec: HdlcDecoder<512>,
+    scheduled_device_tx: BinaryHeap<Reverse<ScheduledDeviceTx>>,
+    next_scheduled_tx_seq: u64,
+    bcmatch_scratch: Vec<usize>,
+    completed_scratch: Vec<usize>,
+    rcp_poll_ready_us: u64,
+    rcp_poll_waiting_on_busy: bool,
+    rcp_poll_in_backoff: bool,
+    pub zigbee_events: usize,
+    pub thread_events: usize,
+}
+
+impl Default for SimHarness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SimHarness {
+    /// Creates and initializes a full 35-device MultiPAN simulation harness on Channel 15.
+    pub fn new() -> Self {
+        let medium = Rc::new(RefCell::new(VirtualRfMedium::new()));
+        let hal = SimRadioHal::new(Rc::clone(&medium), SHARED_CHANNEL);
+        let rcp = MultipanRcp::new(hal);
+        let bridge: DualCdcBridge<4096, 4096, 512> = DualCdcBridge::new();
+
+        let thread_host = SimThreadHost::new(
+            THREAD_PAN_ID,
+            THREAD_COORD_SHORT,
+            THREAD_COORD_EXT,
+            SHARED_CHANNEL,
+            THREAD_KEY,
+            THREAD_KEY_INDEX,
+        );
+
+        let zb_cfg = ZigbeeHostConfig::new(
+            ZIGBEE_PAN_ID,
+            ZIGBEE_COORD_EXT,
+            ZIGBEE_NWK_KEY,
+            SHARED_CHANNEL,
+        );
+        let mut zigbee_host = ZigbeeHost::new(zb_cfg);
+
+        // 20 IKEA Zigbee bulbs: short addrs 0x1001..=0x1014, all in Group 0x0001.
+        let bulbs: Vec<SimZigbeeBulb> = (0x1001u16..=0x1014u16)
+            .map(|addr| SimZigbeeBulb::new(addr, ZIGBEE_PAN_ID, ZIGBEE_GROUP_ID, ZIGBEE_NWK_KEY))
+            .collect();
+        zigbee_host.register_group(ZIGBEE_GROUP_ID, 0x1001u16..=0x1014u16);
+
+        // 10 Thread KAJPLATS/Matter devices: short 0x2001..=0x200A.
+        let thread_nodes: Vec<SimThreadNode> = (1u16..=10u16)
+            .map(|i| {
+                let short = 0x2000 + i;
+                let ext = 0x1122_3344_5566_0000 | (i as u64);
+                SimThreadNode::new(
+                    short,
+                    ext,
+                    THREAD_PAN_ID,
+                    THREAD_COORD_EXT,
+                    THREAD_KEY,
+                    THREAD_KEY_INDEX,
+                )
+            })
+            .collect();
+
+        // 5 Sleepy End Devices:
+        // - 0x3001, 0x3002: 2006 Imm-Ack, IN source-match table (expected_fpb = true)
+        // - 0x3003: 2006 Imm-Ack, NOT in source-match table (expected_fpb = false)
+        // - 0x3004: 2015 Enh-Ack, IN source-match table (expected_fpb = true)
+        // - 0x3005: 2015 Enh-Ack, NOT in source-match table (expected_fpb = false)
+        let sleepy_devices = vec![
+            SimSleepyDevice::new(
+                0x3001,
+                0xAA00_BB00_CC00_0001,
+                THREAD_PAN_ID,
+                THREAD_COORD_SHORT,
+                THREAD_COORD_EXT,
+                false,
+                None,
+                THREAD_KEY_INDEX,
+                true,
+            ),
+            SimSleepyDevice::new(
+                0x3002,
+                0xAA00_BB00_CC00_0002,
+                THREAD_PAN_ID,
+                THREAD_COORD_SHORT,
+                THREAD_COORD_EXT,
+                false,
+                None,
+                THREAD_KEY_INDEX,
+                true,
+            ),
+            SimSleepyDevice::new(
+                0x3003,
+                0xAA00_BB00_CC00_0003,
+                THREAD_PAN_ID,
+                THREAD_COORD_SHORT,
+                THREAD_COORD_EXT,
+                false,
+                None,
+                THREAD_KEY_INDEX,
+                false,
+            ),
+            SimSleepyDevice::new(
+                0x3004,
+                0xAA00_BB00_CC00_0004,
+                THREAD_PAN_ID,
+                THREAD_COORD_SHORT,
+                THREAD_COORD_EXT,
+                true,
+                Some(THREAD_KEY),
+                THREAD_KEY_INDEX,
+                true,
+            ),
+            SimSleepyDevice::new(
+                0x3005,
+                0xAA00_BB00_CC00_0005,
+                THREAD_PAN_ID,
+                THREAD_COORD_SHORT,
+                THREAD_COORD_EXT,
+                true,
+                Some(THREAD_KEY),
+                THREAD_KEY_INDEX,
+                false,
+            ),
+        ];
+
+        let mut harness = Self {
+            medium,
+            rcp,
+            bridge,
+            thread_host,
+            zigbee_host,
+            bulbs,
+            thread_nodes,
+            sleepy_devices,
+            rcp_hdlc_dec: HdlcDecoder::new(),
+            thread_hdlc_dec: HdlcDecoder::new(),
+            zigbee_hdlc_dec: HdlcDecoder::new(),
+            scheduled_device_tx: BinaryHeap::new(),
+            next_scheduled_tx_seq: 0,
+            bcmatch_scratch: Vec::new(),
+            completed_scratch: Vec::new(),
+            rcp_poll_ready_us: 0,
+            rcp_poll_waiting_on_busy: false,
+            rcp_poll_in_backoff: false,
+            zigbee_events: 0,
+            thread_events: 0,
+        };
+
+        harness.initialize_stacks();
+        harness
+    }
+
+    /// Initializes both Thread (IID 0) and Zigbee (IID 1) over the `DualCdcBridge` HDLC-Lite link.
+    fn initialize_stacks(&mut self) {
+        self.bridge
+            .on_control_line_state(HostPort::Thread, true, true);
+        self.bridge
+            .on_control_line_state(HostPort::Zigbee, true, true);
+
+        let t_init = self.thread_host.init_spinel_frames();
+        for frame in &t_init {
+            self.send_host_spinel(HostPort::Thread, frame);
+        }
+
+        let z_init = self.zigbee_host.init_spinel_frames();
+        for frame in &z_init {
+            self.send_host_spinel(HostPort::Zigbee, frame);
+        }
+
+        self.pump_bridge_to_rcp();
+        self.pump_bridge_to_hosts();
+
+        // Configure Thread MAC security & CSL parameters on the RCP strictly via Spinel IID 0.
+        let sec_key_sp = self.thread_host.set_security_key_spinel(0x0000_0100);
+        let csl_cfg_sp = self
+            .thread_host
+            .set_csl_config_spinel(THREAD_CSL_PERIOD, THREAD_CSL_PHASE_REF_US);
+        self.send_host_spinel(HostPort::Thread, &sec_key_sp);
+        self.send_host_spinel(HostPort::Thread, &csl_cfg_sp);
+
+        // Populate Thread SourceMatchTable via Spinel IID 0 for SEDs expecting FPB=1.
+        let m1 = self.thread_host.insert_src_match_short(0x3001);
+        let m2 = self.thread_host.insert_src_match_short(0x3002);
+        let m4 = self.thread_host.insert_src_match_ext(0xAA00_BB00_CC00_0004);
+        self.send_host_spinel(HostPort::Thread, &m1);
+        self.send_host_spinel(HostPort::Thread, &m2);
+        self.send_host_spinel(HostPort::Thread, &m4);
+
+        self.pump_bridge_to_rcp();
+        self.pump_bridge_to_hosts();
+    }
+
+    #[inline]
+    fn bulb_idx(&self, short: u16) -> Option<usize> {
+        if let Some(offset) = short.checked_sub(0x1001) {
+            let idx = usize::from(offset);
+            if self.bulbs.get(idx).is_some_and(|b| b.short_addr == short) {
+                return Some(idx);
+            }
+        }
+        self.bulbs.iter().position(|b| b.short_addr == short)
+    }
+
+    #[inline]
+    fn thread_idx_by_ext(&self, ext: u64) -> Option<usize> {
+        if let Some(idx) = ext
+            .checked_sub(0x1122_3344_5566_0001)
+            .and_then(|d| usize::try_from(d).ok())
+        {
+            if self
+                .thread_nodes
+                .get(idx)
+                .is_some_and(|n| n.ext_addr == ext)
+            {
+                return Some(idx);
+            }
+        }
+        self.thread_nodes.iter().position(|n| n.ext_addr == ext)
+    }
+
+    #[inline]
+    fn sed_idx_by_short(&self, short: u16) -> Option<usize> {
+        if let Some(offset) = short.checked_sub(0x3001) {
+            let idx = usize::from(offset);
+            if self
+                .sleepy_devices
+                .get(idx)
+                .is_some_and(|s| s.short_addr == short)
+            {
+                return Some(idx);
+            }
+        }
+        self.sleepy_devices
+            .iter()
+            .position(|s| s.short_addr == short)
+    }
+
+    #[inline]
+    fn sed_idx_by_ext(&self, ext: u64) -> Option<usize> {
+        if let Some(idx) = ext
+            .checked_sub(0xAA00_BB00_CC00_0001)
+            .and_then(|d| usize::try_from(d).ok())
+        {
+            if self
+                .sleepy_devices
+                .get(idx)
+                .is_some_and(|s| s.ext_addr == ext)
+            {
+                return Some(idx);
+            }
+        }
+        self.sleepy_devices.iter().position(|s| s.ext_addr == ext)
+    }
+
+    /// Returns the current virtual RF simulation clock in microseconds.
+    #[inline]
+    pub fn now_us(&self) -> u64 {
+        self.medium.borrow().now_us()
+    }
+
+    /// HDLC-encodes a Spinel frame and feeds it into `DualCdcBridge` on `port`.
+    pub fn send_host_spinel(&mut self, port: HostPort, spinel_frame: &[u8]) {
+        let mut wire = [0u8; 1040];
+        let n = HdlcEncoder::encode(spinel_frame, &mut wire).expect("HDLC encode host->bridge");
+        let count = self.bridge.feed_host_bytes(port, &wire[..n]);
+        assert_eq!(count, 1, "bridge should accept valid HDLC frame");
+    }
+
+    /// Pumps all queued HDLC frames from `DualCdcBridge` -> `MultipanRcp` and feeds replies back.
+    pub fn pump_bridge_to_rcp(&mut self) {
+        let mut wire = [0u8; 1040];
+        let mut reply_wire = [0u8; 1040];
+
+        while let Ok(Some((_port, n))) = self.bridge.poll_radio_tx_hdlc(&mut wire) {
+            for &b in &wire[..n] {
+                if let Ok(Some(spinel_payload)) = self.rcp_hdlc_dec.feed_byte(b) {
+                    let pending_before = self.rcp.arbiter().pending_count(Iid::Thread)
+                        + self.rcp.arbiter().pending_count(Iid::Zigbee);
+                    let reply = self
+                        .rcp
+                        .handle_spinel_frame(spinel_payload)
+                        .expect("RCP Spinel handle");
+                    let pending_after = self.rcp.arbiter().pending_count(Iid::Thread)
+                        + self.rcp.arbiter().pending_count(Iid::Zigbee);
+                    if pending_after > pending_before && !self.rcp_poll_in_backoff {
+                        self.rcp_poll_ready_us = 0;
+                    }
+                    let rn = HdlcEncoder::encode(reply.as_bytes(), &mut reply_wire)
+                        .expect("HDLC encode rcp->bridge");
+                    self.bridge.feed_radio_bytes(&reply_wire[..rn]);
+                }
+            }
+        }
+    }
+
+    /// Pumps all queued HDLC frames from `DualCdcBridge` -> `SimThreadHost` & `ZigbeeHost`.
+    pub fn pump_bridge_to_hosts(&mut self) {
+        let mut wire = [0u8; 1040];
+        let now = self.now_us();
+
+        // Thread host (IID 0)
+        if self.bridge.is_host_connected(HostPort::Thread) {
+            while let Ok(Some(n)) = self.bridge.poll_host_rx_hdlc(HostPort::Thread, &mut wire) {
+                for &b in &wire[..n] {
+                    if let Ok(Some(spinel_payload)) = self.thread_hdlc_dec.feed_byte(b) {
+                        if self.thread_host.handle_spinel_rx(spinel_payload).is_ok() {
+                            self.thread_events += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Zigbee host (IID 1)
+        if self.bridge.is_host_connected(HostPort::Zigbee) {
+            while let Ok(Some(n)) = self.bridge.poll_host_rx_hdlc(HostPort::Zigbee, &mut wire) {
+                for &b in &wire[..n] {
+                    if let Ok(Some(spinel_payload)) = self.zigbee_hdlc_dec.feed_byte(b) {
+                        if self
+                            .zigbee_host
+                            .handle_spinel_rx(spinel_payload, now)
+                            .is_ok()
+                        {
+                            self.zigbee_events += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Schedules a simulated device transmission on the virtual RF medium.
+    pub fn schedule_device_tx(
+        &mut self,
+        tx_start_us: u64,
+        sender: NodeId,
+        bytes: Vec<u8>,
+        expect_ack_seq: Option<u8>,
+    ) {
+        let seq_id = self.next_scheduled_tx_seq;
+        self.next_scheduled_tx_seq += 1;
+        self.scheduled_device_tx.push(Reverse(ScheduledDeviceTx {
+            tx_start_us,
+            seq_id,
+            sender,
+            bytes,
+            expect_ack_seq,
+        }));
+    }
+
+    /// Fires the discrete mid-frame `BCMATCH` ISR hook on the RCP when the header prefix
+    /// finishes arriving on-air (independent of any later mid-payload collision).
+    fn deliver_bcmatch(&mut self, frame_idx: usize) {
+        let rcp_ch = self.rcp.channel();
+        let medium = self.medium.borrow();
+        let frame = medium.frame(frame_idx);
+        let Some(bcmatch_us) = frame.bcmatch_us else {
+            return;
+        };
+        if frame.bcmatch_prefix_len == 0 || frame.bcmatch_prefix_len > frame.bytes.len() {
+            return;
+        }
+        if medium.can_node_receive_header(NodeId::Rcp, rcp_ch, frame, bcmatch_us) {
+            let _ = self.rcp.on_header_prefix(
+                &frame.bytes[..frame.bcmatch_prefix_len],
+                frame.tx_start_us,
+                Some(frame.bytes.len()),
+            );
+        }
+    }
+
+    /// Delivers a completed on-air frame to the RCP (or aborts RX on collision) and all 35 devices.
+    fn deliver_completed_frame(&mut self, frame_idx: usize) {
+        let rcp_ch = self.rcp.channel();
+
+        // 1. Copy frame bytes to a stack buffer before dropping the `medium` borrow so
+        //    `rcp.on_frame_received` can safely `borrow_mut()` `medium` when transmitting an ACK.
+        let mut stack_buf = [0u8; MAX_PSDU_LEN];
+        let (rcp_can_rx, rcp_abort, tx_end_us, frame_len) = {
+            let medium = self.medium.borrow();
+            let frame = medium.frame(frame_idx);
+            let can_rx = medium.can_node_receive(NodeId::Rcp, rcp_ch, frame);
+            if can_rx {
+                let len = frame.bytes.len();
+                stack_buf[..len].copy_from_slice(&frame.bytes);
+                (true, false, frame.tx_end_us, len)
+            } else {
+                let abort =
+                    frame.sender != NodeId::Rcp && frame.channel == rcp_ch && frame.collided;
+                (false, abort, frame.tx_end_us, 0)
+            }
+        };
+
+        if rcp_can_rx {
+            let outcome = self
+                .rcp
+                .on_frame_received(&stack_buf[..frame_len], tx_end_us);
+            if matches!(outcome, RxOutcome::Received { .. }) {
+                let mut wire = [0u8; 1040];
+                for pkt in outcome.iter_packets() {
+                    let n =
+                        HdlcEncoder::encode(pkt.as_bytes(), &mut wire).expect("HDLC encode RCP RX");
+                    self.bridge.feed_radio_bytes(&wire[..n]);
+                }
+                // An incoming ACK may have cleared `arbiter.active_tx`; wake up Busy waits.
+                if self.rcp_poll_waiting_on_busy {
+                    self.rcp_poll_ready_us = 0;
+                    self.rcp_poll_waiting_on_busy = false;
+                }
+            }
+        } else if rcp_abort {
+            // Frame collided mid-air (possibly after BCMATCH prepared a pending ACK):
+            // discard pending_ack without advancing frame_counter.
+            self.rcp.on_rx_abort();
+        }
+
+        let medium = self.medium.borrow();
+        let frame = medium.frame(frame_idx);
+        if frame.collided || frame.channel != SHARED_CHANNEL {
+            return;
+        }
+        let Ok(parsed) = parse_frame(&frame.bytes) else {
+            return;
+        };
+        let push_replies = |sender: NodeId,
+                            replies: Vec<(u64, Vec<u8>)>,
+                            scheduled: &mut BinaryHeap<Reverse<ScheduledDeviceTx>>,
+                            next_seq: &mut u64| {
+            for (tx_start_us, bytes) in replies {
+                let seq_id = *next_seq;
+                *next_seq += 1;
+                scheduled.push(Reverse(ScheduledDeviceTx {
+                    tx_start_us,
+                    seq_id,
+                    sender,
+                    bytes,
+                    expect_ack_seq: None,
+                }));
+            }
+        };
+
+        // 2. Deliver to IKEA Zigbee bulbs (O(1) unicast lookup, full fan-out only on 0xFFFF broadcast)
+        if parsed.prefix.fcf.frame_type == FrameType::Data {
+            match parsed.prefix.dst_addr {
+                Addr::Short(0xFFFF) => {
+                    for bulb in &mut self.bulbs {
+                        let id = bulb.node_id();
+                        if medium.can_node_receive(id, SHARED_CHANNEL, frame) {
+                            let replies = bulb.on_air_rx_parsed(frame, &parsed);
+                            push_replies(
+                                id,
+                                replies,
+                                &mut self.scheduled_device_tx,
+                                &mut self.next_scheduled_tx_seq,
+                            );
+                        }
+                    }
+                }
+                Addr::Short(short) => {
+                    if let Some(idx) = self.bulb_idx(short) {
+                        let bulb = &mut self.bulbs[idx];
+                        let id = bulb.node_id();
+                        if medium.can_node_receive(id, SHARED_CHANNEL, frame) {
+                            let replies = bulb.on_air_rx_parsed(frame, &parsed);
+                            push_replies(
+                                id,
+                                replies,
+                                &mut self.scheduled_device_tx,
+                                &mut self.next_scheduled_tx_seq,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 3. Deliver to Thread KAJPLATS nodes (O(1) extended-address lookup)
+        if parsed.prefix.fcf.frame_version == FrameVersion::Ieee2015
+            && matches!(
+                parsed.prefix.fcf.frame_type,
+                FrameType::Ack | FrameType::Data
+            )
+        {
+            if let Addr::Extended(ext) = parsed.prefix.dst_addr {
+                if let Some(idx) = self.thread_idx_by_ext(ext) {
+                    let node = &mut self.thread_nodes[idx];
+                    let id = node.node_id();
+                    if medium.can_node_receive(id, SHARED_CHANNEL, frame) {
+                        let replies = node.on_air_rx_parsed(frame, &parsed);
+                        push_replies(
+                            id,
+                            replies,
+                            &mut self.scheduled_device_tx,
+                            &mut self.next_scheduled_tx_seq,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Deliver to Sleepy End Devices (O(1) extended lookup for 2015 Enh-Ack, scan for 2006 Imm-Ack)
+        if parsed.prefix.fcf.frame_type == FrameType::Ack {
+            if parsed.prefix.fcf.frame_version == FrameVersion::Ieee2015 {
+                if let Addr::Extended(ext) = parsed.prefix.dst_addr {
+                    if let Some(idx) = self.sed_idx_by_ext(ext) {
+                        let sed = &mut self.sleepy_devices[idx];
+                        let id = sed.node_id();
+                        if medium.can_node_receive(id, SHARED_CHANNEL, frame) {
+                            sed.on_air_rx_parsed(frame, &parsed);
+                        }
+                    }
+                }
+            } else {
+                for sed in &mut self.sleepy_devices {
+                    let id = sed.node_id();
+                    if medium.can_node_receive(id, SHARED_CHANNEL, frame) {
+                        sed.on_air_rx_parsed(frame, &parsed);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fires any scheduled device transmissions at or before `up_to_us`.
+    fn fire_scheduled_device_tx(&mut self, up_to_us: u64) {
+        while self
+            .scheduled_device_tx
+            .peek()
+            .is_some_and(|Reverse(item)| item.tx_start_us <= up_to_us)
+        {
+            let Reverse(item) = self.scheduled_device_tx.pop().unwrap();
+            let tx_end_us = self.medium.borrow_mut().transmit_end_us(
+                item.sender,
+                SHARED_CHANNEL,
+                item.tx_start_us,
+                &item.bytes,
+            );
+            if let Some(seq) = item.expect_ack_seq {
+                match item.sender {
+                    NodeId::ThreadNode(ext) => {
+                        if let Some(idx) = self.thread_idx_by_ext(ext) {
+                            self.thread_nodes[idx].expect_enh_ack(seq, tx_end_us);
+                        }
+                    }
+                    NodeId::SleepyDevice(short) => {
+                        if let Some(idx) = self.sed_idx_by_short(short) {
+                            self.sleepy_devices[idx].expect_ack(seq, tx_end_us);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Advances the deterministic discrete-event simulation cleanly up to `target_us`.
+    ///
+    /// Exercises real CCA busy + `CcaRetryQueued` / CSMA-CA backoff without any omniscient
+    /// lookahead into future device transmissions: `rcp.poll_tx()` is guarded ONLY by the RCP's
+    /// own physical half-duplex radio state (`!has_pending_tx(NodeId::Rcp, now)`) and its own
+    /// backoff / deferral timer.
+    pub fn step_to(&mut self, target_us: u64) {
+        let mut guard = 0usize;
+        while guard < 100_000 {
+            guard += 1;
+            self.pump_bridge_to_rcp();
+            self.pump_bridge_to_hosts();
+
+            let cur = self.now_us();
+            let mut progressed = false;
+
+            // 1. Fire any scheduled device TXs due at or before cur.
+            let has_due_dev_tx = self
+                .scheduled_device_tx
+                .peek()
+                .is_some_and(|Reverse(d)| d.tx_start_us <= cur);
+            if has_due_dev_tx {
+                self.fire_scheduled_device_tx(cur);
+                progressed = true;
+            }
+
+            // 2. Fire any discrete mid-frame BCMATCH events due at or before cur.
+            self.medium
+                .borrow_mut()
+                .pop_due_bcmatch_indices(cur, &mut self.bcmatch_scratch);
+            if !self.bcmatch_scratch.is_empty() {
+                for i in 0..self.bcmatch_scratch.len() {
+                    let idx = self.bcmatch_scratch[i];
+                    self.deliver_bcmatch(idx);
+                }
+                progressed = true;
+            }
+
+            // 3. Deliver any on-air frames completing at or before cur.
+            self.medium
+                .borrow_mut()
+                .pop_completed_indices(cur, &mut self.completed_scratch);
+            if !self.completed_scratch.is_empty() {
+                for i in 0..self.completed_scratch.len() {
+                    let idx = self.completed_scratch[i];
+                    self.deliver_completed_frame(idx);
+                }
+                progressed = true;
+            }
+
+            if progressed {
+                self.pump_bridge_to_rcp();
+                self.pump_bridge_to_hosts();
+                continue;
+            }
+
+            // 4. Poll RCP TX honestly whenever queued, guarded ONLY by RCP's own radio state
+            //    (`!has_pending_tx(NodeId::Rcp, cur)`) and its own backoff/deferral timer.
+            let rcp_has_tx = self.rcp.arbiter().pending_count(Iid::Thread) > 0
+                || self.rcp.arbiter().pending_count(Iid::Zigbee) > 0;
+            if rcp_has_tx
+                && cur >= self.rcp_poll_ready_us
+                && !self.medium.borrow().has_pending_tx(NodeId::Rcp, cur)
+            {
+                self.rcp_poll_waiting_on_busy = false;
+                match self.rcp.poll_tx() {
+                    TxPollOutcome::Transmitted { .. } => {
+                        self.rcp_poll_ready_us = 0;
+                        self.rcp_poll_in_backoff = false;
+                        continue;
+                    }
+                    TxPollOutcome::CcaRetryQueued { retries, .. } => {
+                        // Real IEEE 802.15.4 CSMA-CA exponential backoff (aUnitBackoffPeriod = 320 us).
+                        let backoff_us = 320u64.saturating_mul(1u64 << retries.min(4));
+                        self.rcp_poll_ready_us = cur.saturating_add(backoff_us);
+                        self.rcp_poll_in_backoff = true;
+                    }
+                    TxPollOutcome::DeferredLocal { retry_after_us, .. } => {
+                        self.rcp_poll_ready_us = retry_after_us;
+                        self.rcp_poll_in_backoff = false;
+                    }
+                    TxPollOutcome::ScheduledWait { tx_time_us, .. } => {
+                        self.rcp_poll_ready_us = tx_time_us;
+                        self.rcp_poll_in_backoff = false;
+                    }
+                    TxPollOutcome::Busy => {
+                        self.rcp_poll_ready_us = cur.saturating_add(250);
+                        self.rcp_poll_waiting_on_busy = true;
+                        self.rcp_poll_in_backoff = false;
+                    }
+                    TxPollOutcome::HalError { .. } => {
+                        self.rcp_poll_ready_us = cur.saturating_add(250);
+                        self.rcp_poll_in_backoff = true;
+                    }
+                    TxPollOutcome::Idle | TxPollOutcome::ChannelAccessFailure { .. } => {
+                        self.rcp_poll_ready_us = 0;
+                        self.rcp_poll_in_backoff = false;
+                    }
+                }
+            }
+
+            // 5. Compute earliest discrete event strictly after cur, up to target_us.
+            let mut next_event = target_us;
+            if let Some(Reverse(d)) = self.scheduled_device_tx.peek() {
+                if d.tx_start_us < next_event {
+                    next_event = d.tx_start_us;
+                }
+            }
+            if let Some(t) = self.medium.borrow().next_undelivered_bcmatch_us() {
+                if t < next_event {
+                    next_event = t;
+                }
+            }
+            if let Some(t) = self.medium.borrow().next_undelivered_end_us() {
+                if t < next_event {
+                    next_event = t;
+                }
+            }
+            if rcp_has_tx && self.rcp_poll_ready_us > cur && self.rcp_poll_ready_us < next_event {
+                next_event = self.rcp_poll_ready_us;
+            }
+
+            if next_event > cur {
+                self.medium.borrow_mut().advance_to(next_event);
+            } else {
+                break;
+            }
+        }
+
+        self.pump_bridge_to_rcp();
+        self.pump_bridge_to_hosts();
+    }
+}
+
+/// Scenario 1: Fires 20 Zigbee light-off commands + 10 Thread light-off commands simultaneously.
+/// Proves 20/20 Zigbee bulbs turn OFF (collapsed into 1 Groupcast!) AND 10/10 Thread devices
+/// turn OFF with 0 dropped Thread Enh-Acks and 0 RF collisions.
+pub fn scenario_siri_20_bulb_plus_10_thread_burst() -> ScenarioMetrics {
+    let mut h = SimHarness::new();
+    h.step_to(10_000);
+
+    // Fire 20 Zigbee light-off commands over 40 ms (inside the 100 ms coalescing window).
+    for (i, addr) in (0x1001u16..=0x1014u16).enumerate() {
+        let cmd_t = 10_000 + (i as u64) * 2_000;
+        let accepted = h.zigbee_host.command_light_on_off(addr, false, cmd_t);
+        assert!(
+            accepted,
+            "Zigbee bulb {:#06x} command should be accepted",
+            addr
+        );
+    }
+
+    // Simultaneously fire 10 encrypted IEEE 802.15.4-2015 Thread light-off commands!
+    let thread_exts: Vec<u64> = h.thread_nodes.iter().map(|n| n.ext_addr).collect();
+    for ext in thread_exts {
+        let sp = h.thread_host.build_light_command_spinel(ext, false);
+        h.send_host_spinel(HostPort::Thread, &sp);
+    }
+
+    // Step through the Thread burst + Zigbee 100 ms coalescing window.
+    h.step_to(120_000);
+
+    // Tick ZigbeeHost at 120 ms -> emits ONE single coalesced APS Groupcast for all 20 bulbs!
+    let zb_frames = h.zigbee_host.tick(120_000);
+    assert_eq!(
+        zb_frames.len(),
+        1,
+        "20 Zigbee bulb commands MUST collapse into 1 APS Groupcast"
+    );
+    for f in &zb_frames {
+        h.send_host_spinel(HostPort::Zigbee, f);
+    }
+
+    h.step_to(250_000);
+
+    let bulbs_off = h.bulbs.iter().filter(|b| !b.on).count();
+    let thread_off = h.thread_nodes.iter().filter(|n| !n.on).count();
+    let thread_acks = h.thread_host.rx_enh_ack_count;
+    let collisions = h.medium.borrow().collision_count();
+    let coalesced = h.zigbee_host.shaper_stats().coalesced_groupcasts;
+
+    assert_eq!(bulbs_off, 20, "20/20 Zigbee bulbs must turn OFF");
+    assert_eq!(coalesced, 1, "must collapse into exactly 1 Groupcast");
+    assert_eq!(thread_off, 10, "10/10 Thread devices must turn OFF");
+    assert_eq!(
+        thread_acks, 10,
+        "0 dropped Thread Enh-Acks (10/10 received)"
+    );
+    assert_eq!(collisions, 0, "0 RF collisions");
+
+    let total_air_frames = h.medium.borrow().total_frames();
+    ScenarioMetrics {
+        name: "1. Siri 20-Bulb + 10-Thread Burst",
+        passed: true,
+        total_air_frames,
+        rf_collisions: collisions,
+        thread_enh_acks: thread_acks,
+        imm_acks: h.rcp.telemetry().imm_acks_sent,
+        csl_deferrals: h.rcp.telemetry().csl_deferrals,
+        soft_resets: h.rcp.telemetry().soft_resets,
+        detail: format!(
+            "20/20 Zigbee OFF (1 Groupcast), 10/10 Thread OFF, {}/10 Enh-Acks",
+            thread_acks
+        ),
+    }
+}
+
+/// Scenario 2: Triggers Zigbee DTR/RTS disconnect mid-Thread traffic.
+/// Proves ESP32-S3 injects `SoftResetIid`, clears only Zigbee state, Thread loses 0 frames,
+/// and Zigbee cleanly resumes after reconnect!
+pub fn scenario_zigbee_crash_hot_restart_zero_thread_loss() -> ScenarioMetrics {
+    let mut h = SimHarness::new();
+    h.step_to(10_000);
+
+    // Populate a Zigbee source-match entry strictly via Spinel IID 1 through DualCdcBridge.
+    let pre_crash_zb = h.zigbee_host.command_light_on_off(0x1001, false, 10_000);
+    assert!(pre_crash_zb);
+    let mut zb_src_match_buf = [0u8; 32];
+    let zb_src_match_len = encode_spinel_frame(
+        &SpinelFrame {
+            header: SpinelHeader::new(Iid::Zigbee, 1),
+            cmd: SpinelCmd::PropValueInsert,
+            prop: Some(SpinelProp::MacSrcMatchShortEntries),
+            payload: &0x1001u16.to_le_bytes(),
+        },
+        &mut zb_src_match_buf,
+    )
+    .expect("encode Zigbee MacSrcMatchShortEntries");
+    h.send_host_spinel(HostPort::Zigbee, &zb_src_match_buf[..zb_src_match_len]);
+    h.pump_bridge_to_rcp();
+    h.pump_bridge_to_hosts();
+    let thread_src_match_before = h.rcp.src_match().count_iid(Iid::Thread);
+    let thread_fc_before = h.rcp.pan_config(Iid::Thread).unwrap().frame_counter;
+    assert_eq!(h.rcp.src_match().count_iid(Iid::Zigbee), 1);
+
+    // Enqueue 4 Thread commands before the crash, plus a stale Zigbee frame in the bridge TX ring.
+    for i in 0..4 {
+        let ext = h.thread_nodes[i].ext_addr;
+        let sp = h.thread_host.build_light_command_spinel(ext, false);
+        h.send_host_spinel(HostPort::Thread, &sp);
+    }
+    let stale_zb = h.zigbee_host.init_spinel_frames()[0].clone();
+    h.send_host_spinel(HostPort::Zigbee, &stale_zb);
+
+    // Mid-Thread traffic: zigbeed crashes on Pi 5 -> USB CDC DTR/RTS drops!
+    h.bridge
+        .on_control_line_state(HostPort::Zigbee, false, false);
+    assert_eq!(
+        h.bridge
+            .telemetry()
+            .port(HostPort::Zigbee)
+            .soft_resets_injected,
+        1
+    );
+
+    // Enqueue 4 more Thread commands while Zigbee is down!
+    for i in 4..8 {
+        let ext = h.thread_nodes[i].ext_addr;
+        let sp = h.thread_host.build_light_command_spinel(ext, false);
+        h.send_host_spinel(HostPort::Thread, &sp);
+    }
+
+    h.step_to(100_000);
+
+    // Verify SoftResetIid cleared ONLY Zigbee state and left Thread completely untouched!
+    assert_eq!(h.rcp.telemetry().soft_resets, 1);
+    assert_eq!(h.rcp.src_match().count_iid(Iid::Zigbee), 0);
+    assert_eq!(h.rcp.arbiter().pending_count(Iid::Zigbee), 0);
+    assert_eq!(
+        h.rcp.src_match().count_iid(Iid::Thread),
+        thread_src_match_before
+    );
+    assert_eq!(
+        h.rcp.pan_config(Iid::Thread).unwrap().frame_counter,
+        thread_fc_before
+    );
+    assert_eq!(
+        h.thread_host.rx_enh_ack_count, 8,
+        "Thread must lose 0 frames across Zigbee crash"
+    );
+    let thread_off = h.thread_nodes.iter().take(8).filter(|n| !n.on).count();
+    assert_eq!(thread_off, 8);
+
+    // Zigbee host restarts and reconnects on USB CDC (DTR/RTS asserted), restoring monotonic NV FC.
+    let saved_zb_fc = h.zigbee_host.nwk_frame_counter().saturating_add(1_000);
+    h.bridge.on_control_line_state(HostPort::Zigbee, true, true);
+    let mut zb_restart_cfg = ZigbeeHostConfig::new(
+        ZIGBEE_PAN_ID,
+        ZIGBEE_COORD_EXT,
+        ZIGBEE_NWK_KEY,
+        SHARED_CHANNEL,
+    );
+    zb_restart_cfg.initial_nwk_frame_counter = saved_zb_fc;
+    h.zigbee_host = ZigbeeHost::new(zb_restart_cfg);
+    h.zigbee_host
+        .register_group(ZIGBEE_GROUP_ID, 0x1001u16..=0x1014u16);
+    let reinit = h.zigbee_host.init_spinel_frames();
+    for f in &reinit {
+        h.send_host_spinel(HostPort::Zigbee, f);
+    }
+    h.pump_bridge_to_rcp();
+    h.pump_bridge_to_hosts();
+
+    // Send a fresh Zigbee light burst after hot-restart to prove clean recovery!
+    for (i, addr) in (0x1001u16..=0x1014u16).enumerate() {
+        assert!(h
+            .zigbee_host
+            .command_light_on_off(addr, false, 110_000 + (i as u64) * 2_000));
+    }
+    let post_frames = h.zigbee_host.tick(220_000);
+    assert_eq!(post_frames.len(), 1);
+    for f in &post_frames {
+        h.send_host_spinel(HostPort::Zigbee, f);
+    }
+
+    h.step_to(260_000);
+
+    let bulbs_off = h.bulbs.iter().filter(|b| !b.on).count();
+    let collisions = h.medium.borrow().collision_count();
+    assert_eq!(bulbs_off, 20, "Zigbee cleanly resumed and turned off group");
+    assert_eq!(collisions, 0);
+
+    let total_air_frames = h.medium.borrow().total_frames();
+    ScenarioMetrics {
+        name: "2. Zigbee Crash & Hot-Restart",
+        passed: true,
+        total_air_frames,
+        rf_collisions: collisions,
+        thread_enh_acks: h.thread_host.rx_enh_ack_count,
+        imm_acks: h.rcp.telemetry().imm_acks_sent,
+        csl_deferrals: h.rcp.telemetry().csl_deferrals,
+        soft_resets: h.rcp.telemetry().soft_resets,
+        detail: "SoftResetIid=1, Thread loss=0/8, Zigbee resumed 20/20".to_string(),
+    }
+}
+
+/// Scenario 3: Runs sleepy sensor Data Requests + Thread 2015 encrypted frames.
+/// Proves every Imm-Ack and Enh-Ack lands strictly within 192 us, decrypts cleanly with
+/// valid MIC & CSL IE, and sets exact FPB (`frame_pending`).
+pub fn scenario_sed_poll_storm_and_192us_enh_ack() -> ScenarioMetrics {
+    let mut h = SimHarness::new();
+    let mut t = 10_000u64;
+
+    // 2 rounds of polls from all 5 Sleepy End Devices (6 Imm-Ack polls + 4 Enh-Ack polls = 10).
+    for _round in 0..2 {
+        for idx in 0..h.sleepy_devices.len() {
+            let sender = h.sleepy_devices[idx].node_id();
+            let (seq, frame) = h.sleepy_devices[idx].build_data_request();
+            h.schedule_device_tx(t, sender, frame, Some(seq));
+            t += 5_000;
+        }
+    }
+
+    // 5 Thread KAJPLATS devices send encrypted 2015 uplink frames expecting encrypted Enh-Ack + CSL IE.
+    for idx in 0..5 {
+        let sender = h.thread_nodes[idx].node_id();
+        let (seq, frame) = h.thread_nodes[idx].build_uplink_frame(b"thread-mle-child-update");
+        h.schedule_device_tx(t, sender, frame, Some(seq));
+        t += 5_000;
+    }
+
+    h.step_to(t + 20_000);
+
+    // Helper matching IEEE 802.15.4-2015 §7.4.2.3 exact CSL Phase from Enh-Ack MHR TX timestamp.
+    let expected_csl_phase = |ack_tx_start_us: u64| -> u16 {
+        let ack_mhr_tx_us = ack_tx_start_us.saturating_add(192);
+        let period_us = (THREAD_CSL_PERIOD as u64) * 160;
+        let ref_us = THREAD_CSL_PHASE_REF_US;
+        let delta_us = if ref_us >= ack_mhr_tx_us {
+            (ref_us - ack_mhr_tx_us) % period_us
+        } else {
+            let elapsed = (ack_mhr_tx_us - ref_us) % period_us;
+            if elapsed == 0 {
+                0
+            } else {
+                period_us - elapsed
+            }
+        };
+        (delta_us / 160) as u16
+    };
+
+    // Verify all 5 SEDs: 2 verified ACKs each, 0 timing errors, 0 FPB mismatches, 0 crypto errors.
+    let mut sed_acks_verified = 0u64;
+    for sed in &h.sleepy_devices {
+        assert_eq!(
+            sed.acks_verified, 2,
+            "SED {:#06x} must verify 2 ACKs",
+            sed.short_addr
+        );
+        assert_eq!(
+            sed.timing_errors, 0,
+            "SED {:#06x} 192 us timing violation",
+            sed.short_addr
+        );
+        assert_eq!(
+            sed.fpb_mismatches, 0,
+            "SED {:#06x} FPB mismatch",
+            sed.short_addr
+        );
+        assert_eq!(
+            sed.crypto_errors, 0,
+            "SED {:#06x} CCM* error",
+            sed.short_addr
+        );
+        assert_eq!(
+            sed.replay_drops, 0,
+            "SED {:#06x} replay drop",
+            sed.short_addr
+        );
+        assert_eq!(sed.last_ack_fpb, Some(sed.expected_fpb));
+        if sed.use_2015_enh_ack {
+            let csl = sed
+                .last_csl_ie
+                .expect("2015 SED Enh-Ack must carry valid CSL IE");
+            assert_eq!(csl.csl_period, THREAD_CSL_PERIOD);
+            let ack_ts = sed
+                .last_ack_tx_start_us
+                .expect("2015 SED must record Enh-Ack tx_start_us");
+            assert_eq!(
+                csl.csl_phase,
+                expected_csl_phase(ack_ts),
+                "2015 SED {:#06x} Enh-Ack csl_phase must match exact MHR TX timestamp",
+                sed.short_addr
+            );
+        }
+        sed_acks_verified += sed.acks_verified;
+    }
+
+    // Verify all 5 Thread nodes: valid 192 us Enh-Ack, valid CCM* MIC, exact CSL IE phase & period.
+    let mut node_enh_acks_verified = 0u64;
+    let mut csl_ies_parsed = 0u64;
+    for node in h.thread_nodes.iter().take(5) {
+        assert_eq!(node.enh_acks_verified, 1);
+        assert_eq!(node.csl_ies_parsed, 1);
+        assert_eq!(node.ack_timing_errors, 0);
+        assert_eq!(node.crypto_errors, 0);
+        let csl = node.last_csl_ie.expect("Thread node must parse CSL IE");
+        assert_eq!(csl.csl_period, THREAD_CSL_PERIOD);
+        let ack_ts = node
+            .last_ack_tx_start_us
+            .expect("Thread node must record Enh-Ack tx_start_us");
+        assert_eq!(
+            csl.csl_phase,
+            expected_csl_phase(ack_ts),
+            "Thread node {:#06x} Enh-Ack csl_phase must match exact MHR TX timestamp",
+            node.short_addr
+        );
+        node_enh_acks_verified += node.enh_acks_verified;
+        csl_ies_parsed += node.csl_ies_parsed;
+    }
+
+    let collisions = h.medium.borrow().collision_count();
+    assert_eq!(collisions, 0);
+    assert_eq!(h.rcp.telemetry().imm_acks_sent, 6);
+    assert_eq!(h.rcp.telemetry().enh_acks_sent, 9); // 4 from 2015 SEDs + 5 from Thread nodes
+
+    let total_air_frames = h.medium.borrow().total_frames();
+    ScenarioMetrics {
+        name: "3. SED Poll Storm & 192us Enh-Ack",
+        passed: true,
+        total_air_frames,
+        rf_collisions: collisions,
+        thread_enh_acks: h.rcp.telemetry().enh_acks_sent,
+        imm_acks: h.rcp.telemetry().imm_acks_sent,
+        csl_deferrals: h.rcp.telemetry().csl_deferrals,
+        soft_resets: h.rcp.telemetry().soft_resets,
+        detail: format!(
+            "SED ACKs={}/10 (0 FPB err), Thread Enh-Acks={}/5, CSL IEs={}, 0 timing err",
+            sed_acks_verified, node_enh_acks_verified, csl_ies_parsed
+        ),
+    }
+}
+
+/// Scenario 4: Reserves a Thread CSL window while Zigbee bulk traffic is queued.
+/// Proves Zigbee defers locally (`DeferredLocal`) without burning CSMA retries,
+/// Thread CSL frame transmits cleanly, and exports a valid `DLT_IEEE802_15_4_WITHFCS` `.pcap`.
+pub fn scenario_csl_window_protection_and_pcap_export(pcap_path: &Path) -> ScenarioMetrics {
+    let mut h = SimHarness::new();
+    h.step_to(48_000);
+
+    // Reserve Thread CSL window [50_000, 60_000) strictly via Spinel IID 0 through DualCdcBridge.
+    let csl_win_sp = h.thread_host.reserve_csl_window_spinel(50_000, 60_000);
+    h.send_host_spinel(HostPort::Thread, &csl_win_sp);
+    h.pump_bridge_to_rcp();
+    h.pump_bridge_to_hosts();
+
+    // Enqueue Zigbee bulk traffic (single unicast to bulb 0x1001, not coalesced since only 1 bulb)
+    // directly through ZigbeeHost -> DualCdcBridge -> RCP at t = 48_000 us.
+    // Note: 0x1001 is in Group 0x0001; use an ungrouped bulb 0x1099 or enqueue via command_unicast_zcl
+    // so it goes as a Zigbee unicast to bulb 0x1001!
+    h.zigbee_host.command_unicast_zcl(
+        0x1001,
+        1,
+        zigbee_host::CLUSTER_ON_OFF,
+        zigbee_host::aps_zcl::build_zcl_on_off(1, zigbee_host::OnOffCmd::Off),
+    );
+    let zb_tx = h.zigbee_host.tick(48_000);
+    assert_eq!(zb_tx.len(), 1);
+    h.send_host_spinel(HostPort::Zigbee, &zb_tx[0]);
+    h.pump_bridge_to_rcp();
+
+    // At t = 48_000, Zigbee frame airtime (~2500 us) overlaps CSL start 50_000 -> MUST defer locally!
+    let poll_res = h.rcp.poll_tx();
+    assert_eq!(
+        poll_res,
+        TxPollOutcome::DeferredLocal {
+            iid: Iid::Zigbee,
+            retry_after_us: 60_000,
+        }
+    );
+    assert_eq!(
+        h.rcp.arbiter().peek_zigbee().unwrap().csma_retries,
+        0,
+        "local CSL deferral must NOT burn CSMA retries"
+    );
+
+    // Enqueue high-priority Thread CSL frame scheduled inside the protected window at t = 52_000
+    // strictly via Spinel IID 0 `StreamRawScheduled` through DualCdcBridge.
+    let target_ext = h.thread_nodes[0].ext_addr;
+    let csl_sp = h
+        .thread_host
+        .build_scheduled_light_command_spinel(target_ext, false, 52_000, true);
+    h.send_host_spinel(HostPort::Thread, &csl_sp);
+    h.pump_bridge_to_rcp();
+    h.pump_bridge_to_hosts();
+
+    // Step through the CSL window and past t = 60_000 so deferred Zigbee also completes!
+    h.step_to(90_000);
+
+    assert!(
+        !h.thread_nodes[0].on,
+        "Thread CSL frame must turn off node 0"
+    );
+    assert!(
+        !h.bulbs[0].on,
+        "Deferred Zigbee frame must turn off bulb 0x1001 after CSL window"
+    );
+    assert!(h.rcp.telemetry().csl_deferrals >= 1);
+    assert_eq!(h.medium.borrow().collision_count(), 0);
+
+    // Export and validate chronologically ordered standard libpcap DLT_IEEE802_15_4_WITHFCS (.pcap) file.
+    let pcap = h.medium.borrow().build_pcap();
+    pcap.write_to_file(pcap_path)
+        .expect("write sim_capture.pcap");
+
+    let raw_pcap = std::fs::read(pcap_path).expect("read back exported pcap");
+    verify_pcap_bytes(&raw_pcap, h.medium.borrow().total_frames());
+
+    let total_air_frames = h.medium.borrow().total_frames();
+    let rf_collisions = h.medium.borrow().collision_count();
+    let pcap_packets = pcap.packet_count();
+    ScenarioMetrics {
+        name: "4. CSL Window Protection & PCAP",
+        passed: true,
+        total_air_frames,
+        rf_collisions,
+        thread_enh_acks: h.thread_host.rx_enh_ack_count,
+        imm_acks: h.rcp.telemetry().imm_acks_sent,
+        csl_deferrals: h.rcp.telemetry().csl_deferrals,
+        soft_resets: h.rcp.telemetry().soft_resets,
+        detail: format!(
+            "CSL deferrals={} (0 CSMA retries burned), PCAP={} pkts ({} B)",
+            h.rcp.telemetry().csl_deferrals,
+            pcap_packets,
+            raw_pcap.len()
+        ),
+    }
+}
+
+/// Validates a `.pcap` byte buffer: global header (`0xa1b2c3d4`, v2.4, `LINKTYPE = 195`)
+/// and every packet record's length and trailing IEEE 802.15.4 FCS.
+pub fn verify_pcap_bytes(raw: &[u8], expected_packets: usize) {
+    assert!(raw.len() >= 24, "pcap shorter than global header");
+    assert_eq!(
+        u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+        PCAP_MAGIC_USEC
+    );
+    assert_eq!(
+        u16::from_le_bytes(raw[4..6].try_into().unwrap()),
+        PCAP_VERSION_MAJOR
+    );
+    assert_eq!(
+        u16::from_le_bytes(raw[6..8].try_into().unwrap()),
+        PCAP_VERSION_MINOR
+    );
+    assert_eq!(
+        u32::from_le_bytes(raw[20..24].try_into().unwrap()),
+        LINKTYPE_IEEE802_15_4_WITHFCS
+    );
+
+    let mut pos = 24usize;
+    let mut count = 0usize;
+    let mut ack_seen = false;
+    let mut prev_ts_us = 0u64;
+    while pos < raw.len() {
+        assert!(pos + 16 <= raw.len(), "truncated pcap packet header");
+        let ts_sec = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as u64;
+        let ts_usec = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().unwrap()) as u64;
+        let ts_us = ts_sec * 1_000_000 + ts_usec;
+        assert!(
+            ts_us >= prev_ts_us,
+            "pcap packet #{} timestamp {} is out of chronological order (prev {})",
+            count,
+            ts_us,
+            prev_ts_us
+        );
+        prev_ts_us = ts_us;
+        let incl_len = u32::from_le_bytes(raw[pos + 8..pos + 12].try_into().unwrap()) as usize;
+        let orig_len = u32::from_le_bytes(raw[pos + 12..pos + 16].try_into().unwrap()) as usize;
+        assert_eq!(incl_len, orig_len);
+        pos += 16;
+        assert!(pos + incl_len <= raw.len(), "truncated pcap packet body");
+        let frame = &raw[pos..pos + incl_len];
+        assert!(
+            verify_ieee802154_fcs(frame),
+            "captured frame #{} has invalid IEEE 802.15.4 FCS",
+            count
+        );
+        if let Ok(hdr) = parse_header_prefix(&frame[..frame.len() - 2]) {
+            if hdr.fcf.frame_type == FrameType::Ack {
+                ack_seen = true;
+            }
+        }
+        pos += incl_len;
+        count += 1;
+    }
+    assert_eq!(count, expected_packets, "pcap packet count mismatch");
+    assert!(ack_seen, "pcap should contain captured ACK frames");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::medium::OnAirFrame;
+
+    #[test]
+    fn test_scenario_siri_20_bulb_plus_10_thread_burst() {
+        let m = scenario_siri_20_bulb_plus_10_thread_burst();
+        assert!(m.passed);
+        assert_eq!(m.rf_collisions, 0);
+    }
+
+    #[test]
+    fn test_scenario_zigbee_crash_hot_restart_zero_thread_loss() {
+        let m = scenario_zigbee_crash_hot_restart_zero_thread_loss();
+        assert!(m.passed);
+        assert_eq!(m.rf_collisions, 0);
+        assert_eq!(m.soft_resets, 1);
+    }
+
+    #[test]
+    fn test_scenario_sed_poll_storm_and_192us_enh_ack() {
+        let m = scenario_sed_poll_storm_and_192us_enh_ack();
+        assert!(m.passed);
+        assert_eq!(m.rf_collisions, 0);
+    }
+
+    #[test]
+    fn test_scenario_csl_window_protection_and_pcap_export() {
+        let path = std::env::temp_dir().join("open_multipan_test_capture.pcap");
+        let m = scenario_csl_window_protection_and_pcap_export(&path);
+        assert!(m.passed);
+        assert_eq!(m.rf_collisions, 0);
+        assert!(m.csl_deferrals >= 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn adversarial_rf_collision_corrupts_overlapping_frames() {
+        let mut h = SimHarness::new();
+        let fc_before = h.rcp.pan_config(Iid::Thread).unwrap().frame_counter;
+
+        // Frame 1: valid encrypted Thread 2015 uplink from node 0 starting at t = 10_000.
+        let (seq1, f1) = h.thread_nodes[0].build_uplink_frame(b"thread-collision-victim-payload");
+        let s1 = h.thread_nodes[0].node_id();
+        // Frame 2: second transmitter starting mid-payload (after Frame 1's BCMATCH header ends,
+        // before Frame 1's EOF) so BCMATCH fires & prepares pending_ack, then mid-payload collision
+        // forces rcp.on_rx_abort() to discard pending_ack without advancing frame_counter!
+        let (seq2, f2) = h.thread_nodes[1].build_uplink_frame(b"thread-collision-interferer");
+        let s2 = h.thread_nodes[1].node_id();
+
+        let body1 = &f1[..f1.len() - 2];
+        let p1 = parse_header_prefix(body1).unwrap();
+        let bcmatch1_us = 10_000
+            + crate::medium::PHY_OVERHEAD_US
+            + (p1.header_len.min(body1.len()) as u64) * crate::medium::BYTE_AIRTIME_US;
+
+        h.schedule_device_tx(10_000, s1, f1, Some(seq1));
+        h.schedule_device_tx(bcmatch1_us + 64, s2, f2, Some(seq2));
+
+        // Also test simultaneous collision at t = 30_000 (both start at exact same timestamp).
+        let (_, f3) = h.thread_nodes[2].build_uplink_frame(b"simul-a");
+        let s3 = h.thread_nodes[2].node_id();
+        let (_, f4) = h.thread_nodes[3].build_uplink_frame(b"simul-b");
+        let s4 = h.thread_nodes[3].node_id();
+        h.schedule_device_tx(30_000, s3, f3, None);
+        h.schedule_device_tx(30_000, s4, f4, None);
+
+        h.step_to(50_000);
+
+        let m = h.medium.borrow();
+        assert_eq!(
+            m.total_frames(),
+            4,
+            "no ACKs should be sent for collided frames"
+        );
+        assert!(m.transmissions().iter().all(|tx| tx.collided));
+        assert_eq!(m.collision_count(), 2);
+        drop(m);
+
+        assert_eq!(h.rcp.telemetry().rx_frames, 0);
+        assert_eq!(h.rcp.telemetry().enh_acks_sent, 0);
+        assert_eq!(
+            h.rcp.pan_config(Iid::Thread).unwrap().frame_counter,
+            fc_before,
+            "rcp.on_rx_abort() must discard pending_ack without advancing frame_counter"
+        );
+    }
+
+    #[test]
+    fn adversarial_late_ack_beyond_192us_rejected() {
+        use ieee802154_core::aes_ccm::SecurityLevel;
+        use ieee802154_core::frame::{
+            build_enh_ack, Addr, AuxSecurityHeader, EnhAckParams, EnhAckSecurity, KeyIdentifier,
+            MAX_PSDU_LEN,
+        };
+
+        // 1. Direct verify_ack_timing rejection at rx_end_us + 250 us (> 192 + 16 us).
+        let rx_end_us = 10_000u64;
+        let late_tx_start_us = rx_end_us + 250;
+        let err = crate::medium::verify_ack_timing(rx_end_us, late_tx_start_us)
+            .expect_err("ACK at +250 us must be rejected");
+        assert_eq!(err.delta_us, 58);
+
+        // 2. SimThreadNode rejects a cryptographically valid Enh-Ack arriving at rx_end_us + 250 us.
+        let mut node = SimThreadNode::new(
+            0x2001,
+            0x1122_3344_5566_0001,
+            THREAD_PAN_ID,
+            THREAD_COORD_EXT,
+            THREAD_KEY,
+            THREAD_KEY_INDEX,
+        );
+        let (seq, _uplink) = node.build_uplink_frame(b"ping");
+        node.expect_enh_ack(seq, rx_end_us);
+
+        let params = EnhAckParams {
+            seq_num: seq,
+            frame_pending: false,
+            dst_pan_id: Some(THREAD_PAN_ID),
+            dst_addr: Addr::Extended(node.ext_addr),
+            csl_ie: None,
+            security: Some(EnhAckSecurity {
+                key: THREAD_KEY,
+                source_ext_addr: THREAD_COORD_EXT,
+                aux_security: AuxSecurityHeader {
+                    sec_level: SecurityLevel::EncMic32,
+                    key_id: KeyIdentifier::KeyIndex(THREAD_KEY_INDEX),
+                    frame_counter: Some(500),
+                    asn_in_nonce: false,
+                },
+            }),
+            payload: &[],
+        };
+        let mut ack_buf = [0u8; MAX_PSDU_LEN];
+        let ack_len = build_enh_ack(&params, &mut ack_buf).unwrap();
+
+        let late_frame = OnAirFrame {
+            id: 1,
+            tx_start_us: late_tx_start_us,
+            tx_end_us: late_tx_start_us + crate::medium::frame_airtime_us(ack_len),
+            sender: NodeId::Rcp,
+            channel: SHARED_CHANNEL,
+            bytes: crate::medium::PsduBuf::from_slice(&ack_buf[..ack_len]),
+            collided: false,
+            delivered: false,
+            bcmatch_us: None,
+            bcmatch_prefix_len: 0,
+            bcmatch_delivered: false,
+        };
+        let _ = node.on_air_rx(&late_frame);
+        assert_eq!(node.enh_acks_verified, 0);
+        assert_eq!(node.ack_timing_errors, 1);
+    }
+
+    #[test]
+    fn adversarial_tampered_and_replayed_frames_rejected() {
+        use ieee802154_core::crc::ieee802154_fcs;
+        use ieee802154_core::frame::{
+            build_frame, Addr, AddrMode, FrameBuilder, FrameControl, FrameVersion, MAX_PSDU_LEN,
+        };
+        use zigbee_host::aps_zcl::{build_aps_ack, build_zcl_on_off, ApsHeader};
+        use zigbee_host::{
+            encrypt_nwk_frame, HostError, HostEvent, NwkAuxSecHeader, NwkError, NwkFrameControl,
+            NwkHeader, OnOffCmd, CLUSTER_ON_OFF,
+        };
+
+        fn tamper_payload_and_recompute_fcs(orig: &[u8]) -> Vec<u8> {
+            let mut tampered = orig.to_vec();
+            let mid = tampered.len() - 4;
+            tampered[mid] ^= 0x01;
+            let body_len = tampered.len() - 2;
+            let fcs = ieee802154_fcs(&tampered[..body_len]).to_le_bytes();
+            tampered[body_len..].copy_from_slice(&fcs);
+            tampered
+        }
+
+        // 1. SimZigbeeBulb: rejects bit-flipped frame and replayed NWK frame counter.
+        let mut bulb = SimZigbeeBulb::new(0x1001, ZIGBEE_PAN_ID, ZIGBEE_GROUP_ID, ZIGBEE_NWK_KEY);
+        let zcl = build_zcl_on_off(1, OnOffCmd::Off);
+        let aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 1, true);
+        let mut aps_payload = aps.encode();
+        aps_payload.extend_from_slice(&zcl);
+        let nwk_hdr = NwkHeader {
+            frame_ctrl: NwkFrameControl::data_secured(),
+            dst_addr: 0x1001,
+            src_addr: 0x0000,
+            radius: 10,
+            seq_num: 1,
+            dst_ieee: None,
+            src_ieee: None,
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        let nwk_aux = NwkAuxSecHeader::network_key(42, ZIGBEE_COORD_EXT, 0);
+        let enc_nwk = encrypt_nwk_frame(&nwk_hdr, &nwk_aux, &aps_payload, &ZIGBEE_NWK_KEY).unwrap();
+        let mac_fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(1),
+            dst_pan_id: Some(ZIGBEE_PAN_ID),
+            dst_addr: Addr::Short(0x1001),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x0000),
+            aux_security: None,
+            header_ies: &[],
+            payload: &enc_nwk,
+        };
+        let mut psdu = [0u8; MAX_PSDU_LEN];
+        let n = build_frame(&mac_fb, &mut psdu).unwrap();
+        let valid_zb_bytes = psdu[..n].to_vec();
+        let tampered_zb_bytes = tamper_payload_and_recompute_fcs(&valid_zb_bytes);
+
+        let mk_air = |bytes: Vec<u8>| OnAirFrame {
+            id: 1,
+            tx_start_us: 1_000,
+            tx_end_us: 2_000,
+            sender: NodeId::Rcp,
+            channel: SHARED_CHANNEL,
+            bytes: crate::medium::PsduBuf::from_slice(&bytes),
+            collided: false,
+            delivered: false,
+            bcmatch_us: None,
+            bcmatch_prefix_len: 0,
+            bcmatch_delivered: false,
+        };
+
+        let _ = bulb.on_air_rx(&mk_air(tampered_zb_bytes));
+        assert!(bulb.on, "tampered Zigbee frame must not toggle bulb");
+        assert_eq!(bulb.rx_frames, 0);
+        assert_eq!(bulb.crypto_errors, 1);
+
+        let _ = bulb.on_air_rx(&mk_air(valid_zb_bytes.clone()));
+        assert!(!bulb.on, "valid Zigbee frame must turn bulb OFF");
+        assert_eq!(bulb.rx_frames, 1);
+
+        let _ = bulb.on_air_rx(&mk_air(valid_zb_bytes));
+        assert_eq!(bulb.rx_frames, 1, "replayed Zigbee frame must be dropped");
+        assert_eq!(bulb.replay_drops, 1);
+
+        // 2. SimThreadNode: rejects bit-flipped frame and replayed MAC frame counter.
+        let mut node = SimThreadNode::new(
+            0x2001,
+            0x1122_3344_5566_0001,
+            THREAD_PAN_ID,
+            THREAD_COORD_EXT,
+            THREAD_KEY,
+            THREAD_KEY_INDEX,
+        );
+        let valid_thread_bytes = crate::devices::build_encrypted_thread_frame(
+            7,
+            node.ext_addr,
+            THREAD_COORD_EXT,
+            &THREAD_KEY,
+            THREAD_KEY_INDEX,
+            77,
+            false,
+            b"MATTER:OFF",
+        );
+        let tampered_thread_bytes = tamper_payload_and_recompute_fcs(&valid_thread_bytes);
+
+        let _ = node.on_air_rx(&mk_air(tampered_thread_bytes));
+        assert!(node.on, "tampered Thread frame must not toggle node");
+        assert_eq!(node.rx_commands, 0);
+        assert_eq!(node.crypto_errors, 1);
+
+        let _ = node.on_air_rx(&mk_air(valid_thread_bytes.clone()));
+        assert!(!node.on, "valid Thread frame must turn node OFF");
+        assert_eq!(node.rx_commands, 1);
+
+        let _ = node.on_air_rx(&mk_air(valid_thread_bytes));
+        assert_eq!(node.rx_commands, 1, "replayed Thread frame must be dropped");
+        assert_eq!(node.replay_drops, 1);
+
+        // 3. ZigbeeHost: rejects bit-flipped and replayed incoming NWK frames.
+        let mut zb_host = ZigbeeHost::new(ZigbeeHostConfig::new(
+            ZIGBEE_PAN_ID,
+            ZIGBEE_COORD_EXT,
+            ZIGBEE_NWK_KEY,
+            SHARED_CHANNEL,
+        ));
+        let aps_ack = build_aps_ack(&aps);
+        let bulb_ext = 0x000B_57FF_FE00_1001u64;
+        let rx_nwk_hdr = NwkHeader {
+            frame_ctrl: NwkFrameControl::data_secured(),
+            dst_addr: 0x0000,
+            src_addr: 0x1001,
+            radius: 10,
+            seq_num: 3,
+            dst_ieee: None,
+            src_ieee: None,
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        let rx_nwk_aux = NwkAuxSecHeader::network_key(99, bulb_ext, 0);
+        let rx_enc_nwk =
+            encrypt_nwk_frame(&rx_nwk_hdr, &rx_nwk_aux, &aps_ack, &ZIGBEE_NWK_KEY).unwrap();
+        let rx_mac_fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(9),
+            dst_pan_id: Some(ZIGBEE_PAN_ID),
+            dst_addr: Addr::Short(0x0000),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x1001),
+            aux_security: None,
+            header_ies: &[],
+            payload: &rx_enc_nwk,
+        };
+        let mut rx_psdu = [0u8; MAX_PSDU_LEN];
+        let rx_n = build_frame(&rx_mac_fb, &mut rx_psdu).unwrap();
+        let valid_rx_mac = rx_psdu[..rx_n].to_vec();
+        let tampered_rx_mac = tamper_payload_and_recompute_fcs(&valid_rx_mac);
+
+        let wrap_spinel = |mac: &[u8]| -> Vec<u8> {
+            let mut buf = [0u8; 256];
+            let len = encode_spinel_frame(
+                &SpinelFrame {
+                    header: SpinelHeader::new(Iid::Zigbee, 0),
+                    cmd: SpinelCmd::PropValueIs,
+                    prop: Some(SpinelProp::StreamRaw),
+                    payload: mac,
+                },
+                &mut buf,
+            )
+            .unwrap();
+            buf[..len].to_vec()
+        };
+
+        let tampered_sp = wrap_spinel(&tampered_rx_mac);
+        assert!(matches!(
+            zb_host.handle_spinel_rx(&tampered_sp, 5_000),
+            Err(HostError::Nwk(NwkError::Crypto(_)))
+        ));
+
+        let valid_sp = wrap_spinel(&valid_rx_mac);
+        assert!(matches!(
+            zb_host.handle_spinel_rx(&valid_sp, 6_000),
+            Ok(HostEvent::ApsAck {
+                src_addr: 0x1001,
+                ..
+            })
+        ));
+
+        assert_eq!(
+            zb_host.handle_spinel_rx(&valid_sp, 7_000),
+            Err(HostError::Nwk(NwkError::ReplayDetected))
+        );
+
+        // 4. SimZigbeeBulb: rejects unsecured NWK injection (security = false).
+        let mut bulb_unsec =
+            SimZigbeeBulb::new(0x1002, ZIGBEE_PAN_ID, ZIGBEE_GROUP_ID, ZIGBEE_NWK_KEY);
+        let mut unsec_fcf = NwkFrameControl::data_secured();
+        unsec_fcf.security = false;
+        let unsec_nwk_hdr = NwkHeader {
+            frame_ctrl: unsec_fcf,
+            dst_addr: 0x1002,
+            src_addr: 0x0000,
+            radius: 10,
+            seq_num: 1,
+            dst_ieee: None,
+            src_ieee: None,
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        let mut unsec_nwk = unsec_nwk_hdr.encode();
+        unsec_nwk.extend_from_slice(&aps_payload);
+        let unsec_mac_fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(2),
+            dst_pan_id: Some(ZIGBEE_PAN_ID),
+            dst_addr: Addr::Short(0x1002),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x0000),
+            aux_security: None,
+            header_ies: &[],
+            payload: &unsec_nwk,
+        };
+        let mut unsec_psdu = [0u8; MAX_PSDU_LEN];
+        let unsec_n = build_frame(&unsec_mac_fb, &mut unsec_psdu).unwrap();
+        let _ = bulb_unsec.on_air_rx(&mk_air(unsec_psdu[..unsec_n].to_vec()));
+        assert!(
+            bulb_unsec.on,
+            "unsecured Zigbee NWK injection must not toggle bulb"
+        );
+        assert_eq!(bulb_unsec.rx_frames, 0);
+        assert_eq!(bulb_unsec.crypto_errors, 1);
+
+        // 5. SecurityLevel::None Thread forgery must be rejected by decrypt_thread_frame & SimThreadNode.
+        use ieee802154_core::aes_ccm::SecurityLevel;
+        use ieee802154_core::frame::{
+            build_enh_ack, AuxSecurityHeader, EnhAckParams, EnhAckSecurity, KeyIdentifier,
+        };
+        let mut node_sec0 = SimThreadNode::new(
+            0x2002,
+            0x1122_3344_5566_0002,
+            THREAD_PAN_ID,
+            THREAD_COORD_EXT,
+            THREAD_KEY,
+            THREAD_KEY_INDEX,
+        );
+        let forged_sec0_fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Extended,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(15),
+            dst_pan_id: None,
+            dst_addr: Addr::Extended(node_sec0.ext_addr),
+            src_pan_id: None,
+            src_addr: Addr::Extended(THREAD_COORD_EXT),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::None,
+                key_id: KeyIdentifier::KeyIndex(THREAD_KEY_INDEX),
+                frame_counter: Some(999),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: b"MATTER:OFF",
+        };
+        let mut forged_sec0_buf = [0u8; MAX_PSDU_LEN];
+        let forged_sec0_len = build_frame(&forged_sec0_fb, &mut forged_sec0_buf).unwrap();
+        assert!(
+            crate::devices::decrypt_thread_frame(
+                &forged_sec0_buf[..forged_sec0_len],
+                THREAD_COORD_EXT,
+                &THREAD_KEY,
+            )
+            .is_err(),
+            "decrypt_thread_frame must reject SecurityLevel::None"
+        );
+        let _ = node_sec0.on_air_rx(&mk_air(forged_sec0_buf[..forged_sec0_len].to_vec()));
+        assert!(
+            node_sec0.on,
+            "SecurityLevel::None Thread forgery must not toggle node"
+        );
+        assert_eq!(node_sec0.rx_commands, 0);
+        assert_eq!(node_sec0.crypto_errors, 1);
+
+        // 6. SimSleepyDevice: rejects tampered and replayed 2015 Enh-Acks.
+        let mut sed = SimSleepyDevice::new(
+            0x3004,
+            0xAA00_BB00_CC00_0004,
+            THREAD_PAN_ID,
+            THREAD_COORD_SHORT,
+            THREAD_COORD_EXT,
+            true,
+            Some(THREAD_KEY),
+            THREAD_KEY_INDEX,
+            true,
+        );
+        let enh_params = EnhAckParams {
+            seq_num: 1,
+            frame_pending: true,
+            dst_pan_id: Some(THREAD_PAN_ID),
+            dst_addr: Addr::Extended(sed.ext_addr),
+            csl_ie: None,
+            security: Some(EnhAckSecurity {
+                key: THREAD_KEY,
+                source_ext_addr: THREAD_COORD_EXT,
+                aux_security: AuxSecurityHeader {
+                    sec_level: SecurityLevel::EncMic32,
+                    key_id: KeyIdentifier::KeyIndex(THREAD_KEY_INDEX),
+                    frame_counter: Some(500),
+                    asn_in_nonce: false,
+                },
+            }),
+            payload: &[],
+        };
+        let mut enh_buf = [0u8; MAX_PSDU_LEN];
+        let enh_len = build_enh_ack(&enh_params, &mut enh_buf).unwrap();
+        let valid_enh = enh_buf[..enh_len].to_vec();
+        let tampered_enh = tamper_payload_and_recompute_fcs(&valid_enh);
+
+        let mk_sed_ack = |bytes: Vec<u8>, tx_start_us: u64| OnAirFrame {
+            id: 2,
+            tx_start_us,
+            tx_end_us: tx_start_us + crate::medium::frame_airtime_us(bytes.len()),
+            sender: NodeId::Rcp,
+            channel: SHARED_CHANNEL,
+            bytes: crate::medium::PsduBuf::from_slice(&bytes),
+            collided: false,
+            delivered: false,
+            bcmatch_us: None,
+            bcmatch_prefix_len: 0,
+            bcmatch_delivered: false,
+        };
+
+        // Tampered Enh-Ack -> crypto_errors == 1, acks_verified == 0.
+        sed.expect_ack(1, 10_000);
+        sed.on_air_rx(&mk_sed_ack(tampered_enh, 10_192));
+        assert_eq!(sed.crypto_errors, 1);
+        assert_eq!(sed.acks_verified, 0);
+
+        // Valid Enh-Ack with FC=500 -> acks_verified == 1.
+        sed.expect_ack(1, 20_000);
+        sed.on_air_rx(&mk_sed_ack(valid_enh.clone(), 20_192));
+        assert_eq!(sed.acks_verified, 1);
+        assert_eq!(sed.replay_drops, 0);
+
+        // Replayed Enh-Ack with same FC=500 -> replay_drops == 1, acks_verified stays 1.
+        sed.expect_ack(1, 30_000);
+        sed.on_air_rx(&mk_sed_ack(valid_enh, 30_192));
+        assert_eq!(sed.acks_verified, 1, "replayed SED Enh-Ack must be dropped");
+        assert_eq!(sed.replay_drops, 1);
+    }
+
+    #[test]
+    fn adversarial_off_channel_frame_ignored() {
+        let mut h = SimHarness::new();
+        assert_eq!(h.rcp.channel(), SHARED_CHANNEL);
+
+        // Transmit a valid encrypted Thread 2015 uplink frame on channel 20 (RCP is tuned to 15).
+        let (_, frame) = h.thread_nodes[0].build_uplink_frame(b"off-channel-frame");
+        let sender = h.thread_nodes[0].node_id();
+        h.medium.borrow_mut().transmit(sender, 20, 10_000, &frame);
+
+        h.step_to(25_000);
+
+        assert_eq!(
+            h.rcp.telemetry().rx_frames,
+            0,
+            "off-channel frame must be ignored by RCP"
+        );
+        assert_eq!(h.rcp.telemetry().enh_acks_sent, 0);
+        assert_eq!(h.thread_host.rx_stream_raw_count, 0);
+    }
+
+    #[test]
+    fn thread_csl_enqueue_wakes_rcp_poll_after_zigbee_deferred_local() {
+        let mut h = SimHarness::new();
+        h.step_to(48_000);
+
+        // Reserve Thread CSL window [50_000, 60_000) via Spinel IID 0.
+        let csl_win_sp = h.thread_host.reserve_csl_window_spinel(50_000, 60_000);
+        h.send_host_spinel(HostPort::Thread, &csl_win_sp);
+        h.pump_bridge_to_rcp();
+        h.pump_bridge_to_hosts();
+
+        // Enqueue a Zigbee unicast at t = 48_000 whose airtime overlaps [50_000, 60_000).
+        h.zigbee_host.command_unicast_zcl(
+            0x1001,
+            1,
+            zigbee_host::CLUSTER_ON_OFF,
+            zigbee_host::aps_zcl::build_zcl_on_off(1, zigbee_host::OnOffCmd::Off),
+        );
+        let zb_tx = h.zigbee_host.tick(48_000);
+        assert_eq!(zb_tx.len(), 1);
+        h.send_host_spinel(HostPort::Zigbee, &zb_tx[0]);
+
+        // Step to 49_000: step_to() polls RCP, hits DeferredLocal { retry_after_us: 60_000 },
+        // and parks rcp_poll_ready_us at 60_000 (not in CCA backoff).
+        h.step_to(49_000);
+        assert!(h.rcp.telemetry().csl_deferrals >= 1);
+        assert_eq!(h.rcp_poll_ready_us, 60_000);
+        assert!(!h.rcp_poll_in_backoff);
+
+        // At t = 49_000, enqueue a Thread CSL frame scheduled inside [50_000, 60_000) at 52_000.
+        let target_ext = h.thread_nodes[0].ext_addr;
+        let csl_sp = h
+            .thread_host
+            .build_scheduled_light_command_spinel(target_ext, false, 52_000, true);
+        h.send_host_spinel(HostPort::Thread, &csl_sp);
+        h.pump_bridge_to_rcp();
+
+        // Enqueuing Thread CSL frame must wake rcp_poll_ready_us immediately.
+        assert_eq!(
+            h.rcp_poll_ready_us, 0,
+            "enqueuing Thread CSL frame after DeferredLocal must wake rcp_poll_ready_us"
+        );
+
+        // Step only up to 59_999: Thread CSL frame MUST transmit inside [50_000, 60_000)!
+        h.step_to(59_999);
+        assert!(
+            !h.thread_nodes[0].on,
+            "Thread CSL frame must transmit and turn off node 0 inside [50_000, 60_000)"
+        );
+        let rcp_csl_tx = h
+            .medium
+            .borrow()
+            .transmissions()
+            .iter()
+            .find(|f| f.sender == NodeId::Rcp && f.tx_start_us >= 50_000 && f.tx_start_us < 60_000)
+            .cloned()
+            .expect("RCP must transmit Thread CSL frame inside [50_000, 60_000)");
+        assert_eq!(rcp_csl_tx.tx_start_us, 52_000);
+        assert!(
+            h.bulbs[0].on,
+            "deferred Zigbee frame must still wait until after CSL window ends at 60_000"
+        );
+
+        // Stepping past 60_000 lets the deferred Zigbee frame complete cleanly with 0 collisions.
+        h.step_to(90_000);
+        assert!(
+            !h.bulbs[0].on,
+            "deferred Zigbee frame must complete after 60_000"
+        );
+        assert_eq!(h.medium.borrow().collision_count(), 0);
+    }
+}

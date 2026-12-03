@@ -1,0 +1,15 @@
+[package]
+name = "esp32s3-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Hardware-abstracted ESP32-S3 dual-CDC USB bridge firmware core for ZBT-2 Multi-PAN (Thread + Zigbee) replacing host-side cpcd"
+
+[features]
+default = []
+std = []
+
+[dependencies]

@@ -1,0 +1,47 @@
+name: Hardware HAL & Device Quirk Report
+description: Report RadioHal bring-up progress (ESP32-H2, nRF54L15, EFR32) or COTS Zigbee/Thread device quirks
+title: "[hw]: "
+labels: ["hardware"]
+body:
+  - type: dropdown
+    id: report_type
+    attributes:
+      label: Report Type
+      options:
+        - RadioHal Bring-Up (new MCU / radio driver)
+        - ESP32-S3 Dual-CDC Bridge Bring-Up
+        - COTS Zigbee / Thread Device Quirk (bulb, sensor, router)
+        - Timing / 192 us Enh-Ack Measurement
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Target Hardware / Device Model
+      description: MCU, dev board, radio chip, or COTS device vendor/model/firmware version.
+      placeholder: "e.g. ESP32-H2-DevKitM-1, nRF54L15-DK, IKEA TRADFRI LED2109G6 fw 2.4.5"
+    validations:
+      required: true
+
+  - type: input
+    id: channel_topology
+    attributes:
+      label: Channel & Network Topology
+      description: Shared IEEE 802.15.4 channel, Thread/Zigbee PAN IDs, and approximate device count.
+      placeholder: "e.g. Channel 15, Thread + 20 Zigbee routers + 8 sleepy sensors"
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Observations, Measurements & Quirks
+      description: Include BCMATCH / Enh-Ack turnaround timings (us), SourceMatchTable hit rates, or non-standard device behavior (e.g., ignoring APS Groupcast, broken FPB handling).
+    validations:
+      required: true
+
+  - type: textarea
+    id: captures
+    attributes:
+      label: Logic Analyzer / Sniffer Captures / Logs
+      description: Optional Wireshark 802.15.4 capture summaries, GPIO timing traces, or serial logs.
+      render: text

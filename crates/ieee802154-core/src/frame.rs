@@ -1,0 +1,1283 @@
+//! Full IEEE 802.15.4-2015 MAC frame parser & builder (`#![no_std]`).
+//!
+//! Includes:
+//! - Legacy (2003/2006) and 2015 PAN ID compression tables
+//! - Auxiliary Security Header (security levels 0..7, key ID modes 0..3)
+//! - Header IEs including Thread CSL IE (`0x1A`) and Header Termination 1/2 (`0x7E`/`0x7F`)
+//! - Fast mid-frame [`parse_header_prefix`] for radio `BCMATCH` ISR inspection
+//! - Full [`parse_frame`], [`build_frame`], [`build_imm_ack`], and encrypted/CSL [`build_enh_ack`]
+
+use crate::aes_ccm::{
+    build_nonce, ccm_star_encrypt, ccm_star_encrypt_with_cipher, Aes128, CcmError, SecurityLevel,
+};
+use crate::crc::{ieee802154_fcs, verify_ieee802154_fcs};
+
+/// Maximum IEEE 802.15.4 PHY PSDU length (127 bytes, including 2-byte FCS).
+pub const MAX_PSDU_LEN: usize = 127;
+
+/// Header IE Element ID for Thread CSL IE (IEEE 802.15.4-2015 Table 7-7).
+pub const IE_ID_CSL: u8 = 0x1A;
+/// Header IE Element ID for Header Termination 1 (followed by Payload IEs).
+pub const IE_ID_HEADER_TERM_1: u8 = 0x7E;
+/// Header IE Element ID for Header Termination 2 (followed by MAC payload).
+pub const IE_ID_HEADER_TERM_2: u8 = 0x7F;
+
+/// Errors returned by IEEE 802.15.4 frame parsing or building.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    /// Input slice is too short for the expected header/body/FCS.
+    TooShort,
+    /// Trailing 2-byte IEEE 802.15.4 FCS mismatch.
+    InvalidFcs,
+    /// Unsupported or reserved frame type bits.
+    InvalidFrameType,
+    /// Unsupported or reserved frame version bits.
+    InvalidFrameVersion,
+    /// Reserved addressing mode (`0b01`).
+    InvalidAddrMode,
+    /// Invalid PAN ID presence combination for the frame's addressing modes/version.
+    InvalidPanIdCompression,
+    /// Malformed Auxiliary Security Header.
+    InvalidSecurityHeader,
+    /// Malformed Header IE (e.g., Payload IE bit set in Header IE list, or truncated).
+    InvalidIe,
+    /// Output buffer is too small to hold the encoded frame.
+    BufferTooSmall,
+    /// Underlying AES-128-CCM* error.
+    Crypto(CcmError),
+}
+
+impl From<CcmError> for FrameError {
+    fn from(e: CcmError) -> Self {
+        Self::Crypto(e)
+    }
+}
+
+/// IEEE 802.15.4 MAC Frame Type (FCF bits 0..3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FrameType {
+    Beacon = 0,
+    Data = 1,
+    Ack = 2,
+    MacCommand = 3,
+}
+
+impl FrameType {
+    pub const fn from_u8(v: u8) -> Result<Self, FrameError> {
+        match v {
+            0 => Ok(Self::Beacon),
+            1 => Ok(Self::Data),
+            2 => Ok(Self::Ack),
+            3 => Ok(Self::MacCommand),
+            _ => Err(FrameError::InvalidFrameType),
+        }
+    }
+}
+
+/// IEEE 802.15.4 MAC Frame Version (FCF bits 12..14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FrameVersion {
+    Ieee2003 = 0,
+    Ieee2006 = 1,
+    Ieee2015 = 2,
+}
+
+impl FrameVersion {
+    pub const fn from_u8(v: u8) -> Result<Self, FrameError> {
+        match v {
+            0 => Ok(Self::Ieee2003),
+            1 => Ok(Self::Ieee2006),
+            2 => Ok(Self::Ieee2015),
+            _ => Err(FrameError::InvalidFrameVersion),
+        }
+    }
+}
+
+/// IEEE 802.15.4 Addressing Mode (FCF bits 10..12 / 14..16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AddrMode {
+    None = 0,
+    Short = 2,
+    Extended = 3,
+}
+
+impl AddrMode {
+    pub const fn from_u8(v: u8) -> Result<Self, FrameError> {
+        match v {
+            0 => Ok(Self::None),
+            2 => Ok(Self::Short),
+            3 => Ok(Self::Extended),
+            _ => Err(FrameError::InvalidAddrMode),
+        }
+    }
+}
+
+/// IEEE 802.15.4 MAC address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Addr {
+    None,
+    Short(u16),
+    Extended(u64),
+}
+
+impl Addr {
+    pub const fn mode(self) -> AddrMode {
+        match self {
+            Self::None => AddrMode::None,
+            Self::Short(_) => AddrMode::Short,
+            Self::Extended(_) => AddrMode::Extended,
+        }
+    }
+}
+
+/// Decoded 16-bit IEEE 802.15.4 Frame Control Field (FCF).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameControl {
+    pub frame_type: FrameType,
+    pub security_enabled: bool,
+    pub frame_pending: bool,
+    pub ack_request: bool,
+    pub pan_id_compression: bool,
+    pub seq_num_suppression: bool,
+    pub ie_present: bool,
+    pub dst_addr_mode: AddrMode,
+    pub frame_version: FrameVersion,
+    pub src_addr_mode: AddrMode,
+}
+
+impl FrameControl {
+    /// Decode a 16-bit little-endian FCF value.
+    #[inline]
+    pub fn from_u16(raw: u16) -> Result<Self, FrameError> {
+        let frame_type = FrameType::from_u8((raw & 0x0007) as u8)?;
+        let security_enabled = (raw & (1 << 3)) != 0;
+        let frame_pending = (raw & (1 << 4)) != 0;
+        let ack_request = (raw & (1 << 5)) != 0;
+        let pan_id_compression = (raw & (1 << 6)) != 0;
+        let seq_num_suppression = (raw & (1 << 8)) != 0;
+        let ie_present = (raw & (1 << 9)) != 0;
+        let dst_addr_mode = AddrMode::from_u8(((raw >> 10) & 0x03) as u8)?;
+        let frame_version = FrameVersion::from_u8(((raw >> 12) & 0x03) as u8)?;
+        let src_addr_mode = AddrMode::from_u8(((raw >> 14) & 0x03) as u8)?;
+
+        Ok(Self {
+            frame_type,
+            security_enabled,
+            frame_pending,
+            ack_request,
+            pan_id_compression,
+            seq_num_suppression,
+            ie_present,
+            dst_addr_mode,
+            frame_version,
+            src_addr_mode,
+        })
+    }
+
+    /// Encode into a 16-bit FCF value (transmitted little-endian).
+    #[inline]
+    pub const fn to_u16(&self) -> u16 {
+        (self.frame_type as u16)
+            | ((self.security_enabled as u16) << 3)
+            | ((self.frame_pending as u16) << 4)
+            | ((self.ack_request as u16) << 5)
+            | ((self.pan_id_compression as u16) << 6)
+            | ((self.seq_num_suppression as u16) << 8)
+            | ((self.ie_present as u16) << 9)
+            | ((self.dst_addr_mode as u16) << 10)
+            | ((self.frame_version as u16) << 12)
+            | ((self.src_addr_mode as u16) << 14)
+    }
+}
+
+/// Determine `(dst_pan_present, src_pan_present)` according to IEEE 802.15.4-2015
+/// Table 7-2 (for `FrameVersion::Ieee2015`) or legacy 2003/2006 rules.
+#[inline]
+pub const fn pan_id_presence(fcf: &FrameControl) -> (bool, bool) {
+    match fcf.frame_version {
+        FrameVersion::Ieee2003 | FrameVersion::Ieee2006 => {
+            match (fcf.dst_addr_mode, fcf.src_addr_mode) {
+                (AddrMode::None, AddrMode::None) => (false, false),
+                (AddrMode::None, _) => (false, true),
+                (_, AddrMode::None) => (true, false),
+                (_, _) => (true, !fcf.pan_id_compression),
+            }
+        }
+        FrameVersion::Ieee2015 => {
+            match (fcf.dst_addr_mode, fcf.src_addr_mode, fcf.pan_id_compression) {
+                (AddrMode::None, AddrMode::None, false) => (false, false),
+                (AddrMode::None, AddrMode::None, true) => (true, false),
+                (AddrMode::Short | AddrMode::Extended, AddrMode::None, false) => (true, false),
+                (AddrMode::Short | AddrMode::Extended, AddrMode::None, true) => (false, false),
+                (AddrMode::None, AddrMode::Short | AddrMode::Extended, false) => (false, true),
+                (AddrMode::None, AddrMode::Short | AddrMode::Extended, true) => (false, false),
+                (AddrMode::Extended, AddrMode::Extended, false) => (true, false),
+                (AddrMode::Extended, AddrMode::Extended, true) => (false, false),
+                (AddrMode::Short, AddrMode::Short, false)
+                | (AddrMode::Short, AddrMode::Extended, false)
+                | (AddrMode::Extended, AddrMode::Short, false) => (true, true),
+                (AddrMode::Short, AddrMode::Short, true)
+                | (AddrMode::Short, AddrMode::Extended, true)
+                | (AddrMode::Extended, AddrMode::Short, true) => (true, false),
+            }
+        }
+    }
+}
+
+/// Compute the required `pan_id_compression` bit for a desired address & PAN ID presence.
+pub const fn compute_pan_id_compression(
+    version: FrameVersion,
+    dst: AddrMode,
+    src: AddrMode,
+    dst_pan_present: bool,
+    src_pan_present: bool,
+) -> Result<bool, FrameError> {
+    match version {
+        FrameVersion::Ieee2003 | FrameVersion::Ieee2006 => {
+            match (dst, src, dst_pan_present, src_pan_present) {
+                (AddrMode::None, AddrMode::None, false, false) => Ok(false),
+                (AddrMode::None, AddrMode::Short | AddrMode::Extended, false, true) => Ok(false),
+                (AddrMode::Short | AddrMode::Extended, AddrMode::None, true, false) => Ok(false),
+                (
+                    AddrMode::Short | AddrMode::Extended,
+                    AddrMode::Short | AddrMode::Extended,
+                    true,
+                    true,
+                ) => Ok(false),
+                (
+                    AddrMode::Short | AddrMode::Extended,
+                    AddrMode::Short | AddrMode::Extended,
+                    true,
+                    false,
+                ) => Ok(true),
+                _ => Err(FrameError::InvalidPanIdCompression),
+            }
+        }
+        FrameVersion::Ieee2015 => match (dst, src, dst_pan_present, src_pan_present) {
+            (AddrMode::None, AddrMode::None, false, false) => Ok(false),
+            (AddrMode::None, AddrMode::None, true, false) => Ok(true),
+            (AddrMode::Short | AddrMode::Extended, AddrMode::None, true, false) => Ok(false),
+            (AddrMode::Short | AddrMode::Extended, AddrMode::None, false, false) => Ok(true),
+            (AddrMode::None, AddrMode::Short | AddrMode::Extended, false, true) => Ok(false),
+            (AddrMode::None, AddrMode::Short | AddrMode::Extended, false, false) => Ok(true),
+            (AddrMode::Extended, AddrMode::Extended, true, false) => Ok(false),
+            (AddrMode::Extended, AddrMode::Extended, false, false) => Ok(true),
+            (AddrMode::Short, AddrMode::Short, true, true)
+            | (AddrMode::Short, AddrMode::Extended, true, true)
+            | (AddrMode::Extended, AddrMode::Short, true, true) => Ok(false),
+            (AddrMode::Short, AddrMode::Short, true, false)
+            | (AddrMode::Short, AddrMode::Extended, true, false)
+            | (AddrMode::Extended, AddrMode::Short, true, false) => Ok(true),
+            _ => Err(FrameError::InvalidPanIdCompression),
+        },
+    }
+}
+
+/// Key Identifier Mode in the Auxiliary Security Header (bits 3..5 of Security Control).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KeyIdMode {
+    Implicit = 0,
+    KeyIndex = 1,
+    KeySource4Index = 2,
+    KeySource8Index = 3,
+}
+
+impl KeyIdMode {
+    pub const fn from_u8(v: u8) -> Result<Self, FrameError> {
+        match v {
+            0 => Ok(Self::Implicit),
+            1 => Ok(Self::KeyIndex),
+            2 => Ok(Self::KeySource4Index),
+            3 => Ok(Self::KeySource8Index),
+            _ => Err(FrameError::InvalidSecurityHeader),
+        }
+    }
+}
+
+/// Key Identifier field of the Auxiliary Security Header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyIdentifier {
+    Implicit,
+    KeyIndex(u8),
+    KeySource4Index { key_source: [u8; 4], key_index: u8 },
+    KeySource8Index { key_source: [u8; 8], key_index: u8 },
+}
+
+impl KeyIdentifier {
+    pub const fn mode(&self) -> KeyIdMode {
+        match self {
+            Self::Implicit => KeyIdMode::Implicit,
+            Self::KeyIndex(_) => KeyIdMode::KeyIndex,
+            Self::KeySource4Index { .. } => KeyIdMode::KeySource4Index,
+            Self::KeySource8Index { .. } => KeyIdMode::KeySource8Index,
+        }
+    }
+
+    pub const fn key_index(&self) -> Option<u8> {
+        match self {
+            Self::Implicit => None,
+            Self::KeyIndex(idx)
+            | Self::KeySource4Index { key_index: idx, .. }
+            | Self::KeySource8Index { key_index: idx, .. } => Some(*idx),
+        }
+    }
+}
+
+/// IEEE 802.15.4 Auxiliary Security Header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuxSecurityHeader {
+    pub sec_level: SecurityLevel,
+    pub key_id: KeyIdentifier,
+    pub frame_counter: Option<u32>,
+    pub asn_in_nonce: bool,
+}
+
+impl AuxSecurityHeader {
+    /// Parse an Auxiliary Security Header from `bytes`, returning `(header, bytes_consumed)`.
+    pub fn parse(bytes: &[u8]) -> Result<(Self, usize), FrameError> {
+        if bytes.is_empty() {
+            return Err(FrameError::TooShort);
+        }
+        let sc = bytes[0];
+        let sec_level =
+            SecurityLevel::from_u8(sc & 0x07).ok_or(FrameError::InvalidSecurityHeader)?;
+        let key_id_mode = KeyIdMode::from_u8((sc >> 3) & 0x03)?;
+        let fc_suppressed = (sc & (1 << 5)) != 0;
+        let asn_in_nonce = (sc & (1 << 6)) != 0;
+
+        let mut pos = 1;
+        let frame_counter = if fc_suppressed {
+            None
+        } else {
+            if bytes.len() < pos + 4 {
+                return Err(FrameError::TooShort);
+            }
+            let fc =
+                u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+            pos += 4;
+            Some(fc)
+        };
+
+        let key_id = match key_id_mode {
+            KeyIdMode::Implicit => KeyIdentifier::Implicit,
+            KeyIdMode::KeyIndex => {
+                if bytes.len() < pos + 1 {
+                    return Err(FrameError::TooShort);
+                }
+                let idx = bytes[pos];
+                pos += 1;
+                KeyIdentifier::KeyIndex(idx)
+            }
+            KeyIdMode::KeySource4Index => {
+                if bytes.len() < pos + 5 {
+                    return Err(FrameError::TooShort);
+                }
+                let mut ks = [0u8; 4];
+                ks.copy_from_slice(&bytes[pos..pos + 4]);
+                let idx = bytes[pos + 4];
+                pos += 5;
+                KeyIdentifier::KeySource4Index {
+                    key_source: ks,
+                    key_index: idx,
+                }
+            }
+            KeyIdMode::KeySource8Index => {
+                if bytes.len() < pos + 9 {
+                    return Err(FrameError::TooShort);
+                }
+                let mut ks = [0u8; 8];
+                ks.copy_from_slice(&bytes[pos..pos + 8]);
+                let idx = bytes[pos + 8];
+                pos += 9;
+                KeyIdentifier::KeySource8Index {
+                    key_source: ks,
+                    key_index: idx,
+                }
+            }
+        };
+
+        Ok((
+            Self {
+                sec_level,
+                key_id,
+                frame_counter,
+                asn_in_nonce,
+            },
+            pos,
+        ))
+    }
+
+    /// Encode this Auxiliary Security Header into `out`, returning bytes written.
+    #[inline]
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, FrameError> {
+        let fc_suppressed = self.frame_counter.is_none();
+        let sc: u8 = (self.sec_level as u8)
+            | ((self.key_id.mode() as u8) << 3)
+            | ((fc_suppressed as u8) << 5)
+            | ((self.asn_in_nonce as u8) << 6);
+
+        let key_len = match self.key_id {
+            KeyIdentifier::Implicit => 0,
+            KeyIdentifier::KeyIndex(_) => 1,
+            KeyIdentifier::KeySource4Index { .. } => 5,
+            KeyIdentifier::KeySource8Index { .. } => 9,
+        };
+        let total = 1 + if fc_suppressed { 0 } else { 4 } + key_len;
+        if out.len() < total {
+            return Err(FrameError::BufferTooSmall);
+        }
+
+        let mut pos = 0;
+        out[pos] = sc;
+        pos += 1;
+        if let Some(fc) = self.frame_counter {
+            out[pos..pos + 4].copy_from_slice(&fc.to_le_bytes());
+            pos += 4;
+        }
+        match self.key_id {
+            KeyIdentifier::Implicit => {}
+            KeyIdentifier::KeyIndex(idx) => {
+                out[pos] = idx;
+                pos += 1;
+            }
+            KeyIdentifier::KeySource4Index {
+                key_source,
+                key_index,
+            } => {
+                out[pos..pos + 4].copy_from_slice(&key_source);
+                out[pos + 4] = key_index;
+                pos += 5;
+            }
+            KeyIdentifier::KeySource8Index {
+                key_source,
+                key_index,
+            } => {
+                out[pos..pos + 8].copy_from_slice(&key_source);
+                out[pos + 8] = key_index;
+                pos += 9;
+            }
+        }
+        Ok(pos)
+    }
+}
+
+/// Thread CSL Header Information Element (`element_id = 0x1A`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CslIe {
+    pub csl_phase: u16,
+    pub csl_period: u16,
+}
+
+/// Parsed Header Information Element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderIe<'a> {
+    Csl(CslIe),
+    HeaderTermination1,
+    HeaderTermination2,
+    Unknown { element_id: u8, data: &'a [u8] },
+}
+
+/// Encode a single Header IE into `out`, returning bytes written.
+#[inline]
+pub fn encode_header_ie(ie: HeaderIe<'_>, out: &mut [u8]) -> Result<usize, FrameError> {
+    match ie {
+        HeaderIe::Csl(csl) => {
+            if out.len() < 6 {
+                return Err(FrameError::BufferTooSmall);
+            }
+            let desc: u16 = 4 | ((IE_ID_CSL as u16) << 7);
+            out[0..2].copy_from_slice(&desc.to_le_bytes());
+            out[2..4].copy_from_slice(&csl.csl_phase.to_le_bytes());
+            out[4..6].copy_from_slice(&csl.csl_period.to_le_bytes());
+            Ok(6)
+        }
+        HeaderIe::HeaderTermination1 => {
+            if out.len() < 2 {
+                return Err(FrameError::BufferTooSmall);
+            }
+            let desc: u16 = (IE_ID_HEADER_TERM_1 as u16) << 7;
+            out[0..2].copy_from_slice(&desc.to_le_bytes());
+            Ok(2)
+        }
+        HeaderIe::HeaderTermination2 => {
+            if out.len() < 2 {
+                return Err(FrameError::BufferTooSmall);
+            }
+            let desc: u16 = (IE_ID_HEADER_TERM_2 as u16) << 7;
+            out[0..2].copy_from_slice(&desc.to_le_bytes());
+            Ok(2)
+        }
+        HeaderIe::Unknown { element_id, data } => {
+            if data.len() > 127 {
+                return Err(FrameError::InvalidIe);
+            }
+            let total = 2 + data.len();
+            if out.len() < total {
+                return Err(FrameError::BufferTooSmall);
+            }
+            let desc: u16 = (data.len() as u16) | ((element_id as u16) << 7);
+            out[0..2].copy_from_slice(&desc.to_le_bytes());
+            out[2..total].copy_from_slice(data);
+            Ok(total)
+        }
+    }
+}
+
+/// Fast mid-frame MAC header prefix parsed by [`parse_header_prefix`] during `BCMATCH`.
+///
+/// Does not require the payload, security header, or FCS to have arrived yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeaderPrefix {
+    pub fcf: FrameControl,
+    pub seq_num: Option<u8>,
+    pub dst_pan_id: Option<u16>,
+    pub dst_addr: Addr,
+    pub src_pan_id: Option<u16>,
+    pub src_addr: Addr,
+    /// Byte offset immediately after the addressing fields.
+    pub header_len: usize,
+}
+
+/// Fast mid-frame MAC header parser for radio `BCMATCH` inspection.
+///
+/// Extracts FCF, sequence number, PAN IDs, and destination/source addresses
+/// without requiring the payload or FCS to be present.
+pub fn parse_header_prefix(bytes: &[u8]) -> Result<HeaderPrefix, FrameError> {
+    if bytes.len() < 2 {
+        return Err(FrameError::TooShort);
+    }
+    let fcf = FrameControl::from_u16(u16::from_le_bytes([bytes[0], bytes[1]]))?;
+    let mut pos = 2;
+
+    let seq_suppressed = fcf.frame_version == FrameVersion::Ieee2015 && fcf.seq_num_suppression;
+    let seq_num = if seq_suppressed {
+        None
+    } else {
+        if bytes.len() < pos + 1 {
+            return Err(FrameError::TooShort);
+        }
+        let s = bytes[pos];
+        pos += 1;
+        Some(s)
+    };
+
+    let (dst_pan_present, src_pan_present) = pan_id_presence(&fcf);
+
+    let dst_pan_id = if dst_pan_present {
+        if bytes.len() < pos + 2 {
+            return Err(FrameError::TooShort);
+        }
+        let pan = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+        pos += 2;
+        Some(pan)
+    } else {
+        None
+    };
+
+    let dst_addr = match fcf.dst_addr_mode {
+        AddrMode::None => Addr::None,
+        AddrMode::Short => {
+            if bytes.len() < pos + 2 {
+                return Err(FrameError::TooShort);
+            }
+            let a = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+            pos += 2;
+            Addr::Short(a)
+        }
+        AddrMode::Extended => {
+            if bytes.len() < pos + 8 {
+                return Err(FrameError::TooShort);
+            }
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&bytes[pos..pos + 8]);
+            pos += 8;
+            Addr::Extended(u64::from_le_bytes(raw))
+        }
+    };
+
+    let src_pan_id = if src_pan_present {
+        if bytes.len() < pos + 2 {
+            return Err(FrameError::TooShort);
+        }
+        let pan = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+        pos += 2;
+        Some(pan)
+    } else {
+        None
+    };
+
+    let src_addr = match fcf.src_addr_mode {
+        AddrMode::None => Addr::None,
+        AddrMode::Short => {
+            if bytes.len() < pos + 2 {
+                return Err(FrameError::TooShort);
+            }
+            let a = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+            pos += 2;
+            Addr::Short(a)
+        }
+        AddrMode::Extended => {
+            if bytes.len() < pos + 8 {
+                return Err(FrameError::TooShort);
+            }
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&bytes[pos..pos + 8]);
+            pos += 8;
+            Addr::Extended(u64::from_le_bytes(raw))
+        }
+    };
+
+    Ok(HeaderPrefix {
+        fcf,
+        seq_num,
+        dst_pan_id,
+        dst_addr,
+        src_pan_id,
+        src_addr,
+        header_len: pos,
+    })
+}
+
+/// Fully parsed IEEE 802.15.4 MAC frame (with verified FCS).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedFrame<'a> {
+    pub prefix: HeaderPrefix,
+    pub aux_security: Option<AuxSecurityHeader>,
+    pub csl_ie: Option<CslIe>,
+    pub has_payload_ies: bool,
+    /// Total length of the MHR (including Aux Security Header and Header IEs).
+    /// Useful as the CCM* AAD slice `&frame[..mhr_len]`.
+    pub mhr_len: usize,
+    /// MAC payload (excluding MHR, MIC, and FCS).
+    pub payload: &'a [u8],
+    /// Trailing MIC slice (empty if unsecured or `mic_len == 0`).
+    pub mic: &'a [u8],
+    /// Verified 16-bit FCS.
+    pub fcs: u16,
+}
+
+/// Parse a complete IEEE 802.15.4 MAC frame (including trailing 2-byte FCS).
+pub fn parse_frame(bytes: &[u8]) -> Result<ParsedFrame<'_>, FrameError> {
+    if bytes.len() < 4 {
+        return Err(FrameError::TooShort);
+    }
+    if !verify_ieee802154_fcs(bytes) {
+        return Err(FrameError::InvalidFcs);
+    }
+    let body_end = bytes.len() - 2;
+    let fcs = u16::from_le_bytes([bytes[body_end], bytes[body_end + 1]]);
+    let body = &bytes[..body_end];
+
+    let prefix = parse_header_prefix(body)?;
+    let mut pos = prefix.header_len;
+
+    let aux_security = if prefix.fcf.security_enabled {
+        let (aux, consumed) = AuxSecurityHeader::parse(&body[pos..])?;
+        pos += consumed;
+        Some(aux)
+    } else {
+        None
+    };
+
+    let mic_len = aux_security.map_or(0, |a| a.sec_level.mic_len());
+    if body.len() < pos + mic_len {
+        return Err(FrameError::TooShort);
+    }
+    let payload_end = body.len() - mic_len;
+    let mic = &body[payload_end..];
+
+    let mut csl_ie = None;
+    let mut has_payload_ies = false;
+
+    if prefix.fcf.frame_version == FrameVersion::Ieee2015 && prefix.fcf.ie_present {
+        while pos < payload_end {
+            if pos + 2 > payload_end {
+                return Err(FrameError::InvalidIe);
+            }
+            let desc = u16::from_le_bytes([body[pos], body[pos + 1]]);
+            let ie_type = (desc >> 15) & 1;
+            if ie_type != 0 {
+                return Err(FrameError::InvalidIe);
+            }
+            let len = (desc & 0x007F) as usize;
+            let elem_id = ((desc >> 7) & 0x00FF) as u8;
+            pos += 2;
+            if pos + len > payload_end {
+                return Err(FrameError::InvalidIe);
+            }
+            let ie_data = &body[pos..pos + len];
+            pos += len;
+
+            match elem_id {
+                IE_ID_CSL => {
+                    if len < 4 {
+                        return Err(FrameError::InvalidIe);
+                    }
+                    csl_ie = Some(CslIe {
+                        csl_phase: u16::from_le_bytes([ie_data[0], ie_data[1]]),
+                        csl_period: u16::from_le_bytes([ie_data[2], ie_data[3]]),
+                    });
+                }
+                IE_ID_HEADER_TERM_1 => {
+                    has_payload_ies = true;
+                    break;
+                }
+                IE_ID_HEADER_TERM_2 => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mhr_len = pos;
+    let payload = &body[mhr_len..payload_end];
+
+    Ok(ParsedFrame {
+        prefix,
+        aux_security,
+        csl_ie,
+        has_payload_ies,
+        mhr_len,
+        payload,
+        mic,
+        fcs,
+    })
+}
+
+/// Parameters for building an arbitrary IEEE 802.15.4 MAC frame.
+#[derive(Clone, Debug)]
+pub struct FrameBuilder<'a> {
+    pub fcf: FrameControl,
+    pub seq_num: Option<u8>,
+    pub dst_pan_id: Option<u16>,
+    pub dst_addr: Addr,
+    pub src_pan_id: Option<u16>,
+    pub src_addr: Addr,
+    pub aux_security: Option<AuxSecurityHeader>,
+    pub header_ies: &'a [HeaderIe<'a>],
+    pub payload: &'a [u8],
+}
+
+/// Build an IEEE 802.15.4 MAC frame into `out`, appending the 2-byte FCS.
+///
+/// Returns the total frame length in bytes (including FCS).
+pub fn build_frame(frame: &FrameBuilder<'_>, out: &mut [u8]) -> Result<usize, FrameError> {
+    let mut pos = 0;
+
+    if out.len() < 2 {
+        return Err(FrameError::BufferTooSmall);
+    }
+    out[pos..pos + 2].copy_from_slice(&frame.fcf.to_u16().to_le_bytes());
+    pos += 2;
+
+    let seq_suppressed =
+        frame.fcf.frame_version == FrameVersion::Ieee2015 && frame.fcf.seq_num_suppression;
+    if !seq_suppressed {
+        let seq = frame.seq_num.ok_or(FrameError::TooShort)?;
+        if out.len() < pos + 1 {
+            return Err(FrameError::BufferTooSmall);
+        }
+        out[pos] = seq;
+        pos += 1;
+    }
+
+    let (dst_pan_present, src_pan_present) = pan_id_presence(&frame.fcf);
+    if dst_pan_present {
+        let pan = frame
+            .dst_pan_id
+            .ok_or(FrameError::InvalidPanIdCompression)?;
+        if out.len() < pos + 2 {
+            return Err(FrameError::BufferTooSmall);
+        }
+        out[pos..pos + 2].copy_from_slice(&pan.to_le_bytes());
+        pos += 2;
+    }
+
+    match frame.dst_addr {
+        Addr::None => {}
+        Addr::Short(a) => {
+            if out.len() < pos + 2 {
+                return Err(FrameError::BufferTooSmall);
+            }
+            out[pos..pos + 2].copy_from_slice(&a.to_le_bytes());
+            pos += 2;
+        }
+        Addr::Extended(a) => {
+            if out.len() < pos + 8 {
+                return Err(FrameError::BufferTooSmall);
+            }
+            out[pos..pos + 8].copy_from_slice(&a.to_le_bytes());
+            pos += 8;
+        }
+    }
+
+    if src_pan_present {
+        let pan = frame
+            .src_pan_id
+            .ok_or(FrameError::InvalidPanIdCompression)?;
+        if out.len() < pos + 2 {
+            return Err(FrameError::BufferTooSmall);
+        }
+        out[pos..pos + 2].copy_from_slice(&pan.to_le_bytes());
+        pos += 2;
+    }
+
+    match frame.src_addr {
+        Addr::None => {}
+        Addr::Short(a) => {
+            if out.len() < pos + 2 {
+                return Err(FrameError::BufferTooSmall);
+            }
+            out[pos..pos + 2].copy_from_slice(&a.to_le_bytes());
+            pos += 2;
+        }
+        Addr::Extended(a) => {
+            if out.len() < pos + 8 {
+                return Err(FrameError::BufferTooSmall);
+            }
+            out[pos..pos + 8].copy_from_slice(&a.to_le_bytes());
+            pos += 8;
+        }
+    }
+
+    if frame.fcf.security_enabled {
+        let aux = frame
+            .aux_security
+            .as_ref()
+            .ok_or(FrameError::InvalidSecurityHeader)?;
+        pos += aux.encode(&mut out[pos..])?;
+    }
+
+    if frame.fcf.ie_present {
+        for &ie in frame.header_ies {
+            pos += encode_header_ie(ie, &mut out[pos..])?;
+        }
+    }
+
+    if out.len() < pos + frame.payload.len() + 2 {
+        return Err(FrameError::BufferTooSmall);
+    }
+    out[pos..pos + frame.payload.len()].copy_from_slice(frame.payload);
+    pos += frame.payload.len();
+
+    let fcs = ieee802154_fcs(&out[..pos]);
+    out[pos..pos + 2].copy_from_slice(&fcs.to_le_bytes());
+    pos += 2;
+
+    Ok(pos)
+}
+
+/// Build a 5-byte IEEE 802.15.4 Immediate Acknowledgment (Imm-Ack) frame with FCS.
+pub fn build_imm_ack(seq: u8, frame_pending: bool) -> [u8; 5] {
+    let fcf: u16 = (FrameType::Ack as u16) | ((frame_pending as u16) << 4);
+    let fcf_bytes = fcf.to_le_bytes();
+    let body = [fcf_bytes[0], fcf_bytes[1], seq];
+    let fcs = ieee802154_fcs(&body).to_le_bytes();
+    [body[0], body[1], body[2], fcs[0], fcs[1]]
+}
+
+/// Optional security parameters for an IEEE 802.15.4-2015 Enhanced Acknowledgment.
+#[derive(Clone, Copy, Debug)]
+pub struct EnhAckSecurity {
+    pub key: [u8; 16],
+    pub source_ext_addr: u64,
+    pub aux_security: AuxSecurityHeader,
+}
+
+/// Parameters for building an IEEE 802.15.4-2015 Enhanced Acknowledgment (Enh-Ack).
+#[derive(Clone, Debug)]
+pub struct EnhAckParams<'a> {
+    pub seq_num: u8,
+    pub frame_pending: bool,
+    pub dst_pan_id: Option<u16>,
+    pub dst_addr: Addr,
+    pub csl_ie: Option<CslIe>,
+    pub security: Option<EnhAckSecurity>,
+    pub payload: &'a [u8],
+}
+
+/// Build an IEEE 802.15.4-2015 Enhanced Acknowledgment (Enh-Ack) frame into `out`.
+///
+/// Supports optional Thread CSL IE (`0x1A`) and AES-128-CCM* authentication/encryption,
+/// appending the MIC (if secured) and trailing 2-byte IEEE 802.15.4 FCS.
+pub fn build_enh_ack(params: &EnhAckParams<'_>, out: &mut [u8]) -> Result<usize, FrameError> {
+    build_enh_ack_with_cipher(params, None, out)
+}
+
+/// Build an IEEE 802.15.4-2015 Enhanced Acknowledgment (Enh-Ack) frame into `out`,
+/// optionally reusing a pre-expanded [`Aes128`] cipher.
+///
+/// When `aes` is `Some` and `params.security` is `Some`, uses `aes` directly without
+/// re-expanding `sec.key`. When `aes` is `None`, expands `sec.key` on demand.
+pub fn build_enh_ack_with_cipher(
+    params: &EnhAckParams<'_>,
+    aes: Option<&Aes128>,
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
+    let sec_fc = if let Some(ref sec) = params.security {
+        Some(
+            sec.aux_security
+                .frame_counter
+                .ok_or(FrameError::InvalidSecurityHeader)?,
+        )
+    } else {
+        None
+    };
+
+    let pan_id_compression = compute_pan_id_compression(
+        FrameVersion::Ieee2015,
+        params.dst_addr.mode(),
+        AddrMode::None,
+        params.dst_pan_id.is_some(),
+        false,
+    )?;
+
+    let ie_present = params.csl_ie.is_some();
+    let fcf = FrameControl {
+        frame_type: FrameType::Ack,
+        security_enabled: params.security.is_some(),
+        frame_pending: params.frame_pending,
+        ack_request: false,
+        pan_id_compression,
+        seq_num_suppression: false,
+        ie_present,
+        dst_addr_mode: params.dst_addr.mode(),
+        frame_version: FrameVersion::Ieee2015,
+        src_addr_mode: AddrMode::None,
+    };
+
+    let dst_pan_len = if params.dst_pan_id.is_some() { 2 } else { 0 };
+    let dst_addr_len = match params.dst_addr {
+        Addr::None => 0,
+        Addr::Short(_) => 2,
+        Addr::Extended(_) => 8,
+    };
+    let aux_len = if let Some(ref sec) = params.security {
+        let key_len = match sec.aux_security.key_id {
+            KeyIdentifier::Implicit => 0,
+            KeyIdentifier::KeyIndex(_) => 1,
+            KeyIdentifier::KeySource4Index { .. } => 5,
+            KeyIdentifier::KeySource8Index { .. } => 9,
+        };
+        1 + 4 + key_len
+    } else {
+        0
+    };
+    let ie_len = if params.csl_ie.is_some() {
+        6 + if !params.payload.is_empty() { 2 } else { 0 }
+    } else {
+        0
+    };
+    let mhr_len: usize = 3 + dst_pan_len + dst_addr_len + aux_len + ie_len;
+    let mic_len = params
+        .security
+        .as_ref()
+        .map_or(0, |s| s.aux_security.sec_level.mic_len());
+    let total_len = mhr_len
+        .checked_add(params.payload.len())
+        .and_then(|n| n.checked_add(mic_len + 2))
+        .ok_or(FrameError::BufferTooSmall)?;
+
+    if out.len() < total_len {
+        return Err(FrameError::BufferTooSmall);
+    }
+    let out = &mut out[..total_len];
+
+    // Build MHR (FCF + Seq + DstPAN + DstAddr + AuxSec + Header IEs)
+    let mut pos = 0;
+    out[0..2].copy_from_slice(&fcf.to_u16().to_le_bytes());
+    out[2] = params.seq_num;
+    pos += 3;
+
+    if let Some(pan) = params.dst_pan_id {
+        out[pos..pos + 2].copy_from_slice(&pan.to_le_bytes());
+        pos += 2;
+    }
+
+    match params.dst_addr {
+        Addr::None => {}
+        Addr::Short(a) => {
+            out[pos..pos + 2].copy_from_slice(&a.to_le_bytes());
+            pos += 2;
+        }
+        Addr::Extended(a) => {
+            out[pos..pos + 8].copy_from_slice(&a.to_le_bytes());
+            pos += 8;
+        }
+    }
+
+    if let Some(ref sec) = params.security {
+        pos += sec.aux_security.encode(&mut out[pos..])?;
+    }
+
+    if let Some(csl) = params.csl_ie {
+        pos += encode_header_ie(HeaderIe::Csl(csl), &mut out[pos..])?;
+        if !params.payload.is_empty() {
+            pos += encode_header_ie(HeaderIe::HeaderTermination2, &mut out[pos..])?;
+        }
+    }
+
+    if !params.payload.is_empty() {
+        out[pos..pos + params.payload.len()].copy_from_slice(params.payload);
+        pos += params.payload.len();
+    }
+
+    if let (Some(sec), Some(fc)) = (params.security.as_ref(), sec_fc) {
+        let nonce = build_nonce(sec.source_ext_addr, fc, sec.aux_security.sec_level);
+        let (aad_slice, rest) = out.split_at_mut(mhr_len);
+        let (payload_slice, after_payload) = rest.split_at_mut(params.payload.len());
+        let written_mic = if let Some(cipher) = aes {
+            ccm_star_encrypt_with_cipher(
+                cipher,
+                &nonce,
+                aad_slice,
+                payload_slice,
+                sec.aux_security.sec_level,
+                &mut after_payload[..mic_len],
+            )?
+        } else {
+            ccm_star_encrypt(
+                &sec.key,
+                &nonce,
+                aad_slice,
+                payload_slice,
+                sec.aux_security.sec_level,
+                &mut after_payload[..mic_len],
+            )?
+        };
+        pos += written_mic;
+    }
+
+    let fcs = ieee802154_fcs(&out[..pos]);
+    out[pos..pos + 2].copy_from_slice(&fcs.to_le_bytes());
+    pos += 2;
+
+    Ok(pos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aes_ccm::ccm_star_decrypt;
+
+    #[test]
+    fn imm_ack_build_and_parse() {
+        let ack = build_imm_ack(0x42, true);
+        let parsed = parse_frame(&ack).unwrap();
+        assert_eq!(parsed.prefix.fcf.frame_type, FrameType::Ack);
+        assert!(parsed.prefix.fcf.frame_pending);
+        assert!(!parsed.prefix.fcf.ack_request);
+        assert_eq!(parsed.prefix.seq_num, Some(0x42));
+        assert_eq!(parsed.prefix.dst_addr, Addr::None);
+        assert_eq!(parsed.prefix.src_addr, Addr::None);
+        assert!(parsed.payload.is_empty());
+    }
+
+    #[test]
+    fn pan_id_compression_2015_table_roundtrip() {
+        let modes = [AddrMode::None, AddrMode::Short, AddrMode::Extended];
+        for &dst in &modes {
+            for &src in &modes {
+                for comp in [false, true] {
+                    let fcf = FrameControl {
+                        frame_type: FrameType::Data,
+                        security_enabled: false,
+                        frame_pending: false,
+                        ack_request: false,
+                        pan_id_compression: comp,
+                        seq_num_suppression: false,
+                        ie_present: false,
+                        dst_addr_mode: dst,
+                        frame_version: FrameVersion::Ieee2015,
+                        src_addr_mode: src,
+                    };
+                    let (dst_pan, src_pan) = pan_id_presence(&fcf);
+                    let recomputed = compute_pan_id_compression(
+                        FrameVersion::Ieee2015,
+                        dst,
+                        src,
+                        dst_pan,
+                        src_pan,
+                    )
+                    .unwrap();
+                    assert_eq!(recomputed, comp);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bcmatch_prefix_parsing_without_payload_or_fcs() {
+        // Build a full Zigbee 2006 Data frame, then slice off payload+FCS to simulate BCMATCH
+        let fcf = FrameControl {
+            frame_type: FrameType::Data,
+            security_enabled: false,
+            frame_pending: false,
+            ack_request: true,
+            pan_id_compression: true,
+            seq_num_suppression: false,
+            ie_present: false,
+            dst_addr_mode: AddrMode::Short,
+            frame_version: FrameVersion::Ieee2006,
+            src_addr_mode: AddrMode::Short,
+        };
+        let fb = FrameBuilder {
+            fcf,
+            seq_num: Some(0x7A),
+            dst_pan_id: Some(0x1234),
+            dst_addr: Addr::Short(0x0000),
+            src_pan_id: None,
+            src_addr: Addr::Short(0xABCD),
+            aux_security: None,
+            header_ies: &[],
+            payload: b"hello-zigbee-nwk",
+        };
+        let mut buf = [0u8; 64];
+        let len = build_frame(&fb, &mut buf).unwrap();
+
+        // Only first 9 bytes (FCF=2, Seq=1, DstPAN=2, DstAddr=2, SrcAddr=2) have arrived
+        let prefix = parse_header_prefix(&buf[..9]).unwrap();
+        assert_eq!(prefix.header_len, 9);
+        assert_eq!(prefix.fcf.frame_type, FrameType::Data);
+        assert!(prefix.fcf.ack_request);
+        assert_eq!(prefix.seq_num, Some(0x7A));
+        assert_eq!(prefix.dst_pan_id, Some(0x1234));
+        assert_eq!(prefix.dst_addr, Addr::Short(0x0000));
+        assert_eq!(prefix.src_pan_id, None);
+        assert_eq!(prefix.src_addr, Addr::Short(0xABCD));
+
+        // Full frame parses cleanly
+        let parsed = parse_frame(&buf[..len]).unwrap();
+        assert_eq!(parsed.payload, b"hello-zigbee-nwk");
+    }
+
+    #[test]
+    fn enh_ack_2015_with_csl_ie_and_ccm_star_security() {
+        let key = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x00,
+        ];
+        let src_ext: u64 = 0xdead_beef_cafe_babe;
+        let aux = AuxSecurityHeader {
+            sec_level: SecurityLevel::EncMic32,
+            key_id: KeyIdentifier::KeyIndex(1),
+            frame_counter: Some(0x0000_0042),
+            asn_in_nonce: false,
+        };
+        let csl = CslIe {
+            csl_phase: 0x0123,
+            csl_period: 0x0C80,
+        };
+
+        let params = EnhAckParams {
+            seq_num: 0x99,
+            frame_pending: true,
+            dst_pan_id: Some(0xB18F),
+            dst_addr: Addr::Short(0x1400),
+            csl_ie: Some(csl),
+            security: Some(EnhAckSecurity {
+                key,
+                source_ext_addr: src_ext,
+                aux_security: aux,
+            }),
+            payload: &[],
+        };
+
+        let mut buf = [0u8; 64];
+        let len = build_enh_ack(&params, &mut buf).unwrap();
+
+        // Pre-expanded cipher path must produce byte-for-byte identical output.
+        let aes = Aes128::new(&key);
+        let mut buf_cached = [0u8; 64];
+        let len_cached = build_enh_ack_with_cipher(&params, Some(&aes), &mut buf_cached).unwrap();
+        assert_eq!(len_cached, len);
+        assert_eq!(&buf_cached[..len_cached], &buf[..len]);
+
+        let parsed = parse_frame(&buf[..len]).unwrap();
+        assert_eq!(parsed.prefix.fcf.frame_type, FrameType::Ack);
+        assert_eq!(parsed.prefix.fcf.frame_version, FrameVersion::Ieee2015);
+        assert!(parsed.prefix.fcf.security_enabled);
+        assert!(parsed.prefix.fcf.frame_pending);
+        assert!(parsed.prefix.fcf.ie_present);
+        assert_eq!(parsed.prefix.seq_num, Some(0x99));
+        assert_eq!(parsed.prefix.dst_pan_id, Some(0xB18F));
+        assert_eq!(parsed.prefix.dst_addr, Addr::Short(0x1400));
+        assert_eq!(parsed.aux_security, Some(aux));
+        assert_eq!(parsed.csl_ie, Some(csl));
+        assert_eq!(parsed.mic.len(), 4);
+        assert!(parsed.payload.is_empty());
+
+        // Verify CCM* MIC using parsed MHR as AAD
+        let nonce = build_nonce(src_ext, 0x42, SecurityLevel::EncMic32);
+        let mut empty_payload = [];
+        ccm_star_decrypt(
+            &key,
+            &nonce,
+            &buf[..parsed.mhr_len],
+            &mut empty_payload,
+            parsed.mic,
+            SecurityLevel::EncMic32,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn frame_with_csl_ie_and_ht2_and_payload() {
+        let fcf = FrameControl {
+            frame_type: FrameType::Data,
+            security_enabled: false,
+            frame_pending: false,
+            ack_request: true,
+            pan_id_compression: true,
+            seq_num_suppression: false,
+            ie_present: true,
+            dst_addr_mode: AddrMode::Extended,
+            frame_version: FrameVersion::Ieee2015,
+            src_addr_mode: AddrMode::Extended,
+        };
+        let ies = [
+            HeaderIe::Csl(CslIe {
+                csl_phase: 500,
+                csl_period: 3125,
+            }),
+            HeaderIe::HeaderTermination2,
+        ];
+        let fb = FrameBuilder {
+            fcf,
+            seq_num: Some(7),
+            dst_pan_id: None, // 2015 Ext+Ext with pan_id_compression=true -> no PAN IDs
+            dst_addr: Addr::Extended(0x0102_0304_0506_0708),
+            src_pan_id: None,
+            src_addr: Addr::Extended(0x1112_1314_1516_1718),
+            aux_security: None,
+            header_ies: &ies,
+            payload: b"thread-6lowpan",
+        };
+        let mut buf = [0u8; 127];
+        let len = build_frame(&fb, &mut buf).unwrap();
+        let parsed = parse_frame(&buf[..len]).unwrap();
+        assert_eq!(parsed.prefix.dst_pan_id, None);
+        assert_eq!(parsed.prefix.src_pan_id, None);
+        assert_eq!(
+            parsed.prefix.dst_addr,
+            Addr::Extended(0x0102_0304_0506_0708)
+        );
+        assert_eq!(
+            parsed.prefix.src_addr,
+            Addr::Extended(0x1112_1314_1516_1718)
+        );
+        assert_eq!(
+            parsed.csl_ie,
+            Some(CslIe {
+                csl_phase: 500,
+                csl_period: 3125
+            })
+        );
+        assert_eq!(parsed.payload, b"thread-6lowpan");
+    }
+}

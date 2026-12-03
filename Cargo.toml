@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ieee802154-core",
+    "crates/esp32s3-bridge",
+    "crates/multipan-rcp",
+    "crates/zigbee-host",
+    "crates/virtual-rf-sim",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/gregoreesmaa/open-multipan"
+authors = ["Open-MultiPAN Contributors"]
+keywords = ["ieee802154", "thread", "zigbee", "spinel", "no-std"]
+categories = ["embedded", "no-std", "network-programming"]

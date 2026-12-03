@@ -1,0 +1,36 @@
+//! Pure-Rust deterministic microsecond-accurate 2.4 GHz IEEE 802.15.4 virtual RF simulator
+//! and end-to-end stress-test harness for Open-MultiPAN.
+//!
+//! Wires together:
+//! - [`zigbee_host::ZigbeeHost`] (`IID 1`) + [`devices::SimThreadHost`] (`IID 0`)
+//! - [`esp32s3_bridge::DualCdcBridge`] (HDLC-Lite over dual virtual USB CDC-ACM)
+//! - [`multipan_rcp::MultipanRcp`] backed by [`medium::SimRadioHal`]
+//! - [`medium::VirtualRfMedium`] (half-duplex TX-blinds-RX, RF collision detection, CCA, 192 us ACK timing)
+//! - 35 simulated COTS devices (20 IKEA Zigbee bulbs, 10 Thread KAJPLATS nodes, 5 Sleepy End Devices)
+//! - [`pcap::PcapWriter`] (`LINKTYPE_IEEE802_15_4_WITHFCS = 195`)
+
+pub mod bench;
+pub mod devices;
+pub mod medium;
+pub mod pcap;
+pub mod scenarios;
+
+pub use devices::{
+    build_encrypted_thread_frame, build_encrypted_thread_frame_with_cipher,
+    decrypt_parsed_thread_frame, decrypt_thread_frame, SimSleepyDevice, SimThreadHost,
+    SimThreadNode, SimZigbeeBulb, ThreadHostEvent, MAC_CMD_DATA_REQUEST,
+};
+pub use medium::{
+    frame_airtime_us, verify_ack_timing, AckTimingError, NodeId, OnAirFrame, PsduBuf, SimRadioHal,
+    VirtualRfMedium, ACK_TURNAROUND_TOLERANCE_US, ACK_TURNAROUND_US, BYTE_AIRTIME_US,
+    PHY_OVERHEAD_BYTES, PHY_OVERHEAD_US,
+};
+pub use pcap::{
+    PcapWriter, LINKTYPE_IEEE802_15_4_WITHFCS, PCAP_MAGIC_USEC, PCAP_VERSION_MAJOR,
+    PCAP_VERSION_MINOR,
+};
+pub use scenarios::{
+    scenario_csl_window_protection_and_pcap_export, scenario_sed_poll_storm_and_192us_enh_ack,
+    scenario_siri_20_bulb_plus_10_thread_burst, scenario_zigbee_crash_hot_restart_zero_thread_loss,
+    verify_pcap_bytes, ScenarioMetrics, SimHarness,
+};

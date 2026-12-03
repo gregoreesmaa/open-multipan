@@ -1,0 +1,835 @@
+//! Cross-stack TX Arbiter with Thread CSL deadline protection, frame-boundary awareness,
+//! anti-starvation scheduling, and local-deferral vs CCA-failure separation.
+
+use ieee802154_core::frame::MAX_PSDU_LEN;
+use ieee802154_core::spinel::Iid;
+
+/// Default bounded capacity per TX queue.
+pub const DEFAULT_QUEUE_CAP: usize = 16;
+
+/// Maximum number of simultaneously reserved Thread CSL windows.
+pub const MAX_CSL_WINDOWS: usize = 8;
+
+/// Default anti-starvation cap: maximum consecutive Thread transmissions while
+/// Zigbee has pending traffic before yielding a slot to Zigbee.
+pub const DEFAULT_MAX_CONSECUTIVE_THREAD_TX: u8 = 4;
+
+/// Default IEEE 802.15.4 `macMaxCSMABackoffs` retry limit.
+pub const DEFAULT_MAX_CSMA_RETRIES: u8 = 4;
+
+/// TX priority class within the arbiter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxPriority {
+    /// High-priority time-critical traffic (e.g., Thread CSL, MLE, Child Update).
+    High,
+    /// Normal / bulk traffic.
+    Normal,
+}
+
+/// Errors returned by [`TxArbiter`] operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArbiterError {
+    /// Target IID's bounded TX queue is full.
+    QueueFull,
+    /// Frame is empty (0 bytes).
+    EmptyFrame,
+    /// Frame exceeds [`MAX_PSDU_LEN`] (127 bytes).
+    InvalidFrameLen,
+    /// IID is not a radio data stack (`Thread` or `Zigbee`).
+    UnsupportedIid,
+    /// CSL window table is full or `end_us <= start_us`.
+    InvalidOrFullCslWindow,
+}
+
+/// A queued IEEE 802.15.4 TX frame owned by a specific Spinel IID.
+#[derive(Clone, Copy, Debug)]
+pub struct TxRequest {
+    /// Scheduled hardware TX timestamp in microseconds (valid when `has_tx_time` is true).
+    pub tx_time_us: u64,
+    /// Whether `tx_time_us` holds a scheduled hardware TX timestamp.
+    pub has_tx_time: bool,
+    pub iid: Iid,
+    pub priority: TxPriority,
+    pub len: u8,
+    /// Number of hardware CCA failures already consumed by this frame.
+    /// NOT incremented on [`ArbiterDecision::DeferredLocal`].
+    pub csma_retries: u8,
+    /// Maximum hardware CCA retries before reporting `ChannelAccessFailure`.
+    pub max_csma_retries: u8,
+    /// Spinel Transaction ID (TID) for reporting TX status back to the host.
+    pub tid: u8,
+    pub frame: [u8; MAX_PSDU_LEN],
+}
+
+impl TxRequest {
+    const EMPTY: Self = Self {
+        tx_time_us: 0,
+        has_tx_time: false,
+        iid: Iid::Thread,
+        priority: TxPriority::Normal,
+        len: 0,
+        csma_retries: 0,
+        max_csma_retries: DEFAULT_MAX_CSMA_RETRIES,
+        tid: 0,
+        frame: [0u8; MAX_PSDU_LEN],
+    };
+
+    /// Creates a new [`TxRequest`] from a raw IEEE 802.15.4 frame slice.
+    pub fn new(
+        iid: Iid,
+        priority: TxPriority,
+        raw_frame: &[u8],
+        tx_time_us: Option<u64>,
+        tid: u8,
+    ) -> Result<Self, ArbiterError> {
+        if raw_frame.is_empty() {
+            return Err(ArbiterError::EmptyFrame);
+        }
+        if raw_frame.len() > MAX_PSDU_LEN {
+            return Err(ArbiterError::InvalidFrameLen);
+        }
+        let mut frame = [0u8; MAX_PSDU_LEN];
+        frame[..raw_frame.len()].copy_from_slice(raw_frame);
+        Ok(Self {
+            tx_time_us: tx_time_us.unwrap_or(0),
+            has_tx_time: tx_time_us.is_some(),
+            iid,
+            priority,
+            len: raw_frame.len() as u8,
+            csma_retries: 0,
+            max_csma_retries: DEFAULT_MAX_CSMA_RETRIES,
+            tid,
+            frame,
+        })
+    }
+
+    /// Returns the optional scheduled hardware TX timestamp in microseconds.
+    #[inline]
+    pub const fn tx_time_us(&self) -> Option<u64> {
+        if self.has_tx_time {
+            Some(self.tx_time_us)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the valid frame bytes slice.
+    #[inline]
+    pub fn frame_bytes(&self) -> &[u8] {
+        &self.frame[..self.len as usize]
+    }
+
+    /// Returns `true` if the IEEE 802.15.4 FCF Ack Request bit (bit 5 of byte 0) is set.
+    #[inline]
+    pub fn ack_requested(&self) -> bool {
+        self.len >= 2 && (self.frame[0] & 0x20) != 0
+    }
+
+    /// Returns `true` if the IEEE 802.15.4 FCF Frame Version field (bits 4..6 of byte 1)
+    /// indicates IEEE 802.15.4-2015 (`0b10` == 2).
+    #[inline]
+    pub fn is_2015_frame(&self) -> bool {
+        self.len >= 2 && ((self.frame[1] >> 4) & 0x03) == 2
+    }
+}
+
+impl PartialEq for TxRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.iid == other.iid
+            && self.priority == other.priority
+            && self.tx_time_us() == other.tx_time_us()
+            && self.csma_retries == other.csma_retries
+            && self.max_csma_retries == other.max_csma_retries
+            && self.tid == other.tid
+            && self.frame_bytes() == other.frame_bytes()
+    }
+}
+
+impl Eq for TxRequest {}
+
+/// Scheduling decision returned by [`TxArbiter::poll_next`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArbiterDecision {
+    /// All TX queues are empty.
+    Idle,
+    /// Radio is currently executing an active TX/ACK exchange (frame-boundary protection).
+    Busy,
+    /// Selected frame is ready to perform CCA and transmit.
+    Transmit(TxRequest),
+    /// Head frame has a future hardware TX timestamp (`now_us < tx_time_us`) and remains
+    /// queued until `tx_time_us` so CCA runs right at the scheduled transmission instant.
+    ScheduledWait { iid: Iid, tx_time_us: u64 },
+    /// Frame was deferred locally (e.g., Zigbee airtime overlaps a Thread CSL window).
+    ///
+    /// The frame remains queued and its `csma_retries` counter is NOT incremented.
+    DeferredLocal { iid: Iid, retry_after_us: u64 },
+}
+
+/// Outcome of reporting a hardware CCA failure via [`TxArbiter::on_cca_failure`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CcaFailureOutcome {
+    /// Frame was re-queued at the front of its queue for another CSMA-CA attempt.
+    RetryQueued { retries: u8 },
+    /// Frame exhausted `max_csma_retries` and was dropped (`ChannelAccessFailure`).
+    RetriesExhausted { iid: Iid, tid: u8 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CslWindow {
+    start_us: u64,
+    end_us: u64,
+}
+
+impl CslWindow {
+    const EMPTY: Self = Self {
+        start_us: 0,
+        end_us: 0,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveTx {
+    iid: Iid,
+    until_us: u64,
+}
+
+/// Fixed-capacity `no_std` circular buffer of [`TxRequest`]s.
+struct BoundedTxQueue<const N: usize> {
+    slots: [TxRequest; N],
+    head: usize,
+    len: usize,
+}
+
+impl<const N: usize> BoundedTxQueue<N> {
+    const fn new() -> Self {
+        Self {
+            slots: [TxRequest::EMPTY; N],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    const fn wrap(x: usize) -> usize {
+        if N.is_power_of_two() {
+            x & (N - 1)
+        } else {
+            x % N
+        }
+    }
+
+    #[inline]
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push_back(&mut self, req: TxRequest) -> Result<(), ArbiterError> {
+        if self.len >= N {
+            return Err(ArbiterError::QueueFull);
+        }
+        let tail = Self::wrap(self.head + self.len);
+        self.slots[tail] = req;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn push_back_raw(
+        &mut self,
+        iid: Iid,
+        priority: TxPriority,
+        raw_frame: &[u8],
+        tx_time_us: Option<u64>,
+        tid: u8,
+    ) -> Result<(), ArbiterError> {
+        if self.len >= N {
+            return Err(ArbiterError::QueueFull);
+        }
+        let tail = Self::wrap(self.head + self.len);
+        let slot = &mut self.slots[tail];
+        let prev_len = slot.len as usize;
+        slot.tx_time_us = tx_time_us.unwrap_or(0);
+        slot.has_tx_time = tx_time_us.is_some();
+        slot.iid = iid;
+        slot.priority = priority;
+        slot.len = raw_frame.len() as u8;
+        slot.csma_retries = 0;
+        slot.max_csma_retries = DEFAULT_MAX_CSMA_RETRIES;
+        slot.tid = tid;
+        slot.frame[..raw_frame.len()].copy_from_slice(raw_frame);
+        if prev_len > raw_frame.len() {
+            slot.frame[raw_frame.len()..prev_len].fill(0);
+        }
+        self.len += 1;
+        Ok(())
+    }
+
+    fn push_front(&mut self, req: TxRequest) -> Result<(), ArbiterError> {
+        if self.len >= N {
+            return Err(ArbiterError::QueueFull);
+        }
+        self.head = Self::wrap(self.head + N - 1);
+        self.slots[self.head] = req;
+        self.len += 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<&TxRequest> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(&self.slots[self.head])
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<TxRequest> {
+        if self.len == 0 {
+            return None;
+        }
+        let item = self.slots[self.head];
+        self.head = Self::wrap(self.head + 1);
+        self.len -= 1;
+        Some(item)
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+}
+
+/// Cross-stack IEEE 802.15.4 TX arbiter coordinating Thread (`IID 0`) and Zigbee (`IID 1`).
+pub struct TxArbiter<const QCAP: usize = DEFAULT_QUEUE_CAP> {
+    thread_high: BoundedTxQueue<QCAP>,
+    thread_normal: BoundedTxQueue<QCAP>,
+    zigbee_normal: BoundedTxQueue<QCAP>,
+    csl_windows: [CslWindow; MAX_CSL_WINDOWS],
+    csl_window_count: u8,
+    active_tx: Option<ActiveTx>,
+    max_consecutive_thread_tx: u8,
+    consecutive_thread_tx: u8,
+}
+
+impl<const QCAP: usize> TxArbiter<QCAP> {
+    /// Creates a new [`TxArbiter`] with default anti-starvation cap (`4`).
+    pub const fn new() -> Self {
+        Self::with_max_consecutive_thread_tx(DEFAULT_MAX_CONSECUTIVE_THREAD_TX)
+    }
+
+    /// Creates a new [`TxArbiter`] with a custom anti-starvation cap.
+    pub const fn with_max_consecutive_thread_tx(max_consecutive_thread_tx: u8) -> Self {
+        Self {
+            thread_high: BoundedTxQueue::new(),
+            thread_normal: BoundedTxQueue::new(),
+            zigbee_normal: BoundedTxQueue::new(),
+            csl_windows: [CslWindow::EMPTY; MAX_CSL_WINDOWS],
+            csl_window_count: 0,
+            active_tx: None,
+            max_consecutive_thread_tx,
+            consecutive_thread_tx: 0,
+        }
+    }
+
+    /// Over-the-air duration for a frame of `frame_len` PSDU bytes
+    /// (`192` us SHR/PHR + `frame_len * 32` us payload) plus turnaround + ACK window
+    /// when `ack_requested` is true:
+    /// - IEEE 802.15.4-2003/2006 (`!is_2015`): `192` us turnaround + `352` us Imm-Ack + `96` us guard = `640` us.
+    /// - IEEE 802.15.4-2015 (`is_2015`): `192` us turnaround + `1600` us Enh-Ack window = `1792` us.
+    #[inline]
+    pub const fn airtime_us_for_frame(frame_len: usize, ack_requested: bool, is_2015: bool) -> u64 {
+        let ack_us = if !ack_requested {
+            0
+        } else if is_2015 {
+            192 + 1600
+        } else {
+            192 + 352 + 96
+        };
+        192 + (frame_len as u64) * 32 + ack_us
+    }
+
+    /// Conservative over-the-air duration for a frame of `frame_len` PSDU bytes
+    /// (assumes IEEE 802.15.4-2015 Enh-Ack window when `ack_requested` is true).
+    #[inline]
+    pub const fn airtime_us(frame_len: usize, ack_requested: bool) -> u64 {
+        Self::airtime_us_for_frame(frame_len, ack_requested, true)
+    }
+
+    /// Over-the-air duration for an ACK frame of `ack_len` PSDU bytes
+    /// (`192` us SHR/PHR + `ack_len * 32` us).
+    #[inline]
+    pub const fn ack_airtime_us(ack_len: usize) -> u64 {
+        192 + (ack_len as u64) * 32
+    }
+
+    /// Returns the configured anti-starvation cap.
+    #[inline]
+    pub const fn max_consecutive_thread_tx(&self) -> u8 {
+        self.max_consecutive_thread_tx
+    }
+
+    /// Updates the anti-starvation cap.
+    #[inline]
+    pub fn set_max_consecutive_thread_tx(&mut self, cap: u8) {
+        self.max_consecutive_thread_tx = cap;
+    }
+
+    /// Enqueues a TX request into the bounded queue for `req.iid` and `req.priority`.
+    pub fn enqueue(&mut self, req: TxRequest) -> Result<(), ArbiterError> {
+        if req.len == 0 {
+            return Err(ArbiterError::EmptyFrame);
+        }
+        if (req.len as usize) > MAX_PSDU_LEN {
+            return Err(ArbiterError::InvalidFrameLen);
+        }
+        match (req.iid, req.priority) {
+            (Iid::Thread, TxPriority::High) => self.thread_high.push_back(req),
+            (Iid::Thread, TxPriority::Normal) => self.thread_normal.push_back(req),
+            (Iid::Zigbee, _) => self.zigbee_normal.push_back(req),
+            _ => Err(ArbiterError::UnsupportedIid),
+        }
+    }
+
+    /// Enqueues a raw IEEE 802.15.4 frame directly into the target bounded queue slot
+    /// without constructing an intermediate stack [`TxRequest`].
+    pub fn enqueue_raw(
+        &mut self,
+        iid: Iid,
+        priority: TxPriority,
+        raw_frame: &[u8],
+        tx_time_us: Option<u64>,
+        tid: u8,
+    ) -> Result<(), ArbiterError> {
+        if raw_frame.is_empty() {
+            return Err(ArbiterError::EmptyFrame);
+        }
+        if raw_frame.len() > MAX_PSDU_LEN {
+            return Err(ArbiterError::InvalidFrameLen);
+        }
+        match (iid, priority) {
+            (Iid::Thread, TxPriority::High) => self
+                .thread_high
+                .push_back_raw(iid, priority, raw_frame, tx_time_us, tid),
+            (Iid::Thread, TxPriority::Normal) => self
+                .thread_normal
+                .push_back_raw(iid, priority, raw_frame, tx_time_us, tid),
+            (Iid::Zigbee, _) => self
+                .zigbee_normal
+                .push_back_raw(iid, priority, raw_frame, tx_time_us, tid),
+            _ => Err(ArbiterError::UnsupportedIid),
+        }
+    }
+
+    /// Re-queues a popped TX request at the front of its queue (e.g., on `HalError::RadioBusy`)
+    /// without incrementing `csma_retries`.
+    pub fn requeue_front(&mut self, req: TxRequest) -> Result<(), ArbiterError> {
+        if req.len == 0 {
+            return Err(ArbiterError::EmptyFrame);
+        }
+        if (req.len as usize) > MAX_PSDU_LEN {
+            return Err(ArbiterError::InvalidFrameLen);
+        }
+        match (req.iid, req.priority) {
+            (Iid::Thread, TxPriority::High) => self.thread_high.push_front(req),
+            (Iid::Thread, TxPriority::Normal) => self.thread_normal.push_front(req),
+            (Iid::Zigbee, _) => self.zigbee_normal.push_front(req),
+            _ => Err(ArbiterError::UnsupportedIid),
+        }
+    }
+
+    /// Reserves a Thread CSL/MLE deadline window `[start_us, end_us)`.
+    ///
+    /// Zigbee transmissions whose airtime would overlap this window will be locally
+    /// deferred via [`ArbiterDecision::DeferredLocal`] without burning MAC CSMA retry counters.
+    pub fn reserve_csl_window(&mut self, start_us: u64, end_us: u64) -> Result<(), ArbiterError> {
+        if end_us <= start_us || (self.csl_window_count as usize) >= MAX_CSL_WINDOWS {
+            return Err(ArbiterError::InvalidOrFullCslWindow);
+        }
+        self.csl_windows[self.csl_window_count as usize] = CslWindow { start_us, end_us };
+        self.csl_window_count += 1;
+        Ok(())
+    }
+
+    /// Removes all reserved CSL windows.
+    #[inline]
+    pub fn clear_csl_windows(&mut self) {
+        self.csl_window_count = 0;
+    }
+
+    /// Marks the radio as busy executing an active TX/ACK exchange until `until_us`.
+    ///
+    /// Guarantees frame-boundary-aware scheduling: no other stack can preempt the radio
+    /// until `now_us >= until_us` or [`mark_tx_complete`](Self::mark_tx_complete) is called.
+    pub fn mark_tx_started(&mut self, iid: Iid, until_us: u64) {
+        self.active_tx = Some(ActiveTx { iid, until_us });
+    }
+
+    /// Explicitly marks the current TX/ACK exchange as complete (e.g., on TX_DONE/ACK_RX ISR).
+    pub fn mark_tx_complete(&mut self) {
+        self.active_tx = None;
+    }
+
+    /// Returns `true` if an active TX/ACK exchange is still in progress at `now_us`.
+    #[inline]
+    pub fn is_busy(&self, now_us: u64) -> bool {
+        match self.active_tx {
+            Some(a) => now_us < a.until_us,
+            None => false,
+        }
+    }
+
+    /// Returns the IID of the currently active TX/ACK exchange at `now_us`, if still in progress.
+    #[inline]
+    pub const fn active_tx_iid_at(&self, now_us: u64) -> Option<Iid> {
+        match self.active_tx {
+            Some(a) if now_us < a.until_us => Some(a.iid),
+            _ => None,
+        }
+    }
+
+    /// Returns the number of queued TX frames for `iid`.
+    pub fn pending_count(&self, iid: Iid) -> usize {
+        match iid {
+            Iid::Thread => self.thread_high.len() + self.thread_normal.len(),
+            Iid::Zigbee => self.zigbee_normal.len(),
+            _ => 0,
+        }
+    }
+
+    /// Returns total queued TX frames across all IIDs.
+    pub fn total_pending(&self) -> usize {
+        self.thread_high.len() + self.thread_normal.len() + self.zigbee_normal.len()
+    }
+
+    /// Peeks the head Zigbee request (if any) without removing it.
+    pub fn peek_zigbee(&self) -> Option<&TxRequest> {
+        self.zigbee_normal.peek()
+    }
+
+    /// Clears ONLY `iid`'s TX queue(s) (and CSL windows if `iid == Iid::Thread`).
+    ///
+    /// Used during stack-isolated soft reset; the sibling IID's queue is untouched.
+    pub fn clear_iid(&mut self, iid: Iid) {
+        match iid {
+            Iid::Thread => {
+                self.thread_high.clear();
+                self.thread_normal.clear();
+                self.clear_csl_windows();
+                self.consecutive_thread_tx = 0;
+            }
+            Iid::Zigbee => {
+                self.zigbee_normal.clear();
+            }
+            _ => {}
+        }
+        if let Some(active) = self.active_tx {
+            if active.iid == iid {
+                self.active_tx = None;
+            }
+        }
+    }
+
+    /// Reports a real hardware CCA failure for a previously dequeued `req`.
+    ///
+    /// Increments `req.csma_retries` and either re-queues at the front of its queue
+    /// or drops the frame if `max_csma_retries` has been exceeded.
+    pub fn on_cca_failure(&mut self, mut req: TxRequest) -> CcaFailureOutcome {
+        req.csma_retries = req.csma_retries.saturating_add(1);
+        if req.csma_retries > req.max_csma_retries {
+            return CcaFailureOutcome::RetriesExhausted {
+                iid: req.iid,
+                tid: req.tid,
+            };
+        }
+        let retries = req.csma_retries;
+        let push_res = match (req.iid, req.priority) {
+            (Iid::Thread, TxPriority::High) => self.thread_high.push_front(req),
+            (Iid::Thread, TxPriority::Normal) => self.thread_normal.push_front(req),
+            (Iid::Zigbee, _) => self.zigbee_normal.push_front(req),
+            _ => Err(ArbiterError::UnsupportedIid),
+        };
+        if push_res.is_ok() {
+            CcaFailureOutcome::RetryQueued { retries }
+        } else {
+            CcaFailureOutcome::RetriesExhausted {
+                iid: req.iid,
+                tid: req.tid,
+            }
+        }
+    }
+
+    /// Polls the arbiter at hardware timestamp `now_us` for the next scheduling decision.
+    pub fn poll_next(&mut self, now_us: u64) -> ArbiterDecision {
+        // 1. Frame-boundary-aware check: never preempt an active TX/ACK exchange.
+        if let Some(active) = self.active_tx {
+            if now_us < active.until_us {
+                return ArbiterDecision::Busy;
+            }
+            self.active_tx = None;
+        }
+
+        // 2. Expire past CSL windows in place via swap-remove (O(1) skip when count == 0).
+        let mut i = 0usize;
+        while i < self.csl_window_count as usize {
+            if self.csl_windows[i].end_us <= now_us {
+                self.csl_window_count -= 1;
+                self.csl_windows[i] = self.csl_windows[self.csl_window_count as usize];
+            } else {
+                i += 1;
+            }
+        }
+
+        if (self.thread_high.len | self.thread_normal.len | self.zigbee_normal.len) == 0 {
+            return ArbiterDecision::Idle;
+        }
+
+        let th_high_ready = self
+            .thread_high
+            .peek()
+            .is_some_and(|r| r.tx_time_us().is_none_or(|ts| now_us >= ts));
+        let th_norm_ready = self
+            .thread_normal
+            .peek()
+            .is_some_and(|r| r.tx_time_us().is_none_or(|ts| now_us >= ts));
+        let zb_ready = self
+            .zigbee_normal
+            .peek()
+            .is_some_and(|r| r.tx_time_us().is_none_or(|ts| now_us >= ts));
+
+        let th_high_sched: Option<u64> = self
+            .thread_high
+            .peek()
+            .and_then(|r| r.tx_time_us())
+            .filter(|&ts| now_us < ts);
+
+        let yield_to_zigbee =
+            zb_ready && self.consecutive_thread_tx >= self.max_consecutive_thread_tx;
+
+        // 3. Anti-starvation yield to Zigbee (only when Zigbee is ready now, does not violate
+        //    a CSL window, and fits before any pending scheduled Thread High deadline).
+        //    Cache `csl_overlap_end` so step 6 does not rescan CSL windows.
+        let mut zb_csl_overlap_cached: Option<Option<u64>> = None;
+        if yield_to_zigbee {
+            let zb_head = self.zigbee_normal.peek().unwrap();
+            let csl_end = self.csl_overlap_end(
+                now_us,
+                zb_head.len as usize,
+                zb_head.ack_requested(),
+                zb_head.is_2015_frame(),
+            );
+            zb_csl_overlap_cached = Some(csl_end);
+            if csl_end.is_none() && Self::fits_before_sched(now_us, zb_head, th_high_sched) {
+                let req = self.zigbee_normal.pop_front().unwrap();
+                self.consecutive_thread_tx = 0;
+                return ArbiterDecision::Transmit(req);
+            }
+        }
+
+        // 4. Thread high-priority / CSL frames ready now.
+        if th_high_ready {
+            let req = self.thread_high.pop_front().unwrap();
+            if zb_ready {
+                self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
+            } else {
+                self.consecutive_thread_tx = 0;
+            }
+            return ArbiterDecision::Transmit(req);
+        }
+
+        // 5. Thread normal frames ready now (must fit before any scheduled Thread High deadline).
+        if th_norm_ready {
+            let th_norm_head = self.thread_normal.peek().unwrap();
+            if Self::fits_before_sched(now_us, th_norm_head, th_high_sched) {
+                let req = self.thread_normal.pop_front().unwrap();
+                if zb_ready {
+                    self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
+                } else {
+                    self.consecutive_thread_tx = 0;
+                }
+                return ArbiterDecision::Transmit(req);
+            }
+        }
+
+        // 6. Zigbee normal/bulk frames ready now (protected against CSL windows and
+        //    scheduled Thread High deadlines).
+        let mut zb_deferred_retry_after: Option<u64> = None;
+        if zb_ready {
+            let zb_head = self.zigbee_normal.peek().unwrap();
+            let csl_end = match zb_csl_overlap_cached {
+                Some(cached) => cached,
+                None => self.csl_overlap_end(
+                    now_us,
+                    zb_head.len as usize,
+                    zb_head.ack_requested(),
+                    zb_head.is_2015_frame(),
+                ),
+            };
+            if let Some(end_us) = csl_end {
+                zb_deferred_retry_after = Some(end_us);
+            } else if Self::fits_before_sched(now_us, zb_head, th_high_sched) {
+                let req = self.zigbee_normal.pop_front().unwrap();
+                self.consecutive_thread_tx = 0;
+                return ArbiterDecision::Transmit(req);
+            }
+        }
+
+        // 7. Fallback when no queue could transmit now: pick earliest upcoming ScheduledWait
+        //    across all 3 queues, preferring it over DeferredLocal if it occurs sooner.
+        let earliest_sched = [
+            self.thread_high.peek(),
+            self.thread_normal.peek(),
+            self.zigbee_normal.peek(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            r.tx_time_us()
+                .filter(|&ts| now_us < ts)
+                .map(|ts| (r.iid, ts))
+        })
+        .min_by_key(|&(_, ts)| ts);
+
+        if let Some(retry_after_us) = zb_deferred_retry_after {
+            if let Some((iid, ts)) = earliest_sched {
+                if ts < retry_after_us {
+                    return ArbiterDecision::ScheduledWait {
+                        iid,
+                        tx_time_us: ts,
+                    };
+                }
+            }
+            return ArbiterDecision::DeferredLocal {
+                iid: Iid::Zigbee,
+                retry_after_us,
+            };
+        }
+
+        if let Some((iid, ts)) = earliest_sched {
+            return ArbiterDecision::ScheduledWait {
+                iid,
+                tx_time_us: ts,
+            };
+        }
+
+        ArbiterDecision::Idle
+    }
+
+    /// Returns `true` if `req` starting at `now_us` finishes on or before `sched_ts`
+    /// (or if no future higher-priority scheduled deadline exists).
+    #[inline]
+    fn fits_before_sched(now_us: u64, req: &TxRequest, sched_ts: Option<u64>) -> bool {
+        sched_ts.is_none_or(|ts| {
+            now_us.saturating_add(Self::airtime_us_for_frame(
+                req.len as usize,
+                req.ack_requested(),
+                req.is_2015_frame(),
+            )) <= ts
+        })
+    }
+
+    /// Returns `Some(end_us)` if a frame of `frame_len` starting at `now_us` would
+    /// overlap any active Thread CSL window.
+    fn csl_overlap_end(
+        &self,
+        now_us: u64,
+        frame_len: usize,
+        ack_requested: bool,
+        is_2015: bool,
+    ) -> Option<u64> {
+        if self.csl_window_count == 0 {
+            return None;
+        }
+        let tx_end = now_us.saturating_add(Self::airtime_us_for_frame(
+            frame_len,
+            ack_requested,
+            is_2015,
+        ));
+        let mut latest_end: Option<u64> = None;
+        for w in &self.csl_windows[..self.csl_window_count as usize] {
+            if now_us < w.end_us && tx_end > w.start_us {
+                latest_end = Some(match latest_end {
+                    Some(prev) if prev > w.end_us => prev,
+                    _ => w.end_us,
+                });
+            }
+        }
+        latest_end
+    }
+}
+
+impl<const QCAP: usize> Default for TxArbiter<QCAP> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_frame_rejected_with_empty_frame_error() {
+        assert_eq!(
+            TxRequest::new(Iid::Thread, TxPriority::Normal, &[], None, 1),
+            Err(ArbiterError::EmptyFrame)
+        );
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        assert_eq!(
+            arb.enqueue_raw(Iid::Thread, TxPriority::Normal, &[], None, 1),
+            Err(ArbiterError::EmptyFrame)
+        );
+        let empty_req = TxRequest::EMPTY;
+        assert_eq!(arb.enqueue(empty_req), Err(ArbiterError::EmptyFrame));
+        assert_eq!(arb.requeue_front(empty_req), Err(ArbiterError::EmptyFrame));
+
+        // Oversized frame still returns InvalidFrameLen.
+        let oversized = [0xAAu8; MAX_PSDU_LEN + 1];
+        assert_eq!(
+            arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &oversized, None, 2),
+            Err(ArbiterError::InvalidFrameLen)
+        );
+    }
+
+    #[test]
+    fn enqueue_raw_slot_reuse_partial_eq_and_tail_zeroing() {
+        // Capacity 2 so pushing 2 long frames, popping both, then pushing shorter frames
+        // reuses the exact same slots in the ring buffer.
+        let mut arb: TxArbiter<2> = TxArbiter::new();
+        let long_frame = [0xCCu8; 40];
+        let short_frame = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &long_frame, None, 1)
+            .unwrap();
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &long_frame, None, 2)
+            .unwrap();
+        assert!(matches!(arb.poll_next(100), ArbiterDecision::Transmit(_)));
+        assert!(matches!(arb.poll_next(200), ArbiterDecision::Transmit(_)));
+
+        // Reuse slot 0 with a shorter frame.
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &short_frame, None, 3)
+            .unwrap();
+        let expected =
+            TxRequest::new(Iid::Zigbee, TxPriority::Normal, &short_frame, None, 3).unwrap();
+        let got = match arb.poll_next(300) {
+            ArbiterDecision::Transmit(req) => req,
+            other => panic!("expected Transmit, got {other:?}"),
+        };
+
+        assert_eq!(got, expected);
+        assert_eq!(got.frame_bytes(), &short_frame);
+        // Shrinking tail bytes [short_frame.len()..long_frame.len()] must be zeroed.
+        assert!(
+            got.frame[short_frame.len()..long_frame.len()]
+                .iter()
+                .all(|&b| b == 0),
+            "stale tail bytes must be zeroed on slot reuse"
+        );
+
+        // Manual PartialEq must ignore stale padding bytes and irrelevant tx_time_us when has_tx_time=false.
+        let mut dirty = expected;
+        dirty.frame[short_frame.len()] = 0xFF;
+        dirty.tx_time_us = 999_999;
+        assert!(!dirty.has_tx_time);
+        assert_eq!(dirty, expected);
+    }
+}

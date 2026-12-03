@@ -1,0 +1,1809 @@
+//! Pure-Rust `#![no_std]` Multi-PAN IEEE 802.15.4 Radio Co-Processor (`multipan-rcp`).
+//!
+//! Provides:
+//! - [`hal::RadioHal`]: Deterministic microsecond radio timing & TX abstraction
+//!   (`A_TURNAROUND_TIME_US = 192`, `MAX_ACK_GEN_BUDGET_US = 152`)
+//! - [`src_match::SourceMatchTable`]: Zero-allocation O(1) SRAM open-addressing hash table
+//!   keyed by `(Iid, pan_id, MatchAddr)` with stack-isolated `clear_iid`
+//! - [`arbiter::TxArbiter`]: Cross-stack TX arbiter with Thread CSL window protection,
+//!   frame-boundary scheduling, anti-starvation, and local-deferral vs CCA-failure separation
+//! - [`rcp::MultipanRcp`]: Promiscuous same-channel RX with `BCMATCH` pre-EOF Imm-Ack /
+//!   encrypted Thread 2015 Enh-Ack generation and Multi-IID Spinel command handling
+
+#![cfg_attr(not(any(feature = "std", test)), no_std)]
+
+pub mod arbiter;
+pub mod hal;
+pub mod rcp;
+pub mod src_match;
+
+pub use arbiter::{
+    ArbiterDecision, ArbiterError, CcaFailureOutcome, TxArbiter, TxPriority, TxRequest,
+    DEFAULT_MAX_CONSECUTIVE_THREAD_TX, DEFAULT_MAX_CSMA_RETRIES, DEFAULT_QUEUE_CAP,
+};
+pub use hal::{HalError, RadioHal, A_TURNAROUND_TIME_US, MAX_ACK_GEN_BUDGET_US};
+pub use rcp::{
+    MultipanRcp, PanConfig, PendingAckPlan, RcpTelemetry, RxOutcome, SpinelPacket, TxPollOutcome,
+    MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN, SPINEL_RESET_STACK, SPINEL_STATUS_INVALID_ARGUMENT,
+    SPINEL_STATUS_NOMEM, SPINEL_STATUS_OK, SPINEL_STATUS_RESET_SOFTWARE,
+};
+pub use src_match::{MatchAddr, MatchKey, SourceMatchTable, SrcMatchError};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ieee802154_core::aes_ccm::{build_nonce, ccm_star_decrypt, SecurityLevel};
+    use ieee802154_core::frame::{
+        build_frame, parse_frame, Addr, AddrMode, AuxSecurityHeader, CslIe, FrameBuilder,
+        FrameControl, FrameType, FrameVersion, KeyIdentifier,
+    };
+    use ieee802154_core::spinel::{
+        decode_spinel_frame, encode_spinel_frame, Iid, SpinelCmd, SpinelFrame, SpinelHeader,
+        SpinelProp,
+    };
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordedTx {
+        tx_time_us: Option<u64>,
+        frame: Vec<u8>,
+    }
+
+    struct MockRadioHal {
+        now_us: u64,
+        channel: u8,
+        tx_power_dbm: i8,
+        cca_is_clear: bool,
+        force_tx_err: Option<HalError>,
+        tx_log: Vec<RecordedTx>,
+    }
+
+    impl MockRadioHal {
+        fn new(now_us: u64) -> Self {
+            Self {
+                now_us,
+                channel: 15,
+                tx_power_dbm: 0,
+                cca_is_clear: true,
+                force_tx_err: None,
+                tx_log: Vec::new(),
+            }
+        }
+    }
+
+    impl RadioHal for MockRadioHal {
+        fn now_us(&self) -> u64 {
+            self.now_us
+        }
+
+        fn set_channel(&mut self, channel: u8) {
+            self.channel = channel;
+        }
+
+        fn set_tx_power(&mut self, dbm: i8) {
+            self.tx_power_dbm = dbm;
+        }
+
+        fn cca_clear(&mut self) -> bool {
+            self.cca_is_clear
+        }
+
+        fn transmit_immediate(&mut self, frame: &[u8]) -> Result<(), HalError> {
+            if let Some(err) = self.force_tx_err {
+                return Err(err);
+            }
+            self.tx_log.push(RecordedTx {
+                tx_time_us: None,
+                frame: frame.to_vec(),
+            });
+            Ok(())
+        }
+
+        fn transmit_at(&mut self, tx_time_us: u64, frame: &[u8]) -> Result<(), HalError> {
+            if let Some(err) = self.force_tx_err {
+                return Err(err);
+            }
+            self.tx_log.push(RecordedTx {
+                tx_time_us: Some(tx_time_us),
+                frame: frame.to_vec(),
+            });
+            Ok(())
+        }
+    }
+
+    fn spinel_cmd(
+        iid: Iid,
+        tid: u8,
+        cmd: SpinelCmd,
+        prop: Option<SpinelProp>,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let f = SpinelFrame {
+            header: SpinelHeader::new(iid, tid),
+            cmd,
+            prop,
+            payload,
+        };
+        let mut buf = [0u8; 256];
+        let n = encode_spinel_frame(&f, &mut buf).unwrap();
+        buf[..n].to_vec()
+    }
+
+    #[test]
+    fn src_match_o1_220_entries_tombstone_reuse_and_iid_isolation() {
+        let mut tbl: SourceMatchTable<256> = SourceMatchTable::new();
+        assert!(tbl.is_empty());
+        assert_eq!(tbl.max_probe_len(), 0);
+
+        // Insert 120 Thread entries (60 short + 60 ext) and 100 Zigbee entries (50 short + 50 ext).
+        for i in 0..60u16 {
+            assert_eq!(
+                tbl.insert(Iid::Thread, 0xB18F, MatchAddr::Short(0x1000 + i)),
+                Ok(true)
+            );
+            assert_eq!(
+                tbl.insert(
+                    Iid::Thread,
+                    0xB18F,
+                    MatchAddr::Ext(0x0011_2233_4455_0000 + i as u64)
+                ),
+                Ok(true)
+            );
+        }
+        // At 120/256 (~47% load), verify O(1) low worst-case probe length.
+        assert!(tbl.max_probe_len() > 0 && tbl.max_probe_len() < 16);
+
+        for i in 0..50u16 {
+            assert_eq!(
+                tbl.insert(Iid::Zigbee, 0x1234, MatchAddr::Short(0x2000 + i)),
+                Ok(true)
+            );
+            assert_eq!(
+                tbl.insert(
+                    Iid::Zigbee,
+                    0x1234,
+                    MatchAddr::Ext(0xAABB_CCDD_EEFF_0000 + i as u64)
+                ),
+                Ok(true)
+            );
+        }
+
+        // Duplicate insert is idempotent.
+        assert_eq!(
+            tbl.insert(Iid::Thread, 0xB18F, MatchAddr::Short(0x1000)),
+            Ok(false)
+        );
+        assert_eq!(tbl.len(), 220);
+        assert_eq!(tbl.count_iid(Iid::Thread), 120);
+        assert_eq!(tbl.count_iid(Iid::Zigbee), 100);
+        assert!(tbl.max_probe_len() > 0 && tbl.max_probe_len() <= tbl.capacity());
+
+        // Verify all 220 entries are found and cross-IID lookups return false.
+        for i in 0..60u16 {
+            assert!(tbl.contains(Iid::Thread, 0xB18F, MatchAddr::Short(0x1000 + i)));
+            assert!(!tbl.contains(Iid::Zigbee, 0xB18F, MatchAddr::Short(0x1000 + i)));
+            assert!(tbl.contains(
+                Iid::Thread,
+                0xB18F,
+                MatchAddr::Ext(0x0011_2233_4455_0000 + i as u64)
+            ));
+        }
+
+        // Remove 20 Zigbee entries and re-insert 20 new ones to exercise tombstone reuse.
+        for i in 0..20u16 {
+            assert!(tbl.remove(Iid::Zigbee, 0x1234, MatchAddr::Short(0x2000 + i)));
+        }
+        assert_eq!(tbl.count_iid(Iid::Zigbee), 80);
+        for i in 0..20u16 {
+            assert_eq!(
+                tbl.insert(Iid::Zigbee, 0x1234, MatchAddr::Short(0x3000 + i)),
+                Ok(true)
+            );
+        }
+        assert_eq!(tbl.count_iid(Iid::Zigbee), 100);
+        assert_eq!(tbl.len(), 220);
+
+        // Stack-isolated clear_iid(Zigbee) leaves all 120 Thread entries intact.
+        tbl.clear_iid(Iid::Zigbee);
+        assert_eq!(tbl.count_iid(Iid::Zigbee), 0);
+        assert_eq!(tbl.count_iid(Iid::Thread), 120);
+        assert_eq!(tbl.len(), 120);
+        for i in 0..60u16 {
+            assert!(tbl.contains(Iid::Thread, 0xB18F, MatchAddr::Short(0x1000 + i)));
+        }
+    }
+
+    #[test]
+    fn bcmatch_and_exact_192us_turnaround_for_zigbee_imm_ack() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+
+        // Configure Zigbee PAN 0x1234, coordinator short addr 0x0000, src match enabled.
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Zigbee,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &0x1234u16.to_le_bytes(),
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Zigbee,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154Saddr),
+            &0x0000u16.to_le_bytes(),
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Zigbee,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchEnabled),
+            &[1],
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Zigbee,
+            4,
+            SpinelCmd::PropValueInsert,
+            Some(SpinelProp::MacSrcMatchShortEntries),
+            &0xABCDu16.to_le_bytes(),
+        ))
+        .unwrap();
+
+        // Build a Zigbee 2006 Data frame from child 0xABCD -> 0x0000 requesting ACK.
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x55),
+            dst_pan_id: Some(0x1234),
+            dst_addr: Addr::Short(0x0000),
+            src_pan_id: None,
+            src_addr: Addr::Short(0xABCD),
+            aux_security: None,
+            header_ies: &[],
+            payload: b"zigbee-data-poll",
+        };
+        let mut raw = [0u8; 64];
+        let len = build_frame(&fb, &mut raw).unwrap();
+
+        // BCMATCH fires after only the first 9 header bytes arrive (before payload & FCS).
+        let plan = rcp.on_header_prefix(&raw[..9], 50_000, Some(len)).unwrap();
+        assert_eq!(plan.iid, Iid::Zigbee);
+        assert_eq!(plan.seq_num, Some(0x55));
+        assert!(plan.frame_pending);
+        assert!(!plan.is_enh_ack);
+        assert_eq!(plan.ack_len, 5);
+
+        // EOF arrives at rx_end_us = 50_864 -> ACK MUST be scheduled at 50_864 + 192 = 51_056.
+        let outcome = rcp.on_frame_received(&raw[..len], 50_864);
+        match outcome {
+            RxOutcome::Received {
+                iid,
+                ack_sent,
+                ack_was_enh,
+                ack_tx_time_us,
+                count,
+                ..
+            } => {
+                assert_eq!(iid, Iid::Zigbee);
+                assert!(ack_sent);
+                assert!(!ack_was_enh);
+                assert_eq!(ack_tx_time_us, Some(50_864 + A_TURNAROUND_TIME_US));
+                assert_eq!(count, 1);
+
+                let spinel_rx = outcome.iter_packets().next().unwrap();
+                let sp = decode_spinel_frame(spinel_rx.as_bytes()).unwrap();
+                assert_eq!(sp.header.iid, Iid::Zigbee);
+                assert_eq!(sp.cmd, SpinelCmd::PropValueIs);
+                assert_eq!(sp.prop, Some(SpinelProp::StreamRaw));
+                assert_eq!(sp.payload, &raw[..len]);
+            }
+            other => panic!("unexpected RxOutcome: {:?}", other),
+        }
+
+        // Verify mock HAL recorded exact rx_end_us + 192 scheduling and valid Imm-Ack with FPB=1.
+        assert_eq!(rcp.hal().tx_log.len(), 1);
+        assert_eq!(
+            rcp.hal().tx_log[0].tx_time_us,
+            Some(50_864 + A_TURNAROUND_TIME_US)
+        );
+        let parsed_ack = parse_frame(&rcp.hal().tx_log[0].frame).unwrap();
+        assert_eq!(parsed_ack.prefix.fcf.frame_type, FrameType::Ack);
+        assert_eq!(parsed_ack.prefix.seq_num, Some(0x55));
+        assert!(parsed_ack.prefix.fcf.frame_pending);
+        assert_eq!(rcp.telemetry().imm_acks_sent, 1);
+        assert_eq!(rcp.telemetry().rx_frames, 1);
+    }
+
+    #[test]
+    fn bcmatch_encrypted_thread_2015_enh_ack_with_csl_ie_and_ccm_verification() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(100_000));
+        let key: [u8; 16] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let coord_ext: u64 = 0xDEAD_BEEF_CAFE_0001;
+        let child_ext: u64 = 0x1122_3344_5566_7788;
+
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.ext_addr = coord_ext;
+            pan.enabled = true;
+            pan.src_match_enabled = true;
+            pan.security_key = Some(key);
+            pan.key_index = 2;
+            pan.frame_counter = 0x0000_0100;
+            pan.csl_period = 3125; // 500 ms in 160 us units
+            pan.csl_phase_ref_us = 200_000;
+        }
+        rcp.src_match_mut()
+            .insert(Iid::Thread, 0xB18F, MatchAddr::Ext(child_ext))
+            .unwrap();
+
+        // Build an incoming secured IEEE 802.15.4-2015 Thread Data frame from child_ext -> coord_ext.
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Extended,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(0x7B),
+            dst_pan_id: None, // 2015 Ext+Ext with compression=true omits PAN IDs
+            dst_addr: Addr::Extended(coord_ext),
+            src_pan_id: None,
+            src_addr: Addr::Extended(child_ext),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(2),
+                frame_counter: Some(42),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: b"thread-mle-child-update",
+        };
+        let mut raw = [0u8; 127];
+        let len = build_frame(&fb, &mut raw).unwrap();
+
+        // BCMATCH fires mid-frame (first 19 bytes = FCF(2)+Seq(1)+DstExt(8)+SrcExt(8)).
+        // With phr_psdu_len = Some(len), expected_rx_end_us = rx_start_us + 192 + len * 32,
+        // and ack_mhr_tx_us = expected_rx_end_us + 192 + 192.
+        let rx_start_us = 104_000;
+        let rx_end_us = rx_start_us + 192 + (len as u64) * 32;
+        let ack_mhr_tx_us = rx_end_us + 192 + 192;
+        let expected_csl_phase = ((200_000 - ack_mhr_tx_us) / 160) as u16;
+
+        let plan = rcp
+            .on_header_prefix(&raw[..19], rx_start_us, Some(len))
+            .unwrap();
+        assert_eq!(plan.iid, Iid::Thread);
+        assert!(plan.is_enh_ack);
+        assert!(plan.frame_pending);
+        assert_eq!(plan.used_fc, Some(0x0000_0100));
+        // Frame counter must NOT be incremented yet during BCMATCH!
+        assert_eq!(
+            rcp.pan_config(Iid::Thread).unwrap().frame_counter,
+            0x0000_0100
+        );
+
+        let outcome = rcp.on_frame_received(&raw[..len], rx_end_us);
+        match outcome {
+            RxOutcome::Received {
+                iid,
+                ack_sent,
+                ack_was_enh,
+                ack_tx_time_us,
+                count,
+                ..
+            } => {
+                assert_eq!(iid, Iid::Thread);
+                assert!(ack_sent);
+                assert!(ack_was_enh);
+                assert_eq!(ack_tx_time_us, Some(rx_end_us + 192));
+                assert_eq!(count, 1);
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+        // Frame counter is committed ONLY after FCS passes & ACK TX succeeds.
+        assert_eq!(
+            rcp.pan_config(Iid::Thread).unwrap().frame_counter,
+            0x0000_0101
+        );
+
+        // Parse & cryptographically verify the transmitted Enh-Ack frame!
+        assert_eq!(rcp.hal().tx_log.len(), 1);
+        let enh_bytes = &rcp.hal().tx_log[0].frame;
+        assert_eq!(rcp.hal().tx_log[0].tx_time_us, Some(rx_end_us + 192));
+
+        let parsed = parse_frame(enh_bytes).unwrap();
+        assert_eq!(parsed.prefix.fcf.frame_type, FrameType::Ack);
+        assert_eq!(parsed.prefix.fcf.frame_version, FrameVersion::Ieee2015);
+        assert!(parsed.prefix.fcf.security_enabled);
+        assert!(parsed.prefix.fcf.frame_pending);
+        assert!(parsed.prefix.fcf.ie_present);
+        assert_eq!(parsed.prefix.seq_num, Some(0x7B));
+        assert_eq!(parsed.prefix.dst_pan_id, Some(0xB18F));
+        assert_eq!(parsed.prefix.dst_addr, Addr::Extended(child_ext));
+        assert_eq!(
+            parsed.csl_ie,
+            Some(CslIe {
+                csl_phase: expected_csl_phase,
+                csl_period: 3125,
+            })
+        );
+        let aux = parsed.aux_security.unwrap();
+        assert_eq!(aux.sec_level, SecurityLevel::EncMic32);
+        assert_eq!(aux.key_id, KeyIdentifier::KeyIndex(2));
+        assert_eq!(aux.frame_counter, Some(0x0000_0100));
+        assert_eq!(parsed.mic.len(), 4);
+
+        // Verify AES-128-CCM* MIC using parsed MHR as AAD.
+        let nonce = build_nonce(coord_ext, 0x0000_0100, SecurityLevel::EncMic32);
+        let mut empty_payload = [];
+        ccm_star_decrypt(
+            &key,
+            &nonce,
+            &enh_bytes[..parsed.mhr_len],
+            &mut empty_payload,
+            parsed.mic,
+            SecurityLevel::EncMic32,
+        )
+        .unwrap();
+        assert_eq!(rcp.telemetry().enh_acks_sent, 1);
+
+        // Also verify bad FCS after BCMATCH suppresses ACK transmission AND does not burn FC!
+        let _ = rcp.on_header_prefix(&raw[..19], rx_start_us + 10_000, Some(len));
+        let mut bad_frame = raw;
+        bad_frame[len - 1] ^= 0xFF;
+        assert_eq!(
+            rcp.on_frame_received(&bad_frame[..len], rx_end_us + 10_000),
+            RxOutcome::DroppedFcs
+        );
+        assert_eq!(rcp.hal().tx_log.len(), 1); // No second ACK sent!
+        assert_eq!(
+            rcp.pan_config(Iid::Thread).unwrap().frame_counter,
+            0x0000_0101
+        );
+        assert_eq!(rcp.telemetry().fcs_drops, 1);
+    }
+
+    #[test]
+    fn arbiter_csl_window_defers_zigbee_without_burning_retries_and_enforces_anti_starvation() {
+        let mut arb: TxArbiter = TxArbiter::new();
+
+        // Reserve Thread CSL window [20_000, 24_000).
+        arb.reserve_csl_window(20_000, 24_000).unwrap();
+
+        // Queue a 100-byte Zigbee frame -> airtime = 100 * 32 + 1000 = 4200 us.
+        let zb_req =
+            TxRequest::new(Iid::Zigbee, TxPriority::Normal, &[0xAA; 100], None, 1).unwrap();
+        arb.enqueue(zb_req).unwrap();
+
+        // At t = 17_000, tx_end = 21_200 > 20_000 -> MUST defer locally without burning retries!
+        for t in [17_000u64, 18_500, 21_000, 23_999] {
+            assert_eq!(
+                arb.poll_next(t),
+                ArbiterDecision::DeferredLocal {
+                    iid: Iid::Zigbee,
+                    retry_after_us: 24_000,
+                }
+            );
+            assert_eq!(arb.peek_zigbee().unwrap().csma_retries, 0);
+        }
+
+        // At t = 24_000, CSL window has expired -> Zigbee transmits with csma_retries == 0.
+        match arb.poll_next(24_000) {
+            ArbiterDecision::Transmit(req) => {
+                assert_eq!(req.iid, Iid::Zigbee);
+                assert_eq!(req.csma_retries, 0);
+
+                // Simulate a real hardware CCA failure -> DOES increment csma_retries.
+                assert_eq!(
+                    arb.on_cca_failure(req),
+                    CcaFailureOutcome::RetryQueued { retries: 1 }
+                );
+            }
+            other => panic!("expected Transmit, got {:?}", other),
+        }
+        assert_eq!(arb.peek_zigbee().unwrap().csma_retries, 1);
+
+        // Drain the re-queued Zigbee frame and test frame-boundary protection + anti-starvation.
+        let _ = arb.poll_next(25_000);
+        arb.mark_tx_started(Iid::Zigbee, 30_000);
+
+        // Enqueue 6 Thread frames + 2 Zigbee frames while radio is busy.
+        for i in 0..6u8 {
+            arb.enqueue(
+                TxRequest::new(Iid::Thread, TxPriority::Normal, &[0x11; 20], None, i).unwrap(),
+            )
+            .unwrap();
+        }
+        for i in 0..2u8 {
+            arb.enqueue(
+                TxRequest::new(Iid::Zigbee, TxPriority::Normal, &[0x22; 20], None, i).unwrap(),
+            )
+            .unwrap();
+        }
+
+        // Frame-boundary check: radio busy at 29_999 -> Busy (no preemption).
+        assert_eq!(arb.poll_next(29_999), ArbiterDecision::Busy);
+
+        // After 30_000, anti-starvation cap = 4: T, T, T, T, Z, T, T, Z.
+        let mut order = Vec::new();
+        let mut t = 30_000;
+        while let ArbiterDecision::Transmit(req) = arb.poll_next(t) {
+            order.push(req.iid);
+            t += 5_000;
+        }
+        assert_eq!(
+            order,
+            vec![
+                Iid::Thread,
+                Iid::Thread,
+                Iid::Thread,
+                Iid::Thread,
+                Iid::Zigbee,
+                Iid::Thread,
+                Iid::Thread,
+                Iid::Zigbee,
+            ]
+        );
+    }
+
+    #[test]
+    fn zigbee_soft_reset_via_both_commands_leaves_thread_completely_untouched() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(1_000));
+
+        // Configure both Thread and Zigbee PANs, source-match entries, frame counters, and TX queues.
+        for (iid, pan_id, saddr) in [
+            (Iid::Thread, 0xB18Fu16, 0x0400u16),
+            (Iid::Zigbee, 0x1234, 0x0000),
+        ] {
+            rcp.handle_spinel_frame(&spinel_cmd(
+                iid,
+                1,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Mac154PanId),
+                &pan_id.to_le_bytes(),
+            ))
+            .unwrap();
+            rcp.handle_spinel_frame(&spinel_cmd(
+                iid,
+                2,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Mac154Saddr),
+                &saddr.to_le_bytes(),
+            ))
+            .unwrap();
+            rcp.handle_spinel_frame(&spinel_cmd(
+                iid,
+                3,
+                SpinelCmd::PropValueInsert,
+                Some(SpinelProp::MacSrcMatchShortEntries),
+                &0x5555u16.to_le_bytes(),
+            ))
+            .unwrap();
+            rcp.handle_spinel_frame(&spinel_cmd(
+                iid,
+                4,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &[0x01, 0x02, 0x03, 0x04, 0x05],
+            ))
+            .unwrap();
+        }
+        rcp.pan_config_mut(Iid::Thread).unwrap().frame_counter = 777;
+        rcp.pan_config_mut(Iid::Thread).unwrap().security_key = Some([0x11; 16]);
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().frame_counter = 999;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().security_key = Some([0x22; 16]);
+
+        // 1. Soft-reset Zigbee via SpinelCmd::Reset (even bare Reset without RESET_STACK
+        //    must NEVER reset sibling Thread!).
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd(Iid::Zigbee, 5, SpinelCmd::Reset, None, &[]))
+            .unwrap();
+        let decoded = decode_spinel_frame(resp.as_bytes()).unwrap();
+        assert_eq!(decoded.header.iid, Iid::Zigbee);
+        assert_eq!(decoded.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(decoded.payload, &[SPINEL_STATUS_RESET_SOFTWARE]);
+
+        // Zigbee queues/src_match/key cleared, frame_counter stays monotonic (999);
+        // Thread state completely untouched!
+        assert_eq!(rcp.arbiter().pending_count(Iid::Zigbee), 0);
+        assert_eq!(rcp.src_match().count_iid(Iid::Zigbee), 0);
+        assert_eq!(rcp.pan_config(Iid::Zigbee).unwrap().security_key, None);
+        assert_eq!(rcp.pan_config(Iid::Zigbee).unwrap().frame_counter, 999);
+
+        assert_eq!(rcp.arbiter().pending_count(Iid::Thread), 1);
+        assert_eq!(rcp.src_match().count_iid(Iid::Thread), 1);
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 777);
+        assert_eq!(
+            rcp.pan_config(Iid::Thread).unwrap().security_key,
+            Some([0x11; 16])
+        );
+        assert_eq!(rcp.telemetry().soft_resets, 1);
+
+        // 2. Cross-IID SoftResetIid from Zigbee targeting Thread MUST be rejected!
+        let cross_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Zigbee,
+                6,
+                SpinelCmd::SoftResetIid,
+                None,
+                &[Iid::Thread as u8],
+            ))
+            .unwrap();
+        let decoded_cross = decode_spinel_frame(cross_resp.as_bytes()).unwrap();
+        assert_eq!(decoded_cross.payload, &[SPINEL_STATUS_INVALID_ARGUMENT]);
+        assert_eq!(rcp.arbiter().pending_count(Iid::Thread), 1);
+        assert_eq!(rcp.src_match().count_iid(Iid::Thread), 1);
+        assert_eq!(rcp.telemetry().soft_resets, 1);
+
+        // 3. Re-populate Zigbee, then soft-reset Zigbee via its own IID SoftResetIid.
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Zigbee,
+            6,
+            SpinelCmd::PropValueInsert,
+            Some(SpinelProp::MacSrcMatchExtEntries),
+            &0x1234_5678_9ABC_DEF0u64.to_le_bytes(),
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Zigbee,
+            7,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &[0xAA, 0xBB, 0xCC, 0xDD],
+        ))
+        .unwrap();
+        assert_eq!(rcp.arbiter().pending_count(Iid::Zigbee), 1);
+        assert_eq!(rcp.src_match().count_iid(Iid::Zigbee), 1);
+
+        let resp2 = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Zigbee,
+                8,
+                SpinelCmd::SoftResetIid,
+                None,
+                &[Iid::Zigbee as u8],
+            ))
+            .unwrap();
+        let decoded2 = decode_spinel_frame(resp2.as_bytes()).unwrap();
+        assert_eq!(decoded2.header.iid, Iid::Zigbee);
+        assert_eq!(decoded2.payload, &[SPINEL_STATUS_RESET_SOFTWARE]);
+
+        assert_eq!(rcp.arbiter().pending_count(Iid::Zigbee), 0);
+        assert_eq!(rcp.src_match().count_iid(Iid::Zigbee), 0);
+        assert_eq!(rcp.arbiter().pending_count(Iid::Thread), 1);
+        assert_eq!(rcp.src_match().count_iid(Iid::Thread), 1);
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 777);
+        assert_eq!(rcp.telemetry().soft_resets, 2);
+    }
+
+    #[test]
+    fn spinel_properties_and_poll_tx_integration() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(5_000));
+
+        // ProtocolVersion & Caps
+        let pv = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                1,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::ProtocolVersion),
+                &[],
+            ))
+            .unwrap();
+        assert_eq!(decode_spinel_frame(pv.as_bytes()).unwrap().payload, &[4, 3]);
+
+        let caps = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                2,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::Caps),
+                &[],
+            ))
+            .unwrap();
+        assert!(!decode_spinel_frame(caps.as_bytes())
+            .unwrap()
+            .payload
+            .is_empty());
+
+        // PhyChan, PhyTxPower, MaxChildren, Mac154Laddr
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::PhyChan),
+            &[20],
+        ))
+        .unwrap();
+        assert_eq!(rcp.channel(), 20);
+        assert_eq!(rcp.hal().channel, 20);
+
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            4,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::PhyTxPower),
+            &[(-4i8) as u8],
+        ))
+        .unwrap();
+        assert_eq!(rcp.tx_power_dbm(), -4);
+        assert_eq!(rcp.hal().tx_power_dbm, -4);
+
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Zigbee,
+            5,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MaxChildren),
+            &[64],
+        ))
+        .unwrap();
+        let mc = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Zigbee,
+                6,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::MaxChildren),
+                &[],
+            ))
+            .unwrap();
+        assert_eq!(decode_spinel_frame(mc.as_bytes()).unwrap().payload, &[64]);
+
+        // Enqueue Zigbee frame via Spinel StreamRaw, reserve CSL window, verify poll_tx defers.
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Zigbee,
+            7,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &[0xDE; 40],
+        ))
+        .unwrap();
+        rcp.arbiter_mut().reserve_csl_window(6_000, 9_000).unwrap();
+
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::DeferredLocal {
+                iid: Iid::Zigbee,
+                retry_after_us: 9_000,
+            }
+        );
+        assert_eq!(rcp.telemetry().csl_deferrals, 1);
+
+        // Advance time past CSL window -> transmits cleanly.
+        rcp.hal_mut().now_us = 9_500;
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::Transmitted {
+                iid: Iid::Zigbee,
+                tid: 7,
+            }
+        );
+        assert_eq!(rcp.telemetry().tx_frames, 1);
+        assert_eq!(rcp.hal().tx_log.len(), 1);
+
+        // Foreign PAN frame is rejected by PAN filter.
+        let foreign_fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(1),
+            dst_pan_id: Some(0x9999),
+            dst_addr: Addr::Short(0x0001),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x0002),
+            aux_security: None,
+            header_ies: &[],
+            payload: b"foreign",
+        };
+        let mut fbuf = [0u8; 64];
+        let flen = build_frame(&foreign_fb, &mut fbuf).unwrap();
+        assert_eq!(
+            rcp.on_frame_received(&fbuf[..flen], 12_000),
+            RxOutcome::DroppedPanFilter
+        );
+        assert_eq!(rcp.telemetry().pan_filter_drops, 1);
+    }
+
+    #[test]
+    fn src_match_knuth_backward_shift_1000_churn_cycles_preserves_o1() {
+        let mut tbl: SourceMatchTable<256> = SourceMatchTable::new();
+
+        // Insert 1 resident Thread entry.
+        assert_eq!(
+            tbl.insert(Iid::Thread, 0xB18F, MatchAddr::Short(0x0401)),
+            Ok(true)
+        );
+
+        // Run 1,000 Zigbee insert/remove churn cycles (would fill a tombstone table!).
+        for i in 0..1_000u16 {
+            let addr = MatchAddr::Short(0x4000u16.wrapping_add(i));
+            assert_eq!(tbl.insert(Iid::Zigbee, 0x1234, addr), Ok(true));
+            assert!(tbl.contains(Iid::Zigbee, 0x1234, addr));
+            assert!(tbl.remove(Iid::Zigbee, 0x1234, addr));
+            assert!(!tbl.contains(Iid::Zigbee, 0x1234, addr));
+        }
+
+        // Zero tombstones left behind: resident Thread entry is still O(1) with max_probe_len <= 8.
+        assert_eq!(tbl.len(), 1);
+        assert_eq!(tbl.count_iid(Iid::Thread), 1);
+        assert_eq!(tbl.count_iid(Iid::Zigbee), 0);
+        assert!(tbl.contains(Iid::Thread, 0xB18F, MatchAddr::Short(0x0401)));
+        assert!(tbl.max_probe_len() <= 8);
+
+        // Verify clear_iid_short vs clear_iid_ext independence.
+        tbl.insert(Iid::Zigbee, 0x1234, MatchAddr::Short(0x1111))
+            .unwrap();
+        tbl.insert(Iid::Zigbee, 0x1234, MatchAddr::Ext(0x2222_3333_4444_5555))
+            .unwrap();
+        tbl.clear_iid_short(Iid::Zigbee);
+        assert!(!tbl.contains(Iid::Zigbee, 0x1234, MatchAddr::Short(0x1111)));
+        assert!(tbl.contains(Iid::Zigbee, 0x1234, MatchAddr::Ext(0x2222_3333_4444_5555)));
+        tbl.clear_iid_ext(Iid::Zigbee);
+        assert_eq!(tbl.count_iid(Iid::Zigbee), 0);
+        assert!(tbl.contains(Iid::Thread, 0xB18F, MatchAddr::Short(0x0401)));
+    }
+
+    #[test]
+    fn enh_ack_refuses_unsecured_downgrade_and_u32_max_fc_and_rx_abort() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        let coord_ext: u64 = 0xDEAD_BEEF_CAFE_0001;
+        let child_ext: u64 = 0x1122_3344_5566_7788;
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.ext_addr = coord_ext;
+            pan.enabled = true;
+            pan.security_key = None; // No key provisioned!
+        }
+
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Extended,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(0x33),
+            dst_pan_id: None,
+            dst_addr: Addr::Extended(coord_ext),
+            src_pan_id: None,
+            src_addr: Addr::Extended(child_ext),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(1),
+                frame_counter: Some(1),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: b"secured-data",
+        };
+        let mut raw = [0u8; 127];
+        let len = build_frame(&fb, &mut raw).unwrap();
+
+        // Missing key: must NOT silently downgrade to an unsecured Enh-Ack!
+        assert!(rcp
+            .on_header_prefix(&raw[..19], 10_000, Some(len))
+            .is_none());
+        let outcome = rcp.on_frame_received(&raw[..len], 12_000);
+        match outcome {
+            RxOutcome::Received { ack_sent, .. } => assert!(!ack_sent),
+            other => panic!("expected Received, got {:?}", other),
+        }
+        assert!(rcp.hal().tx_log.is_empty());
+
+        // Provision key with frame_counter = u32::MAX -> must refuse to wrap FC.
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.security_key = Some([0x77; 16]);
+            pan.frame_counter = u32::MAX;
+        }
+        assert!(rcp
+            .on_header_prefix(&raw[..19], 20_000, Some(len))
+            .is_none());
+
+        // Provision valid FC and test on_rx_abort cancels PendingAckPlan without incrementing FC.
+        rcp.pan_config_mut(Iid::Thread).unwrap().frame_counter = 50;
+        assert!(rcp
+            .on_header_prefix(&raw[..19], 30_000, Some(len))
+            .is_some());
+        rcp.on_rx_abort();
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 50);
+    }
+
+    #[test]
+    fn broadcast_pan_ffff_fans_out_to_both_enabled_iids() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(1_000));
+        rcp.pan_config_mut(Iid::Thread).unwrap().pan_id = 0xB18F;
+        rcp.pan_config_mut(Iid::Thread).unwrap().enabled = true;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().pan_id = 0x1234;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().enabled = true;
+
+        // Zigbee Beacon Request: dst_pan = 0xFFFF, dst_addr = 0xFFFF.
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::MacCommand,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: false,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::None,
+            },
+            seq_num: Some(0x01),
+            dst_pan_id: Some(0xFFFF),
+            dst_addr: Addr::Short(0xFFFF),
+            src_pan_id: None,
+            src_addr: Addr::None,
+            aux_security: None,
+            header_ies: &[],
+            payload: &[0x07], // Beacon Request command ID
+        };
+        let mut raw = [0u8; 32];
+        let len = build_frame(&fb, &mut raw).unwrap();
+
+        let outcome = rcp.on_frame_received(&raw[..len], 5_000);
+        match outcome {
+            RxOutcome::Received {
+                count, ack_sent, ..
+            } => {
+                assert_eq!(count, 2);
+                assert!(!ack_sent);
+                let iids: Vec<Iid> = outcome
+                    .iter_packets()
+                    .map(|p| decode_spinel_frame(p.as_bytes()).unwrap().header.iid)
+                    .collect();
+                assert_eq!(iids, vec![Iid::Thread, Iid::Zigbee]);
+            }
+            other => panic!("expected Received with fan-out, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn ack_tx_tracking_incoming_ack_and_hal_busy_requeue() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().pan_id = 0x1234;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().short_addr = 0x0000;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().enabled = true;
+
+        // Enqueue a Zigbee TX frame and simulate HalError::RadioBusy -> must re-queue!
+        let tx_frame = [
+            0x61, 0x88, 0x10, 0x34, 0x12, 0x01, 0x00, 0x00, 0x00, 0xAA, 0xBB,
+        ];
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Zigbee,
+            9,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &tx_frame,
+        ))
+        .unwrap();
+
+        rcp.hal_mut().force_tx_err = Some(HalError::RadioBusy);
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::HalError {
+                iid: Iid::Zigbee,
+                tid: 9,
+                err: HalError::RadioBusy,
+            }
+        );
+        // Frame must still be queued at front of arbiter!
+        assert_eq!(rcp.arbiter().pending_count(Iid::Zigbee), 1);
+
+        // Clear forced error -> transmits cleanly and marks arbiter busy.
+        rcp.hal_mut().force_tx_err = None;
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::Transmitted {
+                iid: Iid::Zigbee,
+                tid: 9,
+            }
+        );
+        assert!(rcp.arbiter().is_busy(10_000));
+        assert_eq!(rcp.arbiter().active_tx_iid_at(10_000), Some(Iid::Zigbee));
+
+        // Incoming 2006 Imm-Ack completes active TX early!
+        let imm_ack = ieee802154_core::frame::build_imm_ack(0x10, false);
+        let ack_outcome = rcp.on_frame_received(&imm_ack, 10_600);
+        assert!(matches!(
+            ack_outcome,
+            RxOutcome::Received {
+                iid: Iid::Zigbee,
+                ..
+            }
+        ));
+        assert!(!rcp.arbiter().is_busy(10_600));
+    }
+
+    #[test]
+    fn vendor_spinel_props_configure_security_csl_and_scheduled_tx() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(50_000));
+
+        // 1. MacSecurityKey
+        let mut key_payload = [0u8; 21];
+        key_payload[0] = 3;
+        key_payload[1..17].copy_from_slice(&[0xAB; 16]);
+        key_payload[17..21].copy_from_slice(&0x1234u32.to_le_bytes());
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSecurityKey),
+            &key_payload,
+        ))
+        .unwrap();
+        let pan = rcp.pan_config(Iid::Thread).unwrap();
+        assert_eq!(pan.key_index, 3);
+        assert_eq!(pan.security_key, Some([0xAB; 16]));
+        assert_eq!(pan.frame_counter, 0x1234);
+
+        // 2. MacCslConfig
+        let mut csl_payload = [0u8; 10];
+        csl_payload[0..2].copy_from_slice(&3125u16.to_le_bytes());
+        csl_payload[2..10].copy_from_slice(&500_000u64.to_le_bytes());
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacCslConfig),
+            &csl_payload,
+        ))
+        .unwrap();
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().csl_period, 3125);
+        assert_eq!(
+            rcp.pan_config(Iid::Thread).unwrap().csl_phase_ref_us,
+            500_000
+        );
+
+        // 3. MacCslWindowReserve
+        let mut win_payload = [0u8; 16];
+        win_payload[0..8].copy_from_slice(&60_000u64.to_le_bytes());
+        win_payload[8..16].copy_from_slice(&65_000u64.to_le_bytes());
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacCslWindowReserve),
+            &win_payload,
+        ))
+        .unwrap();
+
+        // 4. StreamRawScheduled (High priority Thread frame at t=61_000)
+        let mut sched_payload = Vec::new();
+        sched_payload.extend_from_slice(&61_000u64.to_le_bytes());
+        sched_payload.push(1); // High
+        sched_payload.extend_from_slice(&[0x41, 0x98, 0x01, 0xAA, 0xBB]);
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            4,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRawScheduled),
+            &sched_payload,
+        ))
+        .unwrap();
+        assert_eq!(rcp.arbiter().pending_count(Iid::Thread), 1);
+        // Before tx_time_us = 61_000, poll_tx returns ScheduledWait without popping or burning csl_deferrals.
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::ScheduledWait {
+                iid: Iid::Thread,
+                tx_time_us: 61_000,
+            }
+        );
+        assert_eq!(rcp.telemetry().csl_deferrals, 0);
+        assert_eq!(rcp.arbiter().pending_count(Iid::Thread), 1);
+
+        // Advance to exact scheduled timestamp -> CCA runs and transmit_at fires!
+        rcp.hal_mut().now_us = 61_000;
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 4,
+            }
+        );
+        assert_eq!(rcp.hal().tx_log[0].tx_time_us, Some(61_000));
+
+        // 5. Mac154PanId change clears stale src_match entries for that IID.
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            5,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &0xB18Fu16.to_le_bytes(),
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            6,
+            SpinelCmd::PropValueInsert,
+            Some(SpinelProp::MacSrcMatchShortEntries),
+            &0x0101u16.to_le_bytes(),
+        ))
+        .unwrap();
+        assert_eq!(rcp.src_match().count_iid(Iid::Thread), 1);
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            7,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &0xB190u16.to_le_bytes(),
+        ))
+        .unwrap();
+        assert_eq!(rcp.src_match().count_iid(Iid::Thread), 0);
+    }
+
+    #[test]
+    fn stale_active_tx_does_not_bypass_pan_filter_for_foreign_imm_ack() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().pan_id = 0x1234;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().short_addr = 0x0000;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().enabled = true;
+
+        // Start a Zigbee TX whose active window ends at t = 12_000.
+        rcp.arbiter_mut().mark_tx_started(Iid::Zigbee, 12_000);
+        assert_eq!(rcp.arbiter().active_tx_iid_at(11_999), Some(Iid::Zigbee));
+        assert_eq!(rcp.arbiter().active_tx_iid_at(12_000), None);
+
+        // A foreign 2006 Imm-Ack arriving after active_tx expired (t = 12_500) must be dropped!
+        let foreign_ack = ieee802154_core::frame::build_imm_ack(0x42, false);
+        assert_eq!(
+            rcp.on_frame_received(&foreign_ack, 12_500),
+            RxOutcome::DroppedPanFilter
+        );
+        assert_eq!(rcp.telemetry().pan_filter_drops, 1);
+    }
+
+    #[test]
+    fn hal_channel_busy_counts_cca_retries_and_terminates_without_livelock() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        let tx_frame = [
+            0x61, 0x88, 0x11, 0x34, 0x12, 0x01, 0x00, 0x00, 0x00, 0xAA, 0xBB,
+        ];
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Zigbee,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &tx_frame,
+        ))
+        .unwrap();
+
+        rcp.hal_mut().force_tx_err = Some(HalError::ChannelBusy);
+        for expected_retry in 1..=DEFAULT_MAX_CSMA_RETRIES {
+            assert_eq!(
+                rcp.poll_tx(),
+                TxPollOutcome::CcaRetryQueued {
+                    iid: Iid::Zigbee,
+                    retries: expected_retry,
+                }
+            );
+        }
+        // Final attempt exhausts retries instead of livelocking forever.
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::ChannelAccessFailure {
+                iid: Iid::Zigbee,
+                tid: 3,
+            }
+        );
+        assert_eq!(rcp.arbiter().pending_count(Iid::Zigbee), 0);
+    }
+
+    #[test]
+    fn zigbee_cannot_reserve_or_clear_thread_csl_windows() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+
+        // Thread reserves CSL window [12_000, 15_000).
+        let mut win_payload = [0u8; 16];
+        win_payload[0..8].copy_from_slice(&12_000u64.to_le_bytes());
+        win_payload[8..16].copy_from_slice(&15_000u64.to_le_bytes());
+        let ok_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                1,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacCslWindowReserve),
+                &win_payload,
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(ok_resp.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_OK]
+        );
+
+        // Zigbee tries to clear Thread's CSL windows (empty payload) -> MUST be rejected!
+        let clear_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Zigbee,
+                2,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacCslWindowReserve),
+                &[],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(clear_resp.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_INVALID_ARGUMENT]
+        );
+
+        // Zigbee tries to reserve a CSL window -> MUST also be rejected!
+        let reserve_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Zigbee,
+                3,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacCslWindowReserve),
+                &win_payload,
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(reserve_resp.as_bytes())
+                .unwrap()
+                .payload,
+            &[SPINEL_STATUS_INVALID_ARGUMENT]
+        );
+
+        // Verify Thread's CSL window is still active and defers Zigbee!
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Zigbee,
+            4,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &[0xAA; 80],
+        ))
+        .unwrap();
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::DeferredLocal {
+                iid: Iid::Zigbee,
+                retry_after_us: 15_000,
+            }
+        );
+    }
+
+    #[test]
+    fn mac_security_key_reprovisioning_preserves_monotonic_fc_and_invalidates_pending_ack() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        let coord_ext: u64 = 0xDEAD_BEEF_CAFE_0001;
+        let child_ext: u64 = 0x1122_3344_5566_7788;
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.ext_addr = coord_ext;
+            pan.enabled = true;
+        }
+
+        let mk_key_payload = |idx: u8, key: [u8; 16], fc: u32| -> [u8; 21] {
+            let mut p = [0u8; 21];
+            p[0] = idx;
+            p[1..17].copy_from_slice(&key);
+            p[17..21].copy_from_slice(&fc.to_le_bytes());
+            p
+        };
+
+        // 1. Initial provision with key_index = 2, key = [0x11; 16], fc = 500.
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSecurityKey),
+            &mk_key_payload(2, [0x11; 16], 500),
+        ))
+        .unwrap();
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 500);
+
+        // 2. Soft-reset clears security_key but preserves frame_counter = 500 and key_index = 2.
+        rcp.soft_reset_iid(Iid::Thread);
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().security_key, None);
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 500);
+
+        // 3. Re-provisioning same key_index = 2 with lower fc = 100 MUST keep fc = 500!
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSecurityKey),
+            &mk_key_payload(2, [0x11; 16], 100),
+        ))
+        .unwrap();
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 500);
+
+        // 4. Re-provisioning same key bytes with higher fc = 700 advances to 700.
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSecurityKey),
+            &mk_key_payload(3, [0x11; 16], 700),
+        ))
+        .unwrap();
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 700);
+
+        // 5. Prepare a BCMATCH pending_ack, then rotate to a genuinely new key & index with fc = 0:
+        //    pending_ack MUST be invalidated so stale-key Enh-Ack is never transmitted.
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Extended,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(0x44),
+            dst_pan_id: None,
+            dst_addr: Addr::Extended(coord_ext),
+            src_pan_id: None,
+            src_addr: Addr::Extended(child_ext),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(3),
+                frame_counter: Some(1),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: b"hello",
+        };
+        let mut raw = [0u8; 127];
+        let len = build_frame(&fb, &mut raw).unwrap();
+        assert!(rcp
+            .on_header_prefix(&raw[..19], 10_000, Some(len))
+            .is_some());
+
+        // Rotate to brand-new key_index = 4 and key = [0x22; 16] with initial_fc = 10.
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            4,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSecurityKey),
+            &mk_key_payload(4, [0x22; 16], 10),
+        ))
+        .unwrap();
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 10);
+
+        // Completing the frame must rebuild Enh-Ack with the NEW key_index (4) and FC (10), not stale (3, 700)!
+        let _ = rcp.on_frame_received(&raw[..len], 12_000);
+        let parsed_ack = parse_frame(&rcp.hal().tx_log[0].frame).unwrap();
+        let aux = parsed_ack.aux_security.unwrap();
+        assert_eq!(aux.key_id, KeyIdentifier::KeyIndex(4));
+        assert_eq!(aux.frame_counter, Some(10));
+    }
+
+    #[test]
+    fn future_scheduled_thread_high_does_not_hol_block_fitting_immediate_zigbee_or_thread_normal() {
+        let mut arb: TxArbiter = TxArbiter::new();
+
+        // Schedule a Thread High frame at ts = 50_000 us.
+        arb.enqueue(
+            TxRequest::new(Iid::Thread, TxPriority::High, &[0x01; 20], Some(50_000), 1).unwrap(),
+        )
+        .unwrap();
+
+        // Queue an immediate Thread Normal frame (20 B, no ACK -> airtime = 192 + 640 = 832 us)
+        // and an immediate Zigbee frame (20 B, no ACK -> airtime = 832 us).
+        arb.enqueue(TxRequest::new(Iid::Thread, TxPriority::Normal, &[0x02; 20], None, 2).unwrap())
+            .unwrap();
+        arb.enqueue(TxRequest::new(Iid::Zigbee, TxPriority::Normal, &[0x03; 20], None, 3).unwrap())
+            .unwrap();
+
+        // At t = 40_000, Thread Normal fits before 50_000 (40_832 <= 50_000) -> transmits immediately!
+        match arb.poll_next(40_000) {
+            ArbiterDecision::Transmit(req) => {
+                assert_eq!(req.iid, Iid::Thread);
+                assert_eq!(req.tid, 2);
+            }
+            other => panic!("expected fitting Thread Normal Transmit, got {:?}", other),
+        }
+
+        // At t = 42_000, Zigbee fits before 50_000 (42_832 <= 50_000) -> transmits immediately!
+        match arb.poll_next(42_000) {
+            ArbiterDecision::Transmit(req) => {
+                assert_eq!(req.iid, Iid::Zigbee);
+                assert_eq!(req.tid, 3);
+            }
+            other => panic!("expected fitting Zigbee Transmit, got {:?}", other),
+        }
+
+        // Now enqueue a Thread Normal frame and a Zigbee frame that WOULD overrun ts = 50_000 at t = 49_500
+        // (49_500 + 832 = 50_332 > 50_000) -> must wait for ScheduledWait { tx_time_us: 50_000 }!
+        arb.enqueue(TxRequest::new(Iid::Thread, TxPriority::Normal, &[0x04; 20], None, 4).unwrap())
+            .unwrap();
+        arb.enqueue(TxRequest::new(Iid::Zigbee, TxPriority::Normal, &[0x05; 20], None, 5).unwrap())
+            .unwrap();
+
+        assert_eq!(
+            arb.poll_next(49_500),
+            ArbiterDecision::ScheduledWait {
+                iid: Iid::Thread,
+                tx_time_us: 50_000,
+            }
+        );
+
+        // At t = 50_000, Thread High transmits first, followed by Thread Normal and Zigbee.
+        match arb.poll_next(50_000) {
+            ArbiterDecision::Transmit(req) => {
+                assert_eq!(req.iid, Iid::Thread);
+                assert_eq!(req.tid, 1);
+            }
+            other => panic!("expected Thread High Transmit at 50_000, got {:?}", other),
+        }
+        match arb.poll_next(52_000) {
+            ArbiterDecision::Transmit(req) => {
+                assert_eq!(req.iid, Iid::Thread);
+                assert_eq!(req.tid, 4);
+            }
+            other => panic!(
+                "expected Thread Normal Transmit after Thread High, got {:?}",
+                other
+            ),
+        }
+        match arb.poll_next(54_000) {
+            ArbiterDecision::Transmit(req) => {
+                assert_eq!(req.iid, Iid::Zigbee);
+                assert_eq!(req.tid, 5);
+            }
+            other => panic!(
+                "expected Zigbee Transmit after Thread Normal, got {:?}",
+                other
+            ),
+        }
+    }
+
+    #[test]
+    fn future_scheduled_zigbee_u64_max_cannot_starve_thread_under_anti_starvation() {
+        let mut arb: TxArbiter = TxArbiter::with_max_consecutive_thread_tx(4);
+
+        // Queue a Zigbee frame scheduled far in the future (u64::MAX).
+        arb.enqueue(
+            TxRequest::new(
+                Iid::Zigbee,
+                TxPriority::Normal,
+                &[0xAA; 20],
+                Some(u64::MAX),
+                99,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Queue 8 immediate Thread frames (> max_consecutive_thread_tx = 4).
+        for i in 0..8u8 {
+            arb.enqueue(
+                TxRequest::new(Iid::Thread, TxPriority::Normal, &[0x11; 20], None, i).unwrap(),
+            )
+            .unwrap();
+        }
+
+        // All 8 Thread frames MUST transmit without ever stalling on the unready Zigbee frame!
+        let mut tids = Vec::new();
+        let mut t = 10_000u64;
+        for _ in 0..8 {
+            match arb.poll_next(t) {
+                ArbiterDecision::Transmit(req) => {
+                    assert_eq!(req.iid, Iid::Thread);
+                    tids.push(req.tid);
+                    t += 2_000;
+                }
+                other => panic!(
+                    "Thread must not be deadlocked by u64::MAX Zigbee, got {:?}",
+                    other
+                ),
+            }
+        }
+        assert_eq!(tids, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // Only after Thread queues are drained should arbiter report ScheduledWait for Zigbee.
+        assert_eq!(
+            arb.poll_next(t),
+            ArbiterDecision::ScheduledWait {
+                iid: Iid::Zigbee,
+                tx_time_us: u64::MAX,
+            }
+        );
+    }
+
+    #[test]
+    fn cached_aes_key_hit_and_direct_pan_config_mutation_fallback() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        let coord_ext: u64 = 0xDEAD_BEEF_CAFE_0001;
+        let child_ext: u64 = 0x1122_3344_5566_7788;
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.ext_addr = coord_ext;
+            pan.enabled = true;
+        }
+
+        let key1 = [0x33u8; 16];
+        let mut key_payload = [0u8; 21];
+        key_payload[0] = 5;
+        key_payload[1..17].copy_from_slice(&key1);
+        key_payload[17..21].copy_from_slice(&100u32.to_le_bytes());
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSecurityKey),
+            &key_payload,
+        ))
+        .unwrap();
+
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Extended,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(0x21),
+            dst_pan_id: None,
+            dst_addr: Addr::Extended(coord_ext),
+            src_pan_id: None,
+            src_addr: Addr::Extended(child_ext),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(5),
+                frame_counter: Some(1),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: b"cached-aes-test",
+        };
+        let mut raw = [0u8; 127];
+        let len = build_frame(&fb, &mut raw).unwrap();
+
+        // 1. Cached AES-128 path produces valid CCM* MIC under key1.
+        let _ = rcp.on_header_prefix(&raw[..19], 10_000, Some(len)).unwrap();
+        let _ = rcp.on_frame_received(&raw[..len], 10_000 + 192 + (len as u64) * 32);
+        let ack1 = &rcp.hal().tx_log[0].frame;
+        let p1 = parse_frame(ack1).unwrap();
+        let nonce1 = build_nonce(coord_ext, 100, SecurityLevel::EncMic32);
+        let mut empty = [];
+        ccm_star_decrypt(
+            &key1,
+            &nonce1,
+            &ack1[..p1.mhr_len],
+            &mut empty,
+            p1.mic,
+            SecurityLevel::EncMic32,
+        )
+        .unwrap();
+
+        // 2. Direct pan_config_mut().security_key mutation invalidates cache match and falls back to key2.
+        let key2 = [0x99u8; 16];
+        rcp.pan_config_mut(Iid::Thread).unwrap().security_key = Some(key2);
+        let _ = rcp.on_header_prefix(&raw[..19], 20_000, Some(len)).unwrap();
+        let _ = rcp.on_frame_received(&raw[..len], 20_000 + 192 + (len as u64) * 32);
+        let ack2 = &rcp.hal().tx_log[1].frame;
+        let p2 = parse_frame(ack2).unwrap();
+        let nonce2 = build_nonce(coord_ext, 101, SecurityLevel::EncMic32);
+        ccm_star_decrypt(
+            &key2,
+            &nonce2,
+            &ack2[..p2.mhr_len],
+            &mut empty,
+            p2.mic,
+            SecurityLevel::EncMic32,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn jitter_tolerant_csl_phase_reuse_and_u32_overflow_fallback() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(100_000));
+        let key = [0x5Au8; 16];
+        let coord_ext: u64 = 0xDEAD_BEEF_CAFE_0001;
+        let child_ext: u64 = 0x1122_3344_5566_7788;
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.ext_addr = coord_ext;
+            pan.enabled = true;
+            pan.security_key = Some(key);
+            pan.key_index = 1;
+            pan.frame_counter = 200;
+            pan.csl_period = 3125; // 500_000 us
+            pan.csl_phase_ref_us = 200_000;
+        }
+
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Extended,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(0x88),
+            dst_pan_id: None,
+            dst_addr: Addr::Extended(coord_ext),
+            src_pan_id: None,
+            src_addr: Addr::Extended(child_ext),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(1),
+                frame_counter: Some(1),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: b"csl-jitter-test",
+        };
+        let mut raw = [0u8; 127];
+        let len = build_frame(&fb, &mut raw).unwrap();
+
+        // Choose rx_start_us so (200_000 - ack_mhr_tx_us) % 160 == 80 (mid-bucket, 80 us margin).
+        // 50_000 = 312 * 160 + 80, so ack_mhr_tx_us = 150_000 -> delta = 50_000 (phase 312).
+        let frame_dur = 192 + (len as u64) * 32;
+        let expected_rx_end = 150_000 - 384;
+        let rx_start_us = expected_rx_end - frame_dur;
+        let plan = rcp
+            .on_header_prefix(&raw[..19], rx_start_us, Some(len))
+            .unwrap();
+        assert_eq!(plan.csl_phase, Some((50_000 / 160) as u16));
+
+        // Bump frame_counter before EOF: if BCMATCH plan is reused despite +5 us jitter,
+        // the transmitted Enh-Ack will carry FC 200 (from BCMATCH), not 250!
+        rcp.pan_config_mut(Iid::Thread).unwrap().frame_counter = 250;
+        let _ = rcp.on_frame_received(&raw[..len], expected_rx_end + 5);
+        let parsed = parse_frame(&rcp.hal().tx_log[0].frame).unwrap();
+        assert_eq!(parsed.aux_security.unwrap().frame_counter, Some(200));
+        assert_eq!(parsed.csl_ie.unwrap().csl_phase, (50_000 / 160) as u16);
+
+        // Crossing a 160 us bucket boundary (+200 us) MUST rebuild with the new phase & FC!
+        let _ = rcp
+            .on_header_prefix(&raw[..19], rx_start_us, Some(len))
+            .unwrap();
+        rcp.pan_config_mut(Iid::Thread).unwrap().frame_counter = 300;
+        let _ = rcp.on_frame_received(&raw[..len], expected_rx_end + 200);
+        let parsed2 = parse_frame(&rcp.hal().tx_log[1].frame).unwrap();
+        assert_eq!(parsed2.aux_security.unwrap().frame_counter, Some(300));
+        assert_eq!(
+            parsed2.csl_ie.unwrap().csl_phase,
+            ((50_000 - 200) / 160) as u16
+        );
+
+        // 64-bit diff > u32::MAX fallback computes exact phase.
+        let far_ref = (u32::MAX as u64) + 500_000 * 10 + 160 * 42 + 150_000;
+        rcp.pan_config_mut(Iid::Thread).unwrap().csl_phase_ref_us = far_ref;
+        let plan_far = rcp
+            .on_header_prefix(&raw[..19], rx_start_us, Some(len))
+            .unwrap();
+        let expected_far_delta = (far_ref - (expected_rx_end + 384)) % 500_000;
+        assert_eq!(plan_far.csl_phase, Some((expected_far_delta / 160) as u16));
+    }
+
+    #[test]
+    fn airtime_us_for_frame_differentiates_imm_ack_vs_enh_ack_and_dense_csl_windows() {
+        // 2006 Data frame with ack_request=1: byte0 = 0x61, byte1 = 0x88 (version 0).
+        let mut frame_2006 = [0u8; 20];
+        frame_2006[0] = 0x61;
+        frame_2006[1] = 0x88;
+        let req_2006 =
+            TxRequest::new(Iid::Zigbee, TxPriority::Normal, &frame_2006, None, 1).unwrap();
+        assert!(req_2006.ack_requested());
+        assert!(!req_2006.is_2015_frame());
+
+        // 2015 Data frame with ack_request=1: byte0 = 0x61, byte1 = 0xA8 (version 2).
+        let mut frame_2015 = [0u8; 20];
+        frame_2015[0] = 0x61;
+        frame_2015[1] = 0xA8;
+        let req_2015 =
+            TxRequest::new(Iid::Zigbee, TxPriority::Normal, &frame_2015, None, 2).unwrap();
+        assert!(req_2015.ack_requested());
+        assert!(req_2015.is_2015_frame());
+
+        // 192 + 20*32 + (192 + 352 + 96) = 1472 us for Imm-Ack vs 192 + 20*32 + (192 + 1600) = 2624 us for Enh-Ack.
+        assert_eq!(
+            TxArbiter::<DEFAULT_QUEUE_CAP>::airtime_us_for_frame(20, true, false),
+            1472
+        );
+        assert_eq!(
+            TxArbiter::<DEFAULT_QUEUE_CAP>::airtime_us_for_frame(20, true, true),
+            2624
+        );
+        assert_eq!(TxArbiter::<DEFAULT_QUEUE_CAP>::airtime_us(20, true), 2624);
+
+        // At t = 10_000, CSL window starts at 11_500 (1500 us away):
+        // 2006 frame (1472 us) fits and transmits; 2015 frame (2624 us) defers!
+        let mut arb: TxArbiter = TxArbiter::new();
+        arb.reserve_csl_window(11_500, 13_000).unwrap();
+        arb.reserve_csl_window(15_000, 17_000).unwrap();
+        arb.reserve_csl_window(20_000, 22_000).unwrap();
+
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &frame_2006, None, 1)
+            .unwrap();
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &frame_2015, None, 2)
+            .unwrap();
+
+        match arb.poll_next(10_000) {
+            ArbiterDecision::Transmit(r) => assert_eq!(r.tid, 1),
+            other => panic!(
+                "2006 Imm-Ack frame should fit before CSL window, got {:?}",
+                other
+            ),
+        }
+        assert_eq!(
+            arb.poll_next(10_000),
+            ArbiterDecision::DeferredLocal {
+                iid: Iid::Zigbee,
+                retry_after_us: 13_000,
+            }
+        );
+
+        // Advance past first two windows (17_500): swap-remove expires [11_500,13_000) and [15_000,17_000)
+        // while keeping [20_000, 22_000) active (17_500 + 2624 = 20_124 > 20_000 -> defers to 22_000!).
+        assert_eq!(
+            arb.poll_next(17_500),
+            ArbiterDecision::DeferredLocal {
+                iid: Iid::Zigbee,
+                retry_after_us: 22_000,
+            }
+        );
+        match arb.poll_next(22_000) {
+            ArbiterDecision::Transmit(r) => assert_eq!(r.tid, 2),
+            other => panic!(
+                "expected Transmit after all CSL windows expired, got {:?}",
+                other
+            ),
+        }
+    }
+}

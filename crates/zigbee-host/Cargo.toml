@@ -1,0 +1,12 @@
+[package]
+name = "zigbee-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories = ["network-programming", "hardware-support"]
+description = "Pure-Rust Zigbee PRO Coordinator Host speaking OpenThread Multi-IID Spinel (IID 1) with NWK/APS CCM* security and Multi-PAN Storm Shaper"
+
+[dependencies]
+ieee802154-core = { path = "../ieee802154-core" }

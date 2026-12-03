@@ -1,0 +1,1125 @@
+//! Zigbee PRO Network (NWK) Layer:
+//! - NWK Header & Frame Control encoding/decoding
+//! - Zigbee NWK Auxiliary Security Header & real AES-128-CCM* encryption/decryption
+//! - Zigbee PRO Beacon payload encoder with `MAX_END_DEVICE_CHILDREN = 0` (`end_device_capacity = false`)
+//! - Neighbor / Router table, Source Route cache, `Link Status` (`0x08`), `MTORR` (`0x01`), and `Route Record` (`0x05`)
+
+use crate::fxhash::FxHashMap;
+
+use ieee802154_core::aes_ccm::{
+    ccm_star_decrypt_with_cipher, ccm_star_encrypt_with_cipher, Aes128, CcmError, SecurityLevel,
+};
+use ieee802154_core::frame::MAX_PSDU_LEN;
+
+/// Zigbee PRO NWK protocol version (`2`).
+pub const NWK_PROTOCOL_VERSION_PRO: u8 = 2;
+
+/// Zigbee PRO Stack Profile (`2`).
+pub const ZIGBEE_PRO_STACK_PROFILE: u8 = 2;
+
+/// Default maximum direct end-device children on the MultiPAN coordinator (`0`).
+///
+/// Setting this to `0` forces `end_device_capacity = false` in coordinator beacons so
+/// sleepy end devices attach to always-on mains routers instead of the coordinator.
+pub const MAX_END_DEVICE_CHILDREN: u8 = 0;
+
+/// Broadcast address for all routers and the coordinator (`0xFFFC`).
+pub const NWK_BROADCAST_ROUTERS: u16 = 0xFFFC;
+/// Broadcast address for all RxOnWhenIdle devices (`0xFFFD`).
+pub const NWK_BROADCAST_RX_ON_IDLE: u16 = 0xFFFD;
+/// Broadcast address for all devices including sleepy end devices (`0xFFFF`).
+pub const NWK_BROADCAST_ALL: u16 = 0xFFFF;
+
+/// NWK Command ID: Route Request (also used for MTORR).
+pub const NWK_CMD_ROUTE_REQUEST: u8 = 0x01;
+/// NWK Command ID: Route Record (for Many-to-One source routing).
+pub const NWK_CMD_ROUTE_RECORD: u8 = 0x05;
+/// NWK Command ID: Link Status.
+pub const NWK_CMD_LINK_STATUS: u8 = 0x08;
+
+/// Errors returned by Zigbee NWK layer operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NwkError {
+    TooShort,
+    InvalidFrameType(u8),
+    UnsupportedProtocolVersion(u8),
+    InvalidKeyType(u8),
+    InvalidKeySeqNum(u8),
+    InvalidCommand(u8),
+    MissingSourceIeee,
+    SecurityNotEnabled,
+    ReplayDetected,
+    FrameCounterExhausted,
+    Crypto(CcmError),
+}
+
+impl From<CcmError> for NwkError {
+    fn from(e: CcmError) -> Self {
+        Self::Crypto(e)
+    }
+}
+
+/// NWK Frame Type (FCF bits 0..2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NwkFrameType {
+    Data = 0,
+    Command = 1,
+}
+
+impl NwkFrameType {
+    pub const fn from_u8(v: u8) -> Result<Self, NwkError> {
+        match v {
+            0 => Ok(Self::Data),
+            1 => Ok(Self::Command),
+            other => Err(NwkError::InvalidFrameType(other)),
+        }
+    }
+}
+
+/// NWK Discover Route control (FCF bits 6..8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NwkDiscoverRoute {
+    Suppress = 0,
+    Enable = 1,
+}
+
+impl NwkDiscoverRoute {
+    pub const fn from_u8(v: u8) -> Self {
+        match v & 0x03 {
+            1 => Self::Enable,
+            _ => Self::Suppress,
+        }
+    }
+}
+
+/// Decoded 16-bit Zigbee NWK Frame Control Field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NwkFrameControl {
+    pub frame_type: NwkFrameType,
+    pub protocol_version: u8,
+    pub discover_route: NwkDiscoverRoute,
+    pub multicast: bool,
+    pub security: bool,
+    pub source_route: bool,
+    pub dst_ieee: bool,
+    pub src_ieee: bool,
+    pub end_device_initiator: bool,
+}
+
+impl NwkFrameControl {
+    /// Create a standard Zigbee PRO NWK Data Frame Control with security enabled.
+    pub const fn data_secured() -> Self {
+        Self {
+            frame_type: NwkFrameType::Data,
+            protocol_version: NWK_PROTOCOL_VERSION_PRO,
+            discover_route: NwkDiscoverRoute::Enable,
+            multicast: false,
+            security: true,
+            source_route: false,
+            dst_ieee: false,
+            src_ieee: false,
+            end_device_initiator: false,
+        }
+    }
+
+    /// Create a standard Zigbee PRO NWK Command Frame Control with security enabled.
+    pub const fn command_secured() -> Self {
+        Self {
+            frame_type: NwkFrameType::Command,
+            protocol_version: NWK_PROTOCOL_VERSION_PRO,
+            discover_route: NwkDiscoverRoute::Suppress,
+            multicast: false,
+            security: true,
+            source_route: false,
+            dst_ieee: false,
+            src_ieee: false,
+            end_device_initiator: false,
+        }
+    }
+
+    pub const fn to_u16(&self) -> u16 {
+        (self.frame_type as u16)
+            | (((self.protocol_version & 0x0F) as u16) << 2)
+            | ((self.discover_route as u16) << 6)
+            | ((self.multicast as u16) << 8)
+            | ((self.security as u16) << 9)
+            | ((self.source_route as u16) << 10)
+            | ((self.dst_ieee as u16) << 11)
+            | ((self.src_ieee as u16) << 12)
+            | ((self.end_device_initiator as u16) << 13)
+    }
+
+    pub fn from_u16(raw: u16) -> Result<Self, NwkError> {
+        let frame_type = NwkFrameType::from_u8((raw & 0x03) as u8)?;
+        let protocol_version = ((raw >> 2) & 0x0F) as u8;
+        if protocol_version != NWK_PROTOCOL_VERSION_PRO {
+            return Err(NwkError::UnsupportedProtocolVersion(protocol_version));
+        }
+        let discover_route = NwkDiscoverRoute::from_u8(((raw >> 6) & 0x03) as u8);
+        Ok(Self {
+            frame_type,
+            protocol_version,
+            discover_route,
+            multicast: (raw & (1 << 8)) != 0,
+            security: (raw & (1 << 9)) != 0,
+            source_route: (raw & (1 << 10)) != 0,
+            dst_ieee: (raw & (1 << 11)) != 0,
+            src_ieee: (raw & (1 << 12)) != 0,
+            end_device_initiator: (raw & (1 << 13)) != 0,
+        })
+    }
+}
+
+/// Optional NWK Source Route subframe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceRouteSubframe {
+    pub relay_index: u8,
+    pub relays: Vec<u16>,
+}
+
+/// Decoded Zigbee PRO NWK Header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NwkHeader {
+    pub frame_ctrl: NwkFrameControl,
+    pub dst_addr: u16,
+    pub src_addr: u16,
+    pub radius: u8,
+    pub seq_num: u8,
+    pub dst_ieee: Option<u64>,
+    pub src_ieee: Option<u64>,
+    pub multicast_ctrl: Option<u8>,
+    pub source_route: Option<SourceRouteSubframe>,
+}
+
+impl NwkHeader {
+    /// Return the exact encoded byte length of this NWK header.
+    pub fn encoded_len(&self) -> usize {
+        let mut len = 8;
+        if self.dst_ieee.is_some() {
+            len += 8;
+        }
+        if self.src_ieee.is_some() {
+            len += 8;
+        }
+        if self.multicast_ctrl.is_some() {
+            len += 1;
+        }
+        if let Some(ref sr) = self.source_route {
+            len += 2 + sr.relays.len() * 2;
+        }
+        len
+    }
+
+    /// Encode the NWK header into `buf` (little-endian), returning bytes written.
+    pub fn encode_into(&self, buf: &mut [u8]) -> usize {
+        let relays = self
+            .source_route
+            .as_ref()
+            .map(|sr| (sr.relay_index, sr.relays.as_slice()));
+        self.encode_with_relays_into(relays, buf)
+    }
+
+    /// Encode the NWK header into `buf` using optional borrowed `(relay_index, relays)`
+    /// without cloning a `Vec<u16>`.
+    pub(crate) fn encode_with_relays_into(
+        &self,
+        source_route: Option<(u8, &[u16])>,
+        buf: &mut [u8],
+    ) -> usize {
+        let mut fcf = self.frame_ctrl;
+        fcf.dst_ieee = self.dst_ieee.is_some();
+        fcf.src_ieee = self.src_ieee.is_some();
+        fcf.multicast = self.multicast_ctrl.is_some();
+        fcf.source_route = source_route.is_some();
+
+        buf[0..2].copy_from_slice(&fcf.to_u16().to_le_bytes());
+        buf[2..4].copy_from_slice(&self.dst_addr.to_le_bytes());
+        buf[4..6].copy_from_slice(&self.src_addr.to_le_bytes());
+        buf[6] = self.radius;
+        buf[7] = self.seq_num;
+        let mut pos = 8;
+
+        if let Some(dst_ieee) = self.dst_ieee {
+            buf[pos..pos + 8].copy_from_slice(&dst_ieee.to_le_bytes());
+            pos += 8;
+        }
+        if let Some(src_ieee) = self.src_ieee {
+            buf[pos..pos + 8].copy_from_slice(&src_ieee.to_le_bytes());
+            pos += 8;
+        }
+        if let Some(mc) = self.multicast_ctrl {
+            buf[pos] = mc;
+            pos += 1;
+        }
+        if let Some((relay_index, relays)) = source_route {
+            buf[pos] = relays.len() as u8;
+            buf[pos + 1] = relay_index;
+            pos += 2;
+            for &relay in relays {
+                buf[pos..pos + 2].copy_from_slice(&relay.to_le_bytes());
+                pos += 2;
+            }
+        }
+        pos
+    }
+
+    /// Encode the NWK header to bytes (little-endian).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.encoded_len()];
+        let len = self.encode_into(&mut out);
+        out.truncate(len);
+        out
+    }
+
+    /// Parse a Zigbee PRO NWK header from `bytes`, returning `(header, bytes_consumed)`.
+    pub fn parse(bytes: &[u8]) -> Result<(Self, usize), NwkError> {
+        if bytes.len() < 8 {
+            return Err(NwkError::TooShort);
+        }
+        let frame_ctrl = NwkFrameControl::from_u16(u16::from_le_bytes([bytes[0], bytes[1]]))?;
+        let dst_addr = u16::from_le_bytes([bytes[2], bytes[3]]);
+        let src_addr = u16::from_le_bytes([bytes[4], bytes[5]]);
+        let radius = bytes[6];
+        let seq_num = bytes[7];
+        let mut pos = 8;
+
+        let dst_ieee = if frame_ctrl.dst_ieee {
+            if bytes.len() < pos + 8 {
+                return Err(NwkError::TooShort);
+            }
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&bytes[pos..pos + 8]);
+            pos += 8;
+            Some(u64::from_le_bytes(raw))
+        } else {
+            None
+        };
+
+        let src_ieee = if frame_ctrl.src_ieee {
+            if bytes.len() < pos + 8 {
+                return Err(NwkError::TooShort);
+            }
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&bytes[pos..pos + 8]);
+            pos += 8;
+            Some(u64::from_le_bytes(raw))
+        } else {
+            None
+        };
+
+        let multicast_ctrl = if frame_ctrl.multicast {
+            if bytes.len() < pos + 1 {
+                return Err(NwkError::TooShort);
+            }
+            let mc = bytes[pos];
+            pos += 1;
+            Some(mc)
+        } else {
+            None
+        };
+
+        let source_route = if frame_ctrl.source_route {
+            if bytes.len() < pos + 2 {
+                return Err(NwkError::TooShort);
+            }
+            let relay_count = bytes[pos] as usize;
+            let relay_index = bytes[pos + 1];
+            pos += 2;
+            if bytes.len() < pos + relay_count * 2 {
+                return Err(NwkError::TooShort);
+            }
+            let mut relays = Vec::with_capacity(relay_count);
+            for _ in 0..relay_count {
+                relays.push(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
+                pos += 2;
+            }
+            Some(SourceRouteSubframe {
+                relay_index,
+                relays,
+            })
+        } else {
+            None
+        };
+
+        Ok((
+            Self {
+                frame_ctrl,
+                dst_addr,
+                src_addr,
+                radius,
+                seq_num,
+                dst_ieee,
+                src_ieee,
+                multicast_ctrl,
+                source_route,
+            },
+            pos,
+        ))
+    }
+}
+
+/// Zigbee Auxiliary Security Header Key Type (bits 3..5 of Security Control).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ZigbeeKeyType {
+    DataKey = 0x00,
+    NetworkKey = 0x01,
+    KeyTransportKey = 0x02,
+    KeyLoadKey = 0x03,
+}
+
+impl ZigbeeKeyType {
+    pub const fn from_u8(v: u8) -> Result<Self, NwkError> {
+        match v {
+            0 => Ok(Self::DataKey),
+            1 => Ok(Self::NetworkKey),
+            2 => Ok(Self::KeyTransportKey),
+            3 => Ok(Self::KeyLoadKey),
+            other => Err(NwkError::InvalidKeyType(other)),
+        }
+    }
+}
+
+/// Zigbee NWK / APS Auxiliary Security Header (Zigbee PRO 05-3474r22 §4.5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NwkAuxSecHeader {
+    pub key_type: ZigbeeKeyType,
+    pub extended_nonce: bool,
+    pub frame_counter: u32,
+    pub source_ieee: Option<u64>,
+    pub key_seq_num: Option<u8>,
+}
+
+impl NwkAuxSecHeader {
+    /// Create a standard NWK Network-Key (`0x01`) Auxiliary Security Header with extended nonce.
+    pub const fn network_key(frame_counter: u32, source_ieee: u64, key_seq_num: u8) -> Self {
+        Self {
+            key_type: ZigbeeKeyType::NetworkKey,
+            extended_nonce: true,
+            frame_counter,
+            source_ieee: Some(source_ieee),
+            key_seq_num: Some(key_seq_num),
+        }
+    }
+
+    /// Create a compact NWK Network-Key (`0x01`) Auxiliary Security Header omitting the
+    /// 8-byte `source_ieee` on the wire (`extended_nonce = false`, saving 8 bytes / 256 us
+    /// RF airtime). `source_ieee` is retained for CCM* nonce construction.
+    pub const fn network_key_compact(
+        frame_counter: u32,
+        source_ieee: u64,
+        key_seq_num: u8,
+    ) -> Self {
+        Self {
+            key_type: ZigbeeKeyType::NetworkKey,
+            extended_nonce: false,
+            frame_counter,
+            source_ieee: Some(source_ieee),
+            key_seq_num: Some(key_seq_num),
+        }
+    }
+
+    /// Security Control byte transmitted on the wire (`sec_level = 0` per Zigbee PRO §4.5.1.1).
+    pub const fn sec_ctrl_wire(&self) -> u8 {
+        ((self.key_type as u8) << 3) | ((self.extended_nonce as u8) << 5)
+    }
+
+    /// Security Control byte used in CCM* nonce and AAD (`sec_level = EncMic32 = 5`).
+    pub const fn sec_ctrl_crypto(&self) -> u8 {
+        (SecurityLevel::EncMic32 as u8) | self.sec_ctrl_wire()
+    }
+
+    /// Encode this Auxiliary Security Header with the specified `sec_ctrl` byte into a
+    /// stack buffer, returning the number of bytes written (`5..=14`).
+    pub fn encode_into(&self, sec_ctrl: u8, buf: &mut [u8; 14]) -> usize {
+        buf[0] = sec_ctrl;
+        buf[1..5].copy_from_slice(&self.frame_counter.to_le_bytes());
+        let mut pos = 5;
+        if self.extended_nonce {
+            if let Some(ieee) = self.source_ieee {
+                buf[pos..pos + 8].copy_from_slice(&ieee.to_le_bytes());
+                pos += 8;
+            }
+        }
+        if self.key_type == ZigbeeKeyType::NetworkKey {
+            buf[pos] = self.key_seq_num.unwrap_or(0);
+            pos += 1;
+        }
+        pos
+    }
+
+    /// Encode this Auxiliary Security Header with the specified `sec_ctrl` byte.
+    pub fn encode_with_sec_ctrl(&self, sec_ctrl: u8) -> Vec<u8> {
+        let mut buf = [0u8; 14];
+        let len = self.encode_into(sec_ctrl, &mut buf);
+        buf[..len].to_vec()
+    }
+
+    /// Encode for wire transmission (`sec_level` bits = 0).
+    pub fn encode_wire(&self) -> Vec<u8> {
+        self.encode_with_sec_ctrl(self.sec_ctrl_wire())
+    }
+
+    /// Encode for CCM* AAD (`sec_level` bits = `EncMic32` = 5).
+    pub fn encode_crypto(&self) -> Vec<u8> {
+        self.encode_with_sec_ctrl(self.sec_ctrl_crypto())
+    }
+
+    /// Parse an Auxiliary Security Header from `bytes`, returning `(header, bytes_consumed)`.
+    pub fn parse(bytes: &[u8]) -> Result<(Self, usize), NwkError> {
+        if bytes.len() < 5 {
+            return Err(NwkError::TooShort);
+        }
+        let sc = bytes[0];
+        let key_type = ZigbeeKeyType::from_u8((sc >> 3) & 0x03)?;
+        let extended_nonce = (sc & (1 << 5)) != 0;
+        let frame_counter = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        let mut pos = 5;
+
+        let source_ieee = if extended_nonce {
+            if bytes.len() < pos + 8 {
+                return Err(NwkError::TooShort);
+            }
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&bytes[pos..pos + 8]);
+            pos += 8;
+            Some(u64::from_le_bytes(raw))
+        } else {
+            None
+        };
+
+        let key_seq_num = if key_type == ZigbeeKeyType::NetworkKey {
+            if bytes.len() < pos + 1 {
+                return Err(NwkError::TooShort);
+            }
+            let ksn = bytes[pos];
+            pos += 1;
+            Some(ksn)
+        } else {
+            None
+        };
+
+        Ok((
+            Self {
+                key_type,
+                extended_nonce,
+                frame_counter,
+                source_ieee,
+                key_seq_num,
+            },
+            pos,
+        ))
+    }
+}
+
+/// Build the 13-byte Zigbee CCM* nonce:
+/// `src_ieee_le (8B) || frame_counter_le (4B) || sec_ctrl (1B)`.
+pub fn build_zigbee_nonce(source_ieee: u64, frame_counter: u32, sec_ctrl_crypto: u8) -> [u8; 13] {
+    let mut nonce = [0u8; 13];
+    nonce[0..8].copy_from_slice(&source_ieee.to_le_bytes());
+    nonce[8..12].copy_from_slice(&frame_counter.to_le_bytes());
+    nonce[12] = sec_ctrl_crypto;
+    nonce
+}
+
+/// Result of parsing and decrypting a Zigbee NWK frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecryptedNwkFrame {
+    pub header: NwkHeader,
+    pub aux_sec: Option<NwkAuxSecHeader>,
+    pub payload: Vec<u8>,
+}
+
+/// Encrypt a Zigbee PRO NWK frame in place into `out` using a pre-expanded [`Aes128`] cipher
+/// with optional borrowed source-route relays (zero heap allocations).
+pub(crate) fn encrypt_nwk_frame_with_relays_into(
+    header: &NwkHeader,
+    source_route: Option<(u8, &[u16])>,
+    aux: &NwkAuxSecHeader,
+    plaintext: &[u8],
+    aes: &Aes128,
+    out: &mut [u8; MAX_PSDU_LEN],
+) -> Result<usize, NwkError> {
+    if !header.frame_ctrl.security {
+        return Err(NwkError::SecurityNotEnabled);
+    }
+    let src_ieee = aux
+        .source_ieee
+        .or(header.src_ieee)
+        .ok_or(NwkError::MissingSourceIeee)?;
+
+    let mut aux_buf = [0u8; 14];
+    let aux_len = aux.encode_into(aux.sec_ctrl_crypto(), &mut aux_buf);
+
+    let mut hdr_len = 8;
+    if header.dst_ieee.is_some() {
+        hdr_len += 8;
+    }
+    if header.src_ieee.is_some() {
+        hdr_len += 8;
+    }
+    if header.multicast_ctrl.is_some() {
+        hdr_len += 1;
+    }
+    if let Some((_, relays)) = source_route {
+        hdr_len += 2 + relays.len() * 2;
+    }
+
+    let aad_len = hdr_len + aux_len;
+    let total_len = aad_len
+        .checked_add(plaintext.len())
+        .and_then(|n| n.checked_add(4))
+        .ok_or(NwkError::Crypto(CcmError::BufferTooSmall))?;
+    if total_len > MAX_PSDU_LEN {
+        return Err(NwkError::Crypto(CcmError::BufferTooSmall));
+    }
+
+    let written_hdr = header.encode_with_relays_into(source_route, &mut out[..hdr_len]);
+    debug_assert_eq!(written_hdr, hdr_len);
+    out[hdr_len..aad_len].copy_from_slice(&aux_buf[..aux_len]);
+    out[aad_len..aad_len + plaintext.len()].copy_from_slice(plaintext);
+
+    let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
+    let (aad, rest) = out.split_at_mut(aad_len);
+    let (ct_buf, mic_rest) = rest.split_at_mut(plaintext.len());
+    ccm_star_encrypt_with_cipher(
+        aes,
+        &nonce,
+        aad,
+        ct_buf,
+        SecurityLevel::EncMic32,
+        &mut mic_rest[..4],
+    )?;
+
+    // Flip the security control byte from crypto (sec_level=5) to wire (sec_level=0).
+    out[hdr_len] = aux.sec_ctrl_wire();
+    Ok(total_len)
+}
+
+/// Encrypt a Zigbee PRO NWK frame in place into `out` using a pre-expanded [`Aes128`] cipher
+/// (`SecurityLevel::EncMic32`, zero heap allocations).
+///
+/// AAD = `NWK Header || NWK Aux Security Header (with sec_level = 5)`.
+/// Output = `NWK Header || NWK Aux Security Header (wire) || Ciphertext || 4-byte MIC`.
+pub fn encrypt_nwk_frame_into(
+    header: &NwkHeader,
+    aux: &NwkAuxSecHeader,
+    plaintext: &[u8],
+    aes: &Aes128,
+    out: &mut [u8; MAX_PSDU_LEN],
+) -> Result<usize, NwkError> {
+    let source_route = header
+        .source_route
+        .as_ref()
+        .map(|sr| (sr.relay_index, sr.relays.as_slice()));
+    encrypt_nwk_frame_with_relays_into(header, source_route, aux, plaintext, aes, out)
+}
+
+/// Encrypt a Zigbee PRO NWK frame using a pre-expanded [`Aes128`] cipher
+/// (`SecurityLevel::EncMic32`).
+pub fn encrypt_nwk_frame_with_cipher(
+    header: &NwkHeader,
+    aux: &NwkAuxSecHeader,
+    plaintext: &[u8],
+    aes: &Aes128,
+) -> Result<Vec<u8>, NwkError> {
+    if !header.frame_ctrl.security {
+        return Err(NwkError::SecurityNotEnabled);
+    }
+    let src_ieee = aux
+        .source_ieee
+        .or(header.src_ieee)
+        .ok_or(NwkError::MissingSourceIeee)?;
+
+    let hdr_len = header.encoded_len();
+    let mut aux_buf = [0u8; 14];
+    let aux_len = aux.encode_into(aux.sec_ctrl_crypto(), &mut aux_buf);
+    let aad_len = hdr_len + aux_len;
+    let total_len = aad_len
+        .checked_add(plaintext.len())
+        .and_then(|n| n.checked_add(4))
+        .ok_or(NwkError::Crypto(CcmError::InputTooLong))?;
+
+    let mut out = vec![0u8; total_len];
+    header.encode_into(&mut out[..hdr_len]);
+    out[hdr_len..aad_len].copy_from_slice(&aux_buf[..aux_len]);
+    out[aad_len..aad_len + plaintext.len()].copy_from_slice(plaintext);
+
+    let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
+    let (aad, rest) = out.split_at_mut(aad_len);
+    let (ct_buf, mic_rest) = rest.split_at_mut(plaintext.len());
+    ccm_star_encrypt_with_cipher(
+        aes,
+        &nonce,
+        aad,
+        ct_buf,
+        SecurityLevel::EncMic32,
+        &mut mic_rest[..4],
+    )?;
+
+    out[hdr_len] = aux.sec_ctrl_wire();
+    Ok(out)
+}
+
+/// Encrypt a Zigbee PRO NWK frame with AES-128-CCM* (`SecurityLevel::EncMic32`).
+///
+/// AAD = `NWK Header || NWK Aux Security Header (with sec_level = 5)`.
+/// Output = `NWK Header || NWK Aux Security Header (wire) || Ciphertext || 4-byte MIC`.
+pub fn encrypt_nwk_frame(
+    header: &NwkHeader,
+    aux: &NwkAuxSecHeader,
+    plaintext: &[u8],
+    network_key: &[u8; 16],
+) -> Result<Vec<u8>, NwkError> {
+    if !header.frame_ctrl.security {
+        return Err(NwkError::SecurityNotEnabled);
+    }
+    let aes = Aes128::new(network_key);
+    encrypt_nwk_frame_with_cipher(header, aux, plaintext, &aes)
+}
+
+/// Parse and decrypt a Zigbee PRO NWK frame into `out_plaintext` using a pre-expanded
+/// [`Aes128`] cipher (`SecurityLevel::EncMic32`, zero heap allocations for payload/AAD).
+///
+/// Returns `(header, aux_sec, plaintext_len)`. If `header.frame_ctrl.security == false`,
+/// copies the unencrypted payload directly into `out_plaintext`.
+pub fn decrypt_nwk_frame_into(
+    frame_bytes: &[u8],
+    aes: &Aes128,
+    fallback_src_ieee: Option<u64>,
+    out_plaintext: &mut [u8; MAX_PSDU_LEN],
+) -> Result<(NwkHeader, Option<NwkAuxSecHeader>, usize), NwkError> {
+    let (header, hdr_len) = NwkHeader::parse(frame_bytes)?;
+    if !header.frame_ctrl.security {
+        let payload = &frame_bytes[hdr_len..];
+        if payload.len() > MAX_PSDU_LEN {
+            return Err(NwkError::Crypto(CcmError::BufferTooSmall));
+        }
+        out_plaintext[..payload.len()].copy_from_slice(payload);
+        return Ok((header, None, payload.len()));
+    }
+
+    let (aux, aux_len) = NwkAuxSecHeader::parse(&frame_bytes[hdr_len..])?;
+    let body_start = hdr_len + aux_len;
+    let mic_len = SecurityLevel::EncMic32.mic_len();
+    if frame_bytes.len() < body_start + mic_len {
+        return Err(NwkError::TooShort);
+    }
+
+    let mic_start = frame_bytes.len() - mic_len;
+    let ct_len = mic_start - body_start;
+    if ct_len > MAX_PSDU_LEN || body_start > MAX_PSDU_LEN {
+        return Err(NwkError::Crypto(CcmError::BufferTooSmall));
+    }
+    let mic = &frame_bytes[mic_start..];
+
+    let src_ieee = aux
+        .source_ieee
+        .or(header.src_ieee)
+        .or(fallback_src_ieee)
+        .ok_or(NwkError::MissingSourceIeee)?;
+
+    let mut aad = [0u8; MAX_PSDU_LEN];
+    aad[..body_start].copy_from_slice(&frame_bytes[..body_start]);
+    aad[hdr_len] = aux.sec_ctrl_crypto();
+
+    out_plaintext[..ct_len].copy_from_slice(&frame_bytes[body_start..mic_start]);
+    let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
+    ccm_star_decrypt_with_cipher(
+        aes,
+        &nonce,
+        &aad[..body_start],
+        &mut out_plaintext[..ct_len],
+        mic,
+        SecurityLevel::EncMic32,
+    )?;
+
+    Ok((header, Some(aux), ct_len))
+}
+
+/// Parse and decrypt a Zigbee PRO NWK frame using a pre-expanded [`Aes128`] cipher
+/// (`SecurityLevel::EncMic32`).
+///
+/// If the NWK header has `security == false`, returns the unencrypted payload directly.
+pub fn decrypt_nwk_frame_with_cipher(
+    frame_bytes: &[u8],
+    aes: &Aes128,
+    fallback_src_ieee: Option<u64>,
+) -> Result<DecryptedNwkFrame, NwkError> {
+    if frame_bytes.len() <= MAX_PSDU_LEN {
+        let mut out = [0u8; MAX_PSDU_LEN];
+        let (header, aux_sec, len) =
+            decrypt_nwk_frame_into(frame_bytes, aes, fallback_src_ieee, &mut out)?;
+        return Ok(DecryptedNwkFrame {
+            header,
+            aux_sec,
+            payload: out[..len].to_vec(),
+        });
+    }
+
+    let (header, hdr_len) = NwkHeader::parse(frame_bytes)?;
+    if !header.frame_ctrl.security {
+        return Ok(DecryptedNwkFrame {
+            header,
+            aux_sec: None,
+            payload: frame_bytes[hdr_len..].to_vec(),
+        });
+    }
+
+    let (aux, aux_len) = NwkAuxSecHeader::parse(&frame_bytes[hdr_len..])?;
+    let body_start = hdr_len + aux_len;
+    let mic_len = SecurityLevel::EncMic32.mic_len();
+    if frame_bytes.len() < body_start + mic_len {
+        return Err(NwkError::TooShort);
+    }
+
+    let mic_start = frame_bytes.len() - mic_len;
+    let mut payload = frame_bytes[body_start..mic_start].to_vec();
+    let mic = &frame_bytes[mic_start..];
+
+    let src_ieee = aux
+        .source_ieee
+        .or(header.src_ieee)
+        .or(fallback_src_ieee)
+        .ok_or(NwkError::MissingSourceIeee)?;
+
+    let mut aux_buf = [0u8; 14];
+    let aux_crypto_len = aux.encode_into(aux.sec_ctrl_crypto(), &mut aux_buf);
+    let mut aad = Vec::with_capacity(hdr_len + aux_crypto_len);
+    aad.extend_from_slice(&frame_bytes[..hdr_len]);
+    aad.extend_from_slice(&aux_buf[..aux_crypto_len]);
+
+    let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
+    ccm_star_decrypt_with_cipher(
+        aes,
+        &nonce,
+        &aad,
+        &mut payload,
+        mic,
+        SecurityLevel::EncMic32,
+    )?;
+
+    Ok(DecryptedNwkFrame {
+        header,
+        aux_sec: Some(aux),
+        payload,
+    })
+}
+
+/// Parse and decrypt a Zigbee PRO NWK frame with AES-128-CCM* (`SecurityLevel::EncMic32`).
+///
+/// If the NWK header has `security == false`, returns the unencrypted payload directly.
+pub fn decrypt_nwk_frame(
+    frame_bytes: &[u8],
+    network_key: &[u8; 16],
+    fallback_src_ieee: Option<u64>,
+) -> Result<DecryptedNwkFrame, NwkError> {
+    let aes = Aes128::new(network_key);
+    decrypt_nwk_frame_with_cipher(frame_bytes, &aes, fallback_src_ieee)
+}
+
+/// Zigbee PRO 15-byte Beacon Payload (Zigbee spec Table 3.68).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZigbeeBeaconPayload {
+    pub stack_profile: u8,
+    pub protocol_version: u8,
+    pub router_capacity: bool,
+    pub device_depth: u8,
+    pub end_device_capacity: bool,
+    pub extended_pan_id: u64,
+    pub tx_offset: [u8; 3],
+    pub nwk_update_id: u8,
+}
+
+impl ZigbeeBeaconPayload {
+    /// Construct a Zigbee PRO coordinator beacon payload respecting `max_end_device_children`.
+    ///
+    /// When `max_end_device_children == 0` (the MultiPAN default), `end_device_capacity` is
+    /// `false` and `router_capacity` is `true`, steering sleepy end devices to mains routers.
+    pub const fn for_coordinator(
+        extended_pan_id: u64,
+        nwk_update_id: u8,
+        max_end_device_children: u8,
+        current_end_device_children: u8,
+    ) -> Self {
+        Self {
+            stack_profile: ZIGBEE_PRO_STACK_PROFILE,
+            protocol_version: NWK_PROTOCOL_VERSION_PRO,
+            router_capacity: true,
+            device_depth: 0,
+            end_device_capacity: current_end_device_children < max_end_device_children,
+            extended_pan_id,
+            tx_offset: [0xFF, 0xFF, 0xFF],
+            nwk_update_id,
+        }
+    }
+}
+
+/// Encode a 15-byte Zigbee PRO Beacon payload.
+pub fn encode_zigbee_beacon_payload(beacon: &ZigbeeBeaconPayload) -> [u8; 15] {
+    let mut out = [0u8; 15];
+    out[0] = 0x00; // Protocol ID = 0 (Zigbee)
+    out[1] = (beacon.stack_profile & 0x0F) | ((beacon.protocol_version & 0x0F) << 4);
+    out[2] = ((beacon.router_capacity as u8) << 2)
+        | ((beacon.device_depth & 0x0F) << 3)
+        | ((beacon.end_device_capacity as u8) << 7);
+    out[3..11].copy_from_slice(&beacon.extended_pan_id.to_le_bytes());
+    out[11..14].copy_from_slice(&beacon.tx_offset);
+    out[14] = beacon.nwk_update_id;
+    out
+}
+
+/// Parse a 15-byte Zigbee PRO Beacon payload.
+pub fn parse_zigbee_beacon_payload(bytes: &[u8]) -> Result<ZigbeeBeaconPayload, NwkError> {
+    if bytes.len() < 15 {
+        return Err(NwkError::TooShort);
+    }
+    let stack_profile = bytes[1] & 0x0F;
+    let protocol_version = (bytes[1] >> 4) & 0x0F;
+    let router_capacity = (bytes[2] & (1 << 2)) != 0;
+    let device_depth = (bytes[2] >> 3) & 0x0F;
+    let end_device_capacity = (bytes[2] & (1 << 7)) != 0;
+    let mut epan = [0u8; 8];
+    epan.copy_from_slice(&bytes[3..11]);
+    let tx_offset = [bytes[11], bytes[12], bytes[13]];
+    let nwk_update_id = bytes[14];
+
+    Ok(ZigbeeBeaconPayload {
+        stack_profile,
+        protocol_version,
+        router_capacity,
+        device_depth,
+        end_device_capacity,
+        extended_pan_id: u64::from_le_bytes(epan),
+        tx_offset,
+        nwk_update_id,
+    })
+}
+
+/// Zigbee logical device type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceType {
+    Coordinator,
+    Router,
+    EndDevice,
+}
+
+/// Entry in the coordinator's Neighbor / Router table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NeighborEntry {
+    pub short_addr: u16,
+    pub ext_addr: Option<u64>,
+    pub device_type: DeviceType,
+    /// Link cost `1..=7` (1 = best, 7 = worst, 0 = unknown).
+    pub incoming_cost: u8,
+    /// Link cost `1..=7` (1 = best, 7 = worst, 0 = unknown).
+    pub outgoing_cost: u8,
+    pub age: u8,
+    pub lqi: u8,
+    pub last_seen_us: u64,
+}
+
+/// Neighbor & Router table for Zigbee PRO Link Status and topology tracking.
+#[derive(Clone, Debug, Default)]
+pub struct NeighborTable {
+    entries: FxHashMap<u16, NeighborEntry>,
+}
+
+impl NeighborTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn upsert(&mut self, entry: NeighborEntry) {
+        self.entries.insert(entry.short_addr, entry);
+    }
+
+    pub fn get(&self, short_addr: u16) -> Option<&NeighborEntry> {
+        self.entries.get(&short_addr)
+    }
+
+    pub fn remove(&mut self, short_addr: u16) -> Option<NeighborEntry> {
+        self.entries.remove(&short_addr)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Return all router neighbors sorted by short address (as required by Zigbee Link Status).
+    pub fn sorted_routers(&self) -> Vec<NeighborEntry> {
+        let mut routers: Vec<NeighborEntry> = self
+            .entries
+            .values()
+            .copied()
+            .filter(|e| e.device_type == DeviceType::Router)
+            .collect();
+        routers.sort_by_key(|e| e.short_addr);
+        routers
+    }
+}
+
+/// Cached source route for a destination short address (populated from NWK `Route Record` `0x05`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceRouteEntry {
+    pub dst_addr: u16,
+    pub relays: Vec<u16>,
+    pub updated_us: u64,
+}
+
+/// Many-to-One Source Route cache.
+#[derive(Clone, Debug, Default)]
+pub struct SourceRouteCache {
+    routes: FxHashMap<u16, SourceRouteEntry>,
+}
+
+impl SourceRouteCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, dst_addr: u16, relays: Vec<u16>, now_us: u64) {
+        self.routes.insert(
+            dst_addr,
+            SourceRouteEntry {
+                dst_addr,
+                relays,
+                updated_us: now_us,
+            },
+        );
+    }
+
+    pub fn get(&self, dst_addr: u16) -> Option<&SourceRouteEntry> {
+        self.routes.get(&dst_addr)
+    }
+
+    /// Borrow the cached relay slice for `dst_addr` (if non-empty) without cloning.
+    pub fn get_relays(&self, dst_addr: u16) -> Option<&[u16]> {
+        let entry = self.routes.get(&dst_addr)?;
+        if entry.relays.is_empty() {
+            None
+        } else {
+            Some(&entry.relays)
+        }
+    }
+
+    pub fn remove(&mut self, dst_addr: u16) -> Option<SourceRouteEntry> {
+        self.routes.remove(&dst_addr)
+    }
+
+    /// Build a [`SourceRouteSubframe`] ready to attach to an outbound [`NwkHeader`].
+    pub fn build_subframe(&self, dst_addr: u16) -> Option<SourceRouteSubframe> {
+        let entry = self.routes.get(&dst_addr)?;
+        if entry.relays.is_empty() {
+            return None;
+        }
+        Some(SourceRouteSubframe {
+            relay_index: (entry.relays.len() - 1) as u8,
+            relays: entry.relays.clone(),
+        })
+    }
+
+    /// Expire cached source routes older than `max_age_us`.
+    pub fn expire_stale(&mut self, now_us: u64, max_age_us: u64) {
+        self.routes
+            .retain(|_, v| now_us.saturating_sub(v.updated_us) <= max_age_us);
+    }
+}
+
+/// Single entry inside a Zigbee NWK `Link Status` (`0x08`) command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkStatusEntry {
+    pub neighbor_addr: u16,
+    pub incoming_cost: u8,
+    pub outgoing_cost: u8,
+}
+
+/// Build a Zigbee NWK `Link Status` (`0x08`) command payload.
+pub fn build_link_status_cmd(
+    entries: &[LinkStatusEntry],
+    first_frame: bool,
+    last_frame: bool,
+) -> Vec<u8> {
+    let count = entries.len().min(31);
+    let opts: u8 = (count as u8) | ((first_frame as u8) << 5) | ((last_frame as u8) << 6);
+    let mut out = Vec::with_capacity(2 + count * 3);
+    out.push(NWK_CMD_LINK_STATUS);
+    out.push(opts);
+    for entry in entries.iter().take(count) {
+        out.extend_from_slice(&entry.neighbor_addr.to_le_bytes());
+        let cost_byte = (entry.incoming_cost & 0x07) | ((entry.outgoing_cost & 0x07) << 4);
+        out.push(cost_byte);
+    }
+    out
+}
+
+/// Parse a Zigbee NWK `Link Status` (`0x08`) command payload.
+pub fn parse_link_status_cmd(bytes: &[u8]) -> Result<(bool, bool, Vec<LinkStatusEntry>), NwkError> {
+    if bytes.len() < 2 {
+        return Err(NwkError::TooShort);
+    }
+    if bytes[0] != NWK_CMD_LINK_STATUS {
+        return Err(NwkError::InvalidCommand(bytes[0]));
+    }
+    let opts = bytes[1];
+    let count = (opts & 0x1F) as usize;
+    let first_frame = (opts & (1 << 5)) != 0;
+    let last_frame = (opts & (1 << 6)) != 0;
+    if bytes.len() < 2 + count * 3 {
+        return Err(NwkError::TooShort);
+    }
+    let mut entries = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = 2 + i * 3;
+        let neighbor_addr = u16::from_le_bytes([bytes[base], bytes[base + 1]]);
+        let cost = bytes[base + 2];
+        entries.push(LinkStatusEntry {
+            neighbor_addr,
+            incoming_cost: cost & 0x07,
+            outgoing_cost: (cost >> 4) & 0x07,
+        });
+    }
+    Ok((first_frame, last_frame, entries))
+}
+
+/// Build a Zigbee NWK Many-to-One Route Request (`MTORR`, command `0x01`) payload.
+///
+/// - `with_route_record_table = true` sets `many_to_one = 0b01` (routers send Route Records).
+/// - `with_route_record_table = false` sets `many_to_one = 0b10` (no Route Records).
+pub fn build_mtorr_cmd(route_req_id: u8, with_route_record_table: bool) -> Vec<u8> {
+    let many_to_one: u8 = if with_route_record_table { 0x01 } else { 0x02 };
+    let opts: u8 = many_to_one << 3;
+    let mut out = Vec::with_capacity(6);
+    out.push(NWK_CMD_ROUTE_REQUEST);
+    out.push(opts);
+    out.push(route_req_id);
+    out.extend_from_slice(&NWK_BROADCAST_ROUTERS.to_le_bytes());
+    out.push(0); // path cost = 0 at concentrator/coordinator
+    out
+}
+
+/// Parse an incoming NWK `Route Record` (`0x05`) command payload into its relay list.
+pub fn parse_route_record_cmd(bytes: &[u8]) -> Result<Vec<u16>, NwkError> {
+    if bytes.len() < 2 {
+        return Err(NwkError::TooShort);
+    }
+    if bytes[0] != NWK_CMD_ROUTE_RECORD {
+        return Err(NwkError::InvalidCommand(bytes[0]));
+    }
+    let relay_count = bytes[1] as usize;
+    if bytes.len() < 2 + relay_count * 2 {
+        return Err(NwkError::TooShort);
+    }
+    let mut relays = Vec::with_capacity(relay_count);
+    for i in 0..relay_count {
+        let base = 2 + i * 2;
+        relays.push(u16::from_le_bytes([bytes[base], bytes[base + 1]]));
+    }
+    Ok(relays)
+}
