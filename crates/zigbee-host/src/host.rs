@@ -20,7 +20,7 @@ use ieee802154_core::spinel::{
 };
 
 use crate::aps_zcl::{
-    aes_mmo_hash, build_aps_ack_into, build_transport_key_aps, build_transport_link_key_aps,
+    build_aps_ack_into, build_transport_key_aps, build_transport_link_key_aps,
     decrypt_aps_command_payload, derive_install_code_link_key, derive_key_verify_hash,
     parse_active_ep_req, parse_node_desc_req, parse_zcl_report_attributes, ActiveEpRsp,
     ApsDeliveryMode, ApsFrameType, ApsHeader, ApsZclError, AttributeReport, ConfirmKeyCommand,
@@ -62,6 +62,9 @@ pub enum HostError {
     Frame(FrameError),
     Nwk(NwkError),
     ApsZcl(ApsZclError),
+    /// An APS `Request-Key` (TCLK) arrived for `device_ieee`, but no caller-supplied
+    /// unique CSPRNG Trust Center Link Key was staged via [`ZigbeeHost::register_pending_tclk`].
+    MissingPendingTclk(u64),
 }
 
 impl core::fmt::Display for HostError {
@@ -72,6 +75,12 @@ impl core::fmt::Display for HostError {
             Self::Frame(e) => write!(f, "IEEE 802.15.4 frame error: {e:?}"),
             Self::Nwk(e) => write!(f, "NWK error: {e}"),
             Self::ApsZcl(e) => write!(f, "APS/ZCL error: {e}"),
+            Self::MissingPendingTclk(ieee) => {
+                write!(
+                    f,
+                    "no pending CSPRNG TCLK provisioned for device 0x{ieee:016X}"
+                )
+            }
         }
     }
 }
@@ -81,7 +90,9 @@ impl std::error::Error for HostError {
         match self {
             Self::Nwk(e) => Some(e),
             Self::ApsZcl(e) => Some(e),
-            Self::WrongIid(_) | Self::Spinel(_) | Self::Frame(_) => None,
+            Self::WrongIid(_) | Self::Spinel(_) | Self::Frame(_) | Self::MissingPendingTclk(_) => {
+                None
+            }
         }
     }
 }
@@ -111,7 +122,7 @@ impl From<ApsZclError> for HostError {
 }
 
 /// Configuration for [`ZigbeeHost`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ZigbeeHostConfig {
     pub pan_id: u16,
     pub extended_pan_id: u64,
@@ -129,6 +140,24 @@ pub struct ZigbeeHostConfig {
     /// 8 bytes (256 us RF airtime) per frame. Default: `false`.
     pub compact_unicast_nonce: bool,
     pub shaper: StormShaperConfig,
+}
+
+impl core::fmt::Debug for ZigbeeHostConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ZigbeeHostConfig")
+            .field("pan_id", &self.pan_id)
+            .field("extended_pan_id", &self.extended_pan_id)
+            .field("ext_addr", &self.ext_addr)
+            .field("network_key", &"[REDACTED]")
+            .field("network_key_seq_num", &self.network_key_seq_num)
+            .field("initial_nwk_frame_counter", &self.initial_nwk_frame_counter)
+            .field("channel", &self.channel)
+            .field("max_end_device_children", &self.max_end_device_children)
+            .field("nwk_update_id", &self.nwk_update_id)
+            .field("compact_unicast_nonce", &self.compact_unicast_nonce)
+            .field("shaper", &self.shaper)
+            .finish()
+    }
 }
 
 impl Drop for ZigbeeHostConfig {
@@ -224,7 +253,8 @@ pub struct ZigbeeHost {
     short_to_ieee: FxHashMap<u16, u64>,
     incoming_frame_counters: FxHashMap<u64, u32>,
     install_code_keys: FxHashMap<u64, [u8; 16]>,
-    device_tclks: FxHashMap<u64, [u8; 16]>,
+    device_link_keys: FxHashMap<u64, [u8; 16]>,
+    pending_tclk_keys: FxHashMap<u64, [u8; 16]>,
     permit_join_until_us: Option<u64>,
     current_end_device_children: u8,
     spinel_tid: u8,
@@ -235,6 +265,25 @@ pub struct ZigbeeHost {
     route_req_id: u8,
     immediate_tx: VecDeque<Vec<u8>>,
     scheduled_scratch: Vec<ScheduledTx>,
+}
+
+impl Drop for ZigbeeHost {
+    fn drop(&mut self) {
+        for key in self
+            .install_code_keys
+            .values_mut()
+            .chain(self.device_link_keys.values_mut())
+            .chain(self.pending_tclk_keys.values_mut())
+        {
+            for byte in key {
+                // SAFETY: `byte` is a valid, aligned mutable reference to a `u8` owned by `self`.
+                unsafe {
+                    core::ptr::write_volatile(byte, 0);
+                }
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl ZigbeeHost {
@@ -251,7 +300,8 @@ impl ZigbeeHost {
             short_to_ieee: FxHashMap::default(),
             incoming_frame_counters: FxHashMap::default(),
             install_code_keys: FxHashMap::default(),
-            device_tclks: FxHashMap::default(),
+            device_link_keys: FxHashMap::default(),
+            pending_tclk_keys: FxHashMap::default(),
             permit_join_until_us: None,
             current_end_device_children: 0,
             spinel_tid: 1,
@@ -323,10 +373,22 @@ impl ZigbeeHost {
         Ok(link_key)
     }
 
-    /// Return the active Trust Center Link Key for `device_ieee` (verified/pending TCLK,
+    /// Stage a caller-supplied unique CSPRNG Trust Center Link Key for `device_ieee`.
+    ///
+    /// Must be called before the joining device sends APS `Request-Key` (`0x08`).
+    /// The staged key is NOT promoted to `device_link_keys` until `Verify-Key` (`0x0F`)
+    /// succeeds with a valid `HMAC-AES-MMO(TCLK, 0x03)` hash.
+    pub fn register_pending_tclk(&mut self, device_ieee: u64, new_tclk: [u8; 16]) {
+        self.pending_tclk_keys.insert(device_ieee, new_tclk);
+    }
+
+    /// Return the active Trust Center Link Key for `device_ieee` (verified TCLK,
     /// registered install-code key, or fallback [`ZIGBEE_ALLIANCE_09_KEY`]).
+    ///
+    /// Unverified keys staged in `pending_tclk_keys` are intentionally excluded until
+    /// `Verify-Key` succeeds.
     pub fn device_link_key(&self, device_ieee: u64) -> [u8; 16] {
-        self.device_tclks
+        self.device_link_keys
             .get(&device_ieee)
             .or_else(|| self.install_code_keys.get(&device_ieee))
             .copied()
@@ -353,19 +415,19 @@ impl ZigbeeHost {
         self.build_encrypted_nwk_data_spinel(router_short, true, &aps_bytes)
     }
 
-    /// Handle a Zigbee 3.0 TCLK `Request-Key` (`0x08`) by storing `new_tclk` for `device_ieee`
-    /// and returning the NWK+APS-encrypted `Transport-Key` (`0x04` TCLK) Spinel frame.
-    pub fn handle_tclk_request_key(
+    /// Handle a Zigbee 3.0 TCLK `Request-Key` (`0x08`) using an explicit caller-supplied
+    /// unique CSPRNG `new_tclk`.
+    ///
+    /// Stages `new_tclk` in `pending_tclk_keys` without overwriting `device_link_keys[device_ieee]`
+    /// until `Verify-Key` (`0x0F`) succeeds, and returns the NWK+APS-encrypted `Transport-Key`
+    /// (`0x04` TCLK) Spinel frame.
+    pub fn handle_tclk_request_key_with_new_key(
         &mut self,
         src_short: u16,
         device_ieee: u64,
         new_tclk: [u8; 16],
     ) -> Result<Vec<u8>, HostError> {
-        let current_key = self
-            .install_code_keys
-            .get(&device_ieee)
-            .copied()
-            .unwrap_or(ZIGBEE_ALLIANCE_09_KEY);
+        let current_key = self.device_link_key(device_ieee);
         let cmd = TransportLinkKeyCommand {
             link_key: new_tclk,
             dst_ieee: device_ieee,
@@ -374,35 +436,53 @@ impl ZigbeeHost {
         let aps_cnt = self.shaper.alloc_aps_counter();
         let aps_fc = self.alloc_aps_frame_counter()?;
         let aps_bytes = build_transport_link_key_aps(&cmd, aps_cnt, aps_fc, &current_key)?;
-        self.device_tclks.insert(device_ieee, new_tclk);
+        self.pending_tclk_keys.insert(device_ieee, new_tclk);
         self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)
     }
 
     /// Handle a Zigbee 3.0 TCLK `Verify-Key` (`0x0F`) by checking `HMAC-AES-MMO(TCLK, 0x03)`
-    /// and returning `(verified, confirm_key_spinel_frame)`.
+    /// against the staged pending TCLK (or existing active link key) and returning
+    /// `(verified, confirm_key_spinel_frame)`.
+    ///
+    /// A staged key in `pending_tclk_keys` is promoted to `device_link_keys` ONLY when
+    /// verification succeeds.
     pub fn handle_tclk_verify_key(
         &mut self,
         src_short: u16,
         cmd: &VerifyKeyCommand,
     ) -> Result<(bool, Vec<u8>), HostError> {
-        let verified = if cmd.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY {
-            if let Some(tclk) = self
-                .device_tclks
-                .get(&cmd.src_ieee)
-                .or_else(|| self.install_code_keys.get(&cmd.src_ieee))
-            {
+        let (verified, promote_pending) = if cmd.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY {
+            let (candidate, is_pending) =
+                if let Some(pending) = self.pending_tclk_keys.get(&cmd.src_ieee) {
+                    (Some(pending), true)
+                } else {
+                    (
+                        self.device_link_keys
+                            .get(&cmd.src_ieee)
+                            .or_else(|| self.install_code_keys.get(&cmd.src_ieee)),
+                        false,
+                    )
+                };
+            if let Some(tclk) = candidate {
                 let expected = derive_key_verify_hash(tclk);
                 let mut diff = 0u8;
                 for (a, b) in expected.iter().zip(cmd.initiator_hash.iter()) {
                     diff |= a ^ b;
                 }
-                diff == 0
+                let ok = diff == 0;
+                (ok, ok && is_pending)
             } else {
-                false
+                (false, false)
             }
         } else {
-            false
+            (false, false)
         };
+
+        if promote_pending {
+            if let Some(promoted) = self.pending_tclk_keys.remove(&cmd.src_ieee) {
+                self.device_link_keys.insert(cmd.src_ieee, promoted);
+            }
+        }
 
         let confirm = ConfirmKeyCommand {
             status: if verified {
@@ -787,8 +867,12 @@ impl ZigbeeHost {
                         APS_CMD_REQUEST_KEY => {
                             let req = RequestKeyCommand::parse(cmd_payload)?;
                             if req.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY {
-                                let new_tclk = self.derive_unique_tclk(auth_src_ieee);
-                                let tk_frame = self.handle_tclk_request_key(
+                                let new_tclk = self
+                                    .pending_tclk_keys
+                                    .get(&auth_src_ieee)
+                                    .copied()
+                                    .ok_or(HostError::MissingPendingTclk(auth_src_ieee))?;
+                                let tk_frame = self.handle_tclk_request_key_with_new_key(
                                     src_addr,
                                     auth_src_ieee,
                                     new_tclk,
@@ -1244,14 +1328,5 @@ impl ZigbeeHost {
             .checked_add(1)
             .ok_or(NwkError::FrameCounterExhausted)?;
         Ok(fc)
-    }
-
-    fn derive_unique_tclk(&self, device_ieee: u64) -> [u8; 16] {
-        let mut seed = [0u8; 36];
-        seed[0..16].copy_from_slice(&self.config.network_key);
-        seed[16..24].copy_from_slice(&self.config.ext_addr.to_le_bytes());
-        seed[24..32].copy_from_slice(&device_ieee.to_le_bytes());
-        seed[32..36].copy_from_slice(&self.aps_frame_counter.to_le_bytes());
-        aes_mmo_hash(&seed)
     }
 }

@@ -52,6 +52,24 @@ pub enum SpinelError {
     InvalidEscape,
 }
 
+impl core::fmt::Display for SpinelError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::TooShort => f.write_str("Spinel frame too short"),
+            Self::BufferTooSmall => f.write_str("output buffer too small for Spinel frame"),
+            Self::InvalidHeader => f.write_str("invalid Spinel header flags"),
+            Self::InvalidUint21 => f.write_str("invalid Spinel packed uint21"),
+            Self::UnknownCmd(id) => write!(f, "unknown Spinel command ID {id:#x}"),
+            Self::UnknownProp(id) => write!(f, "unknown Spinel property ID {id:#x}"),
+            Self::FrameTooLong => f.write_str("HDLC frame exceeds decoder capacity"),
+            Self::InvalidFcs => f.write_str("HDLC-Lite FCS-16 mismatch"),
+            Self::InvalidEscape => f.write_str("invalid HDLC escape sequence"),
+        }
+    }
+}
+
+impl core::error::Error for SpinelError {}
+
 /// Multi-IID Spinel Interface Identifier (2 bits in header bits 4..6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

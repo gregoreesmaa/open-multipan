@@ -32,6 +32,16 @@ pub enum HdlcEncodeError {
     BufferTooSmall,
 }
 
+impl core::fmt::Display for HdlcEncodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::BufferTooSmall => f.write_str("output buffer too small for HDLC frame"),
+        }
+    }
+}
+
+impl core::error::Error for HdlcEncodeError {}
+
 /// Errors reported by [`HdlcDecoder::feed_byte`] when a corrupted frame terminates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HdlcDecodeError {
@@ -44,6 +54,19 @@ pub enum HdlcDecodeError {
     /// Escape sequence was aborted by an immediate flag byte (`0x7D 0x7E`).
     Aborted,
 }
+
+impl core::fmt::Display for HdlcDecodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::CrcMismatch => f.write_str("HDLC-Lite FCS-16 mismatch"),
+            Self::FrameTooShort => f.write_str("HDLC frame shorter than 2-byte FCS"),
+            Self::FrameOverflow => f.write_str("HDLC frame exceeds decoder capacity"),
+            Self::Aborted => f.write_str("HDLC escape sequence aborted by flag byte"),
+        }
+    }
+}
+
+impl core::error::Error for HdlcDecodeError {}
 
 /// 256-entry byte lookup table for reflected PPP FCS-16 (poly `0x8408`).
 const FCS16_LUT: [u16; 256] = {

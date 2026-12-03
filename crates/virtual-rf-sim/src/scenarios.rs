@@ -733,10 +733,9 @@ impl SimHarness {
                         self.rcp_poll_in_backoff = false;
                         continue;
                     }
-                    TxPollOutcome::CcaRetryQueued { retries, .. } => {
-                        // Real IEEE 802.15.4 CSMA-CA exponential backoff (aUnitBackoffPeriod = 320 us).
-                        let backoff_us = 320u64.saturating_mul(1u64 << retries.min(4));
-                        self.rcp_poll_ready_us = cur.saturating_add(backoff_us);
+                    TxPollOutcome::CcaRetryQueued { .. } => {
+                        // Honor the RCP arbiter's internal IEEE 802.15.4 CSMA-CA backoff timer.
+                        self.rcp_poll_ready_us = self.rcp.arbiter().backoff_until_us();
                         self.rcp_poll_in_backoff = true;
                     }
                     TxPollOutcome::DeferredLocal { retry_after_us, .. } => {

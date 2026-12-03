@@ -27,6 +27,21 @@ pub enum HalError {
     HardwareFault,
 }
 
+impl core::fmt::Display for HalError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ChannelBusy => f.write_str("clear channel assessment reported channel busy"),
+            Self::RadioBusy => f.write_str("radio peripheral busy"),
+            Self::TxDeadlineMissed => f.write_str("scheduled TX deadline missed"),
+            Self::FrameTooLong => f.write_str("frame exceeds IEEE 802.15.4 PSDU limit"),
+            Self::RadioDisabled => f.write_str("radio peripheral disabled"),
+            Self::HardwareFault => f.write_str("radio hardware peripheral fault"),
+        }
+    }
+}
+
+impl core::error::Error for HalError {}
+
 /// IEEE 802.15.4 CSMA-CA parameters passed to [`RadioHal::transmit_with_cca`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CsmaParams {

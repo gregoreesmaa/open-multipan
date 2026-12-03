@@ -25,6 +25,22 @@ pub enum RingError {
     Corrupted,
 }
 
+impl core::fmt::Display for RingError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Full => f.write_str("ring buffer full"),
+            Self::Empty => f.write_str("ring buffer empty"),
+            Self::FrameTooLarge => f.write_str("frame payload exceeds u16::MAX"),
+            Self::BufferTooSmall { needed } => {
+                write!(f, "output buffer too small (needed {needed} bytes)")
+            }
+            Self::Corrupted => f.write_str("corrupted ring frame metadata"),
+        }
+    }
+}
+
+impl core::error::Error for RingError {}
+
 /// High-water-mark backpressure state reported by [`SpscRing`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackpressureState {
@@ -318,7 +334,9 @@ impl<const N: usize> SpscRing<N> {
         if frame.len() > u16::MAX as usize {
             return Err(RingError::FrameTooLarge);
         }
-        let needed = 2 + frame.len();
+        let Some(needed) = 2usize.checked_add(frame.len()) else {
+            return Err(RingError::FrameTooLarge);
+        };
         let tail = self.producer.0.tail.load(Ordering::Relaxed);
         let head = self.head.0.load(Ordering::Acquire);
         let used = Self::distance(head, tail);
@@ -346,7 +364,7 @@ impl<const N: usize> SpscRing<N> {
         let mut hdr = [0u8; 2];
         self.read_at(head, &mut hdr);
         let len = u16::from_le_bytes(hdr) as usize;
-        if avail < 2 + len {
+        if avail - 2 < len {
             return None;
         }
         Some(len)
@@ -365,7 +383,7 @@ impl<const N: usize> SpscRing<N> {
         let mut hdr = [0u8; 2];
         self.read_at(head, &mut hdr);
         let len = u16::from_le_bytes(hdr) as usize;
-        if avail < 2 + len {
+        if avail - 2 < len {
             return Err(RingError::Corrupted);
         }
         if out.len() < len {
@@ -390,11 +408,14 @@ impl<const N: usize> SpscRing<N> {
         let mut hdr = [0u8; 2];
         self.read_at(head, &mut hdr);
         let len = u16::from_le_bytes(hdr) as usize;
-        if avail < 2 + len {
+        if avail - 2 < len {
             return Err(RingError::Corrupted);
         }
+        let Some(total) = 2usize.checked_add(len) else {
+            return Err(RingError::Corrupted);
+        };
 
-        let next_head = Self::advance(head, 2 + len);
+        let next_head = Self::advance(head, total);
         self.head.0.store(next_head, Ordering::Release);
         Ok(len)
     }
@@ -415,17 +436,20 @@ impl<const N: usize> SpscRing<N> {
         let mut hdr = [0u8; 2];
         self.read_at(head, &mut hdr);
         let len = u16::from_le_bytes(hdr) as usize;
-        if avail < 2 + len {
+        if avail - 2 < len {
             return Err(RingError::Corrupted);
         }
         if out.len() < len {
             return Err(RingError::BufferTooSmall { needed: len });
         }
+        let Some(total) = 2usize.checked_add(len) else {
+            return Err(RingError::Corrupted);
+        };
 
         let payload_pos = Self::advance(head, 2);
         self.read_at(payload_pos, &mut out[..len]);
 
-        let next_head = Self::advance(head, 2 + len);
+        let next_head = Self::advance(head, total);
         self.head.0.store(next_head, Ordering::Release);
         Ok(len)
     }
@@ -451,7 +475,7 @@ impl<const N: usize> SpscRing<N> {
         let mut hdr = [0u8; 2];
         self.read_at(head, &mut hdr);
         let len = u16::from_le_bytes(hdr) as usize;
-        if avail < 2 + len {
+        if avail - 2 < len {
             return Ok(None);
         }
 
@@ -739,7 +763,9 @@ impl<const N: usize> SpscProducer<'_, N> {
         if frame.len() > u16::MAX as usize {
             return Err(RingError::FrameTooLarge);
         }
-        let needed = 2 + frame.len();
+        let Some(needed) = 2usize.checked_add(frame.len()) else {
+            return Err(RingError::FrameTooLarge);
+        };
         let tail = self.ring.producer.0.tail.load(Ordering::Relaxed);
         let Some(used) = self.ensure_free(tail, needed) else {
             return Err(RingError::Full);
@@ -888,11 +914,15 @@ impl<const N: usize> SpscConsumer<'_, N> {
         let mut hdr = [0u8; 2];
         self.ring.read_at(head, &mut hdr);
         let len = u16::from_le_bytes(hdr) as usize;
-        if self.ensure_avail(head, 2 + len) < 2 + len {
+        let Some(total) = 2usize.checked_add(len) else {
+            return Err(RingError::Corrupted);
+        };
+        let avail = self.ensure_avail(head, total);
+        if avail < 2 || avail - 2 < len {
             return Err(RingError::Corrupted);
         }
 
-        let next_head = SpscRing::<N>::advance(head, 2 + len);
+        let next_head = SpscRing::<N>::advance(head, total);
         self.ring.head.0.store(next_head, Ordering::Release);
         Ok(len)
     }
@@ -908,7 +938,11 @@ impl<const N: usize> SpscConsumer<'_, N> {
         let mut hdr = [0u8; 2];
         self.ring.read_at(head, &mut hdr);
         let len = u16::from_le_bytes(hdr) as usize;
-        if self.ensure_avail(head, 2 + len) < 2 + len {
+        let Some(total) = 2usize.checked_add(len) else {
+            return Err(RingError::Corrupted);
+        };
+        let avail = self.ensure_avail(head, total);
+        if avail < 2 || avail - 2 < len {
             return Err(RingError::Corrupted);
         }
         if out.len() < len {
@@ -918,7 +952,7 @@ impl<const N: usize> SpscConsumer<'_, N> {
         let payload_pos = SpscRing::<N>::advance(head, 2);
         self.ring.read_at(payload_pos, &mut out[..len]);
 
-        let next_head = SpscRing::<N>::advance(head, 2 + len);
+        let next_head = SpscRing::<N>::advance(head, total);
         self.ring.head.0.store(next_head, Ordering::Release);
         Ok(len)
     }
@@ -942,7 +976,11 @@ impl<const N: usize> SpscConsumer<'_, N> {
         let mut hdr = [0u8; 2];
         self.ring.read_at(head, &mut hdr);
         let len = u16::from_le_bytes(hdr) as usize;
-        if self.ensure_avail(head, 2 + len) < 2 + len {
+        let Some(total) = 2usize.checked_add(len) else {
+            return Ok(None);
+        };
+        let avail = self.ensure_avail(head, total);
+        if avail < 2 || avail - 2 < len {
             return Ok(None);
         }
 

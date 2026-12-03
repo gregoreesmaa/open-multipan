@@ -30,6 +30,16 @@ pub enum SrcMatchError {
     TableFull,
 }
 
+impl core::fmt::Display for SrcMatchError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::TableFull => f.write_str("source-match table full"),
+        }
+    }
+}
+
+impl core::error::Error for SrcMatchError {}
+
 const TAG_IS_EXT: u8 = 0x40;
 const TAG_IID_MASK: u8 = 0x03;
 

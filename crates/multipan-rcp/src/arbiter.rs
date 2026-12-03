@@ -47,6 +47,20 @@ pub enum ArbiterError {
     InvalidOrFullCslWindow,
 }
 
+impl core::fmt::Display for ArbiterError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::QueueFull => f.write_str("TX arbiter queue full"),
+            Self::EmptyFrame => f.write_str("TX frame is empty"),
+            Self::InvalidFrameLen => f.write_str("TX frame exceeds MAX_PSDU_LEN"),
+            Self::UnsupportedIid => f.write_str("unsupported Spinel IID for TX arbiter"),
+            Self::InvalidOrFullCslWindow => f.write_str("CSL window invalid or table full"),
+        }
+    }
+}
+
+impl core::error::Error for ArbiterError {}
+
 /// A queued IEEE 802.15.4 TX frame owned by a specific Spinel IID.
 #[derive(Clone, Copy, Debug)]
 pub struct TxRequest {
@@ -602,10 +616,10 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     /// Reports a real hardware CCA failure for a previously dequeued `req` at timestamp `now_us`.
     ///
     /// Increments `req.csma_retries` and, if retries remain, computes an IEEE 802.15.4
-    /// exponential random backoff (`be = (3 + retries).min(5)`, `slots = 1 + (rng % ((1 << be) - 1))`,
+    /// exponential random backoff (`be = (3 + retries - 1).min(5)`, `slots = rng % (1 << be)`,
     /// `delay_us = slots * 320`), stores `backoff_until_us = now_us.saturating_add(delay_us)`,
-    /// and re-queues `req` at the front of its queue. Drops the frame if `max_csma_retries`
-    /// has been exceeded.
+    /// clears any expired scheduled `tx_time_us`, and re-queues `req` at the front of its queue.
+    /// Drops the frame if `max_csma_retries` has been exceeded.
     pub fn on_cca_failure_at(&mut self, mut req: TxRequest, now_us: u64) -> CcaFailureOutcome {
         req.csma_retries = req.csma_retries.saturating_add(1);
         if req.csma_retries > req.max_csma_retries {
@@ -615,12 +629,13 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             };
         }
         let retries = req.csma_retries;
-        let be = 3u8.saturating_add(retries).min(5);
-        let max_slots = (1u32 << be) - 1;
-        let slots = 1 + (self.next_rand() % max_slots);
+        let be = 3u8.saturating_add(retries - 1).min(5);
+        let slots = self.next_rand() % (1u32 << be);
         let delay_us = (slots as u64).saturating_mul(A_UNIT_BACKOFF_PERIOD_US);
         let backoff_until = now_us.saturating_add(delay_us);
         req.backoff_until_us = backoff_until;
+        req.has_tx_time = false;
+        req.tx_time_us = 0;
         self.backoff_until_us = backoff_until;
 
         let push_res = match (req.iid, req.priority) {
@@ -726,10 +741,20 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             return ArbiterDecision::Transmit(req);
         }
 
-        // 5. Thread normal frames ready now (must fit before any scheduled Thread High deadline).
+        // 5. Thread normal frames ready now (must not overlap reserved Thread CSL windows
+        //    and must fit before any scheduled Thread High deadline).
+        let mut th_norm_deferred_retry_after: Option<u64> = None;
         if th_norm_ready {
             let th_norm_head = self.thread_normal.peek().unwrap();
-            if Self::fits_before_sched(now_us, th_norm_head, th_high_sched, 0) {
+            let csl_end = self.csl_overlap_end(
+                now_us,
+                th_norm_head.len as usize,
+                th_norm_head.ack_requested(),
+                th_norm_head.is_2015_frame(),
+            );
+            if let Some(end_us) = csl_end {
+                th_norm_deferred_retry_after = Some(end_us);
+            } else if Self::fits_before_sched(now_us, th_norm_head, th_high_sched, 0) {
                 let req = self.thread_normal.pop_front().unwrap();
                 if zb_ready {
                     self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
@@ -780,7 +805,20 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         })
         .min_by_key(|&(_, ts)| ts);
 
-        if let Some(retry_after_us) = zb_deferred_retry_after {
+        let earliest_deferred = match (th_norm_deferred_retry_after, zb_deferred_retry_after) {
+            (Some(t_end), Some(z_end)) => {
+                if t_end <= z_end {
+                    Some((Iid::Thread, t_end))
+                } else {
+                    Some((Iid::Zigbee, z_end))
+                }
+            }
+            (Some(t_end), None) => Some((Iid::Thread, t_end)),
+            (None, Some(z_end)) => Some((Iid::Zigbee, z_end)),
+            (None, None) => None,
+        };
+
+        if let Some((def_iid, retry_after_us)) = earliest_deferred {
             if let Some((iid, ts)) = earliest_sched {
                 if ts < retry_after_us {
                     return ArbiterDecision::ScheduledWait {
@@ -790,7 +828,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 }
             }
             return ArbiterDecision::DeferredLocal {
-                iid: Iid::Zigbee,
+                iid: def_iid,
                 retry_after_us,
             };
         }
@@ -932,5 +970,58 @@ mod tests {
         dirty.tx_time_us = 999_999;
         assert!(!dirty.has_tx_time);
         assert_eq!(dirty, expected);
+    }
+
+    #[test]
+    fn cca_failure_clears_expired_tx_time_us_and_uses_mac_min_be_3() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        arb.enqueue_raw(Iid::Thread, TxPriority::High, &[0x41; 20], Some(10_000), 7)
+            .unwrap();
+        let popped = match arb.poll_next(10_000) {
+            ArbiterDecision::Transmit(r) => r,
+            other => panic!("expected Transmit, got {other:?}"),
+        };
+        assert_eq!(popped.tx_time_us(), Some(10_000));
+
+        assert_eq!(
+            arb.on_cca_failure_at(popped, 10_000),
+            CcaFailureOutcome::RetryQueued { retries: 1 }
+        );
+        let backoff_until = arb.backoff_until_us();
+        let max_be3 = ((1u64 << 3) - 1) * A_UNIT_BACKOFF_PERIOD_US;
+        assert!(backoff_until >= 10_000 && backoff_until - 10_000 <= max_be3);
+
+        let retried = match arb.poll_next(backoff_until) {
+            ArbiterDecision::Transmit(r) => r,
+            other => panic!("expected retried Transmit, got {other:?}"),
+        };
+        assert!(!retried.has_tx_time);
+        assert_eq!(retried.tx_time_us(), None);
+        assert_eq!(retried.tx_time_us, 0);
+        assert_eq!(retried.csma_retries, 1);
+    }
+
+    #[test]
+    fn thread_normal_deferred_around_reserved_csl_window() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        // 20-byte frame without ACK request -> airtime = 832 us.
+        arb.reserve_csl_window(10_500, 12_000).unwrap();
+        arb.enqueue_raw(Iid::Thread, TxPriority::Normal, &[0x41; 20], None, 1)
+            .unwrap();
+
+        // Starting at 10_000 would end at 10_832 > 10_500 -> must defer until 12_000.
+        assert_eq!(
+            arb.poll_next(10_000),
+            ArbiterDecision::DeferredLocal {
+                iid: Iid::Thread,
+                retry_after_us: 12_000,
+            }
+        );
+
+        // Once past the CSL window, thread_normal transmits.
+        assert!(matches!(
+            arb.poll_next(12_000),
+            ArbiterDecision::Transmit(r) if r.iid == Iid::Thread && r.tid == 1
+        ));
     }
 }

@@ -53,6 +53,34 @@ impl From<CcmError> for FrameError {
     }
 }
 
+impl core::fmt::Display for FrameError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::TooShort => f.write_str("IEEE 802.15.4 frame too short"),
+            Self::InvalidFcs => f.write_str("IEEE 802.15.4 FCS mismatch"),
+            Self::InvalidFrameType => f.write_str("invalid IEEE 802.15.4 frame type"),
+            Self::InvalidFrameVersion => f.write_str("invalid IEEE 802.15.4 frame version"),
+            Self::InvalidAddrMode => f.write_str("invalid IEEE 802.15.4 addressing mode"),
+            Self::InvalidPanIdCompression => {
+                f.write_str("invalid IEEE 802.15.4 PAN ID compression combination")
+            }
+            Self::InvalidSecurityHeader => f.write_str("malformed Auxiliary Security Header"),
+            Self::InvalidIe => f.write_str("malformed Header IE"),
+            Self::BufferTooSmall => f.write_str("output buffer too small for encoded frame"),
+            Self::Crypto(e) => write!(f, "AES-128-CCM* error: {e}"),
+        }
+    }
+}
+
+impl core::error::Error for FrameError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Crypto(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 /// IEEE 802.15.4 MAC Frame Type (FCF bits 0..3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

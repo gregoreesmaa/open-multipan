@@ -42,6 +42,18 @@ pub struct AckTimingError {
     pub delta_us: i64,
 }
 
+impl std::fmt::Display for AckTimingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ACK timing violation: rx_end={} us, ack_tx_start={} us, expected={} us (delta={:+} us)",
+            self.rx_end_us, self.ack_tx_start_us, self.expected_us, self.delta_us
+        )
+    }
+}
+
+impl std::error::Error for AckTimingError {}
+
 /// Enforces strict IEEE 802.15.4 `192 us` ACK turnaround timing (`+/- 16 us`).
 ///
 /// Returns `Ok(delta_us)` (where `0` means exact `rx_end_us + 192`) or `Err(AckTimingError)`
@@ -805,8 +817,11 @@ mod tests {
         assert_eq!(verify_ack_timing(10_000, 10_192), Ok(0));
         assert_eq!(verify_ack_timing(10_000, 10_176), Ok(-16));
         assert_eq!(verify_ack_timing(10_000, 10_208), Ok(16));
-        assert!(verify_ack_timing(10_000, 10_175).is_err());
-        assert!(verify_ack_timing(10_000, 10_209).is_err());
+        let early_err = verify_ack_timing(10_000, 10_175).unwrap_err();
+        let late_err = verify_ack_timing(10_000, 10_209).unwrap_err();
+        let err_obj: &dyn std::error::Error = &early_err;
+        assert!(err_obj.to_string().contains("-17"));
+        assert!(late_err.to_string().contains("+17"));
     }
 
     #[test]

@@ -1791,6 +1791,11 @@ mod tests {
     #[test]
     fn full_tclk_exchange_request_transport_verify_confirm_key() {
         let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        // Verify Debug redacts network_key.
+        let dbg_str = format!("{cfg:?}");
+        assert!(dbg_str.contains("[REDACTED]"));
+        assert!(!dbg_str.contains(&format!("{TEST_NWK_KEY:?}")));
+
         let mut host = ZigbeeHost::new(cfg);
 
         // Register official Zigbee BDB install code for the joining device.
@@ -1801,17 +1806,44 @@ mod tests {
         let preconfigured_key = host
             .register_install_code(DEVICE_IEEE, &install_code)
             .unwrap();
+        assert_eq!(host.device_link_key(DEVICE_IEEE), preconfigured_key);
 
-        // 1. Device sends APS Request-Key (key_type = 0x04 TrustCenterLinkKey) inside NWK-encrypted frame.
+        // 0. Request-Key WITHOUT a provisioned unique CSPRNG TCLK MUST fail with MissingPendingTclk
+        //    (never deriving a device's TCLK from the shared network_key).
         let req_cmd = RequestKeyCommand::trust_center_link_key();
         let mut req_aps = ApsHeader::command(1, false, false).encode();
         req_aps.extend_from_slice(&req_cmd.encode());
-        let req_rx = wrap_device_spinel_data(
+        let unprovisioned_rx = wrap_device_spinel_data(
             0x1A62,
             0x5555,
             DEVICE_IEEE,
             &TEST_NWK_KEY,
             1,
+            NwkFrameType::Data,
+            &req_aps,
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&unprovisioned_rx, 500),
+            Err(HostError::MissingPendingTclk(DEVICE_IEEE))
+        );
+        assert_eq!(host.device_link_key(DEVICE_IEEE), preconfigured_key);
+
+        // Provision a caller-supplied unique CSPRNG-style TCLK for DEVICE_IEEE.
+        let provisioned_tclk: [u8; 16] = [
+            0x9A, 0x4E, 0xF1, 0x22, 0xC7, 0x83, 0x5B, 0x10, 0xE6, 0x39, 0x74, 0xA8, 0x0D, 0x61,
+            0xBE, 0x55,
+        ];
+        host.register_pending_tclk(DEVICE_IEEE, provisioned_tclk);
+        // Staging a pending TCLK MUST NOT clobber the active device_link_key yet.
+        assert_eq!(host.device_link_key(DEVICE_IEEE), preconfigured_key);
+
+        // 1. Device sends APS Request-Key (key_type = 0x04 TrustCenterLinkKey) inside NWK-encrypted frame.
+        let req_rx = wrap_device_spinel_data(
+            0x1A62,
+            0x5555,
+            DEVICE_IEEE,
+            &TEST_NWK_KEY,
+            2,
             NwkFrameType::Data,
             &req_aps,
         );
@@ -1822,6 +1854,8 @@ mod tests {
                 device_ieee: DEVICE_IEEE,
             }
         );
+        // Even after Transport-Key is queued, device_link_key MUST remain preconfigured_key until Verify-Key passes!
+        assert_eq!(host.device_link_key(DEVICE_IEEE), preconfigured_key);
 
         // Coordinator emits NWK-encrypted + APS-encrypted Transport-Key (0x04 TCLK).
         let tk_frames = host.tick(1_000);
@@ -1834,10 +1868,12 @@ mod tests {
         assert_eq!(tk_cmd.dst_ieee, DEVICE_IEEE);
         assert_eq!(tk_cmd.src_ieee, COORD_IEEE);
         let assigned_tclk = tk_cmd.link_key;
+        assert_eq!(assigned_tclk, provisioned_tclk);
         assert_ne!(assigned_tclk, preconfigured_key);
         assert_ne!(assigned_tclk, ZIGBEE_ALLIANCE_09_KEY);
 
-        // 2. Device sends Verify-Key with wrong hash -> TclkVerifyFailed + Confirm-Key(SECURITY_FAIL).
+        // 2. Device sends Verify-Key with wrong hash -> TclkVerifyFailed + Confirm-Key(SECURITY_FAIL),
+        //    and active device_link_key MUST STILL NOT be clobbered!
         let bad_verify = VerifyKeyCommand {
             key_type: REQUEST_KEY_TYPE_TC_LINK_KEY,
             src_ieee: DEVICE_IEEE,
@@ -1850,7 +1886,7 @@ mod tests {
             0x5555,
             DEVICE_IEEE,
             &TEST_NWK_KEY,
-            2,
+            3,
             NwkFrameType::Data,
             &bad_aps,
         );
@@ -1860,6 +1896,7 @@ mod tests {
                 device_ieee: DEVICE_IEEE,
             }
         );
+        assert_eq!(host.device_link_key(DEVICE_IEEE), preconfigured_key);
         let bad_confirm_frames = host.tick(2_000);
         assert_eq!(bad_confirm_frames.len(), 1);
         let bad_mac =
@@ -1870,7 +1907,8 @@ mod tests {
         assert_eq!(bad_confirm.status, APS_STATUS_SECURITY_FAIL);
         assert_eq!(bad_confirm.dst_ieee, DEVICE_IEEE);
 
-        // 3. Device sends Verify-Key with valid HMAC-AES-MMO(assigned_tclk, 0x03) -> TclkVerified + Confirm-Key(SUCCESS).
+        // 3. Device sends Verify-Key with valid HMAC-AES-MMO(assigned_tclk, 0x03) -> TclkVerified + Confirm-Key(SUCCESS),
+        //    and ONLY NOW is provisioned_tclk promoted to active device_link_key!
         let good_verify = VerifyKeyCommand::for_tclk(DEVICE_IEEE, &assigned_tclk);
         assert_eq!(
             good_verify.initiator_hash,
@@ -1883,7 +1921,7 @@ mod tests {
             0x5555,
             DEVICE_IEEE,
             &TEST_NWK_KEY,
-            3,
+            4,
             NwkFrameType::Data,
             &good_aps,
         );
@@ -1893,6 +1931,7 @@ mod tests {
                 device_ieee: DEVICE_IEEE,
             }
         );
+        assert_eq!(host.device_link_key(DEVICE_IEEE), provisioned_tclk);
         let ok_confirm_frames = host.tick(3_000);
         assert_eq!(ok_confirm_frames.len(), 1);
         let ok_mac =
@@ -2424,5 +2463,9 @@ mod tests {
         let host_iid_err = HostError::WrongIid(Iid::Thread);
         assert!(!host_iid_err.to_string().is_empty());
         assert!(StdError::source(&host_iid_err).is_none());
+
+        let host_tclk_err = HostError::MissingPendingTclk(DEVICE_IEEE);
+        assert!(host_tclk_err.to_string().contains("TCLK"));
+        assert!(StdError::source(&host_tclk_err).is_none());
     }
 }

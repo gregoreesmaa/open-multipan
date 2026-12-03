@@ -1223,22 +1223,25 @@ mod tests {
                     retries: expected_retry,
                 }
             );
-            // Immediately polling again MUST respect the internal CSMA-CA backoff timer
-            // instead of burning retries in microseconds.
-            let wait_until = match rcp.poll_tx() {
-                TxPollOutcome::ScheduledWait {
-                    iid: Iid::Zigbee,
-                    tx_time_us,
-                } => {
-                    assert!(
-                        tx_time_us >= before + A_UNIT_BACKOFF_PERIOD_US,
-                        "backoff must be >= 320 us (before={before}, wait_until={tx_time_us})"
-                    );
-                    tx_time_us
-                }
-                other => panic!("expected ScheduledWait during CSMA backoff, got {other:?}"),
-            };
-            rcp.hal_mut().now_us = wait_until;
+            let backoff_until = rcp.arbiter().backoff_until_us();
+            let be = (3 + expected_retry - 1).min(5);
+            let max_delay = ((1u64 << be) - 1) * A_UNIT_BACKOFF_PERIOD_US;
+            assert!(
+                backoff_until >= before && backoff_until - before <= max_delay,
+                "backoff out of [0, {max_delay}] (before={before}, backoff_until={backoff_until})"
+            );
+            if backoff_until > before {
+                // Immediately polling again MUST respect the internal CSMA-CA backoff timer
+                // instead of burning retries in microseconds.
+                assert_eq!(
+                    rcp.poll_tx(),
+                    TxPollOutcome::ScheduledWait {
+                        iid: Iid::Zigbee,
+                        tx_time_us: backoff_until,
+                    }
+                );
+                rcp.hal_mut().now_us = backoff_until;
+            }
         }
         // Final attempt exhausts retries instead of livelocking forever.
         assert_eq!(
@@ -2299,41 +2302,49 @@ mod tests {
                 }
             );
             let backoff_until = arb.backoff_until_us();
-            let be = (3 + expected_retry).min(5);
+            let be = (3 + expected_retry - 1).min(5);
             let max_delay = ((1u64 << be) - 1) * A_UNIT_BACKOFF_PERIOD_US;
+            assert!(
+                backoff_until >= now,
+                "retry {expected_retry} backoff_until {backoff_until} < now {now}"
+            );
             let delay = backoff_until - now;
             assert!(
-                delay >= A_UNIT_BACKOFF_PERIOD_US && delay <= max_delay,
-                "retry {expected_retry} delay {delay} us out of [320, {max_delay}]"
+                delay <= max_delay,
+                "retry {expected_retry} delay {delay} us out of [0, {max_delay}]"
             );
             assert_eq!(delay % A_UNIT_BACKOFF_PERIOD_US, 0);
 
-            // Polling before `backoff_until` MUST return ScheduledWait, never Transmit!
-            assert_eq!(
-                arb.poll_next(now),
-                ArbiterDecision::ScheduledWait {
-                    iid: Iid::Zigbee,
-                    tx_time_us: backoff_until,
-                }
-            );
-            assert_eq!(
-                arb.poll_next(backoff_until - 1),
-                ArbiterDecision::ScheduledWait {
-                    iid: Iid::Zigbee,
-                    tx_time_us: backoff_until,
-                }
-            );
-
-            // While Zigbee is in CSMA backoff, a ready Thread frame can still transmit!
-            if expected_retry == 1 {
-                arb.enqueue_raw(Iid::Thread, TxPriority::Normal, &[0x21; 15], None, 4)
-                    .unwrap();
-                match arb.poll_next(now + 100) {
-                    ArbiterDecision::Transmit(th) => {
-                        assert_eq!(th.iid, Iid::Thread);
-                        assert_eq!(th.tid, 4);
+            if delay > 0 {
+                // Polling before `backoff_until` MUST return ScheduledWait, never Transmit!
+                assert_eq!(
+                    arb.poll_next(now),
+                    ArbiterDecision::ScheduledWait {
+                        iid: Iid::Zigbee,
+                        tx_time_us: backoff_until,
                     }
-                    other => panic!("Thread should not be blocked by Zigbee backoff: {other:?}"),
+                );
+                assert_eq!(
+                    arb.poll_next(backoff_until - 1),
+                    ArbiterDecision::ScheduledWait {
+                        iid: Iid::Zigbee,
+                        tx_time_us: backoff_until,
+                    }
+                );
+
+                // While Zigbee is in CSMA backoff, a ready Thread frame can still transmit!
+                if expected_retry == 1 {
+                    arb.enqueue_raw(Iid::Thread, TxPriority::Normal, &[0x21; 15], None, 4)
+                        .unwrap();
+                    match arb.poll_next(now + 100) {
+                        ArbiterDecision::Transmit(th) => {
+                            assert_eq!(th.iid, Iid::Thread);
+                            assert_eq!(th.tid, 4);
+                        }
+                        other => {
+                            panic!("Thread should not be blocked by Zigbee backoff: {other:?}")
+                        }
+                    }
                 }
             }
 

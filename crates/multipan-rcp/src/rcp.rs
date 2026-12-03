@@ -77,7 +77,7 @@ fn zeroize_key(key: &mut [u8; 16]) {
 }
 
 /// Per-IID IEEE 802.15.4 PAN configuration and Thread CSL/security state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PanConfig {
     pub pan_id: u16,
     pub short_addr: u16,
@@ -99,6 +99,30 @@ pub struct PanConfig {
     /// When `true`, `PROP_STREAM_RAW` RX/TX frames use full OpenThread Spinel wire metadata
     /// (`u16 LE psdu_len || psdu || metadata...`). Default `false` (bare PSDU).
     pub stream_raw_ot_metadata: bool,
+}
+
+impl core::fmt::Debug for PanConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PanConfig")
+            .field("pan_id", &self.pan_id)
+            .field("short_addr", &self.short_addr)
+            .field("ext_addr", &self.ext_addr)
+            .field("enabled", &self.enabled)
+            .field("src_match_enabled", &self.src_match_enabled)
+            .field("max_children", &self.max_children)
+            .field(
+                "security_key",
+                &self.security_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("key_index", &self.key_index)
+            .field("frame_counter", &self.frame_counter)
+            .field("csl_period", &self.csl_period)
+            .field("csl_phase_ref_us", &self.csl_phase_ref_us)
+            .field("phy_enabled", &self.phy_enabled)
+            .field("promiscuous_mode", &self.promiscuous_mode)
+            .field("stream_raw_ot_metadata", &self.stream_raw_ot_metadata)
+            .finish()
+    }
 }
 
 impl Drop for PanConfig {
@@ -1660,6 +1684,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                     return false;
                 }
                 let level = incoming_sec_level.unwrap_or(SecurityLevel::EncMic32);
+                if level.mic_len() == 0 {
+                    return false;
+                }
                 let cached = self.cached_aes[idx].as_ref().filter(|c| c.raw_key() == key);
                 (
                     Some(EnhAckSecurity {
@@ -1896,5 +1923,123 @@ mod tests {
             !plan_u.frame_pending,
             "src_match_enabled=true with unmatched child must set FPB=0"
         );
+    }
+
+    #[test]
+    fn enh_ack_rejects_zero_mic_security_levels_without_burning_frame_counter() {
+        use ieee802154_core::frame::{build_frame, AddrMode, FrameBuilder, FrameControl};
+
+        struct StubHal;
+        impl RadioHal for StubHal {
+            fn now_us(&self) -> u64 {
+                0
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(StubHal);
+        let pan_id = 0xBEEFu16;
+        let coord_short = 0x0001u16;
+        let peer_short = 0x0002u16;
+        let key = [0x42u8; 16];
+
+        let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+        pan.pan_id = pan_id;
+        pan.short_addr = coord_short;
+        pan.ext_addr = 0x0102_0304_0506_0708;
+        pan.enabled = true;
+        pan.security_key = Some(key);
+        pan.key_index = 1;
+        pan.frame_counter = 100;
+
+        for zero_mic_level in [SecurityLevel::None, SecurityLevel::Enc] {
+            let mut buf = [0u8; 64];
+            let len = build_frame(
+                &FrameBuilder {
+                    fcf: FrameControl {
+                        frame_type: FrameType::Data,
+                        security_enabled: true,
+                        frame_pending: false,
+                        ack_request: true,
+                        pan_id_compression: true,
+                        seq_num_suppression: false,
+                        ie_present: false,
+                        dst_addr_mode: AddrMode::Short,
+                        frame_version: FrameVersion::Ieee2015,
+                        src_addr_mode: AddrMode::Short,
+                    },
+                    seq_num: Some(7),
+                    dst_pan_id: Some(pan_id),
+                    dst_addr: Addr::Short(coord_short),
+                    src_pan_id: None,
+                    src_addr: Addr::Short(peer_short),
+                    aux_security: Some(AuxSecurityHeader {
+                        sec_level: zero_mic_level,
+                        key_id: KeyIdentifier::KeyIndex(1),
+                        frame_counter: Some(1),
+                        asn_in_nonce: false,
+                    }),
+                    header_ies: &[],
+                    payload: &[0xAA, 0xBB],
+                },
+                &mut buf,
+            )
+            .unwrap();
+
+            assert!(
+                rcp.on_header_prefix(&buf[..len - 2], 10_000, Some(len))
+                    .is_none(),
+                "0-MIC level {zero_mic_level:?} must not build an Enh-Ack plan"
+            );
+            match rcp.on_frame_received(&buf[..len], 12_000) {
+                RxOutcome::Received {
+                    ack_sent,
+                    ack_was_enh,
+                    ..
+                } => {
+                    assert!(
+                        !ack_sent,
+                        "0-MIC level {zero_mic_level:?} must not send ACK"
+                    );
+                    assert!(!ack_was_enh);
+                }
+                other => panic!("expected Received without ACK, got {other:?}"),
+            }
+            assert_eq!(
+                rcp.pan_config(Iid::Thread).unwrap().frame_counter,
+                100,
+                "frame_counter must not advance when Enh-Ack is rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn pan_config_and_aes128_debug_redact_keys() {
+        extern crate alloc;
+        use alloc::format;
+
+        let secret = [
+            0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE, 0x13, 0x37, 0x42, 0x99, 0x88, 0x77,
+            0x66, 0x55,
+        ];
+        let aes = Aes128::new(&secret);
+        assert_eq!(format!("{aes:?}"), "Aes128([REDACTED])");
+
+        let mut cfg = PanConfig::new();
+        assert!(format!("{cfg:?}").contains("security_key: None"));
+        cfg.security_key = Some(secret);
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("security_key: Some(\"[REDACTED]\")"));
+        assert!(!dbg.contains("222")); // 0xDE
     }
 }

@@ -27,9 +27,15 @@ const SBOX: [u8; 256] = [
 const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
 /// FIPS-197 AES-128 block cipher (encryption direction, sufficient for CCM*).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Aes128 {
     round_keys: [[u32; 4]; 11],
+}
+
+impl core::fmt::Debug for Aes128 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Aes128([REDACTED])")
+    }
 }
 
 impl Drop for Aes128 {
@@ -350,6 +356,18 @@ pub enum CcmError {
     /// MIC verification failed during decryption/authentication.
     AuthFailed,
 }
+
+impl core::fmt::Display for CcmError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::BufferTooSmall => f.write_str("output or MIC buffer too small"),
+            Self::InputTooLong => f.write_str("input exceeds CCM* length limit"),
+            Self::AuthFailed => f.write_str("CCM* MIC authentication failed"),
+        }
+    }
+}
+
+impl core::error::Error for CcmError {}
 
 /// Build an IEEE 802.15.4-2015 13-byte CCM* nonce (`L = 2`):
 /// `source_ext_addr (8B BE) || frame_counter (4B BE) || sec_level (1B)`.
