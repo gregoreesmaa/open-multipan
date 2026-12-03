@@ -1,4 +1,4 @@
-//! Full end-to-end MultiPAN simulation harness and 4 stress-test scenarios wiring:
+//! Full end-to-end MultiPAN simulation harness and 5 stress-test scenarios wiring:
 //! `ZigbeeHost (IID 1)` + `SimThreadHost (IID 0)` <-> `DualCdcBridge` (HDLC over dual USB-CDC)
 //! <-> `MultipanRcp<SimRadioHal>` <-> `VirtualRfMedium` <-> 35 simulated COTS devices.
 
@@ -103,6 +103,7 @@ pub struct SimHarness {
     rcp_poll_in_backoff: bool,
     pub zigbee_events: usize,
     pub thread_events: usize,
+    pub zigbee_attr_reports: Vec<(u16, u8, u16, Vec<zigbee_host::AttributeReport>)>,
 }
 
 impl Default for SimHarness {
@@ -242,6 +243,7 @@ impl SimHarness {
             rcp_poll_in_backoff: false,
             zigbee_events: 0,
             thread_events: 0,
+            zigbee_attr_reports: Vec::new(),
         };
 
         harness.initialize_stacks();
@@ -414,12 +416,18 @@ impl SimHarness {
             while let Ok(Some(n)) = self.bridge.poll_host_rx_hdlc(HostPort::Zigbee, &mut wire) {
                 for &b in &wire[..n] {
                     if let Ok(Some(spinel_payload)) = self.zigbee_hdlc_dec.feed_byte(b) {
-                        if self
-                            .zigbee_host
-                            .handle_spinel_rx(spinel_payload, now)
-                            .is_ok()
-                        {
+                        if let Ok(event) = self.zigbee_host.handle_spinel_rx(spinel_payload, now) {
                             self.zigbee_events += 1;
+                            if let zigbee_host::HostEvent::AttributeReports {
+                                src_addr,
+                                src_ep,
+                                cluster_id,
+                                reports,
+                            } = event
+                            {
+                                self.zigbee_attr_reports
+                                    .push((src_addr, src_ep, cluster_id, reports));
+                            }
                         }
                     }
                 }
@@ -483,8 +491,10 @@ impl SimHarness {
                 stack_buf[..len].copy_from_slice(&frame.bytes);
                 (true, false, frame.tx_end_us, len)
             } else {
-                let abort =
-                    frame.sender != NodeId::Rcp && frame.channel == rcp_ch && frame.collided;
+                let abort = frame.sender != NodeId::Rcp
+                    && frame.channel == rcp_ch
+                    && frame.collided
+                    && medium.can_hear(frame.sender, NodeId::Rcp);
                 (false, abort, frame.tx_end_us, 0)
             }
         };
@@ -1221,6 +1231,299 @@ pub fn scenario_csl_window_protection_and_pcap_export(pcap_path: &Path) -> Scena
     }
 }
 
+/// Scenario 5: Multi-hop Zigbee Router Relay (`MAX_END_DEVICE_CHILDREN = 0`) + Hidden-Node RF Collision.
+///
+/// - **Part A (2-hop router relay):** Blocks direct RF between `NodeId::Rcp` and a distant sleepy
+///   sensor (`0x4001`); a mains-powered Zigbee Router (`0x1001`, audible to both) receives the
+///   sensor's encrypted NWK+APS+ZCL `ReportAttributes` frame, sends a 192 us MAC Imm-Ack on hop 1,
+///   and re-encrypts/relays hop 2 (`aux.source_ieee = router_ieee`, end-to-end `nwk.src_addr = 0x4001`)
+///   to `NodeId::Rcp` -> `ZigbeeHost::handle_spinel_rx`, verifying 2-hop delivery AND hop-accurate
+///   `short_to_ieee` preservation.
+/// - **Part B (Hidden-node collision):** Blocks RF between two Thread nodes `A` and `B` while both
+///   can hear `NodeId::Rcp`; both check `is_channel_clear_for` -> `true` and transmit simultaneously,
+///   producing a real hidden-node collision (`collided == true`) at `NodeId::Rcp`.
+pub fn scenario_multihop_router_relay_and_hidden_node() -> ScenarioMetrics {
+    use ieee802154_core::frame::{build_frame, AddrMode, FrameBuilder, FrameControl};
+    use zigbee_host::aps_zcl::{
+        build_zcl_report_attributes, ApsHeader, AttributeReport, ZclValue, CLUSTER_ON_OFF,
+    };
+    use zigbee_host::{
+        encrypt_nwk_frame, HostEvent, NwkAuxSecHeader, NwkFrameControl, NwkHeader,
+        MAX_END_DEVICE_CHILDREN,
+    };
+
+    let mut h = SimHarness::new();
+    assert_eq!(MAX_END_DEVICE_CHILDREN, 0);
+    assert_eq!(h.zigbee_host.config().max_end_device_children, 0);
+
+    // ---- Part A: 2-hop Zigbee Router Relay ----
+    let sensor_short: u16 = 0x4001;
+    let sensor_ieee: u64 = 0x0015_8D00_0400_4001;
+    let sensor_node = NodeId::SleepyDevice(sensor_short);
+    let router_short: u16 = h.bulbs[0].short_addr;
+    let router_ieee: u64 = h.bulbs[0].ext_addr;
+    let router_node = h.bulbs[0].node_id();
+
+    // Distant sensor cannot hear RCP directly; mains-powered router hears both.
+    h.medium.borrow_mut().block_link(NodeId::Rcp, sensor_node);
+    {
+        let m = h.medium.borrow();
+        assert!(!m.can_hear(sensor_node, NodeId::Rcp));
+        assert!(!m.can_hear(NodeId::Rcp, sensor_node));
+        assert!(m.can_hear(sensor_node, router_node));
+        assert!(m.can_hear(router_node, NodeId::Rcp));
+    }
+
+    let zcl_report = build_zcl_report_attributes(
+        1,
+        &[AttributeReport {
+            attr_id: 0x0000,
+            value: ZclValue::Bool(true),
+        }],
+    );
+    let aps_hdr = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 1, false);
+    let mut aps_payload = aps_hdr.encode();
+    aps_payload.extend_from_slice(&zcl_report);
+
+    let mut nwk_fcf = NwkFrameControl::data_secured();
+    nwk_fcf.src_ieee = true;
+    let hop1_nwk_hdr = NwkHeader {
+        frame_ctrl: nwk_fcf,
+        dst_addr: 0x0000,
+        src_addr: sensor_short,
+        radius: 10,
+        seq_num: 1,
+        dst_ieee: None,
+        src_ieee: Some(sensor_ieee),
+        multicast_ctrl: None,
+        source_route: None,
+    };
+    let hop1_aux = NwkAuxSecHeader::network_key(1, sensor_ieee, 0);
+    let hop1_enc_nwk =
+        encrypt_nwk_frame(&hop1_nwk_hdr, &hop1_aux, &aps_payload, &ZIGBEE_NWK_KEY).unwrap();
+
+    let build_mac = |dst_short: u16, src_short: u16, seq: u8, payload: &[u8]| -> Vec<u8> {
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(seq),
+            dst_pan_id: Some(ZIGBEE_PAN_ID),
+            dst_addr: Addr::Short(dst_short),
+            src_pan_id: None,
+            src_addr: Addr::Short(src_short),
+            aux_security: None,
+            header_ies: &[],
+            payload,
+        };
+        let mut psdu = [0u8; MAX_PSDU_LEN];
+        let n = build_frame(&fb, &mut psdu).unwrap();
+        psdu[..n].to_vec()
+    };
+
+    let hop1_mac = build_mac(router_short, sensor_short, 1, &hop1_enc_nwk);
+    h.schedule_device_tx(10_000, sensor_node, hop1_mac, None);
+    h.step_to(30_000);
+
+    // Verify hop-1 ACK, hop-2 router relay, and end-to-end delivery to ZigbeeHost.
+    assert_eq!(
+        h.bulbs[0].imm_acks_sent, 1,
+        "router must ACK distant sensor on hop 1"
+    );
+    assert_eq!(
+        h.bulbs[0].relayed_frames, 1,
+        "router must re-encrypt and relay hop 2 to coordinator"
+    );
+    assert_eq!(
+        h.rcp.telemetry().rx_frames,
+        1,
+        "RCP must receive only hop 2 from router (direct hop 1 blocked)"
+    );
+    assert_eq!(
+        h.rcp.telemetry().imm_acks_sent,
+        1,
+        "RCP must send MAC Imm-Ack for hop-2 relay"
+    );
+    assert_eq!(h.zigbee_attr_reports.len(), 1);
+    let (rep_src, rep_ep, rep_cluster, ref rep_attrs) = h.zigbee_attr_reports[0];
+    assert_eq!(rep_src, sensor_short);
+    assert_eq!(rep_ep, 1);
+    assert_eq!(rep_cluster, CLUSTER_ON_OFF);
+    assert_eq!(rep_attrs.len(), 1);
+    assert_eq!(rep_attrs[0].attr_id, 0x0000);
+    assert_eq!(rep_attrs[0].value, ZclValue::Bool(true));
+    assert_eq!(h.medium.borrow().collision_count(), 0);
+
+    // Verify `short_to_ieee` preserved BOTH hop-accurate mappings without clobbering:
+    // - `router_short -> router_ieee` (from 1-hop `mac.src` + `aux.source_ieee`)
+    // - `sensor_short -> sensor_ieee` (from end-to-end `nwk.src_addr` + `nwk.src_ieee`)
+    // Prove this cryptographically by feeding compact-aux (`extended_nonce = false`) frames
+    // that rely on `short_to_ieee[mac.src]` fallback for CCM* nonce reconstruction!
+    let wrap_spinel = |mac: &[u8]| -> Vec<u8> {
+        let mut buf = [0u8; 256];
+        let len = encode_spinel_frame(
+            &SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: mac,
+            },
+            &mut buf,
+        )
+        .unwrap();
+        buf[..len].to_vec()
+    };
+
+    let compact_nwk_hdr = NwkHeader {
+        frame_ctrl: NwkFrameControl::data_secured(),
+        dst_addr: 0x0000,
+        src_addr: sensor_short,
+        radius: 9,
+        seq_num: 2,
+        dst_ieee: None,
+        src_ieee: None,
+        multicast_ctrl: None,
+        source_route: None,
+    };
+
+    // Compact frame from router_short -> must resolve router_ieee from short_to_ieee[router_short].
+    let router_compact_aux = NwkAuxSecHeader::network_key_compact(2, router_ieee, 0);
+    let router_compact_nwk = encrypt_nwk_frame(
+        &compact_nwk_hdr,
+        &router_compact_aux,
+        &aps_payload,
+        &ZIGBEE_NWK_KEY,
+    )
+    .unwrap();
+    let router_compact_sp = wrap_spinel(&build_mac(0x0000, router_short, 2, &router_compact_nwk));
+    assert!(matches!(
+        h.zigbee_host.handle_spinel_rx(&router_compact_sp, 31_000),
+        Ok(HostEvent::AttributeReports { src_addr, .. }) if src_addr == sensor_short
+    ));
+
+    // Compact frame from sensor_short -> must resolve sensor_ieee (NOT router_ieee!) from short_to_ieee[sensor_short].
+    let sensor_compact_aux = NwkAuxSecHeader::network_key_compact(2, sensor_ieee, 0);
+    let sensor_compact_nwk = encrypt_nwk_frame(
+        &compact_nwk_hdr,
+        &sensor_compact_aux,
+        &aps_payload,
+        &ZIGBEE_NWK_KEY,
+    )
+    .unwrap();
+    let sensor_compact_sp = wrap_spinel(&build_mac(0x0000, sensor_short, 3, &sensor_compact_nwk));
+    assert!(matches!(
+        h.zigbee_host.handle_spinel_rx(&sensor_compact_sp, 32_000),
+        Ok(HostEvent::AttributeReports { src_addr, .. }) if src_addr == sensor_short
+    ));
+
+    let fcs = h.zigbee_host.export_incoming_frame_counters();
+    assert!(fcs.contains(&(router_ieee, 2)));
+    assert!(fcs.contains(&(sensor_ieee, 2)));
+
+    // ---- Part B: Hidden-Node RF Collision ----
+    let hidden_a = h.thread_nodes[0].node_id();
+    let hidden_b = h.thread_nodes[1].node_id();
+    h.medium.borrow_mut().block_link(hidden_a, hidden_b);
+    {
+        let m = h.medium.borrow();
+        assert!(!m.can_hear(hidden_a, hidden_b));
+        assert!(!m.can_hear(hidden_b, hidden_a));
+        assert!(m.can_hear(hidden_a, NodeId::Rcp));
+        assert!(m.can_hear(hidden_b, NodeId::Rcp));
+    }
+
+    let t_hidden = 50_000u64;
+    h.step_to(t_hidden);
+    let rcp_rx_before_hidden = h.rcp.telemetry().rx_frames;
+
+    let (_, frame_a_bytes) = h.thread_nodes[0].build_uplink_frame(b"hidden-node-a");
+    let (_, frame_b_bytes) = h.thread_nodes[1].build_uplink_frame(b"hidden-node-b");
+
+    // Node A checks CCA -> clear -> begins transmitting at t_hidden.
+    assert!(h
+        .medium
+        .borrow()
+        .is_channel_clear_for(hidden_a, SHARED_CHANNEL, t_hidden));
+    let frame_a =
+        h.medium
+            .borrow_mut()
+            .transmit(hidden_a, SHARED_CHANNEL, t_hidden, &frame_a_bytes);
+    assert!(!frame_a.collided);
+
+    // 100 us later (while Node A is mid-air): RCP hears busy channel, but hidden Node B sees CCA CLEAR!
+    let t_b = t_hidden + 100;
+    {
+        let m = h.medium.borrow();
+        assert!(!m.is_channel_clear(SHARED_CHANNEL, t_b));
+        assert!(!m.is_channel_clear_for(NodeId::Rcp, SHARED_CHANNEL, t_b));
+        assert!(
+            m.is_channel_clear_for(hidden_b, SHARED_CHANNEL, t_b),
+            "hidden node B must see CCA clear while hidden node A transmits"
+        );
+    }
+
+    // Node B transmits -> real hidden-node collision at mutual receiver NodeId::Rcp!
+    let frame_b = h
+        .medium
+        .borrow_mut()
+        .transmit(hidden_b, SHARED_CHANNEL, t_b, &frame_b_bytes);
+    assert!(
+        frame_b.collided,
+        "hidden-node TX B must collide with TX A at mutual RCP"
+    );
+    {
+        let m = h.medium.borrow();
+        let stored_a = m
+            .transmissions()
+            .iter()
+            .find(|f| f.id == frame_a.id)
+            .unwrap();
+        let stored_b = m
+            .transmissions()
+            .iter()
+            .find(|f| f.id == frame_b.id)
+            .unwrap();
+        assert!(stored_a.collided && stored_b.collided);
+        assert!(!m.can_node_receive(NodeId::Rcp, SHARED_CHANNEL, stored_a));
+        assert!(!m.can_node_receive(NodeId::Rcp, SHARED_CHANNEL, stored_b));
+        assert_eq!(m.collision_count(), 1);
+    }
+
+    h.step_to(70_000);
+    assert_eq!(
+        h.rcp.telemetry().rx_frames,
+        rcp_rx_before_hidden,
+        "collided hidden-node frames must not be received by RCP"
+    );
+    assert_eq!(h.rcp.telemetry().enh_acks_sent, 0);
+
+    let total_air_frames = h.medium.borrow().total_frames();
+    let rf_collisions = h.medium.borrow().collision_count();
+    ScenarioMetrics {
+        name: "5. Multi-Hop Relay & Hidden-Node",
+        passed: true,
+        total_air_frames,
+        rf_collisions,
+        thread_enh_acks: h.thread_host.rx_enh_ack_count,
+        imm_acks: h.rcp.telemetry().imm_acks_sent + h.bulbs[0].imm_acks_sent,
+        csl_deferrals: h.rcp.telemetry().csl_deferrals,
+        soft_resets: h.rcp.telemetry().soft_resets,
+        detail: format!(
+            "2-hop relay=1 (short_to_ieee hop-accurate), hidden-node colls={}",
+            rf_collisions
+        ),
+    }
+}
+
 /// Validates a `.pcap` byte buffer: global header (`0xa1b2c3d4`, v2.4, `LINKTYPE = 195`)
 /// and every packet record's length and trailing IEEE 802.15.4 FCS.
 pub fn verify_pcap_bytes(raw: &[u8], expected_packets: usize) {
@@ -1317,6 +1620,14 @@ mod tests {
         assert_eq!(m.rf_collisions, 0);
         assert!(m.csl_deferrals >= 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_scenario_multihop_router_relay_and_hidden_node() {
+        let m = scenario_multihop_router_relay_and_hidden_node();
+        assert!(m.passed);
+        assert_eq!(m.rf_collisions, 1);
+        assert_eq!(m.imm_acks, 2);
     }
 
     #[test]

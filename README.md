@@ -75,10 +75,10 @@ flowchart TB
 
 | Crate | Target | What It Does | Failure Mode Killed |
 | :--- | :---: | :--- | :--- |
-| **`ieee802154-core`** | `no_std` | IEEE 802.15.4-2015 MAC parser/builder, AES-128-CCM\* (branchless SWAR `MixColumns` + 256-byte S-box LUT; cacheless Cortex-M33 target, hardware AES recommended on cached CPUs), slice-by-4 CRC-16-CCITT, Multi-IID Spinel & HDLC-Lite | Closed vendor radio/crypto blobs (`librail`, proprietary MAC stacks) |
-| **`esp32s3-bridge`** | `no_std` | Dual virtual USB CDC-ACM multiplexer (`HostPort::Thread` = IID 0, `HostPort::Zigbee` = IID 1) over lock-free SPSC rings | Host-side `cpcd` single-point-of-failure; DTR/RTS drop injects `SoftResetIid` so a Zigbee crash never drops a single Thread frame |
-| **`multipan-rcp`** | `no_std` | Promiscuous same-channel RCP with mid-frame `BCMATCH` pre-EOF Imm-Ack / encrypted Thread 2015 Enh-Ack + CSL IE, 256-slot Robin Hood `SourceMatchTable`, and CSL-aware `TxArbiter` | Missed 192 µs Enh-Ack deadlines, hardware source-match table exhaustion, and Zigbee traffic trampling Thread CSL windows or burning CSMA retries |
-| **`zigbee-host`** | `std` | Zigbee PRO coordinator speaking Multi-IID Spinel (`IID 1`), `StormShaper` (100 ms Groupcast coalescer, 2 s broadcast token bucket, state-aware dedup), `MAX_END_DEVICE_CHILDREN = 0`, `disable_default_response = true` | 20-bulb Siri unicast storms (collapsed into 1 APS Groupcast), chatty default responses (~40% airtime cut), and coordinator "gravity well" SED attachment |
+| **`ieee802154-core`** | `no_std` | IEEE 802.15.4-2015 MAC parser/builder (including Enh-Ack `seq_num_suppression`, `dst_pan_id` compression, and `SecurityLevel` mirroring), AES-128-CCM\* (branchless SWAR `MixColumns` + 256-byte S-box LUT; cacheless Cortex-M33 target, hardware AES recommended on cached CPUs), slice-by-4 CRC-16-CCITT, Multi-IID Spinel (`PROP_STREAM_RAW` RX/TX metadata codec, `build_tx_done_spinel`, `SPINEL_STATUS_UNIMPLEMENTED`) & HDLC-Lite | Closed vendor radio/crypto blobs (`librail`, proprietary MAC stacks) |
+| **`esp32s3-bridge`** | `no_std` | Dual virtual USB CDC-ACM multiplexer (`HostPort::Thread` = IID 0, `HostPort::Zigbee` = IID 1) over lock-free SPSC rings with true dual-core `DualCdcBridge::split()` (`UsbCoreHalf` + `RadioCoreHalf`, `Send`, `!Sync`, zero mutexes) and USB OUT NAK backpressure (`should_nak_usb_out`) | Host-side `cpcd` single-point-of-failure; DTR/RTS drop injects `SoftResetIid` so a Zigbee crash never drops a single Thread frame |
+| **`multipan-rcp`** | `no_std` | Promiscuous same-channel RCP with OpenThread `RadioSpinel::Init()` handshake, mid-frame `BCMATCH` pre-EOF Imm-Ack / encrypted Thread 2015 Enh-Ack + CSL IE, 256-slot Robin Hood `SourceMatchTable`, atomic `RadioHal::transmit_with_cca`, internal CSMA-CA exponential backoff (`xorshift32`), and CSL-aware `TxArbiter` with configurable `csma_guard_us` | Missed 192 µs Enh-Ack deadlines, software CCA-then-TX TOCTOU races, hardware source-match table exhaustion, and Zigbee traffic trampling Thread CSL windows or burning CSMA retries |
+| **`zigbee-host`** | `std` | Zigbee 3.0 / PRO coordinator speaking Multi-IID Spinel (`IID 1`): Permit-Join timer, BDB §10.1 Install-Code CRC-16 + MMO-128 derivation, TCLK exchange (`Request-Key`/`Transport-Key`/`Verify-Key`/`Confirm-Key`), router-mediated `Update-Device`, NV `incoming_frame_counters` persistence, ZDO (`Node_Desc_rsp`, `Active_EP_rsp`, `Match_Desc_rsp`), full ZCL data types, fallible `try_encode_into` + `Display`/`Error`, `StormShaper`, `MAX_END_DEVICE_CHILDREN = 0`, `disable_default_response = true` | 20-bulb Siri unicast storms (collapsed into 1 APS Groupcast), chatty default responses (~40% airtime cut), and coordinator "gravity well" SED attachment |
 | **`virtual-rf-sim`** | `std` | Deterministic microsecond half-duplex 2.4 GHz RF simulator with collision detection, CSMA-CA backoff, 35 simulated COTS devices, Wireshark `DLT 195` `.pcap` export, and release micro-benchmarks | Shipping unverified timing/coexistence assumptions before real silicon arrives |
 
 ---
@@ -90,16 +90,21 @@ flowchart TB
 Zero external crate dependencies — `cargo` needs nothing from crates.io:
 
 ```bash
-# 1. Run all 122 workspace unit, crypto, protocol, and end-to-end RF tests
+# 1. Run all workspace unit, crypto, protocol, commissioning, and end-to-end RF tests
 cargo test --workspace
 
 # 2. Verify strict no_std compilation of all three firmware crates
 cargo check -p ieee802154-core -p esp32s3-bridge -p multipan-rcp --no-default-features
 
-# 3. Run the 4 end-to-end 35-device virtual-RF stress scenarios & export Wireshark .pcap
+# 3. Verify formatting, clippy, and rustdoc with warnings denied
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+# 4. Run the end-to-end 35-device virtual-RF stress scenarios & export Wireshark .pcap
 cargo run --release -p virtual-rf-sim
 
-# 4. Run the release-mode micro-benchmark suite (10% warmup, std::hint::black_box)
+# 5. Run the release-mode micro-benchmark suite (10% warmup, std::hint::black_box)
 cargo run --release -p virtual-rf-sim -- --bench
 ```
 
@@ -134,17 +139,17 @@ Verified via `cargo run --release -p virtual-rf-sim -- --bench`:
 No hype, no vaporware — Open-MultiPAN is a **clean-room architecture & virtual-RF simulation prototype**, not a drop-in replacement for stock `otbr-agent`, ZHA, or Zigbee2MQTT today. Here is where it actually stands:
 
 ### Proven Offline Today
-- All 5 crates compile cleanly with **zero external dependencies**; the 3 firmware crates pass strict `--no-default-features` (`#![no_std]`) checks.
-- **122/122 tests pass** across MAC framing, AES-128-CCM\* crypto (FIPS-197 & IEEE 802.15.4 Annex C vectors) + tamper/replay rejection, volatile key zeroization, Multi-IID Spinel, HDLC-Lite + SPSC rings, `BCMATCH` Enh-Ack + CSL IE generation, `SourceMatchTable` IID isolation, `StormShaper` coalescing/throttling, and all 4 end-to-end 35-device virtual-RF scenarios.
-- Every hot path has been profiled and benchmarked well inside the 192 µs IEEE 802.15.4 turnaround budget.
+- **Zero-dependency, warning-free workspace:** All 5 crates compile cleanly with zero external dependencies, pass `clippy --all-targets -- -D warnings` and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` on both Linux and Windows CI, and the 3 firmware crates pass strict `--no-default-features` (`#![no_std]`) checks.
+- **OpenThread Spinel & 802.15.4-2015 Enh-Ack parity:** Full `RadioSpinel::Init()` handshake, `SPINEL_STATUS_UNIMPLEMENTED` on unknown properties, `PROP_STREAM_RAW` RX/TX metadata codec, `build_tx_done_spinel` TX-done / ACK / FPB notifications, and IEEE 802.15.4-2015 Enh-Ack `seq_num_suppression`, `dst_pan_id` compression, and `SecurityLevel` mirroring.
+- **Zigbee 3.0 commissioning & stack hardening:** Permit-Join timer enforcement, official BDB §10.1 Install-Code CRC-16 + AES-MMO-128 link-key derivation, full TCLK exchange (`Request-Key`/`Transport-Key`/`Verify-Key`/`Confirm-Key`), router-mediated `Update-Device` handling, NV `incoming_frame_counters` export/restore, ZDO (`Node_Desc_rsp`, `Active_EP_rsp`, `Match_Desc_rsp`), full ZCL data types, and fallible `try_encode_into` with `Display`/`Error`.
+- **True dual-core bridge & hardware-grade radio arbitration:** `DualCdcBridge::split()` yields independent `UsbCoreHalf` and `RadioCoreHalf` (`Send`, `!Sync`, zero mutexes) with USB OUT NAK backpressure (`should_nak_usb_out`). `multipan-rcp` uses atomic `RadioHal::transmit_with_cca`, an internal CSMA-CA exponential backoff timer (`xorshift32`), and configurable `csma_guard_us` CSL window protection.
+- **Crypto, timing & RF stress verification:** AES-128-CCM\* (FIPS-197 & IEEE 802.15.4 Annex C vectors) + tamper/replay rejection, volatile key zeroization, `BCMATCH` Enh-Ack + CSL IE generation well inside the 192 µs turnaround budget, `SourceMatchTable` IID isolation, `StormShaper` coalescing/throttling, and end-to-end 35-device virtual-RF scenarios.
 - **StormShaper Groupcast trade-off:** Note that APS Groupcast is **unacknowledged at L3/L4** — it trades per-bulb ACK certainty for massive burst relief on the shared 2.4 GHz channel, and pairs best with a staggered post-burst verification sweep for stubborn bulbs.
 
-### Known Interop & Silicon Gaps (What's Next)
-- **OpenThread `otbr-agent` Spinel wire parity:** The prototype currently exchanges bare PSDUs in `PROP_STREAM_RAW`. Drop-in compatibility with stock `otbr-agent` requires full `PROP_STREAM_RAW` metadata framing (PSDU length + RSSI/LQI/timestamp), returning `SPINEL_STATUS_UNIMPLEMENTED` on unknown properties, and async TX-done / ACK / FPB confirmation frames.
-- **Zigbee 3.0 COTS commissioning:** Full Trust Center Link Key (TCLK) exchange, router-mediated `Update-Device` / `Tunnel-Data` joining, Permit-Join timer enforcement, and full ZDO/ZCL data types.
-- **Hardware-grade `RadioHal` & dual-core bridge:** Extending `RadioHal` for atomic hardware CCA+TX (avoiding software CCA-then-TX TOCTOU races), internal CSMA backoff & MAC retry handling, and splitting `DualCdcBridge` into separate USB-core and Radio-core halves with USB NAK backpressure.
-- **Bare-metal silicon bring-up:** Implementing `RadioHal` on an open-datasheet chip (~$10 **ESP32-H2** or **nRF54L15** devkit, or EFR32MG24) with hardware AES-ECB binding, wiring `esp32s3-bridge` to TinyUSB / `embassy-usb` dual CDC-ACM + UART DMA, and verifying the 192 µs `BCMATCH` → Enh-Ack turnaround on an oscilloscope / hardware sniffer.
-- **Host integration & COTS soak-testing:** Bridging `zigbee-host` into Home Assistant's **ZHA (`zigpy`)** or **Zigbee2MQTT (`zigbee-herdsman`)** alongside stock `otbr-agent`, then soak-testing real IKEA, Aqara, Hue, and Tuya firmware quirks under a live Wireshark 802.15.4 sniffer.
+### Remaining Hardware & Integration Work (What's Next)
+- **Bare-metal silicon bring-up:** Implementing `RadioHal` on an open-datasheet chip (~$10 **ESP32-H2** or **nRF54L15** devkit, or EFR32MG24) wired to real radio registers, binding the chip's dedicated **hardware AES-ECB peripheral** behind the cipher boundary, connecting `esp32s3-bridge`'s split `UsbCoreHalf`/`RadioCoreHalf` to TinyUSB / `embassy-usb` dual CDC-ACM + UART DMA, and verifying the 192 µs `BCMATCH` → Enh-Ack turnaround on an oscilloscope / hardware sniffer.
+- **Host ZHA / Z2M adapter:** Bridging `zigbee-host` into Home Assistant's **ZHA (`zigpy`)** or **Zigbee2MQTT (`zigbee-herdsman`)** alongside stock `otbr-agent`.
+- **Live COTS RF soak-testing:** Soak-testing real IKEA, Aqara, Hue, and Tuya firmware quirks under a live Wireshark 802.15.4 sniffer across multi-day Thread + Zigbee workloads.
 
 ---
 

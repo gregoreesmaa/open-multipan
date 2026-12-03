@@ -12,8 +12,12 @@ env:
 
 jobs:
   check-and-test:
-    name: Format, no_std Check, Test & RF Simulation
-    runs-on: ubuntu-latest
+    name: CI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,10 +25,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Check embedded no_std crates
         run: >
@@ -36,6 +43,11 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace
+
+      - name: Check rustdoc (warnings denied)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
 
       - name: Run deterministic virtual RF simulation scenarios
         run: cargo run --release -p virtual-rf-sim

@@ -2300,7 +2300,7 @@ mod tests {
             );
             let backoff_until = arb.backoff_until_us();
             let be = (3 + expected_retry).min(5);
-            let max_delay = (((1u64 << be) - 1) * A_UNIT_BACKOFF_PERIOD_US) as u64;
+            let max_delay = ((1u64 << be) - 1) * A_UNIT_BACKOFF_PERIOD_US;
             let delay = backoff_until - now;
             assert!(
                 delay >= A_UNIT_BACKOFF_PERIOD_US && delay <= max_delay,

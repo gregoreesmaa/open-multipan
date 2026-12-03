@@ -183,7 +183,8 @@ const MAX_FRAME_AIRTIME_US: u64 = frame_airtime_us(MAX_PSDU_LEN);
 /// - Exact 250 kbps airtime (`192 us` PHY overhead + `32 us/byte`)
 /// - Same-channel time-overlap RF collision detection (corrupts both overlapping frames)
 /// - Half-duplex TX-blinds-RX (a node transmitting during `[t0, t1)` cannot receive overlapping frames)
-/// - CCA energy detection (`is_channel_clear`)
+/// - Optional bidirectional RF reachability / hidden-node mask (`block_link`, `can_hear`)
+/// - Global and node-scoped CCA energy detection (`is_channel_clear`, `is_channel_clear_for`)
 /// - Chronologically ordered `.pcap` generation (`build_pcap`)
 pub struct VirtualRfMedium {
     now_us: u64,
@@ -198,6 +199,9 @@ pub struct VirtualRfMedium {
     active_window: Vec<ActiveEntry>,
     /// Monotonic floor timestamp: every frame with `tx_end_us > window_floor_us` is in `active_window`.
     window_floor_us: u64,
+    /// Optional bidirectional RF link-block table for multi-hop and hidden-node topologies.
+    /// Empty by default (zero overhead for star-topology scenarios).
+    blocked_links: Vec<(NodeId, NodeId)>,
 }
 
 impl Default for VirtualRfMedium {
@@ -218,6 +222,7 @@ impl VirtualRfMedium {
             pending_end: BinaryHeap::new(),
             active_window: Vec::new(),
             window_floor_us: 0,
+            blocked_links: Vec::new(),
         }
     }
 
@@ -234,7 +239,38 @@ impl VirtualRfMedium {
             pending_end: BinaryHeap::with_capacity(window_cap),
             active_window: Vec::with_capacity(window_cap),
             window_floor_us: 0,
+            blocked_links: Vec::new(),
         }
+    }
+
+    /// Blocks direct RF propagation bidirectionally between `a` and `b`.
+    ///
+    /// Neither node will receive frames or sense CCA energy from the other, enabling
+    /// multi-hop router-relay topologies and hidden-node collision testing.
+    pub fn block_link(&mut self, a: NodeId, b: NodeId) {
+        if a == b {
+            return;
+        }
+        let already = self
+            .blocked_links
+            .iter()
+            .any(|&(x, y)| (x == a && y == b) || (x == b && y == a));
+        if !already {
+            self.blocked_links.push((a, b));
+        }
+    }
+
+    /// Returns `true` if `receiver` is within direct RF range of `sender` (i.e. their link
+    /// has not been blocked via [`Self::block_link`]).
+    #[inline]
+    pub fn can_hear(&self, sender: NodeId, receiver: NodeId) -> bool {
+        if self.blocked_links.is_empty() {
+            return true;
+        }
+        !self
+            .blocked_links
+            .iter()
+            .any(|&(a, b)| (a == sender && b == receiver) || (a == receiver && b == sender))
     }
 
     /// Returns the current simulation clock in microseconds.
@@ -405,7 +441,7 @@ impl VirtualRfMedium {
         bytes: &[u8],
     ) -> OnAirFrame {
         let idx = self.transmit_inner(sender, channel, tx_start_us, bytes);
-        self.transmissions[idx].clone()
+        self.transmissions[idx]
     }
 
     /// Places a transmission onto the virtual RF medium starting at `tx_start_us` and
@@ -431,6 +467,32 @@ impl VirtualRfMedium {
         } else {
             !self.transmissions.iter().any(|tx| {
                 tx.channel == channel && tx.tx_start_us <= now_us && now_us < tx.tx_end_us
+            })
+        }
+    }
+
+    /// Node-scoped Clear Channel Assessment (CCA): returns `false` if any node audible to `node`
+    /// (per [`Self::can_hear`]) is currently transmitting on `channel` at `now_us`.
+    ///
+    /// Hidden nodes whose RF link to `node` is blocked via [`Self::block_link`] do not trip
+    /// `node`'s CCA, reproducing real IEEE 802.15.4 hidden-node collisions at a mutual receiver.
+    pub fn is_channel_clear_for(&self, node: NodeId, channel: u8, now_us: u64) -> bool {
+        if self.blocked_links.is_empty() {
+            return self.is_channel_clear(channel, now_us);
+        }
+        if now_us >= self.window_floor_us {
+            !self.active_window.iter().any(|entry| {
+                entry.channel == channel
+                    && entry.tx_start_us <= now_us
+                    && now_us < entry.tx_end_us
+                    && self.can_hear(entry.sender, node)
+            })
+        } else {
+            !self.transmissions.iter().any(|tx| {
+                tx.channel == channel
+                    && tx.tx_start_us <= now_us
+                    && now_us < tx.tx_end_us
+                    && self.can_hear(tx.sender, node)
             })
         }
     }
@@ -464,14 +526,19 @@ impl VirtualRfMedium {
     }
 
     /// Returns `true` if `receiver` tuned to `receiver_channel` can cleanly receive `frame`
-    /// without self-reception, channel mismatch, RF collision, or half-duplex TX-blinds-RX deafness.
+    /// without self-reception, blocked RF link, channel mismatch, RF collision, or half-duplex
+    /// TX-blinds-RX deafness.
     pub fn can_node_receive(
         &self,
         receiver: NodeId,
         receiver_channel: u8,
         frame: &OnAirFrame,
     ) -> bool {
-        if frame.sender == receiver || frame.collided || frame.channel != receiver_channel {
+        if frame.sender == receiver
+            || frame.collided
+            || frame.channel != receiver_channel
+            || !self.can_hear(frame.sender, receiver)
+        {
             return false;
         }
         !self.is_node_transmitting(receiver, frame.tx_start_us, frame.tx_end_us)
@@ -487,7 +554,10 @@ impl VirtualRfMedium {
         frame: &OnAirFrame,
         header_end_us: u64,
     ) -> bool {
-        if frame.sender == receiver || frame.channel != receiver_channel {
+        if frame.sender == receiver
+            || frame.channel != receiver_channel
+            || !self.can_hear(frame.sender, receiver)
+        {
             return false;
         }
         if !frame.collided {
@@ -501,7 +571,9 @@ impl VirtualRfMedium {
                     return false;
                 }
                 entry.sender == receiver
-                    || (entry.channel == frame.channel && (entry.idx as u64) + 1 != frame.id)
+                    || (entry.channel == frame.channel
+                        && (entry.idx as u64) + 1 != frame.id
+                        && self.can_hear(entry.sender, receiver))
             })
         } else {
             !self.transmissions.iter().any(|other| {
@@ -510,7 +582,10 @@ impl VirtualRfMedium {
                 if !overlaps_header {
                     return false;
                 }
-                other.sender == receiver || (other.channel == frame.channel && other.id != frame.id)
+                other.sender == receiver
+                    || (other.channel == frame.channel
+                        && other.id != frame.id
+                        && self.can_hear(other.sender, receiver))
             })
         }
     }
@@ -558,7 +633,7 @@ impl VirtualRfMedium {
         let mut idxs = Vec::new();
         self.pop_due_bcmatch_indices(up_to_us, &mut idxs);
         idxs.into_iter()
-            .map(|idx| self.transmissions[idx].clone())
+            .map(|idx| self.transmissions[idx])
             .collect()
     }
 
@@ -592,7 +667,7 @@ impl VirtualRfMedium {
         let mut idxs = Vec::new();
         self.pop_completed_indices(up_to_us, &mut idxs);
         idxs.into_iter()
-            .map(|idx| self.transmissions[idx].clone())
+            .map(|idx| self.transmissions[idx])
             .collect()
     }
 }
@@ -656,7 +731,7 @@ impl RadioHal for SimRadioHal {
 
     fn cca_clear(&mut self) -> bool {
         let m = self.medium.borrow();
-        m.is_channel_clear(self.channel, m.now_us())
+        m.is_channel_clear_for(NodeId::Rcp, self.channel, m.now_us())
     }
 
     fn transmit_immediate(&mut self, frame: &[u8]) -> Result<(), HalError> {
@@ -799,5 +874,48 @@ mod tests {
         assert!(m2.can_node_receive_header(NodeId::Rcp, 15, &f_main_after, 5_350));
         // Header [5000, 5600) overlaps collision at 5500 -> header corrupted!
         assert!(!m2.can_node_receive_header(NodeId::Rcp, 15, &f_main_after, 5_600));
+    }
+
+    #[test]
+    fn blocked_links_reachability_and_hidden_node_cca() {
+        let mut m = VirtualRfMedium::new();
+        let node_a = NodeId::Custom(10);
+        let node_b = NodeId::Custom(20);
+        let router = NodeId::ZigbeeBulb(0x1001);
+
+        // By default, all links are open (star topology).
+        assert!(m.can_hear(node_a, node_b));
+        assert!(m.can_hear(node_a, NodeId::Rcp));
+
+        // Block A <-> B (bidirectional, deduplicated).
+        m.block_link(node_a, node_b);
+        m.block_link(node_b, node_a);
+        assert_eq!(m.blocked_links.len(), 1);
+        assert!(!m.can_hear(node_a, node_b));
+        assert!(!m.can_hear(node_b, node_a));
+        assert!(m.can_hear(node_a, NodeId::Rcp));
+        assert!(m.can_hear(node_b, NodeId::Rcp));
+        assert!(m.can_hear(node_a, router));
+
+        // A transmits [1000, 1512): RCP and router hear A, B does NOT.
+        let fa = m.transmit(node_a, 15, 1_000, &[0xAA; 10]);
+        assert!(m.can_node_receive(NodeId::Rcp, 15, &fa));
+        assert!(m.can_node_receive(router, 15, &fa));
+        assert!(!m.can_node_receive(node_b, 15, &fa));
+        assert!(!m.can_node_receive_header(node_b, 15, &fa, 1_250));
+        assert!(m.can_node_receive_header(NodeId::Rcp, 15, &fa, 1_250));
+
+        // CCA at t = 1200: global and RCP CCA are busy, but hidden node B sees CCA CLEAR!
+        assert!(!m.is_channel_clear(15, 1_200));
+        assert!(!m.is_channel_clear_for(NodeId::Rcp, 15, 1_200));
+        assert!(m.is_channel_clear_for(node_b, 15, 1_200));
+
+        // B transmits because its CCA was clear -> real hidden-node collision at mutual RCP!
+        let fb = m.transmit(node_b, 15, 1_200, &[0xBB; 10]);
+        assert!(fb.collided);
+        assert!(m.transmissions()[0].collided);
+        assert_eq!(m.collision_count(), 1);
+        assert!(!m.can_node_receive(NodeId::Rcp, 15, &m.transmissions()[0]));
+        assert!(!m.can_node_receive(NodeId::Rcp, 15, &fb));
     }
 }

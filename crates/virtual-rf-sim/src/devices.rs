@@ -247,6 +247,7 @@ pub struct SimZigbeeBulb {
     pub unicast_rx: u64,
     pub imm_acks_sent: u64,
     pub aps_acks_sent: u64,
+    pub relayed_frames: u64,
     pub crypto_errors: u64,
     pub replay_drops: u64,
 }
@@ -271,6 +272,7 @@ impl SimZigbeeBulb {
             unicast_rx: 0,
             imm_acks_sent: 0,
             aps_acks_sent: 0,
+            relayed_frames: 0,
             crypto_errors: 0,
             replay_drops: 0,
         }
@@ -354,6 +356,55 @@ impl SimZigbeeBulb {
             return replies;
         }
         self.last_rx_fc.insert(sender_key, aux.frame_counter);
+
+        // Zigbee PRO Router relay: unicast MAC frame addressed to this router whose NWK
+        // destination is the Coordinator (0x0000). Decrement radius, preserve end-to-end
+        // `nwk.src_addr`/`nwk.src_ieee`, and re-encrypt hop 2 with this router's 1-hop
+        // `aux.source_ieee = self.ext_addr` and frame counter.
+        if is_unicast && nwk.header.dst_addr == 0x0000 && nwk.header.radius > 1 {
+            let mut relay_hdr = nwk.header.clone();
+            relay_hdr.radius -= 1;
+            let relay_aux = NwkAuxSecHeader::network_key(self.nwk_fc, self.ext_addr, 0);
+            self.nwk_fc = self
+                .nwk_fc
+                .checked_add(1)
+                .expect("frame counter exhausted; rekey required");
+            if let Ok(enc_nwk) =
+                encrypt_nwk_frame_with_cipher(&relay_hdr, &relay_aux, &nwk.payload, &self.aes)
+            {
+                let mac_fb = FrameBuilder {
+                    fcf: FrameControl {
+                        frame_type: FrameType::Data,
+                        security_enabled: false,
+                        frame_pending: false,
+                        ack_request: true,
+                        pan_id_compression: true,
+                        seq_num_suppression: false,
+                        ie_present: false,
+                        dst_addr_mode: AddrMode::Short,
+                        frame_version: FrameVersion::Ieee2003,
+                        src_addr_mode: AddrMode::Short,
+                    },
+                    seq_num: Some(self.mac_seq),
+                    dst_pan_id: Some(self.pan_id),
+                    dst_addr: Addr::Short(0x0000),
+                    src_pan_id: None,
+                    src_addr: Addr::Short(self.short_addr),
+                    aux_security: None,
+                    header_ies: &[],
+                    payload: &enc_nwk,
+                };
+                self.mac_seq = self.mac_seq.wrapping_add(1);
+                let mut psdu = [0u8; MAX_PSDU_LEN];
+                if let Ok(n) = build_frame(&mac_fb, &mut psdu) {
+                    // Schedule hop-2 relay after hop-1 MAC Imm-Ack clears the medium.
+                    replies.push((frame.tx_end_us.saturating_add(1_500), psdu[..n].to_vec()));
+                    self.relayed_frames += 1;
+                }
+            }
+            return replies;
+        }
+
         let Ok((aps, aps_len)) = ApsHeader::parse(&nwk.payload) else {
             return replies;
         };

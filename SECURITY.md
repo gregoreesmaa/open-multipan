@@ -6,11 +6,11 @@ Open-MultiPAN is a clean-room `#![no_std]` Rust architecture and virtual-RF simu
 
 - **AES-128-CCM\*** authenticated encryption, constant-time MIC verification, and nonce construction validated against FIPS-197 and IEEE 802.15.4 Annex C test vectors (`ieee802154-core`)
 - **Volatile key zeroization** on `Drop` and per-IID soft-reset (`ieee802154-core`, `multipan-rcp`, `zigbee-host`)
-- **Per-sender monotonic anti-replay** rejecting stale frame counters and `u32::MAX` counter exhaustion (`ieee802154-core`, `zigbee-host`)
-- **Non-volatile frame-counter persistence** hooks to prevent counter reuse across coordinator restarts (`zigbee-host`)
-- **Cross-IID reset and state isolation** across the dual-CDC bridge and RCP (`esp32s3-bridge`, `multipan-rcp`)
+- **Zigbee 3.0 commissioning security** — Permit-Join timer enforcement, official BDB §10.1 Install-Code CRC-16 + AES-MMO-128 link-key derivation, full Trust Center Link Key (TCLK) exchange (`Request-Key`/`Transport-Key`/`Verify-Key`/`Confirm-Key`) with constant-time hash verification, and router-mediated `Update-Device` joining (`zigbee-host`)
+- **Per-sender monotonic anti-replay & NV persistence** rejecting stale frame counters and `u32::MAX` counter exhaustion, with non-volatile `incoming_frame_counters` export/restore across coordinator restarts (`ieee802154-core`, `zigbee-host`)
+- **Cross-IID reset and state isolation** across the split dual-core CDC bridge (`UsbCoreHalf`/`RadioCoreHalf`) and RCP (`esp32s3-bridge`, `multipan-rcp`)
 
-> **Not yet implemented:** Full Zigbee 3.0 COTS commissioning — including Trust Center Link Key (TCLK) exchange, install-code / APS link key derivation, and router-mediated `Update-Device`/`Tunnel-Data` joining — is on the roadmap and not present in the current prototype.
+> **Remaining hardware & integration scope:** Binding `RadioHal` to physical silicon (ESP32-H2 / nRF54L15 / EFR32MG24) with dedicated hardware AES-ECB peripherals, bridging `zigbee-host` into ZHA/Zigbee2MQTT, and live COTS RF soak-testing remain ahead before production deployment.
 
 ## Cryptographic Side-Channel Note
 

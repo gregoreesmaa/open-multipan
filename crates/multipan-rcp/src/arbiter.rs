@@ -421,7 +421,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         self.csma_guard_us = guard_us;
     }
 
-    /// Returns the latest CSMA-CA backoff deadline (us) recorded by [`on_cca_failure_at`].
+    /// Returns the latest CSMA-CA backoff deadline (us) recorded by [`TxArbiter::on_cca_failure_at`].
     #[inline]
     pub const fn backoff_until_us(&self) -> u64 {
         self.backoff_until_us

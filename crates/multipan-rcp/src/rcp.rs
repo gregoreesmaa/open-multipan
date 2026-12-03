@@ -281,6 +281,7 @@ impl PendingAckPlan {
 }
 
 /// Outcome of processing a completed RX frame in [`MultipanRcp::on_frame_received`].
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RxOutcome {
     /// Frame passed FCS and PAN filtering, optional ACK was scheduled, and one or more
@@ -1563,13 +1564,14 @@ impl<H: RadioHal> MultipanRcp<H> {
                         return ([Some((iid, true)), None], 1);
                     }
                 }
-                Addr::Extended(dst) if dst != 0 && dst == cfg.ext_addr => {
-                    if prefix.dst_pan_id == Some(cfg.pan_id)
-                        || prefix.dst_pan_id == Some(0xFFFF)
-                        || prefix.dst_pan_id.is_none()
-                    {
-                        return ([Some((iid, true)), None], 1);
-                    }
+                Addr::Extended(dst)
+                    if dst != 0
+                        && dst == cfg.ext_addr
+                        && (prefix.dst_pan_id == Some(cfg.pan_id)
+                            || prefix.dst_pan_id == Some(0xFFFF)
+                            || prefix.dst_pan_id.is_none()) =>
+                {
+                    return ([Some((iid, true)), None], 1);
                 }
                 _ => {}
             }

@@ -393,8 +393,8 @@ impl ZigbeeHost {
             {
                 let expected = derive_key_verify_hash(tclk);
                 let mut diff = 0u8;
-                for i in 0..16 {
-                    diff |= expected[i] ^ cmd.initiator_hash[i];
+                for (a, b) in expected.iter().zip(cmd.initiator_hash.iter()) {
+                    diff |= a ^ b;
                 }
                 diff == 0
             } else {

@@ -1098,11 +1098,9 @@ mod tests {
         assert_eq!(expected_padded.len(), 8208);
 
         let mut ref_hash = [0u8; 16];
-        for chunk in expected_padded.chunks_exact(16) {
+        for block in expected_padded.as_chunks::<16>().0 {
             let aes = ieee802154_core::aes_ccm::Aes128::new(&ref_hash);
-            let mut block = [0u8; 16];
-            block.copy_from_slice(chunk);
-            let mut enc = block;
+            let mut enc = *block;
             aes.encrypt_block(&mut enc);
             for i in 0..16 {
                 ref_hash[i] = enc[i] ^ block[i];
@@ -1333,11 +1331,9 @@ mod tests {
                 padded.extend_from_slice(&[0x00, 0x00]);
             }
             let mut hash = [0u8; 16];
-            for chunk in padded.chunks_exact(16) {
+            for block in padded.as_chunks::<16>().0 {
                 let aes = ieee802154_core::aes_ccm::Aes128::new(&hash);
-                let mut block = [0u8; 16];
-                block.copy_from_slice(chunk);
-                let mut enc = block;
+                let mut enc = *block;
                 aes.encrypt_block(&mut enc);
                 for i in 0..16 {
                     hash[i] = enc[i] ^ block[i];
@@ -2246,7 +2242,7 @@ mod tests {
             assert_eq!(zcl_type_width(ty), Some(width));
             let cfg = ReportingConfig::disable(0x0000, ty);
             assert_eq!(cfg.reportable_change.len(), width);
-            let wire = build_zcl_configure_reporting(1, &[cfg.clone()]);
+            let wire = build_zcl_configure_reporting(1, std::slice::from_ref(&cfg));
             let (_, parsed_cfg) = parse_zcl_configure_reporting(&wire).unwrap();
             assert_eq!(parsed_cfg, vec![cfg]);
         }

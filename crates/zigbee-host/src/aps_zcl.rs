@@ -581,14 +581,11 @@ fn aes_mmo_compress(hash: &mut [u8; 16], block: &[u8; 16]) {
 /// (16-bit length trailer) and `>= 8192`-byte (32-bit length + 2-byte zero trailer) inputs.
 pub fn aes_mmo_hash(data: &[u8]) -> [u8; 16] {
     let mut hash = [0u8; 16];
-    let mut chunks = data.chunks_exact(16);
-    for chunk in &mut chunks {
-        let mut block = [0u8; 16];
-        block.copy_from_slice(chunk);
-        aes_mmo_compress(&mut hash, &block);
+    let (chunks, rem) = data.as_chunks::<16>();
+    for block in chunks {
+        aes_mmo_compress(&mut hash, block);
     }
 
-    let rem = chunks.remainder();
     let mut block = [0u8; 16];
     block[..rem.len()].copy_from_slice(rem);
     block[rem.len()] = 0x80;

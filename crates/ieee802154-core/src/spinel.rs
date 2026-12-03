@@ -916,7 +916,7 @@ mod tests {
             if let Some(res) = dec.push_byte(b) {
                 match res {
                     Err(SpinelError::InvalidFcs) => saw_err = true,
-                    Ok(pl) if pl == &p2 => saw_p2 = true,
+                    Ok(pl) if pl == p2 => saw_p2 = true,
                     other => panic!("unexpected result: {:?}", other),
                 }
             }
