@@ -8,7 +8,7 @@
 //! - Stack-isolated DTR/RTS disconnect recovery injecting Spinel `SoftResetIid`
 
 use crate::hdlc::{HdlcDecodeError, HdlcDecoder, HdlcEncodeError, HdlcEncoder};
-use crate::ring::{BackpressureState, RingError, SpscRing};
+use crate::ring::{BackpressureState, RingError, SpscConsumer, SpscProducer, SpscRing};
 
 /// Spinel header flag bits (`0b1000_0000`).
 pub const SPINEL_HEADER_FLAG: u8 = 0x80;
@@ -155,6 +155,110 @@ impl BridgeTelemetry {
     }
 }
 
+/// Per-port telemetry counters owned by Core 0 ([`UsbCoreHalf`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsbPortTelemetry {
+    /// Host->radio frames dropped because this port's TX ring was full.
+    pub tx_drops: u64,
+    /// HDLC FCS-16 CRC errors detected on bytes received from this host port.
+    pub crc_errors: u64,
+    /// HDLC framing errors (aborts, overflows, short frames) on this host port.
+    pub framing_errors: u64,
+    /// Number of Spinel `SoftResetIid` frames injected due to host disconnect.
+    pub soft_resets_injected: u64,
+}
+
+/// Aggregate telemetry counters owned by Core 0 ([`UsbCoreHalf`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsbCoreTelemetry {
+    /// Per-port USB-side counters indexed by [`HostPort::index`].
+    pub ports: [UsbPortTelemetry; 2],
+}
+
+impl UsbCoreTelemetry {
+    /// Returns USB-side telemetry counters for the given [`HostPort`].
+    #[inline]
+    pub const fn port(&self, port: HostPort) -> &UsbPortTelemetry {
+        &self.ports[port.index()]
+    }
+}
+
+/// Per-port telemetry counters owned by Core 1 ([`RadioCoreHalf`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RadioPortTelemetry {
+    /// Spinel frames scheduled and transmitted from this host port toward the radio.
+    pub frames_tx: u64,
+    /// Spinel frames received from the radio and enqueued for this host port.
+    pub frames_rx: u64,
+    /// Radio->host frames dropped because this port's RX ring was full (host stalled).
+    pub rx_drops: u64,
+}
+
+/// Aggregate telemetry counters owned by Core 1 ([`RadioCoreHalf`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RadioCoreTelemetry {
+    /// Per-port radio-side counters indexed by [`HostPort::index`].
+    pub ports: [RadioPortTelemetry; 2],
+    /// HDLC FCS-16 CRC errors detected on the radio UART/SPI link.
+    pub radio_crc_errors: u64,
+    /// HDLC framing errors (aborts, overflows, short frames) on the radio link.
+    pub radio_framing_errors: u64,
+    /// Radio frames dropped due to empty payload or unrecognized Spinel IID (`>= 2`).
+    pub unknown_iid_drops: u64,
+    /// Number of times the scheduler yielded a radio TX slot to Zigbee to prevent starvation.
+    pub priority_yields: u64,
+}
+
+impl RadioCoreTelemetry {
+    /// Returns radio-side telemetry counters for the given [`HostPort`].
+    #[inline]
+    pub const fn port(&self, port: HostPort) -> &RadioPortTelemetry {
+        &self.ports[port.index()]
+    }
+}
+
+/// Core 0 (USB CDC-ACM) half of a split [`DualCdcBridge`].
+///
+/// Owns exclusive producer access to both host->radio SPSC rings, exclusive
+/// consumer access to both radio->host SPSC rings, both host HDLC decoders, and
+/// USB CDC control-line state. Implements `Send` and `!Sync`, enabling
+/// lock-free concurrent execution alongside [`RadioCoreHalf`] on a second core
+/// or thread with zero mutexes.
+pub struct UsbCoreHalf<
+    'a,
+    const HOST_TX_CAP: usize = 2048,
+    const HOST_RX_CAP: usize = 2048,
+    const MAX_FRAME: usize = 512,
+> {
+    host_decoders: &'a mut [HdlcDecoder<MAX_FRAME>; 2],
+    host_tx_producers: [SpscProducer<'a, HOST_TX_CAP>; 2],
+    host_rx_consumers: [SpscConsumer<'a, HOST_RX_CAP>; 2],
+    host_dtr: &'a mut [bool; 2],
+    host_rts: &'a mut [bool; 2],
+    telemetry: UsbCoreTelemetry,
+}
+
+/// Core 1 (UART/SPI radio link) half of a split [`DualCdcBridge`].
+///
+/// Owns exclusive consumer access to both host->radio SPSC rings, exclusive
+/// producer access to both radio->host SPSC rings, the radio HDLC decoder, and
+/// the priority/anti-starvation scheduler state. Implements `Send` and `!Sync`,
+/// enabling lock-free concurrent execution alongside [`UsbCoreHalf`] on a second
+/// core or thread with zero mutexes.
+pub struct RadioCoreHalf<
+    'a,
+    const HOST_TX_CAP: usize = 2048,
+    const HOST_RX_CAP: usize = 2048,
+    const MAX_FRAME: usize = 512,
+> {
+    radio_decoder: &'a mut HdlcDecoder<MAX_FRAME>,
+    host_tx_consumers: [SpscConsumer<'a, HOST_TX_CAP>; 2],
+    host_rx_producers: [SpscProducer<'a, HOST_RX_CAP>; 2],
+    config: SchedulerConfig,
+    consecutive_thread: &'a mut u8,
+    telemetry: RadioCoreTelemetry,
+}
+
 /// Dual virtual USB CDC-ACM to single RCP Spinel multiplexer.
 ///
 /// - `HOST_TX_CAP`: Per-port host->radio frame ring capacity in bytes.
@@ -250,6 +354,61 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
         self.host_tx_rings[port.index()].backpressure()
     }
 
+    /// Returns `true` when `port`'s host->radio TX ring is at
+    /// [`BackpressureState::HighWater`] or [`BackpressureState::Full`].
+    ///
+    /// A USB CDC-ACM driver (e.g., ESP32-S3 TinyUSB) should NAK USB OUT packets
+    /// for `port` while this returns `true` so flow control propagates back to
+    /// the host instead of silently dropping frames.
+    #[inline]
+    pub fn should_nak_usb_out(&self, port: HostPort) -> bool {
+        matches!(
+            self.host_tx_backpressure(port),
+            BackpressureState::HighWater | BackpressureState::Full
+        )
+    }
+
+    /// Splits the bridge into lock-free Core 0 ([`UsbCoreHalf`]) and Core 1
+    /// ([`RadioCoreHalf`]) handles.
+    ///
+    /// Both halves are `Send` and `!Sync` (enforced by [`SpscProducer`] and
+    /// [`SpscConsumer`]), enabling concurrent dual-core execution with zero
+    /// mutexes and zero data races.
+    pub fn split(
+        &mut self,
+    ) -> (
+        UsbCoreHalf<'_, HOST_TX_CAP, HOST_RX_CAP, MAX_FRAME>,
+        RadioCoreHalf<'_, HOST_TX_CAP, HOST_RX_CAP, MAX_FRAME>,
+    ) {
+        let [tx_thread_ring, tx_zigbee_ring] = &mut self.host_tx_rings;
+        let (tx_thread_prod, tx_thread_cons) = tx_thread_ring.split();
+        let (tx_zigbee_prod, tx_zigbee_cons) = tx_zigbee_ring.split();
+
+        let [rx_thread_ring, rx_zigbee_ring] = &mut self.host_rx_rings;
+        let (rx_thread_prod, rx_thread_cons) = rx_thread_ring.split();
+        let (rx_zigbee_prod, rx_zigbee_cons) = rx_zigbee_ring.split();
+
+        let usb = UsbCoreHalf {
+            host_decoders: &mut self.host_decoders,
+            host_tx_producers: [tx_thread_prod, tx_zigbee_prod],
+            host_rx_consumers: [rx_thread_cons, rx_zigbee_cons],
+            host_dtr: &mut self.host_dtr,
+            host_rts: &mut self.host_rts,
+            telemetry: UsbCoreTelemetry::default(),
+        };
+
+        let radio = RadioCoreHalf {
+            radio_decoder: &mut self.radio_decoder,
+            host_tx_consumers: [tx_thread_cons, tx_zigbee_cons],
+            host_rx_producers: [rx_thread_prod, rx_zigbee_prod],
+            config: self.config,
+            consecutive_thread: &mut self.consecutive_thread,
+            telemetry: RadioCoreTelemetry::default(),
+        };
+
+        (usb, radio)
+    }
+
     /// Returns `true` if the host currently asserts DTR on `port`.
     #[inline]
     pub const fn is_host_connected(&self, port: HostPort) -> bool {
@@ -299,66 +458,17 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
     /// frames enqueued.
     pub fn feed_host_bytes(&mut self, port: HostPort, bytes: &[u8]) -> usize {
         let idx = port.index();
-        let iid_bits = (port.iid() & 0x03) << SPINEL_HEADER_IID_SHIFT;
-        let port_iid = port.iid();
-        let decoder = &mut self.host_decoders[idx];
         let tx_ring = &self.host_tx_rings[idx];
         let port_telemetry = &mut self.telemetry.ports[idx];
-        let mut enqueued = 0usize;
-
-        decoder.feed_slice_mut(bytes, |result| match result {
-            Ok(frame) => {
-                if frame.is_empty() {
-                    port_telemetry.framing_errors += 1;
-                    return;
-                }
-                // Stamp Spinel header byte in-place with the port's assigned IID.
-                let stamped_hdr = (frame[0] & !SPINEL_HEADER_IID_MASK) | iid_bits;
-                frame[0] = stamped_hdr;
-
-                // Cross-IID reset isolation:
-                // 1. Any host CMD_RESET (bare, full, or overlong uint21 encoding) is normalized
-                //    to stack-only RESET_STACK scoped to `port.iid()`.
-                // 2. Any vendor SoftResetIid (0x3C00, canonical or overlong uint21 encoding)
-                //    targeting another IID is rewritten to the sender's own `port.iid()`.
-                let res = match decode_uint21(&frame[1..]) {
-                    Some((cmd, _)) if cmd == u32::from(SPINEL_CMD_RESET) && MAX_FRAME >= 3 => {
-                        let normalized = [stamped_hdr, SPINEL_CMD_RESET, SPINEL_RESET_STACK];
-                        tx_ring.push_frame(&normalized)
-                    }
-                    Some((cmd, _)) if cmd == SPINEL_CMD_SOFT_RESET_IID && MAX_FRAME >= 4 => {
-                        let normalized = [
-                            stamped_hdr,
-                            SPINEL_CMD_SOFT_RESET_IID_WIRE[0],
-                            SPINEL_CMD_SOFT_RESET_IID_WIRE[1],
-                            port_iid,
-                        ];
-                        tx_ring.push_frame(&normalized)
-                    }
-                    _ => tx_ring.push_frame(frame),
-                };
-
-                match res {
-                    Ok(()) => enqueued += 1,
-                    Err(RingError::Full) | Err(RingError::FrameTooLarge) => {
-                        port_telemetry.tx_drops += 1;
-                    }
-                    Err(_) => {}
-                }
-            }
-            Err(HdlcDecodeError::CrcMismatch) => {
-                port_telemetry.crc_errors += 1;
-            }
-            Err(
-                HdlcDecodeError::Aborted
-                | HdlcDecodeError::FrameOverflow
-                | HdlcDecodeError::FrameTooShort,
-            ) => {
-                port_telemetry.framing_errors += 1;
-            }
-        });
-
-        enqueued
+        feed_host_bytes_impl(
+            port,
+            bytes,
+            &mut self.host_decoders[idx],
+            |frame| tx_ring.push_frame(frame),
+            &mut port_telemetry.tx_drops,
+            &mut port_telemetry.crc_errors,
+            &mut port_telemetry.framing_errors,
+        )
     }
 
     /// Feeds raw HDLC-Lite bytes arriving from the internal radio UART/SPI link.
@@ -369,48 +479,23 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
     ///
     /// Returns the number of frames successfully routed to host RX rings.
     pub fn feed_radio_bytes(&mut self, bytes: &[u8]) -> usize {
-        let decoder = &mut self.radio_decoder;
         let rx_rings = &self.host_rx_rings;
         let telemetry = &mut self.telemetry;
-        let mut routed = 0usize;
-
-        decoder.feed_slice(bytes, |result| match result {
-            Ok(frame) => {
-                if frame.is_empty() {
-                    telemetry.unknown_iid_drops += 1;
-                    return;
+        feed_radio_bytes_impl(
+            bytes,
+            &mut self.radio_decoder,
+            |port, frame| rx_rings[port.index()].push_frame(frame),
+            |port, ok| {
+                if ok {
+                    telemetry.ports[port.index()].frames_rx += 1;
+                } else {
+                    telemetry.ports[port.index()].rx_drops += 1;
                 }
-                let iid = (frame[0] & SPINEL_HEADER_IID_MASK) >> SPINEL_HEADER_IID_SHIFT;
-                let Some(port) = HostPort::from_iid(iid) else {
-                    telemetry.unknown_iid_drops += 1;
-                    return;
-                };
-
-                let idx = port.index();
-                match rx_rings[idx].push_frame(frame) {
-                    Ok(()) => {
-                        telemetry.ports[idx].frames_rx += 1;
-                        routed += 1;
-                    }
-                    Err(RingError::Full) | Err(RingError::FrameTooLarge) => {
-                        telemetry.ports[idx].rx_drops += 1;
-                    }
-                    Err(_) => {}
-                }
-            }
-            Err(HdlcDecodeError::CrcMismatch) => {
-                telemetry.radio_crc_errors += 1;
-            }
-            Err(
-                HdlcDecodeError::Aborted
-                | HdlcDecodeError::FrameOverflow
-                | HdlcDecodeError::FrameTooShort,
-            ) => {
-                telemetry.radio_framing_errors += 1;
-            }
-        });
-
-        routed
+            },
+            &mut telemetry.radio_crc_errors,
+            &mut telemetry.radio_framing_errors,
+            &mut telemetry.unknown_iid_drops,
+        )
     }
 
     /// Runs the priority + anti-starvation scheduler and pops the next Spinel frame
@@ -488,41 +573,24 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
     /// Returns `Some((port, yielded_to_zigbee, zigbee_ready))`.
     #[inline]
     fn select_next_tx_port(&self) -> Option<(HostPort, bool, bool)> {
-        let thread_ready = !self.host_tx_rings[HostPort::Thread.index()].is_empty();
-        let zigbee_ready = !self.host_tx_rings[HostPort::Zigbee.index()].is_empty();
-
-        match (thread_ready, zigbee_ready) {
-            (true, true) => {
-                if self.consecutive_thread >= self.config.max_consecutive_thread {
-                    Some((HostPort::Zigbee, true, true))
-                } else {
-                    Some((HostPort::Thread, false, true))
-                }
-            }
-            (true, false) => Some((HostPort::Thread, false, false)),
-            (false, true) => Some((HostPort::Zigbee, false, true)),
-            (false, false) => None,
-        }
+        select_next_tx_port_impl(
+            !self.host_tx_rings[HostPort::Thread.index()].is_empty(),
+            !self.host_tx_rings[HostPort::Zigbee.index()].is_empty(),
+            self.consecutive_thread,
+            self.config.max_consecutive_thread,
+        )
     }
 
     #[inline]
     fn commit_tx_schedule(&mut self, port: HostPort, yielded: bool, zigbee_ready: bool) {
-        self.telemetry.ports[port.index()].frames_tx += 1;
-        match port {
-            HostPort::Thread => {
-                if zigbee_ready {
-                    self.consecutive_thread = self.consecutive_thread.saturating_add(1);
-                } else {
-                    self.consecutive_thread = 0;
-                }
-            }
-            HostPort::Zigbee => {
-                self.consecutive_thread = 0;
-                if yielded {
-                    self.telemetry.priority_yields += 1;
-                }
-            }
-        }
+        commit_tx_schedule_impl(
+            port,
+            yielded,
+            zigbee_ready,
+            &mut self.consecutive_thread,
+            &mut self.telemetry.ports[port.index()].frames_tx,
+            &mut self.telemetry.priority_yields,
+        );
     }
 }
 
@@ -531,6 +599,406 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
 {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
+    UsbCoreHalf<'_, HOST_TX_CAP, HOST_RX_CAP, MAX_FRAME>
+{
+    /// Returns a snapshot reference to Core 0 (USB) telemetry counters.
+    #[inline]
+    pub const fn telemetry(&self) -> &UsbCoreTelemetry {
+        &self.telemetry
+    }
+
+    /// Reports the current backpressure state of `port`'s host-RX ring (radio -> host).
+    #[inline]
+    pub fn host_rx_backpressure(&self, port: HostPort) -> BackpressureState {
+        self.host_rx_consumers[port.index()].backpressure()
+    }
+
+    /// Reports the current backpressure state of `port`'s host-TX ring (host -> radio).
+    #[inline]
+    pub fn host_tx_backpressure(&self, port: HostPort) -> BackpressureState {
+        self.host_tx_producers[port.index()].backpressure()
+    }
+
+    /// Returns `true` when `port`'s host->radio TX ring is at
+    /// [`BackpressureState::HighWater`] or [`BackpressureState::Full`].
+    ///
+    /// A USB CDC-ACM driver (e.g., ESP32-S3 TinyUSB) should NAK USB OUT packets
+    /// for `port` while this returns `true` so flow control propagates back to
+    /// the host instead of silently dropping frames.
+    #[inline]
+    pub fn should_nak_usb_out(&self, port: HostPort) -> bool {
+        matches!(
+            self.host_tx_backpressure(port),
+            BackpressureState::HighWater | BackpressureState::Full
+        )
+    }
+
+    /// Returns `true` if the host currently asserts DTR on `port`.
+    #[inline]
+    pub const fn is_host_connected(&self, port: HostPort) -> bool {
+        self.host_dtr[port.index()]
+    }
+
+    /// Processes a USB CDC-ACM `SET_CONTROL_LINE_STATE` update (`DTR`/`RTS`).
+    ///
+    /// A falling edge on `DTR` triggers [`on_host_disconnect`](Self::on_host_disconnect)
+    /// for `port` only without disturbing the sibling port or Core 1.
+    pub fn on_control_line_state(&mut self, port: HostPort, dtr: bool, rts: bool) {
+        let idx = port.index();
+        let was_connected = self.host_dtr[idx];
+        self.host_dtr[idx] = dtr;
+        self.host_rts[idx] = rts;
+
+        if was_connected && !dtr {
+            self.on_host_disconnect(port);
+        }
+    }
+
+    /// Lock-free, race-free disconnect recovery for a single host port on Core 0.
+    ///
+    /// Resets `port`'s host HDLC decoder, flushes `port`'s radio->host
+    /// [`SpscConsumer`] cleanly, and injects a Spinel `SoftResetIid` frame
+    /// directly into `port`'s host->radio [`SpscProducer`] without touching
+    /// Core 1's consumer cursor.
+    pub fn on_host_disconnect(&mut self, port: HostPort) {
+        let idx = port.index();
+        self.host_decoders[idx].reset();
+        self.host_rx_consumers[idx].flush();
+        self.host_dtr[idx] = false;
+
+        let reset_frame = port.soft_reset_frame();
+        if self.host_tx_producers[idx].push_frame(&reset_frame).is_ok() {
+            self.telemetry.ports[idx].soft_resets_injected += 1;
+        } else {
+            self.telemetry.ports[idx].tx_drops += 1;
+        }
+    }
+
+    /// Feeds raw HDLC-Lite bytes arriving from a virtual USB CDC-ACM host endpoint.
+    ///
+    /// Each valid Spinel frame has its header IID bits stamped with `port.iid()`,
+    /// reset commands normalized to stack-isolated resets, and is enqueued into
+    /// `port`'s isolated host->radio [`SpscProducer`]. Returns the number of
+    /// valid frames enqueued.
+    pub fn feed_host_bytes(&mut self, port: HostPort, bytes: &[u8]) -> usize {
+        let idx = port.index();
+        let tx_prod = &mut self.host_tx_producers[idx];
+        let port_telemetry = &mut self.telemetry.ports[idx];
+        feed_host_bytes_impl(
+            port,
+            bytes,
+            &mut self.host_decoders[idx],
+            |frame| tx_prod.push_frame(frame),
+            &mut port_telemetry.tx_drops,
+            &mut port_telemetry.crc_errors,
+            &mut port_telemetry.framing_errors,
+        )
+    }
+
+    /// Pops the next Spinel frame queued for a host CDC endpoint into `out`.
+    pub fn pop_host_rx_frame(
+        &mut self,
+        port: HostPort,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, RingError> {
+        match self.host_rx_consumers[port.index()].pop_frame(out) {
+            Ok(n) => Ok(Some(n)),
+            Err(RingError::Empty) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Pops the next frame queued for `port` and HDLC-encodes it into `out` for
+    /// transmission over the virtual USB CDC-ACM IN endpoint.
+    ///
+    /// If `out` is too small, returns `Err(HdlcEncodeError::BufferTooSmall)` without
+    /// consuming the queued frame.
+    pub fn poll_host_rx_hdlc(
+        &mut self,
+        port: HostPort,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, HdlcEncodeError> {
+        self.host_rx_consumers[port.index()]
+            .try_pop_frame_with(|first, second| HdlcEncoder::encode_slices(first, second, out))
+    }
+}
+
+impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
+    RadioCoreHalf<'_, HOST_TX_CAP, HOST_RX_CAP, MAX_FRAME>
+{
+    /// Returns a snapshot reference to Core 1 (radio) telemetry counters.
+    #[inline]
+    pub const fn telemetry(&self) -> &RadioCoreTelemetry {
+        &self.telemetry
+    }
+
+    /// Returns the active [`SchedulerConfig`].
+    #[inline]
+    pub const fn config(&self) -> SchedulerConfig {
+        self.config
+    }
+
+    /// Reports the current backpressure state of `port`'s host-RX ring (radio -> host).
+    #[inline]
+    pub fn host_rx_backpressure(&self, port: HostPort) -> BackpressureState {
+        self.host_rx_producers[port.index()].backpressure()
+    }
+
+    /// Reports the current backpressure state of `port`'s host-TX ring (host -> radio).
+    #[inline]
+    pub fn host_tx_backpressure(&self, port: HostPort) -> BackpressureState {
+        self.host_tx_consumers[port.index()].backpressure()
+    }
+
+    /// Feeds raw HDLC-Lite bytes arriving from the internal radio UART/SPI link.
+    ///
+    /// Inspects each valid Spinel frame's IID and routes it to the matching
+    /// host port's RX [`SpscProducer`]. Returns the number of frames routed.
+    pub fn feed_radio_bytes(&mut self, bytes: &[u8]) -> usize {
+        let rx_producers = &mut self.host_rx_producers;
+        let telemetry = &mut self.telemetry;
+        feed_radio_bytes_impl(
+            bytes,
+            self.radio_decoder,
+            |port, frame| rx_producers[port.index()].push_frame(frame),
+            |port, ok| {
+                if ok {
+                    telemetry.ports[port.index()].frames_rx += 1;
+                } else {
+                    telemetry.ports[port.index()].rx_drops += 1;
+                }
+            },
+            &mut telemetry.radio_crc_errors,
+            &mut telemetry.radio_framing_errors,
+            &mut telemetry.unknown_iid_drops,
+        )
+    }
+
+    /// Runs the priority + anti-starvation scheduler and pops the next Spinel frame
+    /// to transmit over the internal radio link into `out`.
+    pub fn poll_radio_tx_frame(
+        &mut self,
+        out: &mut [u8],
+    ) -> Result<Option<(HostPort, usize)>, RingError> {
+        let Some((port, yielded, zigbee_ready)) = self.select_next_tx_port() else {
+            return Ok(None);
+        };
+
+        let len = self.host_tx_consumers[port.index()].pop_frame(out)?;
+        self.commit_tx_schedule(port, yielded, zigbee_ready);
+        Ok(Some((port, len)))
+    }
+
+    /// Runs the priority + anti-starvation scheduler and HDLC-encodes the next
+    /// frame for the internal radio UART/SPI link directly into `out`.
+    pub fn poll_radio_tx_hdlc(
+        &mut self,
+        out: &mut [u8],
+    ) -> Result<Option<(HostPort, usize)>, HdlcEncodeError> {
+        let Some((port, yielded, zigbee_ready)) = self.select_next_tx_port() else {
+            return Ok(None);
+        };
+
+        let Some(encoded) = self.host_tx_consumers[port.index()]
+            .try_pop_frame_with(|first, second| HdlcEncoder::encode_slices(first, second, out))?
+        else {
+            return Ok(None);
+        };
+
+        self.commit_tx_schedule(port, yielded, zigbee_ready);
+        Ok(Some((port, encoded)))
+    }
+
+    #[inline]
+    fn select_next_tx_port(&self) -> Option<(HostPort, bool, bool)> {
+        select_next_tx_port_impl(
+            !self.host_tx_consumers[HostPort::Thread.index()].is_empty(),
+            !self.host_tx_consumers[HostPort::Zigbee.index()].is_empty(),
+            *self.consecutive_thread,
+            self.config.max_consecutive_thread,
+        )
+    }
+
+    #[inline]
+    fn commit_tx_schedule(&mut self, port: HostPort, yielded: bool, zigbee_ready: bool) {
+        commit_tx_schedule_impl(
+            port,
+            yielded,
+            zigbee_ready,
+            self.consecutive_thread,
+            &mut self.telemetry.ports[port.index()].frames_tx,
+            &mut self.telemetry.priority_yields,
+        );
+    }
+}
+
+fn feed_host_bytes_impl<const MAX_FRAME: usize>(
+    port: HostPort,
+    bytes: &[u8],
+    decoder: &mut HdlcDecoder<MAX_FRAME>,
+    mut push_frame: impl FnMut(&[u8]) -> Result<(), RingError>,
+    tx_drops: &mut u64,
+    crc_errors: &mut u64,
+    framing_errors: &mut u64,
+) -> usize {
+    let iid_bits = (port.iid() & 0x03) << SPINEL_HEADER_IID_SHIFT;
+    let port_iid = port.iid();
+    let mut enqueued = 0usize;
+
+    decoder.feed_slice_mut(bytes, |result| match result {
+        Ok(frame) => {
+            if frame.is_empty() {
+                *framing_errors += 1;
+                return;
+            }
+            // Stamp Spinel header byte in-place with the port's assigned IID.
+            let stamped_hdr = (frame[0] & !SPINEL_HEADER_IID_MASK) | iid_bits;
+            frame[0] = stamped_hdr;
+
+            // Cross-IID reset isolation:
+            // 1. Any host CMD_RESET (bare, full, or overlong uint21 encoding) is normalized
+            //    to stack-only RESET_STACK scoped to `port.iid()`.
+            // 2. Any vendor SoftResetIid (0x3C00, canonical or overlong uint21 encoding)
+            //    targeting another IID is rewritten to the sender's own `port.iid()`.
+            let res = match decode_uint21(&frame[1..]) {
+                Some((cmd, _)) if cmd == u32::from(SPINEL_CMD_RESET) && MAX_FRAME >= 3 => {
+                    let normalized = [stamped_hdr, SPINEL_CMD_RESET, SPINEL_RESET_STACK];
+                    push_frame(&normalized)
+                }
+                Some((cmd, _)) if cmd == SPINEL_CMD_SOFT_RESET_IID && MAX_FRAME >= 4 => {
+                    let normalized = [
+                        stamped_hdr,
+                        SPINEL_CMD_SOFT_RESET_IID_WIRE[0],
+                        SPINEL_CMD_SOFT_RESET_IID_WIRE[1],
+                        port_iid,
+                    ];
+                    push_frame(&normalized)
+                }
+                _ => push_frame(frame),
+            };
+
+            match res {
+                Ok(()) => enqueued += 1,
+                Err(RingError::Full) | Err(RingError::FrameTooLarge) => {
+                    *tx_drops += 1;
+                }
+                Err(_) => {}
+            }
+        }
+        Err(HdlcDecodeError::CrcMismatch) => {
+            *crc_errors += 1;
+        }
+        Err(
+            HdlcDecodeError::Aborted
+            | HdlcDecodeError::FrameOverflow
+            | HdlcDecodeError::FrameTooShort,
+        ) => {
+            *framing_errors += 1;
+        }
+    });
+
+    enqueued
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feed_radio_bytes_impl<const MAX_FRAME: usize>(
+    bytes: &[u8],
+    decoder: &mut HdlcDecoder<MAX_FRAME>,
+    mut push_for_port: impl FnMut(HostPort, &[u8]) -> Result<(), RingError>,
+    mut on_rx_result: impl FnMut(HostPort, bool),
+    radio_crc_errors: &mut u64,
+    radio_framing_errors: &mut u64,
+    unknown_iid_drops: &mut u64,
+) -> usize {
+    let mut routed = 0usize;
+
+    decoder.feed_slice(bytes, |result| match result {
+        Ok(frame) => {
+            if frame.is_empty() {
+                *unknown_iid_drops += 1;
+                return;
+            }
+            let iid = (frame[0] & SPINEL_HEADER_IID_MASK) >> SPINEL_HEADER_IID_SHIFT;
+            let Some(port) = HostPort::from_iid(iid) else {
+                *unknown_iid_drops += 1;
+                return;
+            };
+
+            match push_for_port(port, frame) {
+                Ok(()) => {
+                    on_rx_result(port, true);
+                    routed += 1;
+                }
+                Err(RingError::Full) | Err(RingError::FrameTooLarge) => {
+                    on_rx_result(port, false);
+                }
+                Err(_) => {}
+            }
+        }
+        Err(HdlcDecodeError::CrcMismatch) => {
+            *radio_crc_errors += 1;
+        }
+        Err(
+            HdlcDecodeError::Aborted
+            | HdlcDecodeError::FrameOverflow
+            | HdlcDecodeError::FrameTooShort,
+        ) => {
+            *radio_framing_errors += 1;
+        }
+    });
+
+    routed
+}
+
+#[inline]
+fn select_next_tx_port_impl(
+    thread_ready: bool,
+    zigbee_ready: bool,
+    consecutive_thread: u8,
+    max_consecutive_thread: u8,
+) -> Option<(HostPort, bool, bool)> {
+    match (thread_ready, zigbee_ready) {
+        (true, true) => {
+            if consecutive_thread >= max_consecutive_thread {
+                Some((HostPort::Zigbee, true, true))
+            } else {
+                Some((HostPort::Thread, false, true))
+            }
+        }
+        (true, false) => Some((HostPort::Thread, false, false)),
+        (false, true) => Some((HostPort::Zigbee, false, true)),
+        (false, false) => None,
+    }
+}
+
+#[inline]
+fn commit_tx_schedule_impl(
+    port: HostPort,
+    yielded: bool,
+    zigbee_ready: bool,
+    consecutive_thread: &mut u8,
+    frames_tx: &mut u64,
+    priority_yields: &mut u64,
+) {
+    *frames_tx += 1;
+    match port {
+        HostPort::Thread => {
+            if zigbee_ready {
+                *consecutive_thread = consecutive_thread.saturating_add(1);
+            } else {
+                *consecutive_thread = 0;
+            }
+        }
+        HostPort::Zigbee => {
+            *consecutive_thread = 0;
+            if yielded {
+                *priority_yields += 1;
+            }
+        }
     }
 }
 
@@ -892,5 +1360,305 @@ mod tests {
             &[0x95, 0x80, 0x78, HostPort::Zigbee.iid()],
             "overlong SoftResetIid must be normalized to canonical wire bytes with sender's own IID"
         );
+    }
+
+    #[test]
+    fn should_nak_usb_out_tracks_high_water_and_full_on_bridge_and_usb_half() {
+        // Capacity 64 bytes -> default high-water mark is 48 bytes (75%).
+        let mut bridge: DualCdcBridge<64, 64, 32> = DualCdcBridge::new();
+
+        assert!(!bridge.should_nak_usb_out(HostPort::Thread));
+        assert!(!bridge.should_nak_usb_out(HostPort::Zigbee));
+
+        // Each 14-byte Spinel frame uses 2 + 14 = 16 bytes in the TX ring.
+        let payload = [0x81, 0x02, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let wire = encode_frame(&payload);
+
+        // 2 frames = 32 bytes (< 48) -> Normal, no NAK.
+        assert_eq!(bridge.feed_host_bytes(HostPort::Zigbee, &wire), 1);
+        assert_eq!(bridge.feed_host_bytes(HostPort::Zigbee, &wire), 1);
+        assert_eq!(
+            bridge.host_tx_backpressure(HostPort::Zigbee),
+            BackpressureState::Normal
+        );
+        assert!(!bridge.should_nak_usb_out(HostPort::Zigbee));
+        assert!(!bridge.should_nak_usb_out(HostPort::Thread));
+
+        // 3rd frame = 48 bytes (>= 48 high-water) -> HighWater -> NAK Zigbee only.
+        assert_eq!(bridge.feed_host_bytes(HostPort::Zigbee, &wire), 1);
+        assert_eq!(
+            bridge.host_tx_backpressure(HostPort::Zigbee),
+            BackpressureState::HighWater
+        );
+        assert!(bridge.should_nak_usb_out(HostPort::Zigbee));
+        assert!(!bridge.should_nak_usb_out(HostPort::Thread));
+
+        // 4th frame = 64 bytes (Full) -> Full -> still NAK Zigbee only.
+        assert_eq!(bridge.feed_host_bytes(HostPort::Zigbee, &wire), 1);
+        assert_eq!(
+            bridge.host_tx_backpressure(HostPort::Zigbee),
+            BackpressureState::Full
+        );
+        assert!(bridge.should_nak_usb_out(HostPort::Zigbee));
+        assert!(!bridge.should_nak_usb_out(HostPort::Thread));
+
+        // Now split and verify UsbCoreHalf::should_nak_usb_out tracks the same states.
+        let (mut usb, mut radio) = bridge.split();
+        assert!(usb.should_nak_usb_out(HostPort::Zigbee));
+        assert!(!usb.should_nak_usb_out(HostPort::Thread));
+
+        // Drain 2 frames on Core 1 -> 32 bytes remain -> Normal -> NAK clears.
+        let mut buf = [0u8; 32];
+        assert!(radio.poll_radio_tx_frame(&mut buf).unwrap().is_some());
+        assert!(usb.should_nak_usb_out(HostPort::Zigbee)); // 48 bytes = HighWater
+        assert!(radio.poll_radio_tx_frame(&mut buf).unwrap().is_some());
+        assert!(!usb.should_nak_usb_out(HostPort::Zigbee)); // 32 bytes = Normal
+
+        // Push 3 frames on Thread via UsbCoreHalf -> Thread hits HighWater, Zigbee stays Normal.
+        for _ in 0..3 {
+            assert_eq!(usb.feed_host_bytes(HostPort::Thread, &wire), 1);
+        }
+        assert!(usb.should_nak_usb_out(HostPort::Thread));
+        assert!(!usb.should_nak_usb_out(HostPort::Zigbee));
+    }
+
+    #[test]
+    fn split_halves_are_send_and_on_host_disconnect_is_race_free() {
+        fn assert_send<T: Send>() {}
+        assert_send::<UsbCoreHalf<'_, 256, 256, 64>>();
+        assert_send::<RadioCoreHalf<'_, 256, 256, 64>>();
+
+        let mut bridge: DualCdcBridge<256, 256, 64> = DualCdcBridge::new();
+        let (mut usb, mut radio) = bridge.split();
+
+        // Both hosts connect.
+        usb.on_control_line_state(HostPort::Thread, true, true);
+        usb.on_control_line_state(HostPort::Zigbee, true, true);
+        assert!(usb.is_host_connected(HostPort::Thread));
+        assert!(usb.is_host_connected(HostPort::Zigbee));
+
+        // Radio queues RX frames for both ports.
+        let t_rx = encode_frame(&[0x81, 0x06, 0xAA]);
+        let z_rx = encode_frame(&[0x92, 0x06, 0xBB]);
+        assert_eq!(radio.feed_radio_bytes(&t_rx), 1);
+        assert_eq!(radio.feed_radio_bytes(&z_rx), 1);
+
+        // Leave a partial HDLC frame in Zigbee's host decoder.
+        assert_eq!(
+            usb.feed_host_bytes(HostPort::Zigbee, &[0x7E, 0x85, 0x7D]),
+            0
+        );
+
+        // Disconnect Zigbee on Core 0: must flush Zigbee RX consumer, reset Zigbee decoder,
+        // inject SoftResetIid into Zigbee TX producer, and leave Thread untouched.
+        usb.on_control_line_state(HostPort::Zigbee, false, false);
+        assert!(!usb.is_host_connected(HostPort::Zigbee));
+        assert!(usb.is_host_connected(HostPort::Thread));
+        assert_eq!(
+            usb.telemetry().port(HostPort::Zigbee).soft_resets_injected,
+            1
+        );
+        assert_eq!(
+            usb.telemetry().port(HostPort::Thread).soft_resets_injected,
+            0
+        );
+
+        let mut buf = [0u8; 64];
+        // Zigbee RX was flushed cleanly on Core 0.
+        assert_eq!(
+            usb.pop_host_rx_frame(HostPort::Zigbee, &mut buf).unwrap(),
+            None
+        );
+        // Thread RX is intact.
+        let n = usb
+            .pop_host_rx_frame(HostPort::Thread, &mut buf)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], &[0x81, 0x06, 0xAA]);
+
+        // Core 1 receives the injected SoftResetIid for Zigbee.
+        let (port, n) = radio.poll_radio_tx_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(port, HostPort::Zigbee);
+        assert_eq!(&buf[..n], &HostPort::Zigbee.soft_reset_frame());
+        assert_eq!(radio.telemetry().port(HostPort::Zigbee).frames_tx, 1);
+    }
+
+    #[test]
+    fn dual_core_concurrent_stress_500_thread_500_zigbee() {
+        const FRAMES_PER_PORT: usize = 500;
+        const TOTAL_FRAMES: usize = FRAMES_PER_PORT * 2;
+
+        // Moderately sized rings to force heavy wraparound and NAK backpressure across cores.
+        let mut bridge: DualCdcBridge<256, 256, 64> = DualCdcBridge::new();
+        let (mut usb, mut radio) = bridge.split();
+
+        let (usb_tel, radio_tel) = std::thread::scope(|s| {
+            // Core 0: USB CDC-ACM host endpoint thread.
+            let core0 = s.spawn(move || {
+                let mut sent_thread = 0usize;
+                let mut sent_zigbee = 0usize;
+                let mut recv_thread = 0usize;
+                let mut recv_zigbee = 0usize;
+
+                let mut thread_dec: HdlcDecoder<64> = HdlcDecoder::new();
+                let mut zigbee_dec: HdlcDecoder<64> = HdlcDecoder::new();
+                let mut hdlc_buf = [0u8; 140];
+
+                while recv_thread < FRAMES_PER_PORT || recv_zigbee < FRAMES_PER_PORT {
+                    let mut progressed = false;
+
+                    // Feed Thread host->radio frame if USB OUT is not NAK'd.
+                    if sent_thread < FRAMES_PER_PORT && !usb.should_nak_usb_out(HostPort::Thread) {
+                        let seq = sent_thread as u16;
+                        let payload = [
+                            0x80 | ((seq as u8) & 0x0F),
+                            0x02,
+                            (seq & 0xFF) as u8,
+                            (seq >> 8) as u8,
+                            0x7E, // HDLC flag byte in payload to exercise escaping
+                            0x7D, // HDLC escape byte in payload
+                            0xA5,
+                        ];
+                        let wire = encode_frame(&payload);
+                        assert_eq!(usb.feed_host_bytes(HostPort::Thread, &wire), 1);
+                        sent_thread += 1;
+                        progressed = true;
+                    }
+
+                    // Feed Zigbee host->radio frame if USB OUT is not NAK'd.
+                    if sent_zigbee < FRAMES_PER_PORT && !usb.should_nak_usb_out(HostPort::Zigbee) {
+                        let seq = sent_zigbee as u16;
+                        let payload = [
+                            0x80 | ((seq as u8) & 0x0F), // host sends IID 0; bridge stamps IID 1
+                            0x03,
+                            (seq & 0xFF) as u8,
+                            (seq >> 8) as u8,
+                            0x11, // XON byte to exercise escaping
+                            0x13, // XOFF byte to exercise escaping
+                            0x5A,
+                        ];
+                        let wire = encode_frame(&payload);
+                        assert_eq!(usb.feed_host_bytes(HostPort::Zigbee, &wire), 1);
+                        sent_zigbee += 1;
+                        progressed = true;
+                    }
+
+                    // Drain Thread radio->host RX frames via HDLC encoder.
+                    while let Some(n) = usb
+                        .poll_host_rx_hdlc(HostPort::Thread, &mut hdlc_buf)
+                        .unwrap()
+                    {
+                        thread_dec.feed_slice(&hdlc_buf[..n], |res| {
+                            let frame = res.expect("valid Thread RX HDLC frame");
+                            let seq = recv_thread as u16;
+                            assert_eq!(
+                                frame,
+                                &[
+                                    0x80 | ((seq as u8) & 0x0F),
+                                    0x02,
+                                    (seq & 0xFF) as u8,
+                                    (seq >> 8) as u8,
+                                    0x7E,
+                                    0x7D,
+                                    0xA5,
+                                ]
+                            );
+                            recv_thread += 1;
+                        });
+                        progressed = true;
+                    }
+
+                    // Drain Zigbee radio->host RX frames via HDLC encoder.
+                    while let Some(n) = usb
+                        .poll_host_rx_hdlc(HostPort::Zigbee, &mut hdlc_buf)
+                        .unwrap()
+                    {
+                        zigbee_dec.feed_slice(&hdlc_buf[..n], |res| {
+                            let frame = res.expect("valid Zigbee RX HDLC frame");
+                            let seq = recv_zigbee as u16;
+                            assert_eq!(
+                                frame,
+                                &[
+                                    0x90 | ((seq as u8) & 0x0F), // IID 1 preserved
+                                    0x03,
+                                    (seq & 0xFF) as u8,
+                                    (seq >> 8) as u8,
+                                    0x11,
+                                    0x13,
+                                    0x5A,
+                                ]
+                            );
+                            recv_zigbee += 1;
+                        });
+                        progressed = true;
+                    }
+
+                    if !progressed {
+                        std::thread::yield_now();
+                    }
+                }
+
+                assert_eq!(sent_thread, FRAMES_PER_PORT);
+                assert_eq!(sent_zigbee, FRAMES_PER_PORT);
+                assert_eq!(recv_thread + recv_zigbee, TOTAL_FRAMES);
+                *usb.telemetry()
+            });
+
+            // Core 1: UART/SPI radio link thread (echoes every HDLC frame back to host).
+            let core1 = s.spawn(move || {
+                let mut echoed = 0usize;
+                let mut hdlc_buf = [0u8; 140];
+
+                while echoed < TOTAL_FRAMES {
+                    // Only pop from TX when the destination RX ring has headroom so we test
+                    // lossless concurrent round-tripping across both cores.
+                    if let Some((port, n)) = radio.poll_radio_tx_hdlc(&mut hdlc_buf).unwrap() {
+                        // Wait until Core 0 drains enough RX headroom to avoid RX drops.
+                        while radio.host_rx_backpressure(port) == BackpressureState::Full
+                            || radio.host_rx_backpressure(port) == BackpressureState::HighWater
+                        {
+                            std::thread::yield_now();
+                        }
+                        assert_eq!(radio.feed_radio_bytes(&hdlc_buf[..n]), 1);
+                        echoed += 1;
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+
+                *radio.telemetry()
+            });
+
+            (core0.join().unwrap(), core1.join().unwrap())
+        });
+
+        assert_eq!(usb_tel.port(HostPort::Thread).tx_drops, 0);
+        assert_eq!(usb_tel.port(HostPort::Zigbee).tx_drops, 0);
+        assert_eq!(usb_tel.port(HostPort::Thread).crc_errors, 0);
+        assert_eq!(usb_tel.port(HostPort::Zigbee).crc_errors, 0);
+        assert_eq!(usb_tel.port(HostPort::Thread).framing_errors, 0);
+        assert_eq!(usb_tel.port(HostPort::Zigbee).framing_errors, 0);
+
+        assert_eq!(
+            radio_tel.port(HostPort::Thread).frames_tx,
+            FRAMES_PER_PORT as u64
+        );
+        assert_eq!(
+            radio_tel.port(HostPort::Zigbee).frames_tx,
+            FRAMES_PER_PORT as u64
+        );
+        assert_eq!(
+            radio_tel.port(HostPort::Thread).frames_rx,
+            FRAMES_PER_PORT as u64
+        );
+        assert_eq!(
+            radio_tel.port(HostPort::Zigbee).frames_rx,
+            FRAMES_PER_PORT as u64
+        );
+        assert_eq!(radio_tel.port(HostPort::Thread).rx_drops, 0);
+        assert_eq!(radio_tel.port(HostPort::Zigbee).rx_drops, 0);
+        assert_eq!(radio_tel.radio_crc_errors, 0);
+        assert_eq!(radio_tel.radio_framing_errors, 0);
+        assert_eq!(radio_tel.unknown_iid_drops, 0);
     }
 }

@@ -41,6 +41,7 @@ pub const NWK_CMD_LINK_STATUS: u8 = 0x08;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NwkError {
     TooShort,
+    BufferTooSmall,
     InvalidFrameType(u8),
     UnsupportedProtocolVersion(u8),
     InvalidKeyType(u8),
@@ -52,6 +53,29 @@ pub enum NwkError {
     FrameCounterExhausted,
     Crypto(CcmError),
 }
+
+impl core::fmt::Display for NwkError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::TooShort => f.write_str("NWK frame too short"),
+            Self::BufferTooSmall => f.write_str("NWK output buffer too small"),
+            Self::InvalidFrameType(v) => write!(f, "invalid NWK frame type: {v}"),
+            Self::UnsupportedProtocolVersion(v) => {
+                write!(f, "unsupported NWK protocol version: {v}")
+            }
+            Self::InvalidKeyType(v) => write!(f, "invalid Zigbee key type: {v}"),
+            Self::InvalidKeySeqNum(v) => write!(f, "invalid NWK key sequence number: {v}"),
+            Self::InvalidCommand(v) => write!(f, "invalid NWK command ID: 0x{v:02x}"),
+            Self::MissingSourceIeee => f.write_str("missing NWK source IEEE address"),
+            Self::SecurityNotEnabled => f.write_str("NWK security not enabled"),
+            Self::ReplayDetected => f.write_str("NWK frame counter replay detected"),
+            Self::FrameCounterExhausted => f.write_str("NWK frame counter exhausted"),
+            Self::Crypto(e) => write!(f, "NWK crypto error: {e:?}"),
+        }
+    }
+}
+
+impl std::error::Error for NwkError {}
 
 impl From<CcmError> for NwkError {
     fn from(e: CcmError) -> Self {
@@ -196,6 +220,16 @@ pub struct NwkHeader {
 impl NwkHeader {
     /// Return the exact encoded byte length of this NWK header.
     pub fn encoded_len(&self) -> usize {
+        let relays = self
+            .source_route
+            .as_ref()
+            .map(|sr| (sr.relay_index, sr.relays.as_slice()));
+        self.encoded_len_with_relays(relays)
+    }
+
+    /// Return the exact encoded byte length of this NWK header with an optional borrowed
+    /// `(relay_index, relays)` source route.
+    pub(crate) fn encoded_len_with_relays(&self, source_route: Option<(u8, &[u16])>) -> usize {
         let mut len = 8;
         if self.dst_ieee.is_some() {
             len += 8;
@@ -206,28 +240,43 @@ impl NwkHeader {
         if self.multicast_ctrl.is_some() {
             len += 1;
         }
-        if let Some(ref sr) = self.source_route {
-            len += 2 + sr.relays.len() * 2;
+        if let Some((_, relays)) = source_route {
+            len += 2 + relays.len() * 2;
         }
         len
     }
 
-    /// Encode the NWK header into `buf` (little-endian), returning bytes written.
-    pub fn encode_into(&self, buf: &mut [u8]) -> usize {
+    /// Fallibly encode the NWK header into `buf` (little-endian), returning bytes written
+    /// or [`NwkError::BufferTooSmall`] if `buf.len() < self.encoded_len()`.
+    pub fn try_encode_into(&self, buf: &mut [u8]) -> Result<usize, NwkError> {
         let relays = self
             .source_route
             .as_ref()
             .map(|sr| (sr.relay_index, sr.relays.as_slice()));
-        self.encode_with_relays_into(relays, buf)
+        self.try_encode_with_relays_into(relays, buf)
     }
 
-    /// Encode the NWK header into `buf` using optional borrowed `(relay_index, relays)`
+    /// Encode the NWK header into `buf` (little-endian), returning bytes written.
+    ///
+    /// # Panics
+    /// Panics if `buf.len() < self.encoded_len()`. Prefer [`Self::try_encode_into`].
+    pub fn encode_into(&self, buf: &mut [u8]) -> usize {
+        self.try_encode_into(buf)
+            .expect("NwkHeader::encode_into: buffer too small")
+    }
+
+    /// Fallibly encode the NWK header into `buf` using optional borrowed `(relay_index, relays)`
     /// without cloning a `Vec<u16>`.
-    pub(crate) fn encode_with_relays_into(
+    pub(crate) fn try_encode_with_relays_into(
         &self,
         source_route: Option<(u8, &[u16])>,
         buf: &mut [u8],
-    ) -> usize {
+    ) -> Result<usize, NwkError> {
+        let needed = self.encoded_len_with_relays(source_route);
+        if buf.len() < needed {
+            return Err(NwkError::BufferTooSmall);
+        }
+
         let mut fcf = self.frame_ctrl;
         fcf.dst_ieee = self.dst_ieee.is_some();
         fcf.src_ieee = self.src_ieee.is_some();
@@ -262,7 +311,7 @@ impl NwkHeader {
                 pos += 2;
             }
         }
-        pos
+        Ok(pos)
     }
 
     /// Encode the NWK header to bytes (little-endian).
@@ -431,9 +480,26 @@ impl NwkAuxSecHeader {
         (SecurityLevel::EncMic32 as u8) | self.sec_ctrl_wire()
     }
 
-    /// Encode this Auxiliary Security Header with the specified `sec_ctrl` byte into a
-    /// stack buffer, returning the number of bytes written (`5..=14`).
-    pub fn encode_into(&self, sec_ctrl: u8, buf: &mut [u8; 14]) -> usize {
+    /// Return the exact encoded byte length of this Auxiliary Security Header (`5..=14`).
+    pub const fn encoded_len(&self) -> usize {
+        let mut len = 5;
+        if self.extended_nonce && self.source_ieee.is_some() {
+            len += 8;
+        }
+        if matches!(self.key_type, ZigbeeKeyType::NetworkKey) {
+            len += 1;
+        }
+        len
+    }
+
+    /// Fallibly encode this Auxiliary Security Header with the specified `sec_ctrl` byte into
+    /// `buf`, returning bytes written (`5..=14`) or [`NwkError::BufferTooSmall`] if
+    /// `buf.len() < self.encoded_len()`.
+    pub fn try_encode_into(&self, sec_ctrl: u8, buf: &mut [u8]) -> Result<usize, NwkError> {
+        let needed = self.encoded_len();
+        if buf.len() < needed {
+            return Err(NwkError::BufferTooSmall);
+        }
         buf[0] = sec_ctrl;
         buf[1..5].copy_from_slice(&self.frame_counter.to_le_bytes());
         let mut pos = 5;
@@ -447,7 +513,14 @@ impl NwkAuxSecHeader {
             buf[pos] = self.key_seq_num.unwrap_or(0);
             pos += 1;
         }
-        pos
+        Ok(pos)
+    }
+
+    /// Encode this Auxiliary Security Header with the specified `sec_ctrl` byte into a
+    /// stack buffer, returning the number of bytes written (`5..=14`).
+    pub fn encode_into(&self, sec_ctrl: u8, buf: &mut [u8; 14]) -> usize {
+        self.try_encode_into(sec_ctrl, buf)
+            .expect("NwkAuxSecHeader::encode_into: 14-byte buffer always sufficient")
     }
 
     /// Encode this Auxiliary Security Header with the specified `sec_ctrl` byte.
@@ -551,21 +624,9 @@ pub(crate) fn encrypt_nwk_frame_with_relays_into(
         .ok_or(NwkError::MissingSourceIeee)?;
 
     let mut aux_buf = [0u8; 14];
-    let aux_len = aux.encode_into(aux.sec_ctrl_crypto(), &mut aux_buf);
+    let aux_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_buf)?;
 
-    let mut hdr_len = 8;
-    if header.dst_ieee.is_some() {
-        hdr_len += 8;
-    }
-    if header.src_ieee.is_some() {
-        hdr_len += 8;
-    }
-    if header.multicast_ctrl.is_some() {
-        hdr_len += 1;
-    }
-    if let Some((_, relays)) = source_route {
-        hdr_len += 2 + relays.len() * 2;
-    }
+    let hdr_len = header.encoded_len_with_relays(source_route);
 
     let aad_len = hdr_len + aux_len;
     let total_len = aad_len
@@ -576,7 +637,7 @@ pub(crate) fn encrypt_nwk_frame_with_relays_into(
         return Err(NwkError::Crypto(CcmError::BufferTooSmall));
     }
 
-    let written_hdr = header.encode_with_relays_into(source_route, &mut out[..hdr_len]);
+    let written_hdr = header.try_encode_with_relays_into(source_route, &mut out[..hdr_len])?;
     debug_assert_eq!(written_hdr, hdr_len);
     out[hdr_len..aad_len].copy_from_slice(&aux_buf[..aux_len]);
     out[aad_len..aad_len + plaintext.len()].copy_from_slice(plaintext);
@@ -635,7 +696,7 @@ pub fn encrypt_nwk_frame_with_cipher(
 
     let hdr_len = header.encoded_len();
     let mut aux_buf = [0u8; 14];
-    let aux_len = aux.encode_into(aux.sec_ctrl_crypto(), &mut aux_buf);
+    let aux_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_buf)?;
     let aad_len = hdr_len + aux_len;
     let total_len = aad_len
         .checked_add(plaintext.len())
@@ -643,7 +704,7 @@ pub fn encrypt_nwk_frame_with_cipher(
         .ok_or(NwkError::Crypto(CcmError::InputTooLong))?;
 
     let mut out = vec![0u8; total_len];
-    header.encode_into(&mut out[..hdr_len]);
+    header.try_encode_into(&mut out[..hdr_len])?;
     out[hdr_len..aad_len].copy_from_slice(&aux_buf[..aux_len]);
     out[aad_len..aad_len + plaintext.len()].copy_from_slice(plaintext);
 
@@ -786,7 +847,7 @@ pub fn decrypt_nwk_frame_with_cipher(
         .ok_or(NwkError::MissingSourceIeee)?;
 
     let mut aux_buf = [0u8; 14];
-    let aux_crypto_len = aux.encode_into(aux.sec_ctrl_crypto(), &mut aux_buf);
+    let aux_crypto_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_buf)?;
     let mut aad = Vec::with_capacity(hdr_len + aux_crypto_len);
     aad.extend_from_slice(&frame_bytes[..hdr_len]);
     aad.extend_from_slice(&aux_buf[..aux_crypto_len]);

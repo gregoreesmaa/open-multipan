@@ -27,6 +27,26 @@ pub enum HalError {
     HardwareFault,
 }
 
+/// IEEE 802.15.4 CSMA-CA parameters passed to [`RadioHal::transmit_with_cca`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CsmaParams {
+    pub max_backoffs: u8,
+    pub min_be: u8,
+    pub max_be: u8,
+    pub cca_enabled: bool,
+}
+
+impl CsmaParams {
+    /// Standard IEEE 802.15.4-2015 CSMA-CA defaults (`macMaxCSMABackoffs = 4`,
+    /// `macMinBE = 3`, `macMaxBE = 5`, CCA enabled).
+    pub const DEFAULT_802154: Self = Self {
+        max_backoffs: 4,
+        min_be: 3,
+        max_be: 5,
+        cca_enabled: true,
+    };
+}
+
 /// Hardware abstraction trait for an IEEE 802.15.4 2.4 GHz radio transceiver
 /// (e.g., Silicon Labs EFR32MG24 RAIL or Nordic nRF52840/nRF5340).
 pub trait RadioHal {
@@ -48,4 +68,24 @@ pub trait RadioHal {
     /// Schedules `frame` (including trailing 2-byte FCS) to begin over-the-air TX
     /// at exact hardware timestamp `tx_time_us`.
     fn transmit_at(&mut self, tx_time_us: u64, frame: &[u8]) -> Result<(), HalError>;
+
+    /// Performs atomic hardware CCA + TX when overridden by a real transceiver HAL
+    /// (e.g., ESP32-H2 / nRF54L15), eliminating software TOCTOU between CCA and TX.
+    ///
+    /// Default fallback checks [`cca_clear`](Self::cca_clear) and delegates to
+    /// [`transmit_at`](Self::transmit_at) or [`transmit_immediate`](Self::transmit_immediate).
+    fn transmit_with_cca(
+        &mut self,
+        tx_time_us: Option<u64>,
+        frame: &[u8],
+        csma: CsmaParams,
+    ) -> Result<(), HalError> {
+        if csma.cca_enabled && !self.cca_clear() {
+            return Err(HalError::ChannelBusy);
+        }
+        match tx_time_us {
+            Some(ts) => self.transmit_at(ts, frame),
+            None => self.transmit_immediate(frame),
+        }
+    }
 }

@@ -19,7 +19,8 @@ pub use hdlc::{
     HDLC_ESCAPE, HDLC_ESCAPE_XOR, HDLC_FCS_GOOD, HDLC_FCS_INIT, HDLC_FLAG,
 };
 pub use mux::{
-    BridgeTelemetry, DualCdcBridge, HostPort, PortTelemetry, SchedulerConfig, SPINEL_CMD_RESET,
-    SPINEL_HEADER_FLAG, SPINEL_RESET_STACK,
+    BridgeTelemetry, DualCdcBridge, HostPort, PortTelemetry, RadioCoreHalf, RadioCoreTelemetry,
+    RadioPortTelemetry, SchedulerConfig, UsbCoreHalf, UsbCoreTelemetry, UsbPortTelemetry,
+    SPINEL_CMD_RESET, SPINEL_HEADER_FLAG, SPINEL_RESET_STACK,
 };
 pub use ring::{BackpressureState, RingError, SpscConsumer, SpscProducer, SpscRing};

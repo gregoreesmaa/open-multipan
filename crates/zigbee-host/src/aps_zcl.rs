@@ -115,6 +115,7 @@ pub const ZCL_TYPE_IEEE_ADDR: u8 = 0xF0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApsZclError {
     TooShort,
+    BufferTooSmall,
     InvalidFrameType(u8),
     InvalidFrameControl,
     InvalidDeliveryMode(u8),
@@ -129,6 +130,40 @@ pub enum ApsZclError {
     MissingSourceIeee,
     Nwk(NwkError),
     Crypto(CcmError),
+}
+
+impl core::fmt::Display for ApsZclError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::TooShort => f.write_str("APS/ZCL frame too short"),
+            Self::BufferTooSmall => f.write_str("APS/ZCL output buffer too small"),
+            Self::InvalidFrameType(v) => write!(f, "invalid APS/ZCL frame type: {v}"),
+            Self::InvalidFrameControl => f.write_str("invalid APS/ZCL frame control"),
+            Self::InvalidDeliveryMode(v) => write!(f, "invalid APS delivery mode: {v}"),
+            Self::InvalidCommand(v) => write!(f, "invalid APS/ZCL command ID: 0x{v:02x}"),
+            Self::InvalidStatus(v) => write!(f, "invalid APS/ZCL status: 0x{v:02x}"),
+            Self::InvalidInstallCodeLength(len) => {
+                write!(f, "invalid install code length: {len}")
+            }
+            Self::InvalidInstallCodeCrc => f.write_str("invalid install code CRC-16"),
+            Self::KeyVerificationFailed => f.write_str("APS key verification failed"),
+            Self::UnsupportedDataType(v) => write!(f, "unsupported ZCL data type: 0x{v:02x}"),
+            Self::UnsupportedExtendedHeader => f.write_str("unsupported APS extended header"),
+            Self::SecurityNotEnabled => f.write_str("APS security not enabled"),
+            Self::MissingSourceIeee => f.write_str("missing APS source IEEE address"),
+            Self::Nwk(e) => write!(f, "NWK error in APS: {e}"),
+            Self::Crypto(e) => write!(f, "APS crypto error: {e:?}"),
+        }
+    }
+}
+
+impl std::error::Error for ApsZclError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Nwk(e) => Some(e),
+            _ => None,
+        }
+    }
 }
 
 impl From<NwkError> for ApsZclError {
@@ -303,9 +338,34 @@ impl ApsHeader {
             | ((self.extended_header as u8) << 7)
     }
 
-    /// Encode the APS header into `buf` (needs at most 9 bytes for Groupcast, 8 for Unicast),
-    /// returning the number of bytes written.
-    pub fn encode_into(&self, buf: &mut [u8]) -> usize {
+    /// Return the exact encoded byte length of this APS header (`2`, `8`, or `9`).
+    pub const fn encoded_len(&self) -> usize {
+        match self.frame_type {
+            ApsFrameType::Data => {
+                if matches!(self.delivery_mode, ApsDeliveryMode::Group) {
+                    9
+                } else {
+                    8
+                }
+            }
+            ApsFrameType::Ack => {
+                if self.ack_format {
+                    2
+                } else {
+                    8
+                }
+            }
+            ApsFrameType::Command | ApsFrameType::InterPan => 2,
+        }
+    }
+
+    /// Fallibly encode the APS header into `buf` (needs 9 bytes for Groupcast, 8 for Unicast/Data-ACK,
+    /// 2 for Command/Command-ACK), returning bytes written or [`ApsZclError::BufferTooSmall`].
+    pub fn try_encode_into(&self, buf: &mut [u8]) -> Result<usize, ApsZclError> {
+        let needed = self.encoded_len();
+        if buf.len() < needed {
+            return Err(ApsZclError::BufferTooSmall);
+        }
         buf[0] = self.frame_control_byte();
         let mut pos = 1;
 
@@ -344,7 +404,17 @@ impl ApsHeader {
 
         buf[pos] = self.aps_counter;
         pos += 1;
-        pos
+        Ok(pos)
+    }
+
+    /// Encode the APS header into `buf` (needs at most 9 bytes for Groupcast, 8 for Unicast),
+    /// returning the number of bytes written.
+    ///
+    /// # Panics
+    /// Panics if `buf.len() < self.encoded_len()`. Prefer [`Self::try_encode_into`].
+    pub fn encode_into(&self, buf: &mut [u8]) -> usize {
+        self.try_encode_into(buf)
+            .expect("ApsHeader::encode_into: buffer too small")
     }
 
     /// Encode the APS header into bytes.
@@ -677,7 +747,7 @@ pub fn build_transport_key_aps(
 ) -> Result<Vec<u8>, ApsZclError> {
     let aps_hdr = ApsHeader::command(aps_counter, true, true);
     let mut aps_hdr_buf = [0u8; 9];
-    let aps_hdr_len = aps_hdr.encode_into(&mut aps_hdr_buf);
+    let aps_hdr_len = aps_hdr.try_encode_into(&mut aps_hdr_buf)?;
 
     let aux = NwkAuxSecHeader {
         key_type: ZigbeeKeyType::KeyTransportKey,
@@ -687,7 +757,7 @@ pub fn build_transport_key_aps(
         key_seq_num: None,
     };
     let mut aux_crypto_buf = [0u8; 14];
-    let aux_len = aux.encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf);
+    let aux_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf)?;
 
     let aad_len = aps_hdr_len + aux_len;
     let mut aad = [0u8; 23];
@@ -745,7 +815,7 @@ pub fn parse_transport_key_aps(
         .ok_or(ApsZclError::MissingSourceIeee)?;
 
     let mut aux_crypto_buf = [0u8; 14];
-    let aux_crypto_len = aux.encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf);
+    let aux_crypto_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf)?;
     let aad_len = hdr_len + aux_crypto_len;
     let mut aad = [0u8; 23];
     aad[..hdr_len].copy_from_slice(&bytes[..hdr_len]);
@@ -823,7 +893,7 @@ pub fn build_transport_link_key_aps(
 ) -> Result<Vec<u8>, ApsZclError> {
     let aps_hdr = ApsHeader::command(aps_counter, true, true);
     let mut aps_hdr_buf = [0u8; 9];
-    let aps_hdr_len = aps_hdr.encode_into(&mut aps_hdr_buf);
+    let aps_hdr_len = aps_hdr.try_encode_into(&mut aps_hdr_buf)?;
 
     let aux = NwkAuxSecHeader {
         key_type: ZigbeeKeyType::KeyTransportKey,
@@ -833,7 +903,7 @@ pub fn build_transport_link_key_aps(
         key_seq_num: None,
     };
     let mut aux_crypto_buf = [0u8; 14];
-    let aux_len = aux.encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf);
+    let aux_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf)?;
 
     let aad_len = aps_hdr_len + aux_len;
     let mut aad = [0u8; 23];
@@ -891,7 +961,7 @@ pub fn parse_transport_link_key_aps(
         .ok_or(ApsZclError::MissingSourceIeee)?;
 
     let mut aux_crypto_buf = [0u8; 14];
-    let aux_crypto_len = aux.encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf);
+    let aux_crypto_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf)?;
     let aad_len = hdr_len + aux_crypto_len;
     let mut aad = [0u8; 23];
     aad[..hdr_len].copy_from_slice(&bytes[..hdr_len]);
@@ -937,7 +1007,7 @@ pub fn decrypt_aps_command_payload(
         .ok_or(ApsZclError::MissingSourceIeee)?;
 
     let mut aux_crypto_buf = [0u8; 14];
-    let aux_crypto_len = aux.encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf);
+    let aux_crypto_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf)?;
     let aad_len = aps_hdr_len + aux_crypto_len;
     let mut aad = [0u8; 23];
     aad[..aps_hdr_len].copy_from_slice(&full_aps_frame[..aps_hdr_len]);
@@ -1591,8 +1661,22 @@ impl ZclHeader {
             | ((self.disable_default_response as u8) << 4)
     }
 
-    /// Encode the ZCL header into a 5-byte stack buffer, returning bytes written (`3` or `5`).
-    pub fn encode_into(&self, buf: &mut [u8; 5]) -> usize {
+    /// Return the exact encoded byte length of this ZCL header (`3` standard, `5` manufacturer-specific).
+    pub const fn encoded_len(&self) -> usize {
+        if self.manufacturer_code.is_some() {
+            5
+        } else {
+            3
+        }
+    }
+
+    /// Fallibly encode the ZCL header into `buf`, returning bytes written (`3` or `5`)
+    /// or [`ApsZclError::BufferTooSmall`] if `buf.len() < self.encoded_len()`.
+    pub fn try_encode_into(&self, buf: &mut [u8]) -> Result<usize, ApsZclError> {
+        let needed = self.encoded_len();
+        if buf.len() < needed {
+            return Err(ApsZclError::BufferTooSmall);
+        }
         buf[0] = self.frame_control_byte();
         let mut pos = 1;
         if let Some(mfr) = self.manufacturer_code {
@@ -1601,7 +1685,13 @@ impl ZclHeader {
         }
         buf[pos] = self.tsn;
         buf[pos + 1] = self.cmd_id;
-        pos + 2
+        Ok(pos + 2)
+    }
+
+    /// Encode the ZCL header into a 5-byte stack buffer, returning bytes written (`3` or `5`).
+    pub fn encode_into(&self, buf: &mut [u8; 5]) -> usize {
+        self.try_encode_into(buf)
+            .expect("ZclHeader::encode_into: 5-byte buffer always sufficient")
     }
 
     pub fn encode(&self) -> Vec<u8> {

@@ -64,6 +64,28 @@ pub enum HostError {
     ApsZcl(ApsZclError),
 }
 
+impl core::fmt::Display for HostError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::WrongIid(iid) => write!(f, "unexpected Spinel IID: {iid:?}"),
+            Self::Spinel(e) => write!(f, "Spinel error: {e:?}"),
+            Self::Frame(e) => write!(f, "IEEE 802.15.4 frame error: {e:?}"),
+            Self::Nwk(e) => write!(f, "NWK error: {e}"),
+            Self::ApsZcl(e) => write!(f, "APS/ZCL error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for HostError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Nwk(e) => Some(e),
+            Self::ApsZcl(e) => Some(e),
+            Self::WrongIid(_) | Self::Spinel(_) | Self::Frame(_) => None,
+        }
+    }
+}
+
 impl From<SpinelError> for HostError {
     fn from(e: SpinelError) -> Self {
         Self::Spinel(e)
@@ -393,7 +415,7 @@ impl ZigbeeHost {
         };
         let aps_cnt = self.shaper.alloc_aps_counter();
         let mut aps_buf = [0u8; 16];
-        let hdr_len = ApsHeader::command(aps_cnt, false, true).encode_into(&mut aps_buf);
+        let hdr_len = ApsHeader::command(aps_cnt, false, true).try_encode_into(&mut aps_buf)?;
         let confirm_bytes = confirm.encode();
         aps_buf[hdr_len..hdr_len + confirm_bytes.len()].copy_from_slice(&confirm_bytes);
         let frame = self.build_encrypted_nwk_data_spinel(
@@ -546,7 +568,7 @@ impl ZigbeeHost {
         if total_nwk > MAX_PSDU_LEN {
             return Err(HostError::Frame(FrameError::BufferTooSmall));
         }
-        nwk_hdr.encode_into(&mut nwk_buf[..hdr_len]);
+        nwk_hdr.try_encode_into(&mut nwk_buf[..hdr_len])?;
         nwk_buf[hdr_len..total_nwk].copy_from_slice(&aps_bytes);
 
         let mut psdu = [0u8; MAX_PSDU_LEN];
@@ -966,10 +988,9 @@ impl ZigbeeHost {
 
         let mut aps_buf = [0u8; MAX_PSDU_LEN];
         let aps_hdr = ApsHeader::groupcast_ha(group_id, 1, CLUSTER_ON_OFF, aps_cnt);
-        let aps_len = aps_hdr.encode_into(&mut aps_buf);
-        let mut zcl_buf = [0u8; 5];
-        let zcl_len = ZclHeader::cluster_cmd(tsn, cmd as u8).encode_into(&mut zcl_buf);
-        aps_buf[aps_len..aps_len + zcl_len].copy_from_slice(&zcl_buf[..zcl_len]);
+        let aps_len = aps_hdr.try_encode_into(&mut aps_buf)?;
+        let zcl_len =
+            ZclHeader::cluster_cmd(tsn, cmd as u8).try_encode_into(&mut aps_buf[aps_len..])?;
 
         // Zigbee PRO APS Groupcast uses NWK broadcast to 0xFFFD (all RxOnWhenIdle devices)
         // and MAC broadcast 0xFFFF (no MAC ACK).
@@ -985,7 +1006,7 @@ impl ZigbeeHost {
             ApsHeader::unicast_ha(tx.dst_ep, tx.src_ep, tx.cluster_id, tx.aps_counter, true);
         aps_hdr.profile_id = Some(tx.profile_id);
         let mut aps_buf = [0u8; MAX_PSDU_LEN];
-        let aps_len = aps_hdr.encode_into(&mut aps_buf);
+        let aps_len = aps_hdr.try_encode_into(&mut aps_buf)?;
         let total = aps_len + tx.payload.len();
         if total > MAX_PSDU_LEN {
             return Err(HostError::Frame(FrameError::BufferTooSmall));

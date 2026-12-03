@@ -17,6 +17,12 @@ pub const DEFAULT_MAX_CONSECUTIVE_THREAD_TX: u8 = 4;
 /// Default IEEE 802.15.4 `macMaxCSMABackoffs` retry limit.
 pub const DEFAULT_MAX_CSMA_RETRIES: u8 = 4;
 
+/// IEEE 802.15.4 `aUnitBackoffPeriod` (20 symbols at 16 us/symbol = 320 us).
+pub const A_UNIT_BACKOFF_PERIOD_US: u64 = 320;
+
+/// Non-zero default seed for the deterministic `xorshift32` CSMA-CA backoff PRNG.
+const DEFAULT_RNG_SEED: u32 = 0x9E37_79B9;
+
 /// TX priority class within the arbiter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxPriority {
@@ -46,6 +52,8 @@ pub enum ArbiterError {
 pub struct TxRequest {
     /// Scheduled hardware TX timestamp in microseconds (valid when `has_tx_time` is true).
     pub tx_time_us: u64,
+    /// Earliest timestamp (us) at which this frame may retry after a CSMA-CA backoff (`0` = none).
+    pub backoff_until_us: u64,
     /// Whether `tx_time_us` holds a scheduled hardware TX timestamp.
     pub has_tx_time: bool,
     pub iid: Iid,
@@ -64,6 +72,7 @@ pub struct TxRequest {
 impl TxRequest {
     const EMPTY: Self = Self {
         tx_time_us: 0,
+        backoff_until_us: 0,
         has_tx_time: false,
         iid: Iid::Thread,
         priority: TxPriority::Normal,
@@ -92,6 +101,7 @@ impl TxRequest {
         frame[..raw_frame.len()].copy_from_slice(raw_frame);
         Ok(Self {
             tx_time_us: tx_time_us.unwrap_or(0),
+            backoff_until_us: 0,
             has_tx_time: tx_time_us.is_some(),
             iid,
             priority,
@@ -110,6 +120,17 @@ impl TxRequest {
             Some(self.tx_time_us)
         } else {
             None
+        }
+    }
+
+    /// Returns the earliest timestamp at which this request is eligible to transmit,
+    /// combining any scheduled `tx_time_us` with any CSMA-CA `backoff_until_us`.
+    #[inline]
+    pub const fn ready_time_us(&self) -> Option<u64> {
+        match (self.tx_time_us(), self.backoff_until_us) {
+            (Some(ts), b) => Some(if ts > b { ts } else { b }),
+            (None, 0) => None,
+            (None, b) => Some(b),
         }
     }
 
@@ -138,6 +159,7 @@ impl PartialEq for TxRequest {
         self.iid == other.iid
             && self.priority == other.priority
             && self.tx_time_us() == other.tx_time_us()
+            && self.backoff_until_us == other.backoff_until_us
             && self.csma_retries == other.csma_retries
             && self.max_csma_retries == other.max_csma_retries
             && self.tid == other.tid
@@ -202,6 +224,9 @@ struct BoundedTxQueue<const N: usize> {
 
 impl<const N: usize> BoundedTxQueue<N> {
     const fn new() -> Self {
+        const {
+            assert!(N > 0);
+        }
         Self {
             slots: [TxRequest::EMPTY; N],
             head: 0,
@@ -248,6 +273,7 @@ impl<const N: usize> BoundedTxQueue<N> {
         let slot = &mut self.slots[tail];
         let prev_len = slot.len as usize;
         slot.tx_time_us = tx_time_us.unwrap_or(0);
+        slot.backoff_until_us = 0;
         slot.has_tx_time = tx_time_us.is_some();
         slot.iid = iid;
         slot.priority = priority;
@@ -309,6 +335,9 @@ pub struct TxArbiter<const QCAP: usize = DEFAULT_QUEUE_CAP> {
     active_tx: Option<ActiveTx>,
     max_consecutive_thread_tx: u8,
     consecutive_thread_tx: u8,
+    backoff_until_us: u64,
+    rng_state: u32,
+    csma_guard_us: u64,
 }
 
 impl<const QCAP: usize> TxArbiter<QCAP> {
@@ -328,6 +357,9 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             active_tx: None,
             max_consecutive_thread_tx,
             consecutive_thread_tx: 0,
+            backoff_until_us: 0,
+            rng_state: DEFAULT_RNG_SEED,
+            csma_guard_us: 0,
         }
     }
 
@@ -372,6 +404,41 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     #[inline]
     pub fn set_max_consecutive_thread_tx(&mut self, cap: u8) {
         self.max_consecutive_thread_tx = cap;
+    }
+
+    /// Returns the configured CSMA backoff guard band (us) added to Zigbee
+    /// CSL window overlap and scheduled Thread deadline checks.
+    #[inline]
+    pub const fn csma_guard_us(&self) -> u64 {
+        self.csma_guard_us
+    }
+
+    /// Sets the CSMA backoff guard band (us) added to Zigbee CSL window overlap
+    /// and scheduled Thread deadline checks (e.g., `2_240` us for worst-case
+    /// initial IEEE 802.15.4 CSMA-CA backoff).
+    #[inline]
+    pub fn set_csma_guard_us(&mut self, guard_us: u64) {
+        self.csma_guard_us = guard_us;
+    }
+
+    /// Returns the latest CSMA-CA backoff deadline (us) recorded by [`on_cca_failure_at`].
+    #[inline]
+    pub const fn backoff_until_us(&self) -> u64 {
+        self.backoff_until_us
+    }
+
+    /// Deterministic `xorshift32` PRNG for IEEE 802.15.4 CSMA-CA backoff slot selection.
+    #[inline]
+    fn next_rand(&mut self) -> u32 {
+        let mut x = self.rng_state;
+        if x == 0 {
+            x = DEFAULT_RNG_SEED;
+        }
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng_state = x;
+        x
     }
 
     /// Enqueues a TX request into the bounded queue for `req.iid` and `req.priority`.
@@ -527,13 +594,19 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 self.active_tx = None;
             }
         }
+        if self.total_pending() == 0 {
+            self.backoff_until_us = 0;
+        }
     }
 
-    /// Reports a real hardware CCA failure for a previously dequeued `req`.
+    /// Reports a real hardware CCA failure for a previously dequeued `req` at timestamp `now_us`.
     ///
-    /// Increments `req.csma_retries` and either re-queues at the front of its queue
-    /// or drops the frame if `max_csma_retries` has been exceeded.
-    pub fn on_cca_failure(&mut self, mut req: TxRequest) -> CcaFailureOutcome {
+    /// Increments `req.csma_retries` and, if retries remain, computes an IEEE 802.15.4
+    /// exponential random backoff (`be = (3 + retries).min(5)`, `slots = 1 + (rng % ((1 << be) - 1))`,
+    /// `delay_us = slots * 320`), stores `backoff_until_us = now_us.saturating_add(delay_us)`,
+    /// and re-queues `req` at the front of its queue. Drops the frame if `max_csma_retries`
+    /// has been exceeded.
+    pub fn on_cca_failure_at(&mut self, mut req: TxRequest, now_us: u64) -> CcaFailureOutcome {
         req.csma_retries = req.csma_retries.saturating_add(1);
         if req.csma_retries > req.max_csma_retries {
             return CcaFailureOutcome::RetriesExhausted {
@@ -542,6 +615,14 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             };
         }
         let retries = req.csma_retries;
+        let be = 3u8.saturating_add(retries).min(5);
+        let max_slots = (1u32 << be) - 1;
+        let slots = 1 + (self.next_rand() % max_slots);
+        let delay_us = (slots as u64).saturating_mul(A_UNIT_BACKOFF_PERIOD_US);
+        let backoff_until = now_us.saturating_add(delay_us);
+        req.backoff_until_us = backoff_until;
+        self.backoff_until_us = backoff_until;
+
         let push_res = match (req.iid, req.priority) {
             (Iid::Thread, TxPriority::High) => self.thread_high.push_front(req),
             (Iid::Thread, TxPriority::Normal) => self.thread_normal.push_front(req),
@@ -556,6 +637,13 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 tid: req.tid,
             }
         }
+    }
+
+    /// Backwards-compatible wrapper around [`on_cca_failure_at`](Self::on_cca_failure_at)
+    /// using `now_us = 0`.
+    #[inline]
+    pub fn on_cca_failure(&mut self, req: TxRequest) -> CcaFailureOutcome {
+        self.on_cca_failure_at(req, 0)
     }
 
     /// Polls the arbiter at hardware timestamp `now_us` for the next scheduling decision.
@@ -586,15 +674,15 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         let th_high_ready = self
             .thread_high
             .peek()
-            .is_some_and(|r| r.tx_time_us().is_none_or(|ts| now_us >= ts));
+            .is_some_and(|r| r.ready_time_us().is_none_or(|ts| now_us >= ts));
         let th_norm_ready = self
             .thread_normal
             .peek()
-            .is_some_and(|r| r.tx_time_us().is_none_or(|ts| now_us >= ts));
+            .is_some_and(|r| r.ready_time_us().is_none_or(|ts| now_us >= ts));
         let zb_ready = self
             .zigbee_normal
             .peek()
-            .is_some_and(|r| r.tx_time_us().is_none_or(|ts| now_us >= ts));
+            .is_some_and(|r| r.ready_time_us().is_none_or(|ts| now_us >= ts));
 
         let th_high_sched: Option<u64> = self
             .thread_high
@@ -618,7 +706,9 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 zb_head.is_2015_frame(),
             );
             zb_csl_overlap_cached = Some(csl_end);
-            if csl_end.is_none() && Self::fits_before_sched(now_us, zb_head, th_high_sched) {
+            if csl_end.is_none()
+                && Self::fits_before_sched(now_us, zb_head, th_high_sched, self.csma_guard_us)
+            {
                 let req = self.zigbee_normal.pop_front().unwrap();
                 self.consecutive_thread_tx = 0;
                 return ArbiterDecision::Transmit(req);
@@ -639,7 +729,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         // 5. Thread normal frames ready now (must fit before any scheduled Thread High deadline).
         if th_norm_ready {
             let th_norm_head = self.thread_normal.peek().unwrap();
-            if Self::fits_before_sched(now_us, th_norm_head, th_high_sched) {
+            if Self::fits_before_sched(now_us, th_norm_head, th_high_sched, 0) {
                 let req = self.thread_normal.pop_front().unwrap();
                 if zb_ready {
                     self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
@@ -666,7 +756,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             };
             if let Some(end_us) = csl_end {
                 zb_deferred_retry_after = Some(end_us);
-            } else if Self::fits_before_sched(now_us, zb_head, th_high_sched) {
+            } else if Self::fits_before_sched(now_us, zb_head, th_high_sched, self.csma_guard_us) {
                 let req = self.zigbee_normal.pop_front().unwrap();
                 self.consecutive_thread_tx = 0;
                 return ArbiterDecision::Transmit(req);
@@ -674,7 +764,8 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         }
 
         // 7. Fallback when no queue could transmit now: pick earliest upcoming ScheduledWait
-        //    across all 3 queues, preferring it over DeferredLocal if it occurs sooner.
+        //    across all 3 queues (scheduled TX or CSMA-CA backoff), preferring it over
+        //    DeferredLocal if it occurs sooner.
         let earliest_sched = [
             self.thread_high.peek(),
             self.thread_normal.peek(),
@@ -683,7 +774,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         .into_iter()
         .flatten()
         .filter_map(|r| {
-            r.tx_time_us()
+            r.ready_time_us()
                 .filter(|&ts| now_us < ts)
                 .map(|ts| (r.iid, ts))
         })
@@ -714,21 +805,29 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         ArbiterDecision::Idle
     }
 
-    /// Returns `true` if `req` starting at `now_us` finishes on or before `sched_ts`
-    /// (or if no future higher-priority scheduled deadline exists).
+    /// Returns `true` if `req` starting at `now_us` (plus `extra_guard_us`) finishes on or
+    /// before `sched_ts` (or if no future higher-priority scheduled deadline exists).
     #[inline]
-    fn fits_before_sched(now_us: u64, req: &TxRequest, sched_ts: Option<u64>) -> bool {
+    fn fits_before_sched(
+        now_us: u64,
+        req: &TxRequest,
+        sched_ts: Option<u64>,
+        extra_guard_us: u64,
+    ) -> bool {
         sched_ts.is_none_or(|ts| {
-            now_us.saturating_add(Self::airtime_us_for_frame(
-                req.len as usize,
-                req.ack_requested(),
-                req.is_2015_frame(),
-            )) <= ts
+            now_us
+                .saturating_add(Self::airtime_us_for_frame(
+                    req.len as usize,
+                    req.ack_requested(),
+                    req.is_2015_frame(),
+                ))
+                .saturating_add(extra_guard_us)
+                <= ts
         })
     }
 
-    /// Returns `Some(end_us)` if a frame of `frame_len` starting at `now_us` would
-    /// overlap any active Thread CSL window.
+    /// Returns `Some(end_us)` if a frame of `frame_len` starting at `now_us` (including
+    /// `self.csma_guard_us`) would overlap any active Thread CSL window.
     fn csl_overlap_end(
         &self,
         now_us: u64,
@@ -739,11 +838,13 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         if self.csl_window_count == 0 {
             return None;
         }
-        let tx_end = now_us.saturating_add(Self::airtime_us_for_frame(
-            frame_len,
-            ack_requested,
-            is_2015,
-        ));
+        let tx_end = now_us
+            .saturating_add(Self::airtime_us_for_frame(
+                frame_len,
+                ack_requested,
+                is_2015,
+            ))
+            .saturating_add(self.csma_guard_us);
         let mut latest_end: Option<u64> = None;
         for w in &self.csl_windows[..self.csl_window_count as usize] {
             if now_us < w.end_us && tx_end > w.start_us {

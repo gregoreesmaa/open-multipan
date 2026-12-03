@@ -19,9 +19,10 @@ pub mod src_match;
 
 pub use arbiter::{
     ArbiterDecision, ArbiterError, CcaFailureOutcome, TxArbiter, TxPriority, TxRequest,
-    DEFAULT_MAX_CONSECUTIVE_THREAD_TX, DEFAULT_MAX_CSMA_RETRIES, DEFAULT_QUEUE_CAP,
+    A_UNIT_BACKOFF_PERIOD_US, DEFAULT_MAX_CONSECUTIVE_THREAD_TX, DEFAULT_MAX_CSMA_RETRIES,
+    DEFAULT_QUEUE_CAP,
 };
-pub use hal::{HalError, RadioHal, A_TURNAROUND_TIME_US, MAX_ACK_GEN_BUDGET_US};
+pub use hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US, MAX_ACK_GEN_BUDGET_US};
 pub use rcp::{
     MultipanRcp, PanConfig, PendingAckPlan, RcpTelemetry, RxOutcome, SpinelPacket, TxPollOutcome,
     MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN, NCP_VERSION_STRING, RCP_API_VERSION,
@@ -1214,6 +1215,7 @@ mod tests {
 
         rcp.hal_mut().force_tx_err = Some(HalError::ChannelBusy);
         for expected_retry in 1..=DEFAULT_MAX_CSMA_RETRIES {
+            let before = rcp.hal().now_us;
             assert_eq!(
                 rcp.poll_tx(),
                 TxPollOutcome::CcaRetryQueued {
@@ -1221,6 +1223,22 @@ mod tests {
                     retries: expected_retry,
                 }
             );
+            // Immediately polling again MUST respect the internal CSMA-CA backoff timer
+            // instead of burning retries in microseconds.
+            let wait_until = match rcp.poll_tx() {
+                TxPollOutcome::ScheduledWait {
+                    iid: Iid::Zigbee,
+                    tx_time_us,
+                } => {
+                    assert!(
+                        tx_time_us >= before + A_UNIT_BACKOFF_PERIOD_US,
+                        "backoff must be >= 320 us (before={before}, wait_until={tx_time_us})"
+                    );
+                    tx_time_us
+                }
+                other => panic!("expected ScheduledWait during CSMA backoff, got {other:?}"),
+            };
+            rcp.hal_mut().now_us = wait_until;
         }
         // Final attempt exhausts retries instead of livelocking forever.
         assert_eq!(
@@ -2172,5 +2190,236 @@ mod tests {
             SecurityLevel::EncMic64,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn radio_hal_transmit_with_cca_atomic_override_and_default_fallback() {
+        // 1. Atomic hardware HAL override: MultipanRcp::poll_tx must call `transmit_with_cca`
+        //    directly without ever invoking the separate `cca_clear` / `transmit_*` methods.
+        struct AtomicCcaHal {
+            now_us: u64,
+            atomic_calls: Vec<(Option<u64>, Vec<u8>, CsmaParams)>,
+            separate_calls: u32,
+            next_result: Result<(), HalError>,
+        }
+
+        impl RadioHal for AtomicCcaHal {
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                self.separate_calls += 1;
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                self.separate_calls += 1;
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                self.separate_calls += 1;
+                Ok(())
+            }
+            fn transmit_with_cca(
+                &mut self,
+                tx_time_us: Option<u64>,
+                frame: &[u8],
+                csma: CsmaParams,
+            ) -> Result<(), HalError> {
+                self.atomic_calls.push((tx_time_us, frame.to_vec(), csma));
+                self.next_result
+            }
+        }
+
+        let hal = AtomicCcaHal {
+            now_us: 20_000,
+            atomic_calls: Vec::new(),
+            separate_calls: 0,
+            next_result: Ok(()),
+        };
+        let mut rcp = MultipanRcp::new(hal);
+        let frame = [0x41u8, 0x88, 0x01, 0x34, 0x12, 0x01, 0x00, 0x02, 0x00, 0xAB];
+        rcp.arbiter_mut()
+            .enqueue_raw(Iid::Zigbee, TxPriority::Normal, &frame, None, 7)
+            .unwrap();
+
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::Transmitted {
+                iid: Iid::Zigbee,
+                tid: 7,
+            }
+        );
+        assert_eq!(rcp.hal().separate_calls, 0);
+        assert_eq!(rcp.hal().atomic_calls.len(), 1);
+        assert_eq!(rcp.hal().atomic_calls[0].0, None);
+        assert_eq!(rcp.hal().atomic_calls[0].1, frame);
+        assert_eq!(rcp.hal().atomic_calls[0].2, CsmaParams::DEFAULT_802154);
+
+        // 2. Default fallback on MockRadioHal: respects `cca_enabled`, delegates to
+        //    `transmit_immediate` / `transmit_at`, and returns `ChannelBusy` when CCA fails.
+        let mut mock = MockRadioHal::new(30_000);
+        mock.cca_is_clear = false;
+        assert_eq!(
+            mock.transmit_with_cca(None, &frame, CsmaParams::DEFAULT_802154),
+            Err(HalError::ChannelBusy)
+        );
+        assert!(mock.tx_log.is_empty());
+
+        // With `cca_enabled = false`, bypasses CCA and dispatches `transmit_at`.
+        let no_cca = CsmaParams {
+            cca_enabled: false,
+            ..CsmaParams::DEFAULT_802154
+        };
+        assert_eq!(mock.transmit_with_cca(Some(35_000), &frame, no_cca), Ok(()));
+        assert_eq!(mock.tx_log.len(), 1);
+        assert_eq!(mock.tx_log[0].tx_time_us, Some(35_000));
+        assert_eq!(mock.tx_log[0].frame, frame);
+    }
+
+    #[test]
+    fn arbiter_internal_csma_exponential_backoff_waits_and_does_not_block_sibling() {
+        let mut arb: TxArbiter = TxArbiter::new();
+        let zb_req = TxRequest::new(Iid::Zigbee, TxPriority::Normal, &[0x41; 20], None, 9).unwrap();
+        arb.enqueue(zb_req).unwrap();
+
+        let mut now = 50_000u64;
+        for expected_retry in 1..=DEFAULT_MAX_CSMA_RETRIES {
+            let popped = match arb.poll_next(now) {
+                ArbiterDecision::Transmit(r) => r,
+                other => panic!("expected Transmit at retry {expected_retry}, got {other:?}"),
+            };
+            assert_eq!(popped.csma_retries, expected_retry - 1);
+
+            assert_eq!(
+                arb.on_cca_failure_at(popped, now),
+                CcaFailureOutcome::RetryQueued {
+                    retries: expected_retry,
+                }
+            );
+            let backoff_until = arb.backoff_until_us();
+            let be = (3 + expected_retry).min(5);
+            let max_delay = (((1u64 << be) - 1) * A_UNIT_BACKOFF_PERIOD_US) as u64;
+            let delay = backoff_until - now;
+            assert!(
+                delay >= A_UNIT_BACKOFF_PERIOD_US && delay <= max_delay,
+                "retry {expected_retry} delay {delay} us out of [320, {max_delay}]"
+            );
+            assert_eq!(delay % A_UNIT_BACKOFF_PERIOD_US, 0);
+
+            // Polling before `backoff_until` MUST return ScheduledWait, never Transmit!
+            assert_eq!(
+                arb.poll_next(now),
+                ArbiterDecision::ScheduledWait {
+                    iid: Iid::Zigbee,
+                    tx_time_us: backoff_until,
+                }
+            );
+            assert_eq!(
+                arb.poll_next(backoff_until - 1),
+                ArbiterDecision::ScheduledWait {
+                    iid: Iid::Zigbee,
+                    tx_time_us: backoff_until,
+                }
+            );
+
+            // While Zigbee is in CSMA backoff, a ready Thread frame can still transmit!
+            if expected_retry == 1 {
+                arb.enqueue_raw(Iid::Thread, TxPriority::Normal, &[0x21; 15], None, 4)
+                    .unwrap();
+                match arb.poll_next(now + 100) {
+                    ArbiterDecision::Transmit(th) => {
+                        assert_eq!(th.iid, Iid::Thread);
+                        assert_eq!(th.tid, 4);
+                    }
+                    other => panic!("Thread should not be blocked by Zigbee backoff: {other:?}"),
+                }
+            }
+
+            now = backoff_until;
+        }
+
+        // 5th CCA failure exhausts retries.
+        let final_pop = match arb.poll_next(now) {
+            ArbiterDecision::Transmit(r) => r,
+            other => panic!("expected final Transmit, got {other:?}"),
+        };
+        assert_eq!(
+            arb.on_cca_failure_at(final_pop, now),
+            CcaFailureOutcome::RetriesExhausted {
+                iid: Iid::Zigbee,
+                tid: 9,
+            }
+        );
+        assert_eq!(arb.poll_next(now), ArbiterDecision::Idle);
+    }
+
+    #[test]
+    fn arbiter_csma_guard_us_protects_csl_windows_and_scheduled_thread_deadlines() {
+        // 20-byte Zigbee frame without ACK request -> airtime = 192 + 20*32 = 832 us.
+        let zb_frame = [0x41u8; 20];
+        let zb_airtime = TxArbiter::<DEFAULT_QUEUE_CAP>::airtime_us_for_frame(20, false, false);
+        assert_eq!(zb_airtime, 832);
+
+        // 1. Default csma_guard_us == 0: frame starting at t=10_000 ends at 10_832 <= 12_000 -> transmits.
+        let mut arb_no_guard: TxArbiter = TxArbiter::new();
+        assert_eq!(arb_no_guard.csma_guard_us(), 0);
+        arb_no_guard.reserve_csl_window(12_000, 15_000).unwrap();
+        arb_no_guard
+            .enqueue_raw(Iid::Zigbee, TxPriority::Normal, &zb_frame, None, 1)
+            .unwrap();
+        assert!(matches!(
+            arb_no_guard.poll_next(10_000),
+            ArbiterDecision::Transmit(_)
+        ));
+
+        // 2. With csma_guard_us = 2_240 us (worst-case initial BE=3 backoff = 7 * 320 us):
+        //    10_000 + 832 + 2_240 = 13_072 > 12_000 -> MUST defer locally past the CSL window!
+        let mut arb: TxArbiter = TxArbiter::new();
+        arb.set_csma_guard_us(2_240);
+        assert_eq!(arb.csma_guard_us(), 2_240);
+        arb.reserve_csl_window(12_000, 15_000).unwrap();
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &zb_frame, None, 2)
+            .unwrap();
+        assert_eq!(
+            arb.poll_next(10_000),
+            ArbiterDecision::DeferredLocal {
+                iid: Iid::Zigbee,
+                retry_after_us: 15_000,
+            }
+        );
+        // After CSL window ends at 15_000, Zigbee transmits with csma_retries still 0.
+        match arb.poll_next(15_000) {
+            ArbiterDecision::Transmit(r) => {
+                assert_eq!(r.iid, Iid::Zigbee);
+                assert_eq!(r.csma_retries, 0);
+            }
+            other => panic!("expected Transmit after CSL window, got {other:?}"),
+        }
+
+        // 3. Also protects scheduled Thread High deadline via `fits_before_sched`:
+        //    Thread High scheduled at 22_000; Zigbee at 20_000 has airtime 832 + guard 2_240 = 3_072
+        //    -> 23_072 > 22_000 -> waits for Thread High instead of colliding!
+        arb.enqueue_raw(Iid::Thread, TxPriority::High, &[0x61; 15], Some(22_000), 10)
+            .unwrap();
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &zb_frame, None, 11)
+            .unwrap();
+        assert_eq!(
+            arb.poll_next(20_000),
+            ArbiterDecision::ScheduledWait {
+                iid: Iid::Thread,
+                tx_time_us: 22_000,
+            }
+        );
+        // At 22_000 Thread High transmits first, then Zigbee transmits after.
+        match arb.poll_next(22_000) {
+            ArbiterDecision::Transmit(r) => assert_eq!(r.iid, Iid::Thread),
+            other => panic!("expected Thread High Transmit, got {other:?}"),
+        }
+        match arb.poll_next(22_000) {
+            ArbiterDecision::Transmit(r) => assert_eq!(r.iid, Iid::Zigbee),
+            other => panic!("expected Zigbee Transmit after Thread High, got {other:?}"),
+        }
     }
 }

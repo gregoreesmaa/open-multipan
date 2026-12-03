@@ -2251,4 +2251,182 @@ mod tests {
             assert_eq!(parsed_cfg, vec![cfg]);
         }
     }
+
+    #[test]
+    fn try_encode_into_returns_buffer_too_small_without_panicking() {
+        // 1. NwkHeader: minimal 8-byte header & full 31-byte header with IEEE/multicast/source-route
+        let nwk_min = NwkHeader {
+            frame_ctrl: NwkFrameControl::data_secured(),
+            dst_addr: 0x1234,
+            src_addr: 0x0000,
+            radius: 30,
+            seq_num: 1,
+            dst_ieee: None,
+            src_ieee: None,
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        assert_eq!(nwk_min.encoded_len(), 8);
+        let mut buf7 = [0u8; 7];
+        assert_eq!(
+            nwk_min.try_encode_into(&mut buf7),
+            Err(NwkError::BufferTooSmall)
+        );
+        let mut buf8 = [0u8; 8];
+        assert_eq!(nwk_min.try_encode_into(&mut buf8), Ok(8));
+        assert_eq!(buf8.as_slice(), nwk_min.encode().as_slice());
+
+        let nwk_full = NwkHeader {
+            frame_ctrl: NwkFrameControl::data_secured(),
+            dst_addr: 0x1234,
+            src_addr: 0x0000,
+            radius: 15,
+            seq_num: 2,
+            dst_ieee: Some(DEVICE_IEEE),
+            src_ieee: Some(COORD_IEEE),
+            multicast_ctrl: Some(0x03),
+            source_route: Some(SourceRouteSubframe {
+                relay_index: 1,
+                relays: vec![0x1000, 0x2000],
+            }),
+        };
+        assert_eq!(nwk_full.encoded_len(), 31);
+        let mut buf30 = [0u8; 30];
+        assert_eq!(
+            nwk_full.try_encode_into(&mut buf30),
+            Err(NwkError::BufferTooSmall)
+        );
+        let mut buf31 = [0u8; 31];
+        assert_eq!(nwk_full.try_encode_into(&mut buf31), Ok(31));
+        assert_eq!(buf31.as_slice(), nwk_full.encode().as_slice());
+
+        // 2. NwkAuxSecHeader: 14-byte extended network key, 6-byte compact, 5-byte data key
+        let aux_full = NwkAuxSecHeader::network_key(42, COORD_IEEE, 0);
+        assert_eq!(aux_full.encoded_len(), 14);
+        let mut buf13 = [0u8; 13];
+        assert_eq!(
+            aux_full.try_encode_into(aux_full.sec_ctrl_wire(), &mut buf13),
+            Err(NwkError::BufferTooSmall)
+        );
+        let mut buf14 = [0u8; 14];
+        assert_eq!(
+            aux_full.try_encode_into(aux_full.sec_ctrl_wire(), &mut buf14),
+            Ok(14)
+        );
+        assert_eq!(buf14.as_slice(), aux_full.encode_wire().as_slice());
+
+        let aux_compact = NwkAuxSecHeader::network_key_compact(42, COORD_IEEE, 0);
+        assert_eq!(aux_compact.encoded_len(), 6);
+        let mut buf5 = [0u8; 5];
+        assert_eq!(
+            aux_compact.try_encode_into(aux_compact.sec_ctrl_wire(), &mut buf5),
+            Err(NwkError::BufferTooSmall)
+        );
+        let mut buf6 = [0u8; 6];
+        assert_eq!(
+            aux_compact.try_encode_into(aux_compact.sec_ctrl_wire(), &mut buf6),
+            Ok(6)
+        );
+        assert_eq!(buf6.as_slice(), aux_compact.encode_wire().as_slice());
+
+        let aux_min = NwkAuxSecHeader {
+            key_type: ZigbeeKeyType::DataKey,
+            extended_nonce: false,
+            frame_counter: 99,
+            source_ieee: None,
+            key_seq_num: None,
+        };
+        assert_eq!(aux_min.encoded_len(), 5);
+        let mut buf4 = [0u8; 4];
+        assert_eq!(
+            aux_min.try_encode_into(aux_min.sec_ctrl_wire(), &mut buf4),
+            Err(NwkError::BufferTooSmall)
+        );
+        assert_eq!(
+            aux_min.try_encode_into(aux_min.sec_ctrl_wire(), &mut buf5),
+            Ok(5)
+        );
+        assert_eq!(buf5.as_slice(), aux_min.encode_wire().as_slice());
+
+        // 3. ApsHeader: 9-byte Groupcast on an 8-byte buffer, 8-byte Unicast, 2-byte Command
+        let aps_group = ApsHeader::groupcast_ha(0x1001, 1, CLUSTER_ON_OFF, 0x22);
+        assert_eq!(aps_group.encoded_len(), 9);
+        assert_eq!(
+            aps_group.try_encode_into(&mut buf8),
+            Err(ApsZclError::BufferTooSmall)
+        );
+        let mut buf9 = [0u8; 9];
+        assert_eq!(aps_group.try_encode_into(&mut buf9), Ok(9));
+        assert_eq!(buf9.as_slice(), aps_group.encode().as_slice());
+
+        let aps_unicast = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 0x33, true);
+        assert_eq!(aps_unicast.encoded_len(), 8);
+        assert_eq!(
+            aps_unicast.try_encode_into(&mut buf7),
+            Err(ApsZclError::BufferTooSmall)
+        );
+        assert_eq!(aps_unicast.try_encode_into(&mut buf8), Ok(8));
+        assert_eq!(buf8.as_slice(), aps_unicast.encode().as_slice());
+
+        let aps_cmd = ApsHeader::command(0x44, true, false);
+        assert_eq!(aps_cmd.encoded_len(), 2);
+        let mut buf1 = [0u8; 1];
+        assert_eq!(
+            aps_cmd.try_encode_into(&mut buf1),
+            Err(ApsZclError::BufferTooSmall)
+        );
+        let mut buf2 = [0u8; 2];
+        assert_eq!(aps_cmd.try_encode_into(&mut buf2), Ok(2));
+        assert_eq!(buf2.as_slice(), aps_cmd.encode().as_slice());
+
+        // 4. ZclHeader: 3-byte standard and 5-byte manufacturer-specific
+        let zcl_std = ZclHeader::cluster_cmd(7, OnOffCmd::Off as u8);
+        assert_eq!(zcl_std.encoded_len(), 3);
+        assert_eq!(
+            zcl_std.try_encode_into(&mut buf2),
+            Err(ApsZclError::BufferTooSmall)
+        );
+        let mut buf3 = [0u8; 3];
+        assert_eq!(zcl_std.try_encode_into(&mut buf3), Ok(3));
+        assert_eq!(buf3.as_slice(), zcl_std.encode().as_slice());
+
+        let mut zcl_mfr = ZclHeader::cluster_cmd(8, 0x01);
+        zcl_mfr.manufacturer_code = Some(0x117C);
+        assert_eq!(zcl_mfr.encoded_len(), 5);
+        assert_eq!(
+            zcl_mfr.try_encode_into(&mut buf4),
+            Err(ApsZclError::BufferTooSmall)
+        );
+        assert_eq!(zcl_mfr.try_encode_into(&mut buf5), Ok(5));
+        assert_eq!(buf5.as_slice(), zcl_mfr.encode().as_slice());
+    }
+
+    #[test]
+    fn public_errors_implement_display_and_std_error() {
+        use std::error::Error as StdError;
+
+        let nwk_err: &dyn StdError = &NwkError::BufferTooSmall;
+        assert!(!nwk_err.to_string().is_empty());
+        assert!(nwk_err.source().is_none());
+
+        let aps_buf_err = ApsZclError::BufferTooSmall;
+        assert!(!aps_buf_err.to_string().is_empty());
+        assert!(StdError::source(&aps_buf_err).is_none());
+
+        let aps_nwk_err = ApsZclError::Nwk(NwkError::ReplayDetected);
+        assert!(aps_nwk_err.to_string().contains("replay"));
+        assert!(StdError::source(&aps_nwk_err).is_some());
+
+        let host_nwk_err = HostError::Nwk(NwkError::BufferTooSmall);
+        assert!(!host_nwk_err.to_string().is_empty());
+        assert!(StdError::source(&host_nwk_err).is_some());
+
+        let host_aps_err = HostError::ApsZcl(ApsZclError::BufferTooSmall);
+        assert!(!host_aps_err.to_string().is_empty());
+        assert!(StdError::source(&host_aps_err).is_some());
+
+        let host_iid_err = HostError::WrongIid(Iid::Thread);
+        assert!(!host_iid_err.to_string().is_empty());
+        assert!(StdError::source(&host_iid_err).is_none());
+    }
 }

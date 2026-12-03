@@ -17,7 +17,7 @@ use ieee802154_core::spinel::{
 use crate::arbiter::{
     ArbiterDecision, ArbiterError, CcaFailureOutcome, TxArbiter, TxPriority, DEFAULT_QUEUE_CAP,
 };
-use crate::hal::{HalError, RadioHal, A_TURNAROUND_TIME_US};
+use crate::hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US};
 use crate::src_match::{MatchAddr, SourceMatchTable};
 
 /// Maximum encoded Spinel packet length emitted by [`MultipanRcp`].
@@ -920,24 +920,13 @@ impl<H: RadioHal> MultipanRcp<H> {
                 }
             }
             ArbiterDecision::Transmit(req) => {
-                if !self.hal.cca_clear() {
-                    return match self.arbiter.on_cca_failure(req) {
-                        CcaFailureOutcome::RetryQueued { retries } => {
-                            TxPollOutcome::CcaRetryQueued {
-                                iid: req.iid,
-                                retries,
-                            }
-                        }
-                        CcaFailureOutcome::RetriesExhausted { iid, tid } => {
-                            TxPollOutcome::ChannelAccessFailure { iid, tid }
-                        }
-                    };
-                }
-
-                let tx_res = match req.tx_time_us() {
-                    Some(ts) => self.hal.transmit_at(ts, req.frame_bytes()),
-                    None => self.hal.transmit_immediate(req.frame_bytes()),
+                let csma = CsmaParams {
+                    max_backoffs: req.max_csma_retries,
+                    ..CsmaParams::DEFAULT_802154
                 };
+                let tx_res = self
+                    .hal
+                    .transmit_with_cca(req.tx_time_us(), req.frame_bytes(), csma);
 
                 match tx_res {
                     Ok(()) => {
@@ -956,7 +945,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                             tid: req.tid,
                         }
                     }
-                    Err(HalError::ChannelBusy) => match self.arbiter.on_cca_failure(req) {
+                    Err(HalError::ChannelBusy) => match self.arbiter.on_cca_failure_at(req, now) {
                         CcaFailureOutcome::RetryQueued { retries } => {
                             TxPollOutcome::CcaRetryQueued {
                                 iid: req.iid,
