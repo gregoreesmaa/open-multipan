@@ -34,7 +34,7 @@ use zigbee_host::aps_zcl::{
 };
 use zigbee_host::{
     decrypt_nwk_frame_with_cipher, encrypt_nwk_frame_with_cipher, ApsDeliveryMode, ApsHeader,
-    NwkAuxSecHeader, NwkFrameControl, NwkHeader, OnOffCmd,
+    NwkAuxSecHeader, NwkFrameControl, NwkFrameType, NwkHeader, OnOffCmd,
 };
 
 const DEFAULT_CHANNEL: u8 = 15;
@@ -625,6 +625,9 @@ impl VirtualZigbeeBulb {
         }
 
         // 4. Parse APS header and verify addressing.
+        if nwk.header.frame_ctrl.frame_type != NwkFrameType::Data {
+            return (tx_frames, events);
+        }
         let Ok((aps, aps_len)) = ApsHeader::parse(&nwk.payload) else {
             return (tx_frames, events);
         };

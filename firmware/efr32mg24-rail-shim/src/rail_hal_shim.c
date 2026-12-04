@@ -39,6 +39,7 @@ static rail_hal_rx_callbacks_t g_callbacks;
 static uint8_t g_active_channel = 15u;
 static int8_t g_active_tx_power_dbm = 0;
 static volatile rail_hal_tx_poll_t g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+static volatile bool g_ack_tx_in_flight = false;
 static volatile bool g_initialized = false;
 
 /* 32-bit RAIL_GetTime() -> 64-bit monotonic microsecond extension state. */
@@ -116,7 +117,34 @@ static rail_hal_status_t load_tx_fifo(const uint8_t *frame, size_t len)
  */
 static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
 {
-    /* 1. Frame start (SFD/PHR detected): latch rx_start_us and arm BCMATCH. */
+    /* 1. Asynchronous DMA TX completion events (handled BEFORE RX callbacks so
+     *    a completed host TX is latched before an RX ISR can schedule an ACK TX,
+     *    and ISR-scheduled ACK TX completions clear `g_ack_tx_in_flight` without
+     *    clobbering host `g_tx_poll_state`). */
+    if ((events & RAIL_EVENT_TX_PACKET_SENT) != 0u) {
+        if (g_ack_tx_in_flight) {
+            g_ack_tx_in_flight = false;
+        } else {
+            g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
+        }
+    } else if ((events & RAIL_EVENT_TX_CHANNEL_BUSY) != 0u) {
+        if (g_ack_tx_in_flight) {
+            g_ack_tx_in_flight = false;
+        } else {
+            g_tx_poll_state = RAIL_HAL_TX_COMPLETE_CHANNEL_BUSY;
+        }
+    } else if ((events & (RAIL_EVENT_TX_ABORTED
+                          | RAIL_EVENT_TX_BLOCKED
+                          | RAIL_EVENT_TX_UNDERFLOW
+                          | RAIL_EVENT_TX_SCHEDULED_TX_MISSED)) != 0u) {
+        if (g_ack_tx_in_flight) {
+            g_ack_tx_in_flight = false;
+        } else {
+            g_tx_poll_state = RAIL_HAL_TX_COMPLETE_FAULT;
+        }
+    }
+
+    /* 2. Frame start (SFD/PHR detected): latch rx_start_us and arm BCMATCH. */
     if ((events & RAIL_EVENT_RX_SYNC1_DETECT) != 0u) {
         g_rx_start_us = rail_hal_now_us();
         g_bcmatch_fired = false;
@@ -125,7 +153,7 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
         }
     }
 
-    /* 2. BCMATCH pre-EOF trigger: peek PHR + MHR prefix while payload is still on air. */
+    /* 3. BCMATCH pre-EOF trigger: peek PHR + MHR prefix while payload is still on air. */
     if ((events & RAIL_EVENT_RX_FIFO_ALMOST_FULL) != 0u && !g_bcmatch_fired) {
         g_bcmatch_fired = true;
         uint16_t avail = RAIL_GetRxFifoBytesAvailable(handle);
@@ -151,15 +179,18 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
         }
     }
 
-    /* 3. Complete packet received (EOF): extract hardware packet-end timestamp + PSDU. */
+    /* 4. Complete packet received (EOF): drain all completed RX packets in FIFO order. */
     if ((events & RAIL_EVENT_RX_PACKET_RECEIVED) != 0u) {
         RAIL_RxPacketInfo_t pkt_info;
-        RAIL_RxPacketHandle_t pkt_handle = RAIL_GetRxPacketInfo(
-            handle,
-            RAIL_RX_PACKET_HANDLE_NEWEST,
-            &pkt_info);
+        RAIL_RxPacketHandle_t pkt_handle;
 
-        if (pkt_handle != RAIL_RX_PACKET_HANDLE_INVALID) {
+        while ((pkt_handle = RAIL_GetRxPacketInfo(
+                    handle,
+                    RAIL_RX_PACKET_HANDLE_OLDEST,
+                    &pkt_info)) != RAIL_RX_PACKET_HANDLE_INVALID) {
+            if (pkt_info.packetStatus == RAIL_RX_PACKET_RECEIVING) {
+                break;
+            }
             RAIL_RxPacketDetails_t details = {
                 .timeReceived = {
                     .timePosition = RAIL_PACKET_TIME_AT_PACKET_END,
@@ -194,7 +225,7 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
         g_bcmatch_fired = false;
     }
 
-    /* 4. RX abort / frame error / FIFO overflow: cancel any pending BCMATCH ACK plan. */
+    /* 5. RX abort / frame error / FIFO overflow: cancel any pending BCMATCH ACK plan. */
     if ((events & (RAIL_EVENT_RX_PACKET_ABORTED
                    | RAIL_EVENT_RX_FRAME_ERROR
                    | RAIL_EVENT_RX_FIFO_OVERFLOW)) != 0u) {
@@ -202,18 +233,6 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
         if (g_callbacks.on_rx_abort != NULL) {
             g_callbacks.on_rx_abort(g_callbacks.ctx);
         }
-    }
-
-    /* 5. Asynchronous DMA TX completion events. */
-    if ((events & RAIL_EVENT_TX_PACKET_SENT) != 0u) {
-        g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
-    } else if ((events & RAIL_EVENT_TX_CHANNEL_BUSY) != 0u) {
-        g_tx_poll_state = RAIL_HAL_TX_COMPLETE_CHANNEL_BUSY;
-    } else if ((events & (RAIL_EVENT_TX_ABORTED
-                          | RAIL_EVENT_TX_BLOCKED
-                          | RAIL_EVENT_TX_UNDERFLOW
-                          | RAIL_EVENT_TX_SCHEDULED_TX_MISSED)) != 0u) {
-        g_tx_poll_state = RAIL_HAL_TX_COMPLETE_FAULT;
     }
 }
 
@@ -232,6 +251,7 @@ rail_hal_status_t rail_hal_init(
     g_active_channel = (initial_channel >= 11u && initial_channel <= 26u) ? initial_channel : 15u;
     g_active_tx_power_dbm = initial_tx_power_dbm;
     g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+    g_ack_tx_in_flight = false;
     g_last_rail_time_32 = 0u;
     g_time_high_32 = 0u;
 
@@ -397,17 +417,29 @@ rail_hal_status_t rail_hal_transmit_immediate(const uint8_t *frame, size_t len)
     if (st != RAIL_HAL_OK) {
         return st;
     }
-    g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
-    return map_rail_status(
-        RAIL_StartTx(g_rail_handle, g_active_channel, RAIL_TX_OPTIONS_DEFAULT, NULL));
+    CORE_DECLARE_IRQ_STATE;
+    CORE_ENTER_ATOMIC();
+    RAIL_Status_t rst = RAIL_StartTx(
+        g_rail_handle, g_active_channel, RAIL_TX_OPTIONS_DEFAULT, NULL);
+    if (rst == RAIL_STATUS_NO_ERROR) {
+        g_ack_tx_in_flight = false;
+        g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+    }
+    CORE_EXIT_ATOMIC();
+    return map_rail_status(rst);
 #else
     (void)frame;
+    g_ack_tx_in_flight = false;
     g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
     return RAIL_HAL_OK;
 #endif
 }
 
-rail_hal_status_t rail_hal_transmit_at(uint64_t tx_time_us, const uint8_t *frame, size_t len)
+static rail_hal_status_t start_scheduled_tx(
+    uint64_t tx_time_us,
+    const uint8_t *frame,
+    size_t len,
+    bool is_ack_tx)
 {
     if (!g_initialized) {
         return RAIL_HAL_ERR_RADIO_DISABLED;
@@ -431,22 +463,42 @@ rail_hal_status_t rail_hal_transmit_at(uint64_t tx_time_us, const uint8_t *frame
         .mode = RAIL_TIME_ABSOLUTE,
         .txDuringRx = RAIL_SCHEDULED_TX_DURING_RX_POSTPONE_TX,
     };
-    g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+    CORE_DECLARE_IRQ_STATE;
+    CORE_ENTER_ATOMIC();
     RAIL_Status_t rst = RAIL_StartScheduledTx(
         g_rail_handle,
         g_active_channel,
         RAIL_TX_OPTIONS_DEFAULT,
         &sched,
         NULL);
+    if (rst == RAIL_STATUS_NO_ERROR) {
+        if (is_ack_tx) {
+            g_ack_tx_in_flight = true;
+        } else {
+            g_ack_tx_in_flight = false;
+            g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+        }
+    }
+    CORE_EXIT_ATOMIC();
     if (rst == RAIL_STATUS_SCHED_ERROR) {
         return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
     }
     return map_rail_status(rst);
 #else
     (void)frame;
-    g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
+    if (is_ack_tx) {
+        g_ack_tx_in_flight = false;
+    } else {
+        g_ack_tx_in_flight = false;
+        g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
+    }
     return RAIL_HAL_OK;
 #endif
+}
+
+rail_hal_status_t rail_hal_transmit_at(uint64_t tx_time_us, const uint8_t *frame, size_t len)
+{
+    return start_scheduled_tx(tx_time_us, frame, len, true);
 }
 
 rail_hal_status_t rail_hal_transmit_with_cca(
@@ -464,8 +516,15 @@ rail_hal_status_t rail_hal_transmit_with_cca(
     }
     if (csma == NULL || !csma->cca_enabled) {
         return has_tx_time
-            ? rail_hal_transmit_at(tx_time_us, frame, len)
+            ? start_scheduled_tx(tx_time_us, frame, len, false)
             : rail_hal_transmit_immediate(frame, len);
+    }
+
+    if (has_tx_time) {
+        uint64_t now = rail_hal_now_us();
+        if (tx_time_us < now + RAIL_HAL_MIN_SCHEDULE_LEAD_US) {
+            return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
+        }
     }
 
 #ifdef EFR32MG24_GSDK_PRESENT
@@ -480,41 +539,43 @@ rail_hal_status_t rail_hal_transmit_with_cca(
     rail_csma.csmaTries = (uint8_t)(csma->max_backoffs + 1u);
     rail_csma.ccaThreshold = RAIL_HAL_CCA_THRESHOLD_DBM;
 
-    g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
-
+    RAIL_Status_t rst;
+    CORE_DECLARE_IRQ_STATE;
+    CORE_ENTER_ATOMIC();
     if (has_tx_time) {
-        uint64_t now = rail_hal_now_us();
-        if (tx_time_us < now + RAIL_HAL_MIN_SCHEDULE_LEAD_US) {
-            return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
-        }
         RAIL_ScheduleTxConfig_t sched = {
             .when = (RAIL_Time_t)(tx_time_us & 0xFFFFFFFFULL),
             .mode = RAIL_TIME_ABSOLUTE,
             .txDuringRx = RAIL_SCHEDULED_TX_DURING_RX_POSTPONE_TX,
         };
-        RAIL_Status_t rst = RAIL_StartScheduledCcaCsmaTx(
+        rst = RAIL_StartScheduledCcaCsmaTx(
             g_rail_handle,
             g_active_channel,
             RAIL_TX_OPTIONS_DEFAULT,
             &sched,
             &rail_csma,
             NULL);
-        if (rst == RAIL_STATUS_SCHED_ERROR) {
-            return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
-        }
-        return map_rail_status(rst);
+    } else {
+        rst = RAIL_StartCcaCsmaTx(
+            g_rail_handle,
+            g_active_channel,
+            RAIL_TX_OPTIONS_DEFAULT,
+            &rail_csma,
+            NULL);
     }
+    if (rst == RAIL_STATUS_NO_ERROR) {
+        g_ack_tx_in_flight = false;
+        g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+    }
+    CORE_EXIT_ATOMIC();
 
-    return map_rail_status(RAIL_StartCcaCsmaTx(
-        g_rail_handle,
-        g_active_channel,
-        RAIL_TX_OPTIONS_DEFAULT,
-        &rail_csma,
-        NULL));
+    if (has_tx_time && rst == RAIL_STATUS_SCHED_ERROR) {
+        return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
+    }
+    return map_rail_status(rst);
 #else
-    (void)has_tx_time;
-    (void)tx_time_us;
     (void)frame;
+    g_ack_tx_in_flight = false;
     g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
     return RAIL_HAL_OK;
 #endif

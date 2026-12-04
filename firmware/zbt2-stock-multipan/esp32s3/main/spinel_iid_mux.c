@@ -194,6 +194,55 @@ size_t spinel_hdlc_encode(
     return pos;
 }
 
+/*
+ * Decode a Spinel packed unsigned integer (uint21, 1-3 bytes LEB128).
+ * Rejects truncated (>len), >3-byte, and non-canonical overlong encodings
+ * (matching ieee802154-core). Returns number of bytes consumed (1-3), or 0 on error.
+ */
+static size_t spinel_decode_packed_uint21(const uint8_t *buf, size_t len, uint32_t *out_val)
+{
+    if ((buf == NULL) || (out_val == NULL) || (len == 0U)) {
+        return 0U;
+    }
+
+    uint8_t b0 = buf[0];
+    uint32_t val = (uint32_t)(b0 & 0x7FU);
+    if ((b0 & 0x80U) == 0U) {
+        *out_val = val;
+        return 1U;
+    }
+
+    if (len < 2U) {
+        return 0U;
+    }
+    uint8_t b1 = buf[1];
+    val |= ((uint32_t)(b1 & 0x7FU)) << 7;
+    if ((b1 & 0x80U) == 0U) {
+        /* Reject non-canonical overlong 2-byte encoding (val < 0x80) */
+        if (b1 == 0U) {
+            return 0U;
+        }
+        *out_val = val;
+        return 2U;
+    }
+
+    if (len < 3U) {
+        return 0U;
+    }
+    uint8_t b2 = buf[2];
+    if ((b2 & 0x80U) != 0U) {
+        /* Reject >3-byte varints (exceeds uint21) */
+        return 0U;
+    }
+    /* Reject non-canonical overlong 3-byte encoding (val < 0x4000) */
+    if (b2 == 0U) {
+        return 0U;
+    }
+    val |= ((uint32_t)(b2 & 0x7FU)) << 14;
+    *out_val = val;
+    return 3U;
+}
+
 size_t spinel_mux_host_to_rcp(
     uint8_t port_iid,
     const uint8_t *in_frame,
@@ -214,14 +263,32 @@ size_t spinel_mux_host_to_rcp(
         return 0U;
     }
 
-    size_t out_len = in_len;
-    bool normalize_zigbee_reset = (port_iid == SPINEL_MUX_IID_ZIGBEE) &&
-                                  (in_frame[1] == SPINEL_CMD_RESET);
-    if (normalize_zigbee_reset && (in_len == 2U)) {
-        out_len = 3U;
+    /* Decode packed uint21 command ID; reject truncated, >3-byte, or overlong varints */
+    uint32_t cmd = 0U;
+    size_t cmd_len = spinel_decode_packed_uint21(in_frame + 1U, in_len - 1U, &cmd);
+    if (cmd_len == 0U) {
+        return 0U;
     }
 
-    if (out_len > out_cap) {
+    uint8_t stamped_hdr = (uint8_t)((in_frame[0] & SPINEL_HEADER_CLEAR_IID) |
+                                    ((port_iid & 0x03U) << SPINEL_HEADER_IID_SHIFT));
+
+    /*
+     * Isolate Zigbee from Thread: Zigbee CMD_RESET must never trigger a
+     * chip-wide hardware/platform/bootloader reset. Canonicalize to exact
+     * 3-byte [hdr_with_iid1, SPINEL_CMD_RESET, SPINEL_RESET_STACK].
+     */
+    if ((port_iid == SPINEL_MUX_IID_ZIGBEE) && (cmd == (uint32_t)SPINEL_CMD_RESET)) {
+        if (out_cap < 3U) {
+            return 0U;
+        }
+        out_frame[0] = stamped_hdr;
+        out_frame[1] = SPINEL_CMD_RESET;
+        out_frame[2] = SPINEL_RESET_STACK;
+        return 3U;
+    }
+
+    if (in_len > out_cap) {
         return 0U;
     }
 
@@ -230,18 +297,8 @@ size_t spinel_mux_host_to_rcp(
     }
 
     /* Stamp port_iid into bits 5..4 of Spinel header byte 0 */
-    out_frame[0] = (uint8_t)((in_frame[0] & SPINEL_HEADER_CLEAR_IID) |
-                             ((port_iid & 0x03U) << SPINEL_HEADER_IID_SHIFT));
-
-    /*
-     * Isolate Zigbee from Thread: Zigbee CMD_RESET must never trigger a
-     * chip-wide hardware/platform/bootloader reset. Force RESET_STACK (0x02).
-     */
-    if (normalize_zigbee_reset) {
-        out_frame[2] = SPINEL_RESET_STACK;
-    }
-
-    return out_len;
+    out_frame[0] = stamped_hdr;
+    return in_len;
 }
 
 size_t spinel_mux_rcp_to_host(

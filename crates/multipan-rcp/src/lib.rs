@@ -5155,4 +5155,107 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn rcp_enable_csl_12_byte_updates_short_and_ext_addr() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+
+        // Initial addresses before 12-byte RcpEnableCsl.
+        let pan_before = rcp.pan_config(Iid::Thread).unwrap();
+        assert_eq!(pan_before.csl_period, 0);
+        assert_eq!(pan_before.short_addr, 0xFFFF);
+        assert_eq!(pan_before.ext_addr, 0);
+
+        // Build 12-byte RcpEnableCsl payload:
+        // [csl_period: u16 LE, short_addr: u16 LE, ext_addr: E (8 bytes BE)]
+        let csl_period: u16 = 3125;
+        let short_addr: u16 = 0x4801;
+        let ext_addr: u64 = 0x1122_3344_5566_7788;
+        let mut payload = [0u8; 12];
+        payload[0..2].copy_from_slice(&csl_period.to_le_bytes());
+        payload[2..4].copy_from_slice(&short_addr.to_le_bytes());
+        payload[4..12].copy_from_slice(&ext_addr.to_be_bytes());
+
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                3,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::RcpEnableCsl),
+                &payload,
+            ))
+            .unwrap();
+        let decoded = decode_spinel_frame(resp.as_bytes()).unwrap();
+        assert_eq!(decoded.header.iid, Iid::Thread);
+        assert_eq!(decoded.cmd, SpinelCmd::PropValueIs);
+        assert_eq!(decoded.prop, Some(SpinelProp::RcpEnableCsl));
+        assert_eq!(decoded.payload, &csl_period.to_le_bytes());
+
+        let pan_after = rcp.pan_config(Iid::Thread).unwrap();
+        assert_eq!(pan_after.csl_period, csl_period);
+        assert_eq!(pan_after.short_addr, short_addr);
+        assert_eq!(pan_after.ext_addr, ext_addr);
+
+        // Subsequent 2-byte RcpEnableCsl updates csl_period without clobbering addresses.
+        let resp2 = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                4,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::RcpEnableCsl),
+                &0u16.to_le_bytes(),
+            ))
+            .unwrap();
+        let decoded2 = decode_spinel_frame(resp2.as_bytes()).unwrap();
+        assert_eq!(decoded2.payload, &0u16.to_le_bytes());
+        let pan_final = rcp.pan_config(Iid::Thread).unwrap();
+        assert_eq!(pan_final.csl_period, 0);
+        assert_eq!(pan_final.short_addr, short_addr);
+        assert_eq!(pan_final.ext_addr, ext_addr);
+    }
+
+    #[test]
+    fn max_csma_retries_u8_max_exhausts_cleanly_on_256th_cca_failure() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        arb.enqueue_raw_with_csma(
+            Iid::Thread,
+            TxPriority::Normal,
+            &[0x41; 20],
+            None,
+            11,
+            true,
+            u8::MAX,
+        )
+        .unwrap();
+
+        let mut t = 1_000u64;
+        for expected_retry in 1..=u8::MAX {
+            let req = match arb.poll_next(t) {
+                ArbiterDecision::Transmit(r) => r,
+                other => panic!("retry {expected_retry}: expected Transmit, got {other:?}"),
+            };
+            assert_eq!(
+                arb.on_cca_failure_at(req, t),
+                CcaFailureOutcome::RetryQueued {
+                    retries: expected_retry,
+                }
+            );
+            t = arb.backoff_until_us();
+        }
+
+        // 256th CCA failure MUST return RetriesExhausted instead of saturating at 255 forever.
+        let final_req = match arb.poll_next(t) {
+            ArbiterDecision::Transmit(r) => r,
+            other => panic!("256th attempt: expected Transmit, got {other:?}"),
+        };
+        assert_eq!(final_req.csma_retries, u8::MAX);
+        assert_eq!(
+            arb.on_cca_failure_at(final_req, t),
+            CcaFailureOutcome::RetriesExhausted {
+                iid: Iid::Thread,
+                tid: 11,
+            }
+        );
+        assert_eq!(arb.poll_next(t + 10_000), ArbiterDecision::Idle);
+    }
 }

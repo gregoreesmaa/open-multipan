@@ -192,7 +192,7 @@ validate_gbl_manifest() {
             [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
             # Standard sha256sum format: "<64-hex>  [*]<filename>"
             if [[ "$line" =~ ^([0-9a-fA-F]{64})[[:space:]]+\*?(.+)$ ]]; then
-                hash="${BASH_REMATCH[1],,}"
+                hash="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')"
                 fname="$(basename "${BASH_REMATCH[2]}")"
                 if [[ "$fname" == "$base" ]]; then
                     expected="$hash"

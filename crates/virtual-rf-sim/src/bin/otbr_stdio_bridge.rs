@@ -788,7 +788,7 @@ impl StdioBridgeState {
                 ));
                 return;
             }
-            if let Ok(ack_hdr) = parse_header_prefix(psdu) {
+            if let Ok(ack_hdr) = parse_header_prefix(&psdu[..psdu.len() - 2]) {
                 if let Some(ack_dsn) = ack_hdr.seq_num {
                     let rcp = &self.rcp;
                     if let Some(slot) = self.pending_ack_wait.iter_mut().find(|slot| {
@@ -981,13 +981,21 @@ impl StdioBridgeState {
                             let after = medium.total_frames();
                             if after > tx_count_before {
                                 let psdu = medium.frame(after - 1).bytes.as_slice();
-                                parse_header_prefix(psdu).ok().and_then(|hdr| {
-                                    if hdr.fcf.ack_request && hdr.fcf.frame_type != FrameType::Ack {
-                                        hdr.seq_num
-                                    } else {
-                                        None
-                                    }
-                                })
+                                if psdu.len() >= 2 {
+                                    parse_header_prefix(&psdu[..psdu.len() - 2]).ok().and_then(
+                                        |hdr| {
+                                            if hdr.fcf.ack_request
+                                                && hdr.fcf.frame_type != FrameType::Ack
+                                            {
+                                                hdr.seq_num
+                                            } else {
+                                                None
+                                            }
+                                        },
+                                    )
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }

@@ -1560,6 +1560,9 @@ impl<H: RadioHal> MultipanRcp<H> {
             SpinelProp::PhyChanSupported => {
                 self.reply_prop(iid, tid, SpinelProp::PhyChanSupported, &PHY_CHANNELS_24GHZ)
             }
+            SpinelProp::PhyChanPreferred => {
+                self.reply_prop(iid, tid, SpinelProp::PhyChanPreferred, &PHY_CHANNELS_24GHZ)
+            }
             SpinelProp::PhyTxPower => {
                 self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[self.tx_power_dbm as u8])
             }
@@ -2126,11 +2129,24 @@ impl<H: RadioHal> MultipanRcp<H> {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
                 let csl_period = u16::from_le_bytes([payload[0], payload[1]]);
+                let addr_update = if payload.len() == 12 {
+                    let short_addr = u16::from_le_bytes([payload[2], payload[3]]);
+                    let Ok(ext_addr) = decode_eui64_be(&payload[4..12]) else {
+                        return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                    };
+                    Some((short_addr, ext_addr))
+                } else {
+                    None
+                };
                 let csl_phase_ref_us = {
                     let Some(pan) = self.pan_config_mut(iid) else {
                         return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                     };
                     pan.csl_period = csl_period;
+                    if let Some((short_addr, ext_addr)) = addr_update {
+                        pan.short_addr = short_addr;
+                        pan.ext_addr = ext_addr;
+                    }
                     pan.csl_phase_ref_us
                 };
                 if self.pending_ack_valid && self.pending_ack.iid == iid {
@@ -3463,6 +3479,20 @@ mod tests {
             &[11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]
         );
 
+        // PhyChanPreferred (0x29 / 41) -> 11..=26 (otbr-agent GetRadioChannelMask)
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueGet,
+            SpinelProp::PhyChanPreferred,
+            &[],
+        );
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::PhyChanPreferred));
+        assert_eq!(
+            f.payload,
+            &[11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]
+        );
+
         // PhyRxSensitivity (0x27) -> [-100i8 as u8]
         let p = send(
             &mut rcp,
@@ -3566,7 +3596,7 @@ mod tests {
             &[(-82i8) as u8]
         );
 
-        // PhyRegionCode (0x29) GET/SET (2-byte LE u16)
+        // PhyRegionCode (0x2C) GET/SET (2-byte LE u16)
         let p = send(
             &mut rcp,
             SpinelCmd::PropValueGet,

@@ -183,7 +183,9 @@ pub enum SpinelProp {
     PhyRssi,
     /// `SPINEL_PROP_PHY_RX_SENSITIVITY` (`39` / `0x27`).
     PhyRxSensitivity,
-    /// `SPINEL_PROP_PHY_REGION_CODE` (`41` / `0x29`).
+    /// `SPINEL_PROP_PHY_CHAN_PREFERRED` (`41` / `0x29`).
+    PhyChanPreferred,
+    /// `SPINEL_PROP_PHY_REGION_CODE` (`44` / `0x2C`).
     PhyRegionCode,
     Mac154Laddr,
     Mac154Saddr,
@@ -217,7 +219,7 @@ pub enum SpinelProp {
     RcpApiVersion,
     /// `SPINEL_PROP_RCP_MIN_HOST_API_VERSION` (`177` / `0xB1`).
     RcpMinHostApiVersion,
-    /// `SPINEL_PROP_THREAD_CHILD_COUNT_MAX` (`0x1508`).
+    /// `SPINEL_PROP_THREAD_CHILD_COUNT_MAX` (`0x150C`).
     MaxChildren,
     /// `SPINEL_PROP_THREAD_CSL_PERIOD` (`0x1529`, `SPINEL_PROP_THREAD_EXT__BEGIN + 41`):
     /// CSL period in microseconds (`L`: `u32 LE`, multiple of 160; `0` disables CSL).
@@ -268,7 +270,8 @@ impl SpinelProp {
             37 => Self::PhyTxPower,
             38 => Self::PhyRssi,
             39 => Self::PhyRxSensitivity,
-            41 => Self::PhyRegionCode,
+            41 => Self::PhyChanPreferred,
+            44 => Self::PhyRegionCode,
             52 => Self::Mac154Laddr,
             53 => Self::Mac154Saddr,
             54 => Self::Mac154PanId,
@@ -288,7 +291,7 @@ impl SpinelProp {
             0x0804 => Self::RcpCslAccuracy,
             0x0805 => Self::RcpCslUncertainty,
             0x120B => Self::RadioCaps,
-            0x1508 => Self::MaxChildren,
+            0x150C => Self::MaxChildren,
             0x1529 => Self::ThreadCslPeriod,
             0x152A => Self::ThreadCslTimeout,
             0x152B => Self::ThreadCslChannel,
@@ -317,7 +320,8 @@ impl SpinelProp {
             Self::PhyTxPower => 37,
             Self::PhyRssi => 38,
             Self::PhyRxSensitivity => 39,
-            Self::PhyRegionCode => 41,
+            Self::PhyChanPreferred => 41,
+            Self::PhyRegionCode => 44,
             Self::Mac154Laddr => 52,
             Self::Mac154Saddr => 53,
             Self::Mac154PanId => 54,
@@ -337,7 +341,7 @@ impl SpinelProp {
             Self::RcpCslUncertainty => 0x0805,
             Self::RcpApiVersion => 176,
             Self::RcpMinHostApiVersion => 177,
-            Self::MaxChildren => 0x1508,
+            Self::MaxChildren => 0x150C,
             Self::ThreadCslPeriod => 0x1529,
             Self::ThreadCslTimeout => 0x152A,
             Self::ThreadCslChannel => 0x152B,
@@ -1253,7 +1257,7 @@ mod tests {
             (SpinelProp::PhyTxPower, 37),
             (SpinelProp::PhyRssi, 38),
             (SpinelProp::PhyRxSensitivity, 39),
-            (SpinelProp::PhyRegionCode, 41),
+            (SpinelProp::PhyRegionCode, 44),
             (SpinelProp::MacRawStreamEnabled, 55),
             (SpinelProp::MacPromiscuousMode, 56),
             (SpinelProp::MacRxOnWhenIdle, 59),
@@ -1269,6 +1273,7 @@ mod tests {
             (SpinelProp::MacSrcMatchEnabled, 0x1303),
             (SpinelProp::MacSrcMatchShortEntries, 0x1304),
             (SpinelProp::MacSrcMatchExtEntries, 0x1305),
+            (SpinelProp::MaxChildren, 0x150C),
             (SpinelProp::ThreadCslPeriod, 0x1529),
             (SpinelProp::ThreadCslTimeout, 0x152A),
             (SpinelProp::ThreadCslChannel, 0x152B),

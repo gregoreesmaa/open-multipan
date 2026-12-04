@@ -466,6 +466,7 @@ export class StormShaperExtension {
         );
 
         this._boundOnMQTTMessage = (data) => this._onMQTTMessage(data);
+        this._originalEmitMQTTMessage = null;
     }
 
     async start() {
@@ -475,7 +476,18 @@ export class StormShaperExtension {
             `maxRetries=${this.core.config.maxRetries})`,
         );
 
-        if (typeof this.eventBus?.onMQTTMessage === 'function') {
+        if (typeof this.eventBus?.emitMQTTMessage === 'function') {
+            if (!this._originalEmitMQTTMessage) {
+                const originalEmit = this.eventBus.emitMQTTMessage;
+                this._originalEmitMQTTMessage = originalEmit;
+                this.eventBus.emitMQTTMessage = (data) => {
+                    if (this._onMQTTMessage(data)) {
+                        return;
+                    }
+                    return originalEmit.call(this.eventBus, data);
+                };
+            }
+        } else if (typeof this.eventBus?.onMQTTMessage === 'function') {
             this.eventBus.onMQTTMessage(this, this._boundOnMQTTMessage);
         } else if (typeof this.eventBus?.on === 'function') {
             this.eventBus.on('mqttMessage', this._boundOnMQTTMessage);
@@ -484,6 +496,10 @@ export class StormShaperExtension {
 
     async stop() {
         this.core.stop();
+        if (this._originalEmitMQTTMessage && this.eventBus) {
+            this.eventBus.emitMQTTMessage = this._originalEmitMQTTMessage;
+            this._originalEmitMQTTMessage = null;
+        }
         if (typeof this.eventBus?.removeListeners === 'function') {
             this.eventBus.removeListeners(this);
         } else if (typeof this.eventBus?.off === 'function') {
@@ -497,31 +513,35 @@ export class StormShaperExtension {
     }
 
     _onMQTTMessage(data) {
-        if (!data || typeof data.topic !== 'string') return;
+        if (!data || typeof data.topic !== 'string') return false;
         const baseTopic = this._getBaseTopic();
         const prefix = `${baseTopic}/`;
-        if (!data.topic.startsWith(prefix)) return;
+        if (!data.topic.startsWith(prefix)) return false;
 
         const relative = data.topic.slice(prefix.length);
-        if (relative.startsWith('bridge/')) return;
+        if (relative.startsWith('bridge/')) return false;
 
         let entityName = null;
         let payload = null;
+        let subtopicAttr = null;
 
         if (relative.endsWith('/set')) {
             entityName = relative.slice(0, -'/set'.length);
             payload = this._parsePayload(data.message);
-        } else if (relative.endsWith('/set/state')) {
-            entityName = relative.slice(0, -'/set/state'.length);
-            payload = { state: String(data.message ?? '').trim() };
         } else {
-            return;
+            const subMatch = relative.match(/^(.+?)\/set\/([^/]+)$/);
+            if (!subMatch) return false;
+            entityName = subMatch[1];
+            subtopicAttr = subMatch[2];
+            if (subtopicAttr === 'state') {
+                payload = { state: String(data.message ?? '').trim() };
+            }
         }
 
-        if (!entityName || !payload || typeof payload !== 'object') return;
+        if (!entityName) return false;
 
         const entity = this.zigbee?.resolveEntity?.(entityName);
-        if (!entity) return;
+        if (!entity) return false;
 
         // If a direct group command arrives, supersede any pending per-member verifications.
         if (this._isGroupEntity(entity)) {
@@ -529,10 +549,20 @@ export class StormShaperExtension {
             for (const memberId of members) {
                 this.core.supersede(memberId);
             }
-            return;
+            return false;
         }
 
         const deviceId = entity.name ?? entityName;
+
+        // Any non-state /set/<attribute> subtopic (e.g. /set/brightness, /set/color_temp)
+        // supersedes pending verifications/retries immediately without intercepting.
+        if (subtopicAttr !== null && subtopicAttr !== 'state') {
+            this.core.supersede(deviceId);
+            return false;
+        }
+
+        if (!payload || typeof payload !== 'object') return false;
+
         const keys = Object.keys(payload);
         const isPureOnOff = keys.length === 1 && keys[0] === 'state';
         const normalized = isPureOnOff ? normalizeState(payload.state) : null;
@@ -540,14 +570,14 @@ export class StormShaperExtension {
         if (isPureOnOff && normalized !== null) {
             const groupIds = this._getDeviceGroups(deviceId, entity);
             if (groupIds.length > 0) {
-                this.core.enqueue(deviceId, normalized, groupIds);
-                return;
+                return this.core.enqueue(deviceId, normalized, groupIds);
             }
         }
 
         // Any non-binary command (e.g. brightness slider drag, color_temp, transition)
         // or ungrouped device command supersedes pending verifications/retries immediately.
         this.core.supersede(deviceId);
+        return false;
     }
 
     _parsePayload(message) {

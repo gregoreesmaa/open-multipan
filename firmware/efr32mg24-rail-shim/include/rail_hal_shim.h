@@ -190,6 +190,58 @@ rail_hal_status_t efr32_cryptoacc_aes128_ecb_encrypt_blocks(
     uint8_t *blocks,
     size_t num_blocks);
 
+/* ---------------------------------------------------------------------------
+ * Rust staticlib (`libefr32mg24_rail_shim.a`) entry points for `main_zbt2.c`
+ * --------------------------------------------------------------------------- */
+
+/**
+ * Initialize the static `MultipanRcp<Efr32RailHal>`, `HdlcDecoder<512>`, UART
+ * TX ring buffer, and register the RAIL ISR callbacks via `rail_hal_init`.
+ */
+void open_multipan_rcp_init(void);
+
+/**
+ * Feed HDLC-Lite bytes received from EUSART0 RX into `HdlcDecoder<512>`,
+ * dispatch complete Spinel frames to `MultipanRcp::handle_spinel_frame`,
+ * and push HDLC-encoded responses into the UART TX ring.
+ */
+void open_multipan_rcp_feed_uart_bytes(const uint8_t *data, size_t len);
+
+/**
+ * Drain up to `max_len` HDLC-Lite bytes from the UART TX ring into `out`
+ * for EUSART0 TX transmission. Returns the number of bytes written.
+ */
+size_t open_multipan_rcp_poll_uart_tx(uint8_t *out, size_t max_len);
+
+/**
+ * Advance the Multi-PAN TX arbiter and poll asynchronous RAIL TX completion,
+ * pushing any TX-done Spinel notification into the UART TX ring.
+ */
+void open_multipan_rcp_tick(void);
+
+/** Exported RAIL ISR callback for `RAIL_EVENT_RX_SYNC1_DETECT`. */
+void open_multipan_on_rx_frame_start(void *ctx);
+
+/** Exported RAIL ISR callback for `RAIL_EVENT_RX_FIFO_ALMOST_FULL` (BCMATCH). */
+void open_multipan_on_header_prefix(
+    void *ctx,
+    const uint8_t *prefix,
+    size_t prefix_len,
+    uint64_t rx_start_us,
+    uint8_t phr_psdu_len);
+
+/** Exported RAIL ISR callback for `RAIL_EVENT_RX_PACKET_RECEIVED` (EOF). */
+void open_multipan_on_frame_received(
+    void *ctx,
+    const uint8_t *psdu,
+    size_t psdu_len,
+    uint64_t rx_end_us,
+    int8_t rssi_dbm,
+    uint8_t lqi);
+
+/** Exported RAIL ISR callback for RX abort / frame error / FIFO overflow. */
+void open_multipan_on_rx_abort(void *ctx);
+
 #ifdef __cplusplus
 }
 #endif

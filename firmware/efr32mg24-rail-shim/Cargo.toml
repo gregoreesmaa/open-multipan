@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "efr32mg24-rail-shim"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "no_std Silicon Labs EFR32MG24 RAIL + CRYPTOACC staticlib shim for open-multipan"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+ieee802154-core = { path = "../../crates/ieee802154-core", default-features = false }
+multipan-rcp = { path = "../../crates/multipan-rcp", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"

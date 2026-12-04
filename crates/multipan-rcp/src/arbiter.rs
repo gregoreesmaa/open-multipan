@@ -820,13 +820,13 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     /// clears any expired scheduled `tx_time_us`, and re-queues `req` at the front of its queue.
     /// Drops the frame if `max_csma_retries` has been exceeded.
     pub fn on_cca_failure_at(&mut self, mut req: TxRequest, now_us: u64) -> CcaFailureOutcome {
-        req.csma_retries = req.csma_retries.saturating_add(1);
-        if req.csma_retries > req.max_csma_retries {
+        if req.csma_retries >= req.max_csma_retries {
             return CcaFailureOutcome::RetriesExhausted {
                 iid: req.iid,
                 tid: req.tid,
             };
         }
+        req.csma_retries += 1;
         let retries = req.csma_retries;
         let be = 3u8.saturating_add(retries - 1).min(5);
         let slots = self.next_rand() % (1u32 << be);

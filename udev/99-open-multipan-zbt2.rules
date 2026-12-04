@@ -26,6 +26,9 @@ ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=
 # Generic Espressif ESP32-S3 Open-MultiPAN development composite PID (303a:4001)
 ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="4001", \
     ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
+# Espressif ESP32-S3 Open-MultiPAN composite PID (303a:8001)
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="8001", \
+    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
 
 # ------------------------------------------------------------------------------
 # 2. Stable symlinks & permissions for Nabu Casa Connect ZBT-2 (303a:831a)
@@ -53,6 +56,21 @@ SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="4001", ENV{ID_USB_
 
 # CDC-ACM 1 (Interface 02): Zigbee / zigbee-herdsman zoh or ZHA (Spinel IID 1)
 SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="4001", ENV{ID_USB_INTERFACE_NUM}=="02", \
+    ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", \
+    MODE="0660", GROUP="dialout", TAG+="uaccess", \
+    SYMLINK+="open-multipan-zigbee"
+
+# ------------------------------------------------------------------------------
+# 4. Stable symlinks & permissions for ESP32-S3 Open-MultiPAN Composite (303a:8001)
+# ------------------------------------------------------------------------------
+# CDC-ACM 0 (Interface 00): Thread / otbr-agent (Spinel IID 0)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="8001", ENV{ID_USB_INTERFACE_NUM}=="00", \
+    ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", \
+    MODE="0660", GROUP="dialout", TAG+="uaccess", \
+    SYMLINK+="open-multipan-thread"
+
+# CDC-ACM 1 (Interface 02): Zigbee / zigbee-herdsman zoh or ZHA (Spinel IID 1)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="8001", ENV{ID_USB_INTERFACE_NUM}=="02", \
     ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", \
     MODE="0660", GROUP="dialout", TAG+="uaccess", \
     SYMLINK+="open-multipan-zigbee"

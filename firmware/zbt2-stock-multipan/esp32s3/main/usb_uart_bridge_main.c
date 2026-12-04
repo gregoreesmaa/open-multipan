@@ -96,15 +96,28 @@ static uint8_t s_data_bits_active = 8;
 static volatile bool s_cmd_mode_enabled = false;
 static volatile bool s_in_boot = false;
 static volatile bool s_reset_uart_decoder = false;
+static volatile bool s_shutting_down = false;
+
+typedef enum {
+    CTRL_ACTION_NONE = 0,
+    CTRL_ACTION_ESP_BOOTLOADER,
+    CTRL_ACTION_ESP_REBOOT,
+    CTRL_ACTION_MG24_BOOTLOADER,
+    CTRL_ACTION_MG24_REBOOT,
+} ctrl_action_t;
 
 static RingbufHandle_t s_usb_tx_ringbuf[SPINEL_MUX_NUM_PORTS] = {NULL, NULL};
 static RingbufHandle_t s_uart_tx_ringbuf = NULL;
-static SemaphoreHandle_t s_trigger_bootloader = NULL;
+static QueueHandle_t s_ctrl_action_queue = NULL;
 static TaskHandle_t s_usb_tx_handle[SPINEL_MUX_NUM_PORTS] = {NULL, NULL};
 
-/* Per-CDC streaming HDLC decoders (accessed only from TinyUSB task context) */
+/* Per-CDC TX scratch buffers (kept off FreeRTOS task stacks) */
+static uint8_t s_usb_tx_buf[SPINEL_MUX_NUM_PORTS][USB_TX_BUF_SIZE];
+
+/* Per-CDC streaming HDLC decoders and command-mode latch (TinyUSB task context only) */
 static spinel_hdlc_decoder_t s_cdc_decoders[SPINEL_MUX_NUM_PORTS];
 static bool s_cdc_prev_dtr[SPINEL_MUX_NUM_PORTS] = {false, false};
+static uint8_t s_cmd_pending = 0;
 
 static bool board_mg24_reset_gpio_init(void)
 {
@@ -151,7 +164,7 @@ static bool board_mg24_reset_gpio_init(void)
 
 static void usb_tx_enqueue(uint8_t port_iid, const uint8_t *data, size_t len)
 {
-    if ((port_iid >= SPINEL_MUX_NUM_PORTS) || (len == 0U)) {
+    if (s_shutting_down || (port_iid >= SPINEL_MUX_NUM_PORTS) || (len == 0U)) {
         return;
     }
     BaseType_t res = xRingbufferSend(s_usb_tx_ringbuf[port_iid], data, len, 0);
@@ -174,9 +187,19 @@ static void uart_tx_enqueue_frame(const uint8_t *data, size_t len)
     }
 }
 
+static void post_ctrl_action(ctrl_action_t action)
+{
+    if (s_ctrl_action_queue != NULL) {
+        if (xQueueSend(s_ctrl_action_queue, &action, 0) != pdTRUE) {
+            ESP_LOGW(TAG, "Control action queue full, dropped action %d", (int)action);
+        }
+    }
+}
+
 static void set_uart_baudrate(uint32_t baud)
 {
     if (s_baud_rate_active != baud) {
+        uart_wait_tx_done(BOARD_UART_PORT, pdMS_TO_TICKS(100));
         if (uart_set_baudrate(BOARD_UART_PORT, CFG_BAUD_RATE(baud)) == ESP_OK) {
             s_baud_rate_active = baud;
             ESP_LOGI(TAG, "UART baudrate set to %" PRIu32, baud);
@@ -204,8 +227,6 @@ static void reboot_mg24(void)
     ESP_LOGW(TAG, "Rebooting MG24 (restoring %u baud MultiPAN mode)", (unsigned)BOARD_UART_DEFAULT_BAUD);
     s_in_boot = false;
     set_uart_baudrate(BOARD_UART_DEFAULT_BAUD);
-    spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
-    spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
     s_reset_uart_decoder = true;
 
     gpio_set_level(BOARD_MG24_RESET_PIN, 0);
@@ -242,58 +263,87 @@ void tud_cdc_tx_complete_cb(const uint8_t itf)
 
 static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
 {
-    switch (rx_buf[0]) {
-        case 'I':
-        case 'i': {
-            const esp_app_desc_t *app_desc = esp_app_get_description();
-            char info_buf[96];
-            int len = snprintf(info_buf, sizeof(info_buf), "USB2UART bridge\r\nversion %s\r\n", app_desc->version);
-            if (len > 0) {
-                usb_tx_enqueue(TINYUSB_CDC_ACM_0, (const uint8_t *)info_buf, (size_t)len);
+    for (size_t i = 0U; i < rx_size; i++) {
+        uint8_t ch = rx_buf[i];
+        if ((ch == '\r') || (ch == '\n')) {
+            continue;
+        }
+
+        if (s_cmd_pending != 0U) {
+            uint8_t first = s_cmd_pending;
+            s_cmd_pending = 0U;
+
+            if ((first == 'B') || (first == 'b')) {
+                if ((ch == 'e') || (ch == 'E')) {
+                    ESP_LOGW(TAG, "Invoking ESP32-S3 ROM USB Download Bootloader");
+                    post_ctrl_action(CTRL_ACTION_ESP_BOOTLOADER);
+                } else if ((ch == 'z') || (ch == 'Z')) {
+                    s_in_boot = true;
+                    post_ctrl_action(CTRL_ACTION_MG24_BOOTLOADER);
+                } else {
+                    ESP_LOGW(TAG, "Unknown command: %c%c", (char)first, (char)ch);
+                }
+            } else if ((first == 'R') || (first == 'r')) {
+                if ((ch == 'e') || (ch == 'E')) {
+                    ESP_LOGW(TAG, "Scheduling ESP32-S3 reboot");
+                    post_ctrl_action(CTRL_ACTION_ESP_REBOOT);
+                } else if ((ch == 'z') || (ch == 'Z')) {
+                    /* Reset CDC decoders in TinyUSB task context before deferring GPIO reset */
+                    spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
+                    spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
+                    s_in_boot = false;
+                    s_reset_uart_decoder = true;
+                    post_ctrl_action(CTRL_ACTION_MG24_REBOOT);
+                } else {
+                    ESP_LOGW(TAG, "Unknown command: %c%c", (char)first, (char)ch);
+                }
             }
-            /* Do not exit command mode on 'i' */
+
+            s_cmd_mode_enabled = false;
+            ESP_LOGW(TAG, "Exited command mode");
             return;
         }
-        case 'B':
-        case 'b':
-            if (rx_size >= 2U && (rx_buf[1] == 'e' || rx_buf[1] == 'E')) {
-                ESP_LOGW(TAG, "Invoking ESP32-S3 ROM USB Download Bootloader");
-                xSemaphoreGive(s_trigger_bootloader);
-            } else if (rx_size >= 2U && (rx_buf[1] == 'z' || rx_buf[1] == 'Z')) {
-                enter_mg24_bootloader();
-            } else {
-                ESP_LOGW(TAG, "Unknown command: %c%c", rx_buf[0], rx_size >= 2U ? rx_buf[1] : '?');
-            }
-            break;
-        case 'R':
-        case 'r':
-            if (rx_size >= 2U && (rx_buf[1] == 'e' || rx_buf[1] == 'E')) {
-                ESP_LOGW(TAG, "Rebooting ESP32-S3");
-                esp_restart();
-            } else if (rx_size >= 2U && (rx_buf[1] == 'z' || rx_buf[1] == 'Z')) {
-                reboot_mg24();
-            } else {
-                ESP_LOGW(TAG, "Unknown command: %c%c", rx_buf[0], rx_size >= 2U ? rx_buf[1] : '?');
-            }
-            break;
-        case 'X':
-        case 'x':
-            /* Exit command mode without doing anything */
-            break;
-        default:
-            ESP_LOGW(TAG, "Unknown command: %c", rx_buf[0]);
-            break;
-    }
 
-    s_cmd_mode_enabled = false;
-    ESP_LOGW(TAG, "Exited command mode");
+        switch (ch) {
+            case 'I':
+            case 'i': {
+                const esp_app_desc_t *app_desc = esp_app_get_description();
+                char info_buf[96];
+                int len = snprintf(info_buf, sizeof(info_buf), "USB2UART bridge\r\nversion %s\r\n", app_desc->version);
+                if (len > 0) {
+                    usb_tx_enqueue(TINYUSB_CDC_ACM_0, (const uint8_t *)info_buf, (size_t)len);
+                }
+                /* Do not exit command mode on 'i' */
+                continue;
+            }
+            case 'B':
+            case 'b':
+            case 'R':
+            case 'r':
+                /* Latch first byte so interactive 1-byte transfers ('b' then 'e'/'z') work */
+                s_cmd_pending = ch;
+                continue;
+            case 'X':
+            case 'x':
+                /* Exit command mode without doing anything */
+                break;
+            default:
+                ESP_LOGW(TAG, "Unknown command: %c", (char)ch);
+                break;
+        }
+
+        s_cmd_pending = 0U;
+        s_cmd_mode_enabled = false;
+        ESP_LOGW(TAG, "Exited command mode");
+        return;
+    }
 }
 
 static void tinyusb_cdc_rx_callback(int itf, cdcacm_event_t *event)
 {
     (void)event;
 
-    if ((itf < 0) || (itf >= (int)SPINEL_MUX_NUM_PORTS)) {
+    if (s_shutting_down || (itf < 0) || (itf >= (int)SPINEL_MUX_NUM_PORTS)) {
         return;
     }
 
@@ -359,7 +409,7 @@ static void tinyusb_cdc_rx_callback(int itf, cdcacm_event_t *event)
 
 static void tinyusb_cdc_line_state_changed_callback(int itf, cdcacm_event_t *event)
 {
-    if ((itf < 0) || (itf >= (int)SPINEL_MUX_NUM_PORTS)) {
+    if (s_shutting_down || (itf < 0) || (itf >= (int)SPINEL_MUX_NUM_PORTS)) {
         return;
     }
 
@@ -425,6 +475,7 @@ static void tinyusb_cdc_line_coding_changed_callback(int itf, cdcacm_event_t *ev
             (sizeof(MAGIC_CMDMODE_TRIGGER_BAUDRATES) / sizeof(MAGIC_CMDMODE_TRIGGER_BAUDRATES[0]))) {
             ESP_LOGW(TAG, "Enabling command mode");
             magic_cmdmode_trigger_stage = 0U;
+            s_cmd_pending = 0U;
             s_cmd_mode_enabled = true;
 
             /* Send 'cmd> ' prompt on CDC 0 so host tools detect command mode */
@@ -512,33 +563,45 @@ static esp_err_t ringbuf_read_bytes(
 static void usb_tx_task(void *arg)
 {
     tinyusb_cdcacm_itf_t itf = (tinyusb_cdcacm_itf_t)(intptr_t)arg;
-    uint8_t data[USB_TX_BUF_SIZE];
+    uint8_t *data = s_usb_tx_buf[itf];
 
     while (1) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (s_shutting_down) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
 
-        while (1) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+
+        while (!s_shutting_down) {
             size_t tx_data_size = 0U;
             esp_err_t ret = ringbuf_read_bytes(
-                s_usb_tx_ringbuf[itf], data, sizeof(data), &tx_data_size, 0
+                s_usb_tx_ringbuf[itf], data, USB_TX_BUF_SIZE, &tx_data_size, 0
             );
             if ((ret != ESP_OK) || (tx_data_size == 0U)) {
                 break;
+            }
+
+            if (!tud_cdc_n_ready((uint8_t)itf)) {
+                /* Skip write_queue/write_flush cleanly while host port is not ready */
+                continue;
             }
 
             ESP_LOGD(TAG, "CDC%d TX: %u bytes", (int)itf, (unsigned)tx_data_size);
             ESP_LOG_BUFFER_HEXDUMP(TAG, data, tx_data_size, ESP_LOG_VERBOSE);
 
             const uint8_t *data_head = data;
-            while (tx_data_size > 0U) {
+            while ((tx_data_size > 0U) && !s_shutting_down) {
+                if (!tud_cdc_n_ready((uint8_t)itf)) {
+                    break;
+                }
                 size_t queued = tinyusb_cdcacm_write_queue(itf, data_head, tx_data_size);
                 tx_data_size -= queued;
                 data_head += queued;
 
-                esp_err_t flush_ret = tinyusb_cdcacm_write_flush(itf, pdMS_TO_TICKS(10));
+                esp_err_t flush_ret = tinyusb_cdcacm_write_flush(itf, pdMS_TO_TICKS(75));
                 if (flush_ret != ESP_OK) {
                     ESP_LOGD(TAG, "CDC%d TX flush timeout/disconnected", (int)itf);
-                    tud_cdc_n_write_clear((uint8_t)itf);
                     break;
                 }
             }
@@ -560,7 +623,16 @@ static void uart_rx_task(void *arg)
     uart_event_t event;
 
     while (1) {
-        if (!xQueueReceive(uart_queue, (void *)&event, portMAX_DELAY)) {
+        if (s_shutting_down) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        if (!xQueueReceive(uart_queue, (void *)&event, pdMS_TO_TICKS(100))) {
+            continue;
+        }
+
+        if (s_shutting_down) {
             continue;
         }
 
@@ -571,7 +643,7 @@ static void uart_rx_task(void *arg)
 
         switch (event.type) {
             case UART_DATA:
-                while (1) {
+                while (!s_shutting_down) {
                     int rx_data_size = uart_read_bytes(
                         BOARD_UART_PORT, rx_buf, MIN((size_t)UART_RX_BUF_SIZE, event.size), 0
                     );
@@ -645,26 +717,54 @@ static void uart_tx_task(void *arg)
         }
 
         vRingbufferReturnItem(s_uart_tx_ringbuf, (void *)item);
-        ESP_ERROR_CHECK(uart_wait_tx_done(BOARD_UART_PORT, portMAX_DELAY));
     }
 }
 
 static void bootloader_reset_task(void *arg)
 {
     (void)arg;
-    xSemaphoreTake(s_trigger_bootloader, portMAX_DELAY);
+    ctrl_action_t action = CTRL_ACTION_NONE;
 
-    /* Give the USB stack time to finish ACK before uninstalling */
-    vTaskDelay(pdMS_TO_TICKS(500));
+    while (1) {
+        if (xQueueReceive(s_ctrl_action_queue, &action, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
 
-    ESP_LOGW(TAG, "Uninstalling TinyUSB driver");
-    tinyusb_driver_uninstall();
+        switch (action) {
+            case CTRL_ACTION_ESP_BOOTLOADER:
+                s_shutting_down = true;
+                /* Wait for active usb_tx loops to exit cleanly and USB ACK to finish */
+                vTaskDelay(pdMS_TO_TICKS(500));
 
-    vTaskDelay(pdMS_TO_TICKS(500));
+                ESP_LOGW(TAG, "Uninstalling TinyUSB driver");
+                tinyusb_driver_uninstall();
 
-    ESP_LOGW(TAG, "Triggering ESP32-S3 ROM USB Download Bootloader");
-    REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
-    esp_restart();
+                vTaskDelay(pdMS_TO_TICKS(500));
+
+                ESP_LOGW(TAG, "Triggering ESP32-S3 ROM USB Download Bootloader");
+                REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+                esp_restart();
+                break;
+
+            case CTRL_ACTION_ESP_REBOOT:
+                s_shutting_down = true;
+                vTaskDelay(pdMS_TO_TICKS(100));
+                ESP_LOGW(TAG, "Rebooting ESP32-S3");
+                esp_restart();
+                break;
+
+            case CTRL_ACTION_MG24_BOOTLOADER:
+                enter_mg24_bootloader();
+                break;
+
+            case CTRL_ACTION_MG24_REBOOT:
+                reboot_mg24();
+                break;
+
+            default:
+                break;
+        }
+    }
 }
 
 void app_main(void)
@@ -695,8 +795,8 @@ void app_main(void)
 
     board_mg24_reset_gpio_init();
 
-    s_trigger_bootloader = xSemaphoreCreateBinary();
-    assert(s_trigger_bootloader != NULL);
+    s_ctrl_action_queue = xQueueCreate(4, sizeof(ctrl_action_t));
+    assert(s_ctrl_action_queue != NULL);
 
     for (uint8_t i = 0U; i < SPINEL_MUX_NUM_PORTS; i++) {
         s_usb_tx_ringbuf[i] = xRingbufferCreate(USB_TX_BUF_SIZE, RINGBUF_TYPE_BYTEBUF);
@@ -747,7 +847,7 @@ void app_main(void)
     };
 
     tinyusb_config_t tusb_cfg = {
-        .descriptor = NULL,
+        .device_descriptor = NULL,
         .string_descriptor = string_descriptor,
         .string_descriptor_count = 6,
         .external_phy = false
@@ -776,7 +876,7 @@ void app_main(void)
     xTaskCreate(usb_tx_task, "usb_tx0", stack_size, (void *)(intptr_t)TINYUSB_CDC_ACM_0, 4, &s_usb_tx_handle[0]);
     xTaskCreate(usb_tx_task, "usb_tx1", stack_size, (void *)(intptr_t)TINYUSB_CDC_ACM_1, 4, &s_usb_tx_handle[1]);
     xTaskCreate(uart_tx_task, "uart_tx", stack_size, NULL, 4, NULL);
-    xTaskCreate(bootloader_reset_task, "bootloader_reset", 2048, NULL, 4, NULL);
+    xTaskCreate(bootloader_reset_task, "bootloader_reset", 4096, NULL, 4, NULL);
 
     vTaskDelay(pdMS_TO_TICKS(500));
 

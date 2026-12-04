@@ -262,6 +262,87 @@ static void test_zigbee_cmd_reset_normalization(void)
     ASSERT_EQ_U(out[2], SPINEL_RESET_PLATFORM);
 }
 
+static void test_packed_uint21_cmd_validation_and_overlong_reset_isolation(void)
+{
+    uint8_t out[16];
+
+    /* 1) Overlong 2-byte CMD_RESET [0x80, 0x81, 0x00, 0x01] on CDC 1 MUST be rejected */
+    const uint8_t overlong_2b_reset[] = {0x80, 0x81, 0x00, SPINEL_RESET_PLATFORM};
+    ASSERT_EQ_U(
+        spinel_mux_host_to_rcp(
+            SPINEL_MUX_IID_ZIGBEE, overlong_2b_reset, sizeof(overlong_2b_reset), out, sizeof(out)
+        ),
+        0U
+    );
+
+    /* 2) Overlong 3-byte CMD_RESET [0x80, 0x81, 0x80, 0x00, 0x01] on CDC 1 MUST be rejected */
+    const uint8_t overlong_3b_reset[] = {0x80, 0x81, 0x80, 0x00, SPINEL_RESET_PLATFORM};
+    ASSERT_EQ_U(
+        spinel_mux_host_to_rcp(
+            SPINEL_MUX_IID_ZIGBEE, overlong_3b_reset, sizeof(overlong_3b_reset), out, sizeof(out)
+        ),
+        0U
+    );
+
+    /* 3) Non-canonical overlong varints are rejected for all commands and ports (matches ieee802154-core) */
+    ASSERT_EQ_U(
+        spinel_mux_host_to_rcp(
+            SPINEL_MUX_IID_THREAD, overlong_2b_reset, sizeof(overlong_2b_reset), out, sizeof(out)
+        ),
+        0U
+    );
+    const uint8_t overlong_prop_get[] = {0x82, 0x82, 0x00, 0x01};
+    ASSERT_EQ_U(
+        spinel_mux_host_to_rcp(
+            SPINEL_MUX_IID_THREAD, overlong_prop_get, sizeof(overlong_prop_get), out, sizeof(out)
+        ),
+        0U
+    );
+
+    /* 4) Truncated varints (1-byte and 2-byte with continuation bit set) -> rejected */
+    const uint8_t trunc_1b[] = {0x80, 0x81};
+    ASSERT_EQ_U(
+        spinel_mux_host_to_rcp(SPINEL_MUX_IID_ZIGBEE, trunc_1b, sizeof(trunc_1b), out, sizeof(out)),
+        0U
+    );
+    const uint8_t trunc_2b[] = {0x80, 0x81, 0x80};
+    ASSERT_EQ_U(
+        spinel_mux_host_to_rcp(SPINEL_MUX_IID_ZIGBEE, trunc_2b, sizeof(trunc_2b), out, sizeof(out)),
+        0U
+    );
+
+    /* 5) >3-byte varint (4-byte LEB128 exceeds uint21) -> rejected */
+    const uint8_t too_long_4b[] = {0x80, 0x81, 0x80, 0x80, 0x01};
+    ASSERT_EQ_U(
+        spinel_mux_host_to_rcp(
+            SPINEL_MUX_IID_ZIGBEE, too_long_4b, sizeof(too_long_4b), out, sizeof(out)
+        ),
+        0U
+    );
+
+    /* 6) Valid canonical 2-byte (cmd=0x80) and 3-byte (cmd=0x4000) packed uint21 commands pass */
+    const uint8_t valid_2b[] = {0x83, 0x80, 0x01, 0xAA};
+    size_t len = spinel_mux_host_to_rcp(
+        SPINEL_MUX_IID_ZIGBEE, valid_2b, sizeof(valid_2b), out, sizeof(out)
+    );
+    ASSERT_EQ_U(len, sizeof(valid_2b));
+    ASSERT_EQ_U(out[0], 0x93U);
+    ASSERT_EQ_U(out[1], 0x80U);
+    ASSERT_EQ_U(out[2], 0x01U);
+    ASSERT_EQ_U(out[3], 0xAAU);
+
+    const uint8_t valid_3b[] = {0x84, 0x80, 0x80, 0x01, 0xBB};
+    len = spinel_mux_host_to_rcp(
+        SPINEL_MUX_IID_THREAD, valid_3b, sizeof(valid_3b), out, sizeof(out)
+    );
+    ASSERT_EQ_U(len, sizeof(valid_3b));
+    ASSERT_EQ_U(out[0], 0x84U);
+    ASSERT_EQ_U(out[1], 0x80U);
+    ASSERT_EQ_U(out[2], 0x80U);
+    ASSERT_EQ_U(out[3], 0x01U);
+    ASSERT_EQ_U(out[4], 0xBBU);
+}
+
 static void test_rcp_to_host_demux_and_stripping(void)
 {
     uint8_t port_iid = 0xFFU;
@@ -871,6 +952,7 @@ int main(void)
     RUN_TEST(test_hdlc_fcs_error_and_overflow);
     RUN_TEST(test_host_to_rcp_iid_stamping);
     RUN_TEST(test_zigbee_cmd_reset_normalization);
+    RUN_TEST(test_packed_uint21_cmd_validation_and_overlong_reset_isolation);
     RUN_TEST(test_rcp_to_host_demux_and_stripping);
     RUN_TEST(test_dtr_reset_stack_builder);
     RUN_TEST(test_10k_dual_stack_chaos_simulation);
