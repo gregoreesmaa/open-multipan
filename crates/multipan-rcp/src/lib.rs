@@ -682,7 +682,7 @@ mod tests {
             6,
             SpinelCmd::PropValueInsert,
             Some(SpinelProp::MacSrcMatchExtEntries),
-            &0x1234_5678_9ABC_DEF0u64.to_le_bytes(),
+            &0x1234_5678_9ABC_DEF0u64.to_be_bytes(),
         ))
         .unwrap();
         rcp.handle_spinel_frame(&spinel_cmd(
@@ -3191,7 +3191,7 @@ mod tests {
             1,
             SpinelCmd::PropValueRemove,
             Some(SpinelProp::MacSrcMatchExtEntries),
-            &child_ext.to_le_bytes(),
+            &child_ext.to_be_bytes(),
         ))
         .unwrap();
         let out2 = rcp.on_frame_received(&raw[..len], rx_end_us + 10_000);
@@ -3831,5 +3831,234 @@ mod tests {
         assert_eq!(&on_air[..raw_len - 2], &raw_tx[..raw_len - 2]);
         assert_eq!(&on_air[raw_len - 2..raw_len], &expected_fcs);
         assert!(parse_frame(on_air).is_ok());
+    }
+
+    #[test]
+    fn legacy_2006_mac_command_tx_security_keeps_cmd_id_in_aad() {
+        use ieee802154_core::crc::verify_ieee802154_fcs;
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        let key: [u8; 16] = [
+            0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED,
+            0xFE, 0x0F,
+        ];
+        let pan_id: u16 = 0xB18F;
+        let src_ext: u64 = 0xDEAD_BEEF_CAFE_0101;
+        let initial_fc: u32 = 0x0000_0055;
+
+        // Configure Thread PAN via Spinel.
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &pan_id.to_le_bytes(),
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154Laddr),
+            &src_ext.to_be_bytes(),
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacRawStreamEnabled),
+            &[1],
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            4,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::RcpMacFrameCounter),
+            &initial_fc.to_le_bytes(),
+        ))
+        .unwrap();
+
+        let mut key_payload = [0u8; 2 + (2 + 16) * 3];
+        key_payload[0] = 1; // key_id_mode = KeyIndex
+        key_payload[1] = 2; // key_id = 2
+        key_payload[2..4].copy_from_slice(&16u16.to_le_bytes());
+        key_payload[4..20].copy_from_slice(&[0xAA; 16]); // prev
+        key_payload[20..22].copy_from_slice(&16u16.to_le_bytes());
+        key_payload[22..38].copy_from_slice(&key); // curr
+        key_payload[38..40].copy_from_slice(&16u16.to_le_bytes());
+        key_payload[40..56].copy_from_slice(&[0xBB; 16]); // next
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            5,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::RcpMacKey),
+            &key_payload,
+        ))
+        .unwrap();
+
+        // Build IEEE 802.15.4-2006 secured MacCommand (Data Request = 0x04, empty cmd payload,
+        // 4-byte placeholder MIC, 2-byte placeholder FCS).
+        let payload_with_mic_space = [0x04u8, 0, 0, 0, 0];
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::MacCommand,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x17),
+            dst_pan_id: Some(pan_id),
+            dst_addr: Addr::Short(0x0000),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x0401),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(2),
+                frame_counter: Some(0),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: &payload_with_mic_space,
+        };
+        let mut raw_tx = [0u8; 127];
+        let raw_len = build_frame(&fb, &mut raw_tx).unwrap();
+        raw_tx[raw_len - 2] = 0x00;
+        raw_tx[raw_len - 1] = 0x00;
+
+        let tx_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 3,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: false,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut spinel_payload = [0u8; 160];
+        let sp_len =
+            encode_stream_raw_tx(&raw_tx[..raw_len], &tx_meta, &mut spinel_payload).unwrap();
+        let set_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                6,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &spinel_payload[..sp_len],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(set_resp.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_OK]
+        );
+
+        let mut tx_done = [0u8; 64];
+        let (outcome, written) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            outcome,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 6,
+            }
+        );
+        assert!(written.is_some());
+
+        let tx = &rcp.hal().tx_log[0].frame;
+        assert!(verify_ieee802154_fcs(tx));
+        let parsed = parse_frame(tx).expect("transmitted 2006 MacCommand must parse");
+        assert_eq!(
+            tx[parsed.mhr_len], 0x04,
+            "2006 MacCommand ID must remain plaintext in AAD"
+        );
+
+        let nonce = build_nonce(src_ext, initial_fc, SecurityLevel::EncMic32);
+        let aad = &tx[..parsed.mhr_len + 1];
+        let mic = &tx[parsed.mhr_len + 1..tx.len() - 2];
+        let mut empty_payload = [];
+        ccm_star_decrypt(
+            &key,
+            &nonce,
+            aad,
+            &mut empty_payload,
+            mic,
+            SecurityLevel::EncMic32,
+        )
+        .expect("CCM* auth over MHR || CommandID with empty encrypted payload must succeed");
+    }
+
+    #[test]
+    fn mac_raw_stream_disable_preserves_ot_metadata_and_src_match_ext_is_be() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        let pan_id: u16 = 0xB18F;
+        let ext: u64 = 0x0123_4567_89AB_CDEF;
+
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &pan_id.to_le_bytes(),
+        ))
+        .unwrap();
+
+        // Enable then disable raw stream (e.g. SED entering sleep): OT metadata framing must stay enabled.
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacRawStreamEnabled),
+            &[1],
+        ))
+        .unwrap();
+        assert!(rcp.pan_config(Iid::Thread).unwrap().stream_raw_ot_metadata);
+
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacRawStreamEnabled),
+            &[0],
+        ))
+        .unwrap();
+        assert!(
+            rcp.pan_config(Iid::Thread).unwrap().stream_raw_ot_metadata,
+            "disabling MacRawStreamEnabled must preserve stream_raw_ot_metadata"
+        );
+
+        // Insert extended address in big-endian wire order (Spinel EUI-64 convention).
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            4,
+            SpinelCmd::PropValueInsert,
+            Some(SpinelProp::MacSrcMatchExtEntries),
+            &ext.to_be_bytes(),
+        ))
+        .unwrap();
+        assert!(rcp
+            .src_match()
+            .contains(Iid::Thread, pan_id, MatchAddr::Ext(ext)));
+
+        // Remove extended address in big-endian wire order.
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            5,
+            SpinelCmd::PropValueRemove,
+            Some(SpinelProp::MacSrcMatchExtEntries),
+            &ext.to_be_bytes(),
+        ))
+        .unwrap();
+        assert!(!rcp
+            .src_match()
+            .contains(Iid::Thread, pan_id, MatchAddr::Ext(ext)));
     }
 }

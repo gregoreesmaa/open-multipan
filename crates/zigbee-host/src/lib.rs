@@ -39,7 +39,7 @@ pub use aps_zcl::{
 pub use host::{
     HostError, HostEvent, ZigbeeHost, ZigbeeHostConfig, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED,
     MAC_ASSOC_STATUS_PAN_AT_CAPACITY, MAC_ASSOC_STATUS_SUCCESS, MAC_CMD_ASSOCIATION_REQUEST,
-    MAC_CMD_ASSOCIATION_RESPONSE, MAC_CMD_DATA_REQUEST,
+    MAC_CMD_ASSOCIATION_RESPONSE, MAC_CMD_DATA_REQUEST, MAC_TRANSACTION_PERSISTENCE_TIME_US,
 };
 pub use nwk::{
     build_leave_cmd, build_link_status_cmd, build_mtorr_cmd, build_network_status_cmd,
@@ -4371,5 +4371,162 @@ mod tests {
         assert_eq!(c_aps.cluster_id, Some(CLUSTER_ON_OFF));
         let (_, on_off_cmd) = parse_zcl_on_off(&c_nwk.payload[c_aps_len..]).unwrap();
         assert_eq!(on_off_cmd, OnOffCmd::Off);
+    }
+
+    #[test]
+    fn indirect_tx_expires_after_mac_transaction_persistence_time_and_clears_fpb() {
+        assert_eq!(MAC_TRANSACTION_PERSISTENCE_TIME_US, 7_680_000);
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        let child_short: u16 = 0x4242;
+        let child_ieee: u64 = DEVICE_IEEE;
+
+        // Register child short <-> IEEE mapping via ZDO Device_annce.
+        let annce = DeviceAnnce {
+            tsn: 1,
+            nwk_addr: child_short,
+            ieee_addr: child_ieee,
+            capability: 0b0000_0000, // RFD sleepy end device
+        };
+        let mut zdo_aps =
+            ApsHeader::zdo(ApsDeliveryMode::Broadcast, ZDO_DEVICE_ANNCE, 1, false).encode();
+        zdo_aps.extend_from_slice(&annce.encode());
+        let annce_rx = wrap_device_spinel_data(
+            0x1A62,
+            child_short,
+            child_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Data,
+            &zdo_aps,
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&annce_rx, 100_000).unwrap(),
+            HostEvent::DeviceAnnounced(annce)
+        );
+        assert_eq!(host.short_to_ieee(child_short), Some(child_ieee));
+
+        let build_short_data_req = |src_short: u16, seq: u8| -> Vec<u8> {
+            let builder = FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::MacCommand,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2003,
+                    src_addr_mode: AddrMode::Short,
+                },
+                seq_num: Some(seq),
+                dst_pan_id: Some(0x1A62),
+                dst_addr: Addr::Short(COORDINATOR_SHORT_ADDR),
+                src_pan_id: None,
+                src_addr: Addr::Short(src_short),
+                aux_security: None,
+                header_ies: &[],
+                payload: &[MAC_CMD_DATA_REQUEST],
+            };
+            let mut psdu = [0u8; MAX_PSDU_LEN];
+            let len = build_frame(&builder, &mut psdu).unwrap();
+            let sp = SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &psdu[..len],
+            };
+            let mut raw = vec![0u8; len + 16];
+            let sp_len = encode_spinel_frame(&sp, &mut raw).unwrap();
+            raw.truncate(sp_len);
+            raw
+        };
+
+        // 1. Entry polled BEFORE 7_680_000 us succeeds and delivers the PSDU.
+        let t0: u64 = 1_000_000;
+        let fresh_psdu = vec![0x41, 0x88, 0x11, 0xDE, 0xAD];
+        host.enqueue_indirect_tx_at(child_ieee, fresh_psdu.clone(), t0);
+
+        // Just before expiry (age = 7_679_999 us): tick must NOT expire it.
+        assert!(host
+            .tick(t0 + MAC_TRANSACTION_PERSISTENCE_TIME_US - 1)
+            .is_empty());
+
+        let poll_fresh = build_short_data_req(child_short, 1);
+        assert_eq!(
+            host.handle_spinel_rx(&poll_fresh, t0 + MAC_TRANSACTION_PERSISTENCE_TIME_US - 1)
+                .unwrap(),
+            HostEvent::IndirectPoll {
+                device_ieee: child_ieee,
+                frame_sent: true,
+            }
+        );
+        let delivered = host.tick(t0 + MAC_TRANSACTION_PERSISTENCE_TIME_US - 1);
+        assert_eq!(delivered.len(), 1);
+        let del_sp = decode_spinel_frame(&delivered[0]).unwrap();
+        assert_eq!(del_sp.cmd, SpinelCmd::PropValueSet);
+        assert_eq!(del_sp.prop, Some(SpinelProp::StreamRaw));
+        assert_eq!(del_sp.payload, fresh_psdu.as_slice());
+
+        // 2. Entry unpolled past 7_680_000 us is purged by tick(now_us), emits
+        //    PropValueRemove(MacSrcMatchShortEntries, child_short) (+ ext entry),
+        //    and a later DataRequest does NOT deliver the ghost frame!
+        let t1: u64 = 10_000_000;
+        let stale_psdu = vec![0x41, 0x88, 0x22, 0xBA, 0xAD];
+        host.enqueue_indirect_tx_at(child_ieee, stale_psdu, t1);
+
+        let expired_frames = host.tick(t1 + MAC_TRANSACTION_PERSISTENCE_TIME_US);
+        assert_eq!(expired_frames.len(), 2);
+
+        let sp_short = decode_spinel_frame(&expired_frames[0]).unwrap();
+        assert_eq!(sp_short.header.iid, Iid::Zigbee);
+        assert_eq!(sp_short.cmd, SpinelCmd::PropValueRemove);
+        assert_eq!(sp_short.prop, Some(SpinelProp::MacSrcMatchShortEntries));
+        assert_eq!(sp_short.payload, &child_short.to_le_bytes());
+
+        let sp_ext = decode_spinel_frame(&expired_frames[1]).unwrap();
+        assert_eq!(sp_ext.header.iid, Iid::Zigbee);
+        assert_eq!(sp_ext.cmd, SpinelCmd::PropValueRemove);
+        assert_eq!(sp_ext.prop, Some(SpinelProp::MacSrcMatchExtEntries));
+        assert_eq!(sp_ext.payload, &child_ieee.to_be_bytes());
+
+        // Subsequent DataRequest must NOT deliver the expired ghost frame.
+        let poll_after_expiry = build_short_data_req(child_short, 2);
+        assert_eq!(
+            host.handle_spinel_rx(
+                &poll_after_expiry,
+                t1 + MAC_TRANSACTION_PERSISTENCE_TIME_US + 1
+            )
+            .unwrap(),
+            HostEvent::IndirectPoll {
+                device_ieee: child_ieee,
+                frame_sent: false,
+            }
+        );
+        assert!(host
+            .tick(t1 + MAC_TRANSACTION_PERSISTENCE_TIME_US + 1)
+            .is_empty());
+
+        // 3. Direct DataRequest expiry path (poll arrives past 7_680_000 us before tick()):
+        //    must filter out the expired frame, return frame_sent = false, and emit PropValueRemove.
+        let t2: u64 = 30_000_000;
+        host.enqueue_indirect_tx_at(child_ieee, vec![0x41, 0x88, 0x33, 0xCA, 0xFE], t2);
+        let poll_late = build_short_data_req(child_short, 3);
+        assert_eq!(
+            host.handle_spinel_rx(&poll_late, t2 + MAC_TRANSACTION_PERSISTENCE_TIME_US)
+                .unwrap(),
+            HostEvent::IndirectPoll {
+                device_ieee: child_ieee,
+                frame_sent: false,
+            }
+        );
+        let late_cleanup = host.tick(t2 + MAC_TRANSACTION_PERSISTENCE_TIME_US);
+        assert_eq!(late_cleanup.len(), 2);
+        let late_short = decode_spinel_frame(&late_cleanup[0]).unwrap();
+        assert_eq!(late_short.cmd, SpinelCmd::PropValueRemove);
+        assert_eq!(late_short.prop, Some(SpinelProp::MacSrcMatchShortEntries));
+        assert_eq!(late_short.payload, &child_short.to_le_bytes());
     }
 }

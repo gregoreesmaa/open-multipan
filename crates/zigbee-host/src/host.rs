@@ -76,6 +76,19 @@ pub const MAC_BROADCAST_ADDR: u16 = 0xFFFF;
 /// Coordinator short address (`0x0000`).
 pub const COORDINATOR_SHORT_ADDR: u16 = 0x0000;
 
+/// IEEE 802.15.4 `macTransactionPersistenceTime` (7.68 s = `7_680_000` us).
+///
+/// Indirect TX frames unpolled past this deadline are purged and the RCP's
+/// source-match entry is removed so Sleepy End Devices do not stay awake on
+/// a stale Frame Pending Bit (`FPB = 1`).
+pub const MAC_TRANSACTION_PERSISTENCE_TIME_US: u64 = 7_680_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndirectTxEntry {
+    enqueued_at_us: u64,
+    psdu: Vec<u8>,
+}
+
 /// Errors returned by [`ZigbeeHost`] operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostError {
@@ -291,7 +304,7 @@ pub struct ZigbeeHost {
     short_to_ieee: FxHashMap<u16, u64>,
     incoming_frame_counters: FxHashMap<u64, u32>,
     incoming_aps_frame_counters: FxHashMap<u64, u32>,
-    indirect_tx_queue: FxHashMap<u64, Vec<Vec<u8>>>,
+    indirect_tx_queue: FxHashMap<u64, VecDeque<IndirectTxEntry>>,
     install_code_keys: FxHashMap<u64, [u8; 16]>,
     device_link_keys: FxHashMap<u64, [u8; 16]>,
     pending_tclk_keys: FxHashMap<u64, [u8; 16]>,
@@ -388,12 +401,71 @@ impl ZigbeeHost {
     }
 
     /// Enqueue an IEEE 802.15.4 PSDU for indirect transmission to `dst_ieee` when it polls
-    /// via MAC `Data Request` (`0x04`).
-    pub fn enqueue_indirect_tx(&mut self, dst_ieee: u64, psdu: Vec<u8>) {
+    /// via MAC `Data Request` (`0x04`), stamped with `now_us` for IEEE 802.15.4
+    /// `macTransactionPersistenceTime` expiration.
+    pub fn enqueue_indirect_tx_at(&mut self, dst_ieee: u64, psdu: Vec<u8>, now_us: u64) {
         self.indirect_tx_queue
             .entry(dst_ieee)
             .or_default()
-            .push(psdu);
+            .push_back(IndirectTxEntry {
+                enqueued_at_us: now_us,
+                psdu,
+            });
+    }
+
+    /// Enqueue an IEEE 802.15.4 PSDU for indirect transmission to `dst_ieee` when it polls
+    /// via MAC `Data Request` (`0x04`) with an enqueue timestamp of `0`.
+    pub fn enqueue_indirect_tx(&mut self, dst_ieee: u64, psdu: Vec<u8>) {
+        self.enqueue_indirect_tx_at(dst_ieee, psdu, 0);
+    }
+
+    /// Purge any indirect TX entries whose age at `now_us` has reached or exceeded
+    /// [`MAC_TRANSACTION_PERSISTENCE_TIME_US`].
+    ///
+    /// Whenever a child's indirect TX queue becomes empty due to expiration, emits Spinel
+    /// `PropValueRemove` frames for `MacSrcMatchShortEntries` (when the child's short address
+    /// is known) and `MacSrcMatchExtEntries` so the RCP clears `FPB = 1`.
+    pub fn expire_indirect_tx(&mut self, now_us: u64) -> Vec<Vec<u8>> {
+        let mut emptied_children = Vec::new();
+        self.indirect_tx_queue.retain(|&dst_ieee, queue| {
+            let had_entries = !queue.is_empty();
+            queue.retain(|entry| {
+                now_us.saturating_sub(entry.enqueued_at_us) < MAC_TRANSACTION_PERSISTENCE_TIME_US
+            });
+            if had_entries && queue.is_empty() {
+                emptied_children.push(dst_ieee);
+                false
+            } else {
+                !queue.is_empty()
+            }
+        });
+        emptied_children.sort_unstable();
+        let mut frames = Vec::new();
+        for dst_ieee in emptied_children {
+            frames.extend(self.build_src_match_remove_frames(dst_ieee));
+        }
+        frames
+    }
+
+    fn build_src_match_remove_frames(&mut self, dst_ieee: u64) -> Vec<Vec<u8>> {
+        let mut matching_shorts: Vec<u16> = self
+            .short_to_ieee
+            .iter()
+            .filter_map(|(&short, &ieee)| (ieee == dst_ieee).then_some(short))
+            .collect();
+        matching_shorts.sort_unstable();
+
+        let mut frames = Vec::with_capacity(matching_shorts.len() + 1);
+        for short_addr in matching_shorts {
+            frames.push(self.encode_spinel_remove(
+                SpinelProp::MacSrcMatchShortEntries,
+                &short_addr.to_le_bytes(),
+            ));
+        }
+        frames.push(
+            self.encode_spinel_remove(SpinelProp::MacSrcMatchExtEntries, &dst_ieee.to_be_bytes()),
+        );
+        frames
     }
 
     /// Return `true` if Permit-Join is currently open at `now_us`.
@@ -857,11 +929,14 @@ impl ZigbeeHost {
         let mut scheduled = std::mem::take(&mut self.scheduled_scratch);
         scheduled.clear();
         self.shaper.tick_host_into(now_us, &mut scheduled);
-        let mut frames = Vec::with_capacity(self.immediate_tx.len() + scheduled.len());
+        let expired_src_match = self.expire_indirect_tx(now_us);
+        let mut frames =
+            Vec::with_capacity(self.immediate_tx.len() + expired_src_match.len() + scheduled.len());
 
         while let Some(imm) = self.immediate_tx.pop_front() {
             frames.push(imm);
         }
+        frames.extend(expired_src_match);
 
         for item in scheduled.drain(..) {
             match item {
@@ -960,21 +1035,39 @@ impl ZigbeeHost {
                         Addr::None => None,
                     };
                     if let Some(device_ieee) = polling_ieee {
+                        let mut emptied_by_expiry = false;
                         let next_psdu = match self.indirect_tx_queue.get_mut(&device_ieee) {
-                            Some(queue) if !queue.is_empty() => {
-                                let psdu = queue.remove(0);
+                            Some(queue) => {
+                                let mut popped = None;
+                                while let Some(entry) = queue.pop_front() {
+                                    if now_us.saturating_sub(entry.enqueued_at_us)
+                                        >= MAC_TRANSACTION_PERSISTENCE_TIME_US
+                                    {
+                                        emptied_by_expiry = true;
+                                        continue;
+                                    }
+                                    popped = Some(entry.psdu);
+                                    break;
+                                }
                                 if queue.is_empty() {
                                     self.indirect_tx_queue.remove(&device_ieee);
+                                } else {
+                                    emptied_by_expiry = false;
                                 }
-                                Some(psdu)
+                                popped
                             }
-                            _ => None,
+                            None => None,
                         };
                         let frame_sent = if let Some(psdu) = next_psdu {
                             let spinel = self.encode_spinel_set(SpinelProp::StreamRaw, &psdu);
                             self.immediate_tx.push_back(spinel);
                             true
                         } else {
+                            if emptied_by_expiry {
+                                for frame in self.build_src_match_remove_frames(device_ieee) {
+                                    self.immediate_tx.push_back(frame);
+                                }
+                            }
                             false
                         };
                         return Ok(HostEvent::IndirectPoll {
@@ -2001,6 +2094,20 @@ impl ZigbeeHost {
         let frame = SpinelFrame {
             header: SpinelHeader::new(Iid::Zigbee, tid),
             cmd: SpinelCmd::PropValueSet,
+            prop: Some(prop),
+            payload,
+        };
+        let mut out = vec![0u8; payload.len() + 16];
+        let len = encode_spinel_frame(&frame, &mut out).expect("spinel buffer sized");
+        out.truncate(len);
+        out
+    }
+
+    fn encode_spinel_remove(&mut self, prop: SpinelProp, payload: &[u8]) -> Vec<u8> {
+        let tid = self.alloc_spinel_tid();
+        let frame = SpinelFrame {
+            header: SpinelHeader::new(Iid::Zigbee, tid),
+            cmd: SpinelCmd::PropValueRemove,
             prop: Some(prop),
             payload,
         };

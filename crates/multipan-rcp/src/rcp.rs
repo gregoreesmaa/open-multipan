@@ -1765,7 +1765,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                 let Some(pan) = self.pan_config_mut(iid) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
-                pan.stream_raw_ot_metadata = enabled;
+                if enabled {
+                    pan.stream_raw_ot_metadata = true;
+                }
                 self.reply_prop(iid, tid, SpinelProp::MacRawStreamEnabled, &[enabled as u8])
             }
             SpinelProp::MacSrcMatchShortEntries => {
@@ -1925,18 +1927,22 @@ impl<H: RadioHal> MultipanRcp<H> {
                         let tmp_fcs = ieee802154_fcs(&tx_buf[..len - 2]);
                         tx_buf[len - 2..len].copy_from_slice(&tmp_fcs.to_le_bytes());
 
-                        let (aux, prefix_len, mhr_len, mic_len) = {
+                        let (aux, prefix_len, mhr_len, mic_len, is_legacy_mac_cmd) = {
                             let Ok(parsed) = parse_frame(&tx_buf[..len]) else {
                                 return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                             };
                             let Some(aux) = parsed.aux_security else {
                                 return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                             };
+                            let is_legacy_mac_cmd = parsed.prefix.fcf.frame_type
+                                == FrameType::MacCommand
+                                && parsed.prefix.fcf.frame_version != FrameVersion::Ieee2015;
                             (
                                 aux,
                                 parsed.prefix.header_len,
                                 parsed.mhr_len,
                                 aux.sec_level.mic_len(),
+                                is_legacy_mac_cmd,
                             )
                         };
 
@@ -1966,8 +1972,16 @@ impl<H: RadioHal> MultipanRcp<H> {
                             };
                             let nonce = build_nonce(self.pans[idx].ext_addr, fc, aux.sec_level);
                             let payload_end = len - 2 - mic_len;
-                            let (aad, rest) = tx_buf[..len - 2].split_at_mut(mhr_len);
-                            let (payload_slice, mic_out) = rest.split_at_mut(payload_end - mhr_len);
+                            // Per IEEE 802.15.4-2006 §7.6.3.1, the 1-byte Command Frame Identifier
+                            // in legacy (2003/2006) MAC Command frames (e.g., Data Request 0x04)
+                            // is authenticated in AAD (`a`) rather than encrypted in payload (`m`).
+                            let aad_len = if is_legacy_mac_cmd && mhr_len < payload_end {
+                                mhr_len + 1
+                            } else {
+                                mhr_len
+                            };
+                            let (aad, rest) = tx_buf[..len - 2].split_at_mut(aad_len);
+                            let (payload_slice, mic_out) = rest.split_at_mut(payload_end - aad_len);
 
                             let enc_res = if let Some(cipher) =
                                 self.cached_aes[idx].as_ref().filter(|c| c.matches_key(key))
@@ -2094,12 +2108,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                 }
             }
             Some(SpinelProp::MacSrcMatchExtEntries) => {
-                if payload.len() != 8 {
+                let Ok(addr) = decode_eui64_be(payload) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
-                }
-                let mut raw = [0u8; 8];
-                raw.copy_from_slice(payload);
-                let addr = u64::from_le_bytes(raw);
+                };
                 match self.src_match.insert(iid, pan_id, MatchAddr::Ext(addr)) {
                     Ok(_) => {
                         if self.pending_ack_valid && self.pending_ack.iid == iid {
@@ -2139,12 +2150,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                 self.reply_status(iid, tid, SPINEL_STATUS_OK)
             }
             Some(SpinelProp::MacSrcMatchExtEntries) => {
-                if payload.len() != 8 {
+                let Ok(addr) = decode_eui64_be(payload) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
-                }
-                let mut raw = [0u8; 8];
-                raw.copy_from_slice(payload);
-                let addr = u64::from_le_bytes(raw);
+                };
                 if self.src_match.remove(iid, pan_id, MatchAddr::Ext(addr))
                     && self.pending_ack_valid
                     && self.pending_ack.iid == iid

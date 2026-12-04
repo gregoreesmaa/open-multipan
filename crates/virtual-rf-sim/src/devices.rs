@@ -1261,7 +1261,7 @@ impl SimThreadHost {
         self.encode_spinel(
             SpinelCmd::PropValueInsert,
             Some(SpinelProp::MacSrcMatchExtEntries),
-            &ext_addr.to_le_bytes(),
+            &ext_addr.to_be_bytes(),
         )
     }
 

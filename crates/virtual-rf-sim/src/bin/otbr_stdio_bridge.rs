@@ -19,11 +19,17 @@
 //! `--rf-hub-connect <addr>` (or `OPEN_MULTIPAN_RF_HUB_CONNECT=<addr>`) is enabled,
 //! multiple `otbr_stdio_bridge` instances form a virtual 802.15.4 RF medium over TCP
 //! with real over-the-air RX and OpenThread ACK correlation.
+//!
+//! When `--pcap <path>` (or `OPEN_MULTIPAN_PCAP=<path>`) is enabled, every over-the-air
+//! 802.15.4 TX frame (with valid FCS) and incoming RF hub RX frame (including ACKs) is
+//! streamed live to a Wireshark-compatible libpcap `.pcap` file (`DLT 195`,
+//! `LINKTYPE_IEEE802_15_4_WITHFCS`) and flushed after every packet.
 
 use std::cell::RefCell;
-use std::fs::File;
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -41,6 +47,7 @@ use multipan_rcp::{
     SPINEL_STATUS_OK,
 };
 use virtual_rf_sim::medium::{frame_airtime_us, SimRadioHal, VirtualRfMedium};
+use virtual_rf_sim::pcap::{PcapWriter, PCAP_DEFAULT_SNAPLEN};
 use zigbee_host::{ZigbeeHost, ZigbeeHostConfig};
 
 const THREAD_HW_ADDR_BASE: u64 = 0x0012_4B00_0001_0000;
@@ -376,33 +383,90 @@ impl RfHubClient {
     }
 }
 
+struct PcapSink {
+    writer: BufWriter<File>,
+    packet_count: usize,
+}
+
+impl PcapSink {
+    fn create(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file = File::create(path)?;
+        let mut writer = BufWriter::new(file);
+        let global_hdr = PcapWriter::with_capacity(24);
+        writer.write_all(global_hdr.as_bytes())?;
+        writer.flush()?;
+        Ok(Self {
+            writer,
+            packet_count: 0,
+        })
+    }
+
+    fn record_frame(&mut self, timestamp_us: u64, frame_with_fcs: &[u8]) {
+        if frame_with_fcs.is_empty() {
+            return;
+        }
+        let ts_sec = (timestamp_us / 1_000_000) as u32;
+        let ts_usec = (timestamp_us % 1_000_000) as u32;
+        let orig_len = u32::try_from(frame_with_fcs.len()).unwrap_or(u32::MAX);
+        let incl_len = orig_len.min(PCAP_DEFAULT_SNAPLEN);
+
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&ts_sec.to_le_bytes());
+        hdr[4..8].copy_from_slice(&ts_usec.to_le_bytes());
+        hdr[8..12].copy_from_slice(&incl_len.to_le_bytes());
+        hdr[12..16].copy_from_slice(&orig_len.to_le_bytes());
+
+        if self.writer.write_all(&hdr).is_ok()
+            && self
+                .writer
+                .write_all(&frame_with_fcs[..incl_len as usize])
+                .is_ok()
+            && self.writer.flush().is_ok()
+        {
+            self.packet_count += 1;
+        }
+    }
+
+    fn packet_count(&self) -> usize {
+        self.packet_count
+    }
+}
+
+fn stamp_fcs_if_needed<'a>(psdu: &'a [u8], buf: &'a mut [u8; RF_HUB_MAX_PSDU_LEN]) -> &'a [u8] {
+    // Real 802.15.4 hardware computes and appends the 2-byte FCS on TX; OpenThread
+    // Spinel StreamRaw TX leaves placeholder FCS bytes. Stamp a valid FCS if needed so
+    // peer RCPs and Wireshark pass `verify_ieee802154_fcs`.
+    if psdu.len() >= 4 && !verify_ieee802154_fcs(psdu) {
+        let len = psdu.len();
+        buf[..len - 2].copy_from_slice(&psdu[..len - 2]);
+        let fcs = ieee802154_fcs(&buf[..len - 2]).to_le_bytes();
+        buf[len - 2] = fcs[0];
+        buf[len - 1] = fcs[1];
+        &buf[..len]
+    } else {
+        psdu
+    }
+}
+
 enum RfHub {
     Server(RfHubServer),
     Client(RfHubClient),
 }
 
 impl RfHub {
-    fn send_local_tx(&mut self, channel: u8, psdu: &[u8]) {
+    fn send_stamped_tx(&mut self, channel: u8, psdu: &[u8]) {
         if psdu.is_empty() || psdu.len() > RF_HUB_MAX_PSDU_LEN {
             return;
         }
-        // Real 802.15.4 hardware computes and appends the 2-byte FCS on TX; OpenThread
-        // Spinel StreamRaw TX leaves placeholder FCS bytes. Stamp a valid FCS if needed so
-        // peer RCPs pass `verify_ieee802154_fcs`.
-        let mut buf = [0u8; RF_HUB_MAX_PSDU_LEN];
-        let to_send = if psdu.len() >= 4 && !verify_ieee802154_fcs(psdu) {
-            let len = psdu.len();
-            buf[..len - 2].copy_from_slice(&psdu[..len - 2]);
-            let fcs = ieee802154_fcs(&buf[..len - 2]).to_le_bytes();
-            buf[len - 2] = fcs[0];
-            buf[len - 1] = fcs[1];
-            &buf[..len]
-        } else {
-            psdu
-        };
         match self {
-            Self::Server(s) => s.broadcast_local_tx(channel, RF_DEFAULT_RSSI, to_send),
-            Self::Client(c) => c.send_local_tx(channel, RF_DEFAULT_RSSI, to_send),
+            Self::Server(s) => s.broadcast_local_tx(channel, RF_DEFAULT_RSSI, psdu),
+            Self::Client(c) => c.send_local_tx(channel, RF_DEFAULT_RSSI, psdu),
         }
     }
 
@@ -429,6 +493,7 @@ struct StdioBridgeState {
     completed_scratch: Vec<usize>,
     pending_ack_wait: Option<PendingAckWait>,
     trace_file: Option<File>,
+    pcap: Option<PcapSink>,
     chaos_cycles: u64,
     chaos_toggle_on: bool,
 }
@@ -470,11 +535,16 @@ impl StdioBridgeState {
             completed_scratch: Vec::with_capacity(16),
             pending_ack_wait: None,
             trace_file,
+            pcap: None,
             chaos_cycles: 0,
             chaos_toggle_on: false,
         };
         state.emit_power_on_reset(Iid::Thread);
         state
+    }
+
+    fn set_pcap_sink(&mut self, pcap: PcapSink) {
+        self.pcap = Some(pcap);
     }
 
     fn log_trace(&mut self, args: std::fmt::Arguments<'_>) {
@@ -489,24 +559,46 @@ impl StdioBridgeState {
         self.advance_clock_with_hub(now_us, None);
     }
 
-    fn advance_clock_with_hub(&mut self, now_us: u64, rf_hub: Option<&mut RfHub>) {
+    fn advance_clock_with_hub(&mut self, now_us: u64, mut rf_hub: Option<&mut RfHub>) {
         let mut medium = self.medium.borrow_mut();
         medium.advance_to(now_us);
         medium.pop_completed_indices(now_us, &mut self.completed_scratch);
-        if let Some(hub) = rf_hub {
+        if rf_hub.is_some() || self.pcap.is_some() {
+            let mut fcs_buf = [0u8; RF_HUB_MAX_PSDU_LEN];
             for &idx in &self.completed_scratch {
                 let frame = medium.frame(idx);
-                hub.send_local_tx(frame.channel, frame.bytes.as_slice());
+                let psdu = frame.bytes.as_slice();
+                if psdu.is_empty() || psdu.len() > RF_HUB_MAX_PSDU_LEN {
+                    continue;
+                }
+                let channel = frame.channel;
+                let stamped = stamp_fcs_if_needed(psdu, &mut fcs_buf);
+                if let Some(hub) = rf_hub.as_deref_mut() {
+                    hub.send_stamped_tx(channel, stamped);
+                }
+                if let Some(ref mut pcap) = self.pcap {
+                    pcap.record_frame(now_us, stamped);
+                }
             }
         }
     }
 
-    fn flush_immediate_ack_to_hub(&mut self, up_to_us: u64, hub: &mut RfHub) {
+    fn flush_immediate_ack_to_hub(&mut self, up_to_us: u64, now_us: u64, hub: &mut RfHub) {
         let mut medium = self.medium.borrow_mut();
         medium.pop_completed_indices(up_to_us, &mut self.completed_scratch);
+        let mut fcs_buf = [0u8; RF_HUB_MAX_PSDU_LEN];
         for &idx in &self.completed_scratch {
             let frame = medium.frame(idx);
-            hub.send_local_tx(frame.channel, frame.bytes.as_slice());
+            let psdu = frame.bytes.as_slice();
+            if psdu.is_empty() || psdu.len() > RF_HUB_MAX_PSDU_LEN {
+                continue;
+            }
+            let channel = frame.channel;
+            let stamped = stamp_fcs_if_needed(psdu, &mut fcs_buf);
+            hub.send_stamped_tx(channel, stamped);
+            if let Some(ref mut pcap) = self.pcap {
+                pcap.record_frame(now_us, stamped);
+            }
         }
     }
 
@@ -605,6 +697,9 @@ impl StdioBridgeState {
             return;
         }
         let psdu = pkt.as_slice();
+        if let Some(ref mut pcap) = self.pcap {
+            pcap.record_frame(now_us, psdu);
+        }
         if psdu.len() >= 5
             && (psdu[0] & 0x07) == 0x02
             && self
@@ -635,7 +730,7 @@ impl StdioBridgeState {
                 self.feed_radio_spinel(spinel_pkt.as_bytes());
             }
             if ack_sent {
-                self.flush_immediate_ack_to_hub(rx_now_us.saturating_add(4_000), rf_hub);
+                self.flush_immediate_ack_to_hub(rx_now_us.saturating_add(4_000), now_us, rf_hub);
             }
         }
     }
@@ -1119,6 +1214,7 @@ fn main() -> ExitCode {
     let zigbee_tcp_addr = parse_opt_arg(&args, "--zigbee-tcp", "OPEN_MULTIPAN_ZIGBEE_TCP");
     let rf_hub_listen = parse_opt_arg(&args, "--rf-hub-listen", "OPEN_MULTIPAN_RF_HUB_LISTEN");
     let rf_hub_connect = parse_opt_arg(&args, "--rf-hub-connect", "OPEN_MULTIPAN_RF_HUB_CONNECT");
+    let pcap_path = parse_opt_arg(&args, "--pcap", "OPEN_MULTIPAN_PCAP");
     let node_id: u8 = match parse_opt_arg(&args, "--node-id", "OPEN_MULTIPAN_NODE_ID") {
         Some(raw) => match raw.parse::<u8>() {
             Ok(v) => v,
@@ -1131,6 +1227,21 @@ fn main() -> ExitCode {
     };
 
     let mut state = StdioBridgeState::with_node_id(trace, node_id);
+    if let Some(ref path) = pcap_path {
+        match PcapSink::create(path) {
+            Ok(sink) => {
+                state.log_trace(format_args!(
+                    "[pcap] capturing live 802.15.4 frames to {path}"
+                ));
+                state.set_pcap_sink(sink);
+            }
+            Err(err) => {
+                state.log_trace(format_args!("[pcap] failed to create {path}: {err}"));
+                eprintln!("[otbr_stdio_bridge] failed to create --pcap {path}: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let mut zigbee_tcp = match zigbee_tcp_addr {
         Some(ref addr) => match ZigbeeTcpServer::bind(addr) {
             Ok(server) => {
@@ -1172,8 +1283,8 @@ fn main() -> ExitCode {
     };
 
     state.log_trace(format_args!(
-        "[otbr_stdio_bridge] starting node_id={node_id} trace={trace} zigbee_chaos={zigbee_chaos} zigbee_tcp={:?} rf_hub_listen={:?} rf_hub_connect={:?} ch={SHARED_CHANNEL}",
-        zigbee_tcp_addr, rf_hub_listen, rf_hub_connect
+        "[otbr_stdio_bridge] starting node_id={node_id} trace={trace} zigbee_chaos={zigbee_chaos} zigbee_tcp={:?} rf_hub_listen={:?} rf_hub_connect={:?} pcap={:?} ch={SHARED_CHANNEL}",
+        zigbee_tcp_addr, rf_hub_listen, rf_hub_connect, pcap_path
     ));
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -1256,9 +1367,10 @@ fn main() -> ExitCode {
 
     if trace {
         let t = state.rcp.telemetry();
+        let pcap_packets = state.pcap.as_ref().map_or(0, PcapSink::packet_count);
         eprintln!(
-            "[otbr_stdio_bridge] exiting rcp_tx={} rcp_rx={} soft_resets={} chaos_cycles={}",
-            t.tx_frames, t.rx_frames, t.soft_resets, state.chaos_cycles
+            "[otbr_stdio_bridge] exiting rcp_tx={} rcp_rx={} soft_resets={} chaos_cycles={} pcap_packets={}",
+            t.tx_frames, t.rx_frames, t.soft_resets, state.chaos_cycles, pcap_packets
         );
     }
 
@@ -1738,5 +1850,55 @@ mod tests {
         assert_eq!(ack_meta.rssi, RF_DEFAULT_RSSI);
         assert_eq!(ack_meta.noise_floor, RF_NOISE_FLOOR);
         assert_eq!(ack_meta.lqi, 255);
+    }
+
+    #[test]
+    fn pcap_sink_writes_valid_dlt195_header_and_packet_record() {
+        use virtual_rf_sim::pcap::{
+            LINKTYPE_IEEE802_15_4_WITHFCS, PCAP_MAGIC_USEC, PCAP_VERSION_MAJOR, PCAP_VERSION_MINOR,
+        };
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "otbr_stdio_bridge_pcap_test_{}.pcap",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_path);
+
+        let mut sink = PcapSink::create(&tmp_path).unwrap();
+        let sample_ack = [0x02u8, 0x00, 0x42, 0x11, 0x22];
+        sink.record_frame(1_234_567, &sample_ack);
+        assert_eq!(sink.packet_count(), 1);
+        drop(sink);
+
+        let raw = fs::read(&tmp_path).unwrap();
+        let _ = fs::remove_file(&tmp_path);
+
+        assert_eq!(raw.len(), 24 + 16 + sample_ack.len());
+        assert_eq!(
+            u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+            PCAP_MAGIC_USEC
+        );
+        assert_eq!(
+            u16::from_le_bytes(raw[4..6].try_into().unwrap()),
+            PCAP_VERSION_MAJOR
+        );
+        assert_eq!(
+            u16::from_le_bytes(raw[6..8].try_into().unwrap()),
+            PCAP_VERSION_MINOR
+        );
+        assert_eq!(
+            u32::from_le_bytes(raw[16..20].try_into().unwrap()),
+            PCAP_DEFAULT_SNAPLEN
+        );
+        assert_eq!(
+            u32::from_le_bytes(raw[20..24].try_into().unwrap()),
+            LINKTYPE_IEEE802_15_4_WITHFCS
+        );
+
+        assert_eq!(u32::from_le_bytes(raw[24..28].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(raw[28..32].try_into().unwrap()), 234_567);
+        assert_eq!(u32::from_le_bytes(raw[32..36].try_into().unwrap()), 5);
+        assert_eq!(u32::from_le_bytes(raw[36..40].try_into().unwrap()), 5);
+        assert_eq!(&raw[40..45], &sample_ack);
     }
 }
