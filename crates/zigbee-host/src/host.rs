@@ -536,25 +536,29 @@ impl ZigbeeHost {
         &mut self,
         src_short: u16,
         device_ieee: u64,
-        new_tclk: [u8; 16],
+        mut new_tclk: [u8; 16],
     ) -> Result<Vec<u8>, HostError> {
-        let cmd = TransportLinkKeyCommand {
-            link_key: new_tclk,
-            dst_ieee: device_ieee,
-            src_ieee: self.config.ext_addr,
-        };
-        let aps_cnt = self.shaper.alloc_aps_counter();
-        let aps_fc = self.alloc_aps_frame_counter()?;
-        let aps_bytes = build_transport_link_key_aps(
-            &cmd,
-            aps_cnt,
-            aps_fc,
-            self.device_link_key_ref(device_ieee),
-        )?;
-        if let Some(mut old_key) = self.pending_tclk_keys.insert(device_ieee, new_tclk) {
-            old_key.zeroize();
-        }
-        self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)
+        let res = (|| {
+            let cmd = TransportLinkKeyCommand {
+                link_key: new_tclk,
+                dst_ieee: device_ieee,
+                src_ieee: self.config.ext_addr,
+            };
+            let aps_cnt = self.shaper.alloc_aps_counter();
+            let aps_fc = self.alloc_aps_frame_counter()?;
+            let aps_bytes = build_transport_link_key_aps(
+                &cmd,
+                aps_cnt,
+                aps_fc,
+                self.device_link_key_ref(device_ieee),
+            )?;
+            if let Some(mut old_key) = self.pending_tclk_keys.insert(device_ieee, new_tclk) {
+                old_key.zeroize();
+            }
+            self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)
+        })();
+        new_tclk.zeroize();
+        res
     }
 
     /// Handle a Zigbee 3.0 TCLK `Verify-Key` (`0x0F`) by checking `HMAC-AES-MMO(TCLK, 0x03)`
@@ -1016,12 +1020,17 @@ impl ZigbeeHost {
                 if let (Addr::Short(mac_src), Some(aux_ieee)) =
                     (mac.prefix.src_addr, aux.source_ieee)
                 {
-                    if fallback_ieee != Some(aux_ieee) {
+                    if mac_src == src_addr
+                        && mac_src != COORDINATOR_SHORT_ADDR
+                        && fallback_ieee != Some(aux_ieee)
+                    {
                         self.short_to_ieee.insert(mac_src, aux_ieee);
                     }
                 }
-                if let Some(nwk_ieee) = nwk_header.src_ieee {
-                    self.short_to_ieee.insert(src_addr, nwk_ieee);
+                if src_addr != COORDINATOR_SHORT_ADDR {
+                    if let Some(nwk_ieee) = nwk_header.src_ieee {
+                        self.short_to_ieee.insert(src_addr, nwk_ieee);
+                    }
                 }
 
                 if nwk_header.frame_ctrl.frame_type == NwkFrameType::Command {
@@ -1185,15 +1194,18 @@ impl ZigbeeHost {
                             }
                             let req = RequestKeyCommand::parse(cmd_payload)?;
                             if req.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY {
-                                let new_tclk = self
-                                    .pending_tclk_keys
-                                    .get(&aps_originator_ieee)
-                                    .copied()
-                                    .ok_or(HostError::MissingPendingTclk(aps_originator_ieee))?;
+                                let new_tclk = Zeroizing::new(
+                                    self.pending_tclk_keys
+                                        .get(&aps_originator_ieee)
+                                        .copied()
+                                        .ok_or(HostError::MissingPendingTclk(
+                                            aps_originator_ieee,
+                                        ))?,
+                                );
                                 let tk_frame = self.handle_tclk_request_key_with_new_key(
                                     src_addr,
                                     aps_originator_ieee,
-                                    new_tclk,
+                                    *new_tclk,
                                 )?;
                                 self.immediate_tx.push_back(tk_frame);
                                 return Ok(HostEvent::TclkRequested {

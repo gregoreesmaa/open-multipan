@@ -586,6 +586,7 @@ fn aes_mmo_compress(hash: &mut [u8; 16], block: &[u8; 16]) {
     for i in 0..16 {
         hash[i] = encrypted[i] ^ block[i];
     }
+    encrypted.zeroize();
 }
 
 /// Zigbee Matyas-Meyer-Oseas (AES-MMO) 128-bit cryptographic hash (Zigbee PRO Annex B.6).
@@ -608,18 +609,19 @@ pub fn aes_mmo_hash(data: &[u8]) -> [u8; 16] {
     if bit_len < 0x1_0000 {
         if used > 14 {
             aes_mmo_compress(&mut hash, &block);
-            block = [0u8; 16];
+            block.zeroize();
         }
         block[14..16].copy_from_slice(&(bit_len as u16).to_be_bytes());
         aes_mmo_compress(&mut hash, &block);
     } else {
         if used > 10 {
             aes_mmo_compress(&mut hash, &block);
-            block = [0u8; 16];
+            block.zeroize();
         }
         block[10..14].copy_from_slice(&(bit_len as u32).to_be_bytes());
         aes_mmo_compress(&mut hash, &block);
     }
+    block.zeroize();
     hash
 }
 

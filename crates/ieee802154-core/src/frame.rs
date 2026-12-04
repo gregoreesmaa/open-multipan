@@ -783,6 +783,12 @@ pub struct FrameBuilder<'a> {
 ///
 /// Returns the total frame length in bytes (including FCS).
 pub fn build_frame(frame: &FrameBuilder<'_>, out: &mut [u8]) -> Result<usize, FrameError> {
+    if frame.dst_addr.mode() != frame.fcf.dst_addr_mode
+        || frame.src_addr.mode() != frame.fcf.src_addr_mode
+    {
+        return Err(FrameError::InvalidAddrMode);
+    }
+
     let mut pos = 0;
 
     if out.len() < 2 {
@@ -1435,5 +1441,56 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn build_frame_rejects_mismatched_addr_modes() {
+        let base_fcf = FrameControl {
+            frame_type: FrameType::Data,
+            security_enabled: false,
+            frame_pending: false,
+            ack_request: false,
+            pan_id_compression: true,
+            seq_num_suppression: false,
+            ie_present: false,
+            dst_addr_mode: AddrMode::Short,
+            frame_version: FrameVersion::Ieee2006,
+            src_addr_mode: AddrMode::Short,
+        };
+        let mut buf = [0u8; 64];
+
+        // Mismatched dst_addr mode (FCF says Short, dst_addr is Extended).
+        let bad_dst = FrameBuilder {
+            fcf: base_fcf,
+            seq_num: Some(1),
+            dst_pan_id: Some(0x1234),
+            dst_addr: Addr::Extended(0x0102_0304_0506_0708),
+            src_pan_id: None,
+            src_addr: Addr::Short(0xABCD),
+            aux_security: None,
+            header_ies: &[],
+            payload: b"test",
+        };
+        assert_eq!(
+            build_frame(&bad_dst, &mut buf),
+            Err(FrameError::InvalidAddrMode)
+        );
+
+        // Mismatched src_addr mode (FCF says Short, src_addr is None).
+        let bad_src = FrameBuilder {
+            fcf: base_fcf,
+            seq_num: Some(1),
+            dst_pan_id: Some(0x1234),
+            dst_addr: Addr::Short(0x0000),
+            src_pan_id: None,
+            src_addr: Addr::None,
+            aux_security: None,
+            header_ies: &[],
+            payload: b"test",
+        };
+        assert_eq!(
+            build_frame(&bad_src, &mut buf),
+            Err(FrameError::InvalidAddrMode)
+        );
     }
 }

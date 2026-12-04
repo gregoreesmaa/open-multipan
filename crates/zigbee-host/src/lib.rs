@@ -3976,4 +3976,94 @@ mod tests {
         b.push(3);
         assert_eq!(a, b);
     }
+
+    #[test]
+    fn spoofed_mac_src_addr_cannot_poison_short_to_ieee() {
+        let pan_id = 0x1A62;
+        let cfg = ZigbeeHostConfig::new(pan_id, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        let victim_short = 0x2001u16;
+        let victim_ieee = 0x0015_8D00_0000_2001u64;
+        let attacker_short = 0x2002u16;
+        let attacker_ieee = 0x0015_8D00_0000_2002u64;
+
+        // First, victim legitimately establishes its short_to_ieee binding (mac_src == nwk.src_addr).
+        let victim_aps = build_aps_ack(&ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 1, true));
+        let victim_frame = wrap_device_spinel_data(
+            pan_id,
+            victim_short,
+            victim_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Data,
+            &victim_aps,
+        );
+        host.handle_spinel_rx(&victim_frame, 1000).unwrap();
+        assert_eq!(host.short_to_ieee(victim_short), Some(victim_ieee));
+
+        // Attacker crafts a valid NWK frame with nwk.src_addr = attacker_short and
+        // aux.source_ieee = attacker_ieee, but spoofs the unauthenticated MAC header
+        // src_addr = victim_short (and also tests spoofing COORDINATOR_SHORT_ADDR).
+        for spoofed_mac_src in [victim_short, COORDINATOR_SHORT_ADDR] {
+            let nwk_hdr = NwkHeader {
+                frame_ctrl: NwkFrameControl::data_secured(),
+                dst_addr: COORDINATOR_SHORT_ADDR,
+                src_addr: attacker_short,
+                radius: 10,
+                seq_num: 43,
+                dst_ieee: None,
+                src_ieee: None,
+                multicast_ctrl: None,
+                source_route: None,
+            };
+            let fc = if spoofed_mac_src == victim_short {
+                10
+            } else {
+                11
+            };
+            let aux = NwkAuxSecHeader::network_key(fc, attacker_ieee, 0);
+            let enc_nwk = encrypt_nwk_frame(&nwk_hdr, &aux, &victim_aps, &TEST_NWK_KEY).unwrap();
+
+            let mac_builder = FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::Data,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2003,
+                    src_addr_mode: AddrMode::Short,
+                },
+                seq_num: Some(8),
+                dst_pan_id: Some(pan_id),
+                dst_addr: Addr::Short(COORDINATOR_SHORT_ADDR),
+                src_pan_id: None,
+                src_addr: Addr::Short(spoofed_mac_src),
+                aux_security: None,
+                header_ies: &[],
+                payload: &enc_nwk,
+            };
+            let mut psdu = [0u8; MAX_PSDU_LEN];
+            let psdu_len = build_frame(&mac_builder, &mut psdu).unwrap();
+            let sp = SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &psdu[..psdu_len],
+            };
+            let mut raw = vec![0u8; psdu_len + 16];
+            let sp_len = encode_spinel_frame(&sp, &mut raw).unwrap();
+            raw.truncate(sp_len);
+
+            host.handle_spinel_rx(&raw, 2000).unwrap();
+        }
+
+        // Victim's short_to_ieee entry must remain intact, and coordinator short addr must not be poisoned.
+        assert_eq!(host.short_to_ieee(victim_short), Some(victim_ieee));
+        assert_eq!(host.short_to_ieee(COORDINATOR_SHORT_ADDR), None);
+    }
 }

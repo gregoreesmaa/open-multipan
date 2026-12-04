@@ -1572,6 +1572,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                 pan.pan_id = pan_id;
                 pan.enabled = pan_id != 0xFFFF;
                 self.src_match.clear_iid(iid);
+                if self.pending_ack_valid && self.pending_ack.iid == iid {
+                    self.clear_pending_ack();
+                }
                 self.reply_prop(iid, tid, SpinelProp::Mac154PanId, &pan_id.to_le_bytes())
             }
             SpinelProp::Mac154Saddr => {
@@ -1583,6 +1586,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
                 pan.short_addr = saddr;
+                if self.pending_ack_valid && self.pending_ack.iid == iid {
+                    self.clear_pending_ack();
+                }
                 self.reply_prop(iid, tid, SpinelProp::Mac154Saddr, &saddr.to_le_bytes())
             }
             SpinelProp::Mac154Laddr => {
@@ -1596,6 +1602,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
                 pan.ext_addr = laddr;
+                if self.pending_ack_valid && self.pending_ack.iid == iid {
+                    self.clear_pending_ack();
+                }
                 self.reply_prop(iid, tid, SpinelProp::Mac154Laddr, &laddr.to_le_bytes())
             }
             SpinelProp::MacSrcMatchEnabled => {
@@ -1732,6 +1741,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                 };
                 pan.csl_period = csl_period;
                 pan.csl_phase_ref_us = csl_phase_ref_us;
+                if self.pending_ack_valid && self.pending_ack.iid == iid {
+                    self.clear_pending_ack();
+                }
                 self.reply_status(iid, tid, SPINEL_STATUS_OK)
             }
             SpinelProp::MacCslWindowReserve => {
@@ -2168,9 +2180,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 if level.mic_len() == 0 {
                     return false;
                 }
-                let cached = self.cached_aes[idx]
-                    .as_ref()
-                    .filter(|c| bool::from(c.raw_key().ct_eq(key)));
+                let cached = self.cached_aes[idx].as_ref().filter(|c| c.matches_key(key));
                 (
                     Some(EnhAckSecurity {
                         key: *key,

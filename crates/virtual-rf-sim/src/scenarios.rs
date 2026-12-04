@@ -1329,6 +1329,50 @@ pub fn scenario_multihop_router_relay_and_hidden_node() -> ScenarioMetrics {
         psdu[..n].to_vec()
     };
 
+    // Router establishes its authenticated 1-hop `short_to_ieee` binding (`mac.src == nwk.src_addr`)
+    // via a direct NWK Link Status before relaying multi-hop traffic (unauthenticated MAC headers
+    // with `mac.src != nwk.src_addr` are intentionally never trusted to learn `short_to_ieee`).
+    let wrap_spinel = |mac: &[u8]| -> Vec<u8> {
+        let mut buf = [0u8; 256];
+        let len = encode_spinel_frame(
+            &SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: mac,
+            },
+            &mut buf,
+        )
+        .unwrap();
+        buf[..len].to_vec()
+    };
+    {
+        let router_ls_hdr = NwkHeader {
+            frame_ctrl: NwkFrameControl::command_secured(),
+            dst_addr: 0x0000,
+            src_addr: router_short,
+            radius: 1,
+            seq_num: 0,
+            dst_ieee: None,
+            src_ieee: None,
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        let router_ls_aux = NwkAuxSecHeader::network_key(0, router_ieee, 0);
+        let router_ls_payload = zigbee_host::build_link_status_cmd(&[], true, true);
+        let router_ls_nwk = encrypt_nwk_frame(
+            &router_ls_hdr,
+            &router_ls_aux,
+            &router_ls_payload,
+            &ZIGBEE_NWK_KEY,
+        )
+        .unwrap();
+        let router_ls_sp = wrap_spinel(&build_mac(0x0000, router_short, 0, &router_ls_nwk));
+        h.zigbee_host
+            .handle_spinel_rx(&router_ls_sp, 5_000)
+            .unwrap();
+    }
+
     let hop1_mac = build_mac(router_short, sensor_short, 1, &hop1_enc_nwk);
     h.schedule_device_tx(10_000, sensor_node, hop1_mac, None);
     h.step_to(30_000);
@@ -1363,24 +1407,10 @@ pub fn scenario_multihop_router_relay_and_hidden_node() -> ScenarioMetrics {
     assert_eq!(h.medium.borrow().collision_count(), 0);
 
     // Verify `short_to_ieee` preserved BOTH hop-accurate mappings without clobbering:
-    // - `router_short -> router_ieee` (from 1-hop `mac.src` + `aux.source_ieee`)
+    // - `router_short -> router_ieee` (from router's authenticated 1-hop frame)
     // - `sensor_short -> sensor_ieee` (from end-to-end `nwk.src_addr` + `nwk.src_ieee`)
     // Prove this cryptographically by feeding compact-aux (`extended_nonce = false`) frames
     // that rely on `short_to_ieee[mac.src]` fallback for CCM* nonce reconstruction!
-    let wrap_spinel = |mac: &[u8]| -> Vec<u8> {
-        let mut buf = [0u8; 256];
-        let len = encode_spinel_frame(
-            &SpinelFrame {
-                header: SpinelHeader::new(Iid::Zigbee, 0),
-                cmd: SpinelCmd::PropValueIs,
-                prop: Some(SpinelProp::StreamRaw),
-                payload: mac,
-            },
-            &mut buf,
-        )
-        .unwrap();
-        buf[..len].to_vec()
-    };
 
     let compact_nwk_hdr = NwkHeader {
         frame_ctrl: NwkFrameControl::data_secured(),

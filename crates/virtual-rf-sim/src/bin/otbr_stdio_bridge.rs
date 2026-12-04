@@ -564,6 +564,7 @@ fn main() -> ExitCode {
         let mut buf = [0u8; 512];
         loop {
             match stdin.read(&mut buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if tx.send(buf[..n].to_vec()).is_err() {

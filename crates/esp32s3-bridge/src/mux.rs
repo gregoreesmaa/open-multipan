@@ -102,7 +102,7 @@ pub struct SchedulerConfig {
     /// Maximum consecutive Thread (`IID 0`) frames sent to the radio while Zigbee (`IID 1`)
     /// has queued traffic before yielding 1 slot to Zigbee.
     ///
-    /// A value of `0` yields immediately (1:1 alternation when both are active);
+    /// A value of `0` is treated as `1` (1:1 alternation when both are active);
     /// the default is `4` (4 Thread frames per 1 Zigbee slot under contention).
     pub max_consecutive_thread: u8,
 }
@@ -1133,7 +1133,7 @@ fn select_next_tx_port_impl(
 ) -> Option<(HostPort, bool, bool)> {
     match (thread_ready, zigbee_ready) {
         (true, true) => {
-            if consecutive_thread >= max_consecutive_thread {
+            if consecutive_thread >= max_consecutive_thread.max(1) {
                 Some((HostPort::Zigbee, true, true))
             } else {
                 Some((HostPort::Thread, false, true))
@@ -1977,5 +1977,39 @@ mod tests {
             decoded.push(res.unwrap().to_vec());
         });
         assert_eq!(decoded, vec![HostPort::Thread.soft_reset_frame().to_vec()]);
+    }
+
+    #[test]
+    fn max_consecutive_thread_zero_alternates_one_to_one() {
+        let mut bridge: DualCdcBridge<1024, 1024, 64> =
+            DualCdcBridge::with_config(SchedulerConfig {
+                max_consecutive_thread: 0,
+            });
+
+        for i in 0..3u8 {
+            let wire = encode_frame(&[0x80 | (i & 0x0F), 0x02, i]);
+            assert_eq!(bridge.feed_host_bytes(HostPort::Thread, &wire), 1);
+            let wire = encode_frame(&[0x80 | (i & 0x0F), 0x03, i]);
+            assert_eq!(bridge.feed_host_bytes(HostPort::Zigbee, &wire), 1);
+        }
+
+        let mut order = Vec::new();
+        let mut buf = [0u8; 64];
+        while let Some((port, _)) = bridge.poll_radio_tx_frame(&mut buf).unwrap() {
+            order.push(port);
+        }
+
+        assert_eq!(
+            order,
+            vec![
+                HostPort::Thread,
+                HostPort::Zigbee,
+                HostPort::Thread,
+                HostPort::Zigbee,
+                HostPort::Thread,
+                HostPort::Zigbee,
+            ]
+        );
+        assert_eq!(bridge.telemetry().priority_yields, 2);
     }
 }
