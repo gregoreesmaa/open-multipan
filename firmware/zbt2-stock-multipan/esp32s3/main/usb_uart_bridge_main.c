@@ -47,6 +47,7 @@
 #include "tusb.h"
 #include "tusb_cdc_acm.h"
 
+#include "cmd_mode_parser.h"
 #include "spinel_iid_mux.h"
 
 static const char *TAG = "ZBT2_MPAN";
@@ -109,15 +110,13 @@ typedef enum {
 static RingbufHandle_t s_usb_tx_ringbuf[SPINEL_MUX_NUM_PORTS] = {NULL, NULL};
 static RingbufHandle_t s_uart_tx_ringbuf = NULL;
 static QueueHandle_t s_ctrl_action_queue = NULL;
+static SemaphoreHandle_t s_uart_cfg_mutex = NULL;
 static TaskHandle_t s_usb_tx_handle[SPINEL_MUX_NUM_PORTS] = {NULL, NULL};
 
-/* Per-CDC TX scratch buffers (kept off FreeRTOS task stacks) */
-static uint8_t s_usb_tx_buf[SPINEL_MUX_NUM_PORTS][USB_TX_BUF_SIZE];
-
-/* Per-CDC streaming HDLC decoders and command-mode latch (TinyUSB task context only) */
+/* Per-CDC streaming HDLC decoders and command-mode parser (TinyUSB task context only) */
 static spinel_hdlc_decoder_t s_cdc_decoders[SPINEL_MUX_NUM_PORTS];
 static bool s_cdc_prev_dtr[SPINEL_MUX_NUM_PORTS] = {false, false};
-static uint8_t s_cmd_pending = 0;
+static cmd_mode_parser_t s_cmd_parser;
 
 static bool board_mg24_reset_gpio_init(void)
 {
@@ -162,7 +161,7 @@ static bool board_mg24_reset_gpio_init(void)
     return true;
 }
 
-static void usb_tx_enqueue(uint8_t port_iid, const uint8_t *data, size_t len)
+static void usb_tx_ringbuf_push(uint8_t port_iid, const uint8_t *data, size_t len)
 {
     if (s_shutting_down || (port_iid >= SPINEL_MUX_NUM_PORTS) || (len == 0U)) {
         return;
@@ -171,6 +170,14 @@ static void usb_tx_enqueue(uint8_t port_iid, const uint8_t *data, size_t len)
     if (res != pdTRUE) {
         ESP_LOGW(TAG, "CDC%u TX ringbuf full, dropped %u bytes", (unsigned)port_iid, (unsigned)len);
     }
+}
+
+static void usb_tx_enqueue(uint8_t port_iid, const uint8_t *data, size_t len)
+{
+    if (s_shutting_down || (port_iid >= SPINEL_MUX_NUM_PORTS) || (len == 0U)) {
+        return;
+    }
+    usb_tx_ringbuf_push(port_iid, data, len);
     if (s_usb_tx_handle[port_iid] != NULL) {
         xTaskNotifyGive(s_usb_tx_handle[port_iid]);
     }
@@ -198,12 +205,18 @@ static void post_ctrl_action(ctrl_action_t action)
 
 static void set_uart_baudrate(uint32_t baud)
 {
+    if (s_uart_cfg_mutex != NULL) {
+        xSemaphoreTake(s_uart_cfg_mutex, portMAX_DELAY);
+    }
     if (s_baud_rate_active != baud) {
         uart_wait_tx_done(BOARD_UART_PORT, pdMS_TO_TICKS(100));
         if (uart_set_baudrate(BOARD_UART_PORT, CFG_BAUD_RATE(baud)) == ESP_OK) {
             s_baud_rate_active = baud;
             ESP_LOGI(TAG, "UART baudrate set to %" PRIu32, baud);
         }
+    }
+    if (s_uart_cfg_mutex != NULL) {
+        xSemaphoreGive(s_uart_cfg_mutex);
     }
 }
 
@@ -264,49 +277,11 @@ void tud_cdc_tx_complete_cb(const uint8_t itf)
 static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
 {
     for (size_t i = 0U; i < rx_size; i++) {
-        uint8_t ch = rx_buf[i];
-        if ((ch == '\r') || (ch == '\n')) {
-            continue;
-        }
-
-        if (s_cmd_pending != 0U) {
-            uint8_t first = s_cmd_pending;
-            s_cmd_pending = 0U;
-
-            if ((first == 'B') || (first == 'b')) {
-                if ((ch == 'e') || (ch == 'E')) {
-                    ESP_LOGW(TAG, "Invoking ESP32-S3 ROM USB Download Bootloader");
-                    post_ctrl_action(CTRL_ACTION_ESP_BOOTLOADER);
-                } else if ((ch == 'z') || (ch == 'Z')) {
-                    s_in_boot = true;
-                    post_ctrl_action(CTRL_ACTION_MG24_BOOTLOADER);
-                } else {
-                    ESP_LOGW(TAG, "Unknown command: %c%c", (char)first, (char)ch);
-                }
-            } else if ((first == 'R') || (first == 'r')) {
-                if ((ch == 'e') || (ch == 'E')) {
-                    ESP_LOGW(TAG, "Scheduling ESP32-S3 reboot");
-                    post_ctrl_action(CTRL_ACTION_ESP_REBOOT);
-                } else if ((ch == 'z') || (ch == 'Z')) {
-                    /* Reset CDC decoders in TinyUSB task context before deferring GPIO reset */
-                    spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
-                    spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
-                    s_in_boot = false;
-                    s_reset_uart_decoder = true;
-                    post_ctrl_action(CTRL_ACTION_MG24_REBOOT);
-                } else {
-                    ESP_LOGW(TAG, "Unknown command: %c%c", (char)first, (char)ch);
-                }
-            }
-
-            s_cmd_mode_enabled = false;
-            ESP_LOGW(TAG, "Exited command mode");
-            return;
-        }
-
-        switch (ch) {
-            case 'I':
-            case 'i': {
+        cmd_mode_event_t ev = cmd_mode_parser_feed(&s_cmd_parser, rx_buf[i]);
+        switch (ev) {
+            case CMD_MODE_EVENT_NONE:
+                continue;
+            case CMD_MODE_EVENT_INFO: {
                 const esp_app_desc_t *app_desc = esp_app_get_description();
                 char info_buf[96];
                 int len = snprintf(info_buf, sizeof(info_buf), "USB2UART bridge\r\nversion %s\r\n", app_desc->version);
@@ -316,26 +291,40 @@ static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
                 /* Do not exit command mode on 'i' */
                 continue;
             }
-            case 'B':
-            case 'b':
-            case 'R':
-            case 'r':
-                /* Latch first byte so interactive 1-byte transfers ('b' then 'e'/'z') work */
-                s_cmd_pending = ch;
-                continue;
-            case 'X':
-            case 'x':
+            case CMD_MODE_EVENT_ESP_BOOTLOADER:
+                ESP_LOGW(TAG, "Invoking ESP32-S3 ROM USB Download Bootloader");
+                post_ctrl_action(CTRL_ACTION_ESP_BOOTLOADER);
+                break;
+            case CMD_MODE_EVENT_MG24_BOOTLOADER:
+                s_in_boot = true;
+                post_ctrl_action(CTRL_ACTION_MG24_BOOTLOADER);
+                break;
+            case CMD_MODE_EVENT_ESP_REBOOT:
+                ESP_LOGW(TAG, "Scheduling ESP32-S3 reboot");
+                post_ctrl_action(CTRL_ACTION_ESP_REBOOT);
+                break;
+            case CMD_MODE_EVENT_MG24_REBOOT:
+                /* Reset CDC decoders in TinyUSB task context before deferring GPIO reset */
+                spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
+                spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
+                s_in_boot = false;
+                s_reset_uart_decoder = true;
+                post_ctrl_action(CTRL_ACTION_MG24_REBOOT);
+                break;
+            case CMD_MODE_EVENT_EXIT:
                 /* Exit command mode without doing anything */
                 break;
-            default:
-                ESP_LOGW(TAG, "Unknown command: %c", (char)ch);
+            case CMD_MODE_EVENT_UNKNOWN:
+                ESP_LOGW(TAG, "Unknown command");
                 break;
         }
 
-        s_cmd_pending = 0U;
-        s_cmd_mode_enabled = false;
-        ESP_LOGW(TAG, "Exited command mode");
-        return;
+        if (cmd_mode_event_exits(ev)) {
+            cmd_mode_parser_init(&s_cmd_parser);
+            s_cmd_mode_enabled = false;
+            ESP_LOGW(TAG, "Exited command mode");
+            return;
+        }
     }
 }
 
@@ -349,7 +338,6 @@ static void tinyusb_cdc_rx_callback(int itf, cdcacm_event_t *event)
 
     static uint8_t rx_buf[USB_RX_BUF_SIZE];
     static uint8_t decoded_frame[SPINEL_HDLC_MAX_FRAME];
-    static uint8_t stamped_frame[SPINEL_HDLC_MAX_FRAME];
     static uint8_t encoded_frame[SPINEL_HDLC_MAX_ENCODED];
 
     size_t rx_size = 0;
@@ -382,7 +370,7 @@ static void tinyusb_cdc_rx_callback(int itf, cdcacm_event_t *event)
         return;
     }
 
-    /* Normal MultiPAN mode: HDLC decode -> stamp port IID -> HDLC encode -> UART TX */
+    /* Normal MultiPAN mode: HDLC decode -> in-place stamp port IID -> HDLC encode -> UART TX */
     uint8_t port_iid = (uint8_t)itf;
     spinel_hdlc_decoder_t *dec = &s_cdc_decoders[port_iid];
 
@@ -393,11 +381,11 @@ static void tinyusb_cdc_rx_callback(int itf, cdcacm_event_t *event)
         );
         if (res == SPINEL_HDLC_RESULT_FRAME_OK) {
             size_t stamped_len = spinel_mux_host_to_rcp(
-                port_iid, decoded_frame, decoded_len, stamped_frame, sizeof(stamped_frame)
+                port_iid, decoded_frame, decoded_len, decoded_frame, sizeof(decoded_frame)
             );
             if (stamped_len > 0U) {
                 size_t enc_len = spinel_hdlc_encode(
-                    stamped_frame, stamped_len, encoded_frame, sizeof(encoded_frame)
+                    decoded_frame, stamped_len, encoded_frame, sizeof(encoded_frame)
                 );
                 if (enc_len > 0U) {
                     uart_tx_enqueue_frame(encoded_frame, enc_len);
@@ -439,6 +427,10 @@ static void tinyusb_cdc_line_state_changed_callback(int itf, cdcacm_event_t *eve
 
 static void tinyusb_cdc_line_coding_changed_callback(int itf, cdcacm_event_t *event)
 {
+    if (s_shutting_down) {
+        return;
+    }
+
     uint32_t bit_rate = event->line_coding_changed_data.p_line_coding->bit_rate;
     uint8_t stop_bits = event->line_coding_changed_data.p_line_coding->stop_bits;
     uint8_t parity = event->line_coding_changed_data.p_line_coding->parity;
@@ -475,7 +467,7 @@ static void tinyusb_cdc_line_coding_changed_callback(int itf, cdcacm_event_t *ev
             (sizeof(MAGIC_CMDMODE_TRIGGER_BAUDRATES) / sizeof(MAGIC_CMDMODE_TRIGGER_BAUDRATES[0]))) {
             ESP_LOGW(TAG, "Enabling command mode");
             magic_cmdmode_trigger_stage = 0U;
-            s_cmd_pending = 0U;
+            cmd_mode_parser_init(&s_cmd_parser);
             s_cmd_mode_enabled = true;
 
             /* Send 'cmd> ' prompt on CDC 0 so host tools detect command mode */
@@ -520,50 +512,9 @@ static void tinyusb_cdc_line_coding_changed_callback(int itf, cdcacm_event_t *ev
     }
 }
 
-static esp_err_t _ringbuf_read_bytes(
-    RingbufHandle_t ring_buf,
-    uint8_t *out_buf,
-    size_t req_bytes,
-    size_t *read_bytes,
-    TickType_t xTicksToWait)
-{
-    uint8_t *buf = (uint8_t *)xRingbufferReceiveUpTo(ring_buf, read_bytes, xTicksToWait, req_bytes);
-    if (buf != NULL) {
-        memcpy(out_buf, buf, *read_bytes);
-        vRingbufferReturnItem(ring_buf, (void *)buf);
-        return ESP_OK;
-    }
-    return ESP_FAIL;
-}
-
-static esp_err_t ringbuf_read_bytes(
-    RingbufHandle_t ring_buf,
-    uint8_t *out_buf,
-    size_t out_buf_sz,
-    size_t *rx_data_size,
-    TickType_t xTicksToWait)
-{
-    size_t read_sz = 0U;
-    esp_err_t res = _ringbuf_read_bytes(ring_buf, out_buf, out_buf_sz, &read_sz, xTicksToWait);
-    if (res != ESP_OK) {
-        return res;
-    }
-
-    *rx_data_size = read_sz;
-
-    /* Handle wrap-around in BYTEBUF */
-    if ((out_buf_sz > read_sz) &&
-        (_ringbuf_read_bytes(ring_buf, out_buf + read_sz, out_buf_sz - read_sz, &read_sz, 0) == ESP_OK)) {
-        *rx_data_size += read_sz;
-    }
-
-    return ESP_OK;
-}
-
 static void usb_tx_task(void *arg)
 {
     tinyusb_cdcacm_itf_t itf = (tinyusb_cdcacm_itf_t)(intptr_t)arg;
-    uint8_t *data = s_usb_tx_buf[itf];
 
     while (1) {
         if (s_shutting_down) {
@@ -575,15 +526,19 @@ static void usb_tx_task(void *arg)
 
         while (!s_shutting_down) {
             size_t tx_data_size = 0U;
-            esp_err_t ret = ringbuf_read_bytes(
-                s_usb_tx_ringbuf[itf], data, USB_TX_BUF_SIZE, &tx_data_size, 0
+            uint8_t *data = (uint8_t *)xRingbufferReceiveUpTo(
+                s_usb_tx_ringbuf[itf], &tx_data_size, 0, USB_TX_BUF_SIZE
             );
-            if ((ret != ESP_OK) || (tx_data_size == 0U)) {
+            if ((data == NULL) || (tx_data_size == 0U)) {
+                if (data != NULL) {
+                    vRingbufferReturnItem(s_usb_tx_ringbuf[itf], (void *)data);
+                }
                 break;
             }
 
             if (!tud_cdc_n_ready((uint8_t)itf)) {
                 /* Skip write_queue/write_flush cleanly while host port is not ready */
+                vRingbufferReturnItem(s_usb_tx_ringbuf[itf], (void *)data);
                 continue;
             }
 
@@ -605,6 +560,8 @@ static void usb_tx_task(void *arg)
                     break;
                 }
             }
+
+            vRingbufferReturnItem(s_usb_tx_ringbuf[itf], (void *)data);
         }
     }
 }
@@ -616,7 +573,6 @@ static void uart_rx_task(void *arg)
     static uint8_t rx_buf[UART_RX_BUF_SIZE];
     static spinel_hdlc_decoder_t uart_decoder;
     static uint8_t decoded_frame[SPINEL_HDLC_MAX_FRAME];
-    static uint8_t stripped_frame[SPINEL_HDLC_MAX_FRAME];
     static uint8_t encoded_frame[SPINEL_HDLC_MAX_ENCODED];
 
     spinel_hdlc_decoder_init(&uart_decoder);
@@ -645,18 +601,21 @@ static void uart_rx_task(void *arg)
             case UART_DATA:
                 while (!s_shutting_down) {
                     int rx_data_size = uart_read_bytes(
-                        BOARD_UART_PORT, rx_buf, MIN((size_t)UART_RX_BUF_SIZE, event.size), 0
+                        BOARD_UART_PORT, rx_buf, UART_RX_BUF_SIZE, 0
                     );
                     if (rx_data_size <= 0) {
                         break;
                     }
 
                     if (s_in_boot) {
-                        /* Raw pass-through to CDC 0 during MG24 Gecko Bootloader */
-                        usb_tx_enqueue(TINYUSB_CDC_ACM_0, rx_buf, (size_t)rx_data_size);
+                        /* Raw pass-through to CDC 0 during MG24 Gecko Bootloader (suppressed in command mode) */
+                        if (!s_cmd_mode_enabled) {
+                            usb_tx_enqueue(TINYUSB_CDC_ACM_0, rx_buf, (size_t)rx_data_size);
+                        }
                         continue;
                     }
 
+                    uint8_t notify_mask = 0U;
                     for (int i = 0; i < rx_data_size; i++) {
                         size_t decoded_len = 0U;
                         spinel_hdlc_result_t res = spinel_hdlc_decoder_feed(
@@ -666,7 +625,7 @@ static void uart_rx_task(void *arg)
                             uint8_t port_iid = 0U;
                             size_t stripped_len = spinel_mux_rcp_to_host(
                                 decoded_frame, decoded_len, &port_iid,
-                                stripped_frame, sizeof(stripped_frame)
+                                decoded_frame, sizeof(decoded_frame)
                             );
                             if (stripped_len > 0U) {
                                 /* Keep CDC 0 output clean while host is in command mode */
@@ -674,12 +633,19 @@ static void uart_rx_task(void *arg)
                                     continue;
                                 }
                                 size_t enc_len = spinel_hdlc_encode(
-                                    stripped_frame, stripped_len, encoded_frame, sizeof(encoded_frame)
+                                    decoded_frame, stripped_len, encoded_frame, sizeof(encoded_frame)
                                 );
                                 if (enc_len > 0U) {
-                                    usb_tx_enqueue(port_iid, encoded_frame, enc_len);
+                                    usb_tx_ringbuf_push(port_iid, encoded_frame, enc_len);
+                                    notify_mask |= (uint8_t)(1U << port_iid);
                                 }
                             }
+                        }
+                    }
+
+                    for (uint8_t p = 0U; p < SPINEL_MUX_NUM_PORTS; p++) {
+                        if (((notify_mask & (1U << p)) != 0U) && (s_usb_tx_handle[p] != NULL)) {
+                            xTaskNotifyGive(s_usb_tx_handle[p]);
                         }
                     }
                 }
@@ -771,6 +737,7 @@ void app_main(void)
 {
     spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
     spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
+    cmd_mode_parser_init(&s_cmd_parser);
 
     uart_config_t uart_config = {
         .baud_rate = CFG_BAUD_RATE(s_baud_rate_active),
@@ -798,6 +765,9 @@ void app_main(void)
     s_ctrl_action_queue = xQueueCreate(4, sizeof(ctrl_action_t));
     assert(s_ctrl_action_queue != NULL);
 
+    s_uart_cfg_mutex = xSemaphoreCreateMutex();
+    assert(s_uart_cfg_mutex != NULL);
+
     for (uint8_t i = 0U; i < SPINEL_MUX_NUM_PORTS; i++) {
         s_usb_tx_ringbuf[i] = xRingbufferCreate(USB_TX_BUF_SIZE, RINGBUF_TYPE_BYTEBUF);
         assert(s_usb_tx_ringbuf[i] != NULL);
@@ -806,15 +776,16 @@ void app_main(void)
     s_uart_tx_ringbuf = xRingbufferCreate(UART_TX_FRAME_RINGBUF_SIZE, RINGBUF_TYPE_NOSPLIT);
     assert(s_uart_tx_ringbuf != NULL);
 
-    /* Determine MAC address and use it as USB serial number */
+    /* Determine MAC address and use it as USB serial number (static so pointers stay valid after app_main returns) */
     uint8_t mac[8];
     esp_efuse_mac_get_default(mac);
-    char serial_str[13];
+    static char serial_str[13];
     snprintf(serial_str, sizeof(serial_str), "%02X%02X%02X%02X%02X%02X",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
-    const char *string_descriptor[] = {
-        (char[]){0x09, 0x04},                    /* 0: English (0x0409) */
+    static const char lang_id[] = {0x09, 0x04};
+    static const char *string_descriptor[] = {
+        lang_id,                                 /* 0: English (0x0409) */
         /* 1: Manufacturer */
         #ifdef ADAPTER_USB_MANUFACTURER_OVERRIDE
             ADAPTER_USB_MANUFACTURER_OVERRIDE,
@@ -883,8 +854,4 @@ void app_main(void)
     xTaskCreate(uart_rx_task, "uart_rx", stack_size, (void *)uart_queue, 4, NULL);
 
     ESP_LOGI(TAG, "ZBT-2 Dual-CDC MultiPAN bridge initialized (CDC0=Thread IID0, CDC1=Zigbee IID1)");
-
-    while (1) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
 }

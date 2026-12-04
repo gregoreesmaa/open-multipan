@@ -295,6 +295,26 @@ run_self_test() {
     fi
     printf '[PASS] self-test: empty thread_dataset.hex rejected\n'
 
+    # Uppercase SHA-256 hex digest in manifest -> must pass (Bash 3.2 compatible)
+    local upper_sha="${tmp}/upper_sha"
+    cp -r "$good" "$upper_sha"
+    local upper_digest
+    upper_digest="$(printf '%s' "$digest" | tr '[:lower:]' '[:upper:]')"
+    printf '%s  %s\n' "$upper_digest" "zbt2_stock.gbl" > "${upper_sha}/SHA256SUMS"
+    if ! verify_dir "$upper_sha" >/dev/null 2>&1; then
+        printf '[FAIL] self-test: uppercase SHA-256 digest was rejected\n' >&2
+        return 1
+    fi
+    printf '[PASS] self-test: uppercase SHA-256 digest accepted\n'
+
+    # Guard against Bash 4+-only case-modification parameter expansion (macOS ships Bash 3.2)
+    local self_path="${BASH_SOURCE[0]}"
+    if grep -nE '\$\{[^}]*(,,|\^\^)\}' "$self_path" >/dev/null 2>&1; then
+        printf '[FAIL] self-test: Bash 4+-only case-modification expansion found in %s\n' "$self_path" >&2
+        return 1
+    fi
+    printf '[PASS] self-test: no Bash 4+-only case-modification parameter expansion found\n'
+
     printf '\nAll verify_backups.sh self-tests PASSED.\n'
     return 0
 }

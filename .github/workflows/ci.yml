@@ -65,11 +65,12 @@ jobs:
           cc -std=c99 -Wall -Wextra -Werror -Wpedantic \
             -Ifirmware/zbt2-stock-multipan/esp32s3/main \
             firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
+            firmware/zbt2-stock-multipan/esp32s3/main/cmd_mode_parser.c \
             firmware/zbt2-stock-multipan/esp32s3/tests/test_spinel_iid_mux.c \
             -o /tmp/test_spinel_iid_mux
           /tmp/test_spinel_iid_mux
-          grep -q 'ID_MM_DEVICE_IGNORE' udev/99-open-multipan-zbt2.rules
-          grep -q 'power/control' udev/99-open-multipan-zbt2.rules
+          grep -q 'ID_MM_DEVICE_IGNORE' udev/70-open-multipan-zbt2.rules
+          grep -q 'power/control' udev/70-open-multipan-zbt2.rules
 
       - name: Tier 3 — Canary evaluator & backup validator self-tests
         if: matrix.os == 'ubuntu-latest'

@@ -35,9 +35,9 @@ count_filter() {
     local filter="$1"
     local out
     if [[ -z "$filter" ]]; then
-        out="$(tshark -r "$PCAP_PATH" -T fields -e frame.number 2>/dev/null || true)"
+        out="$(tshark -r "$PCAP_PATH" -T fields -e frame.number)"
     else
-        out="$(tshark -r "$PCAP_PATH" -Y "$filter" -T fields -e frame.number 2>/dev/null || true)"
+        out="$(tshark -r "$PCAP_PATH" -Y "$filter" -T fields -e frame.number)"
     fi
     if [[ -z "$out" ]]; then
         echo 0
@@ -48,8 +48,8 @@ count_filter() {
 
 TOTAL_PKTS="$(count_filter "")"
 MALFORMED_PKTS="$(count_filter "_ws.malformed")"
-FCS_BAD_PKTS="$(count_filter "wpan.fcs_bad")"
-DECRYPT_FAIL_PKTS="$(count_filter "zbee_nwk.decryption_failed")"
+FCS_BAD_PKTS="$(count_filter "wpan.fcs.bad")"
+DECRYPT_FAIL_PKTS="$(count_filter "zbee_sec.encrypted_payload || zbee_sec.encrypted_payload_sliced || zbee_sec.extended_source_unknown")"
 
 CSL_PHASES="$(tshark -r "$PCAP_PATH" -Y "wpan.header_ie.csl.phase" -T fields -e wpan.header_ie.csl.phase 2>/dev/null | tr '\n' ',' | sed 's/,$//' || true)"
 CSL_PERIODS="$(tshark -r "$PCAP_PATH" -Y "wpan.header_ie.csl.period" -T fields -e wpan.header_ie.csl.period 2>/dev/null | tr '\n' ',' | sed 's/,$//' || true)"
@@ -61,7 +61,7 @@ echo "=== Wireshark tshark Wire-Format Oracle Summary ==="
 echo "PCAP:                            $PCAP_PATH"
 echo "Total packets:                   $TOTAL_PKTS"
 echo "Malformed (_ws.malformed):       $MALFORMED_PKTS"
-echo "Bad FCS (wpan.fcs_bad):          $FCS_BAD_PKTS"
+echo "Bad FCS (wpan.fcs.bad):          $FCS_BAD_PKTS"
 echo "NWK decrypt failures:            $DECRYPT_FAIL_PKTS"
 echo "Decoded CSL phase:               ${CSL_PHASES:-<none>}"
 echo "Decoded CSL period:              ${CSL_PERIODS:-<none>}"
@@ -84,7 +84,7 @@ if [[ "$FCS_BAD_PKTS" -ne 0 ]]; then
     FAIL=1
 fi
 if [[ "$DECRYPT_FAIL_PKTS" -ne 0 ]]; then
-    echo "FAIL: found $DECRYPT_FAIL_PKTS packets with zbee_nwk.decryption_failed" >&2
+    echo "FAIL: found $DECRYPT_FAIL_PKTS packets with Zigbee decryption failure (zbee_sec.encrypted_payload || zbee_sec.encrypted_payload_sliced || zbee_sec.extended_source_unknown)" >&2
     FAIL=1
 fi
 if [[ -z "$CSL_PHASES" ]]; then

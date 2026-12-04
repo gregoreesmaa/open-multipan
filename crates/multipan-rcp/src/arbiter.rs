@@ -958,11 +958,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             .peek()
             .is_some_and(|r| r.is_ready_at(now_us));
 
-        let th_high_sched: Option<u64> = self
-            .thread_high
-            .peek()
-            .and_then(|r| r.tx_time_us())
-            .filter(|&ts| now_us < ts);
+        let th_high_sched: Option<u64> = self.thread_high.peek().and_then(|r| r.tx_time_us());
 
         let yield_to_zigbee =
             zb_ready && self.consecutive_thread_tx >= self.max_consecutive_thread_tx;
@@ -1448,5 +1444,57 @@ mod tests {
             }
         );
         assert_eq!(arb.poll_next(t + 10_000), ArbiterDecision::Idle);
+    }
+
+    #[test]
+    fn anti_starvation_yield_does_not_preempt_due_scheduled_thread_high() {
+        let mut arb: TxArbiter<8> = TxArbiter::with_max_consecutive_thread_tx(2);
+
+        // Queue a Zigbee frame and 2 Thread Normal frames to drive
+        // `consecutive_thread_tx == max_consecutive_thread_tx (2)`.
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &[0x41; 20], None, 10)
+            .unwrap();
+        arb.enqueue_raw(Iid::Thread, TxPriority::Normal, &[0x41; 20], None, 1)
+            .unwrap();
+        arb.enqueue_raw(Iid::Thread, TxPriority::Normal, &[0x41; 20], None, 2)
+            .unwrap();
+
+        let r1 = match arb.poll_next(1_000) {
+            ArbiterDecision::Transmit(r) => r,
+            other => panic!("expected Thread #1, got {other:?}"),
+        };
+        assert_eq!((r1.iid, r1.tid), (Iid::Thread, 1));
+        arb.mark_tx_complete();
+
+        let r2 = match arb.poll_next(2_000) {
+            ArbiterDecision::Transmit(r) => r,
+            other => panic!("expected Thread #2, got {other:?}"),
+        };
+        assert_eq!((r2.iid, r2.tid), (Iid::Thread, 2));
+        arb.mark_tx_complete();
+
+        // Now `consecutive_thread_tx == max_consecutive_thread_tx (2)` and Zigbee is ready.
+        // Enqueue a scheduled Thread::High frame due at `due_ts = 5_000`.
+        let due_ts = 5_000u64;
+        arb.enqueue_raw(Iid::Thread, TxPriority::High, &[0x41; 20], Some(due_ts), 7)
+            .unwrap();
+
+        // At `now_us == due_ts`, anti-starvation yield must NOT preempt the due Thread::High frame.
+        let r3 = match arb.poll_next(due_ts) {
+            ArbiterDecision::Transmit(r) => r,
+            other => panic!("expected scheduled Thread::High at due_ts, got {other:?}"),
+        };
+        assert_eq!(
+            (r3.iid, r3.priority, r3.tid),
+            (Iid::Thread, TxPriority::High, 7)
+        );
+        arb.mark_tx_complete();
+
+        // Once Thread::High is gone, Zigbee is immediately dispatched via anti-starvation yield.
+        let r4 = match arb.poll_next(due_ts + 1_000) {
+            ArbiterDecision::Transmit(r) => r,
+            other => panic!("expected Zigbee after Thread::High, got {other:?}"),
+        };
+        assert_eq!((r4.iid, r4.tid), (Iid::Zigbee, 10));
     }
 }

@@ -20,8 +20,10 @@
 
 #ifdef EFR32MG24_GSDK_PRESENT
 #include "em_core.h"
+#include "em_device.h"
 #include "rail.h"
 #include "rail_ieee802154.h"
+#include "sl_rail_util_compatible_pa.h"
 #include "sl_se_manager.h"
 #include "sl_se_manager_cipher.h"
 #endif
@@ -40,6 +42,7 @@ static uint8_t g_active_channel = 15u;
 static int8_t g_active_tx_power_dbm = 0;
 static volatile rail_hal_tx_poll_t g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
 static volatile bool g_ack_tx_in_flight = false;
+static volatile bool g_host_tx_in_flight = false;
 static volatile bool g_initialized = false;
 
 /* 32-bit RAIL_GetTime() -> 64-bit monotonic microsecond extension state. */
@@ -125,12 +128,14 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
         if (g_ack_tx_in_flight) {
             g_ack_tx_in_flight = false;
         } else {
+            g_host_tx_in_flight = false;
             g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
         }
     } else if ((events & RAIL_EVENT_TX_CHANNEL_BUSY) != 0u) {
         if (g_ack_tx_in_flight) {
             g_ack_tx_in_flight = false;
         } else {
+            g_host_tx_in_flight = false;
             g_tx_poll_state = RAIL_HAL_TX_COMPLETE_CHANNEL_BUSY;
         }
     } else if ((events & (RAIL_EVENT_TX_ABORTED
@@ -140,6 +145,7 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
         if (g_ack_tx_in_flight) {
             g_ack_tx_in_flight = false;
         } else {
+            g_host_tx_in_flight = false;
             g_tx_poll_state = RAIL_HAL_TX_COMPLETE_FAULT;
         }
     }
@@ -179,18 +185,17 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
         }
     }
 
-    /* 4. Complete packet received (EOF): drain all completed RX packets in FIFO order. */
+    /* 4. Complete packet received (EOF): synchronously process the newest
+     *    completed RX packet and let RAIL auto-release on ISR return. */
     if ((events & RAIL_EVENT_RX_PACKET_RECEIVED) != 0u) {
         RAIL_RxPacketInfo_t pkt_info;
-        RAIL_RxPacketHandle_t pkt_handle;
+        RAIL_RxPacketHandle_t pkt_handle = RAIL_GetRxPacketInfo(
+            handle,
+            RAIL_RX_PACKET_HANDLE_NEWEST,
+            &pkt_info);
 
-        while ((pkt_handle = RAIL_GetRxPacketInfo(
-                    handle,
-                    RAIL_RX_PACKET_HANDLE_OLDEST,
-                    &pkt_info)) != RAIL_RX_PACKET_HANDLE_INVALID) {
-            if (pkt_info.packetStatus == RAIL_RX_PACKET_RECEIVING) {
-                break;
-            }
+        if (pkt_handle != RAIL_RX_PACKET_HANDLE_INVALID
+            && pkt_info.packetStatus != RAIL_RX_PACKET_RECEIVING) {
             RAIL_RxPacketDetails_t details = {
                 .timeReceived = {
                     .timePosition = RAIL_PACKET_TIME_AT_PACKET_END,
@@ -219,8 +224,6 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
             } else if (g_callbacks.on_rx_abort != NULL) {
                 g_callbacks.on_rx_abort(g_callbacks.ctx);
             }
-
-            RAIL_ReleaseRxPacket(handle, pkt_handle);
         }
         g_bcmatch_fired = false;
     }
@@ -252,6 +255,7 @@ rail_hal_status_t rail_hal_init(
     g_active_tx_power_dbm = initial_tx_power_dbm;
     g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     g_ack_tx_in_flight = false;
+    g_host_tx_in_flight = false;
     g_last_rail_time_32 = 0u;
     g_time_high_32 = 0u;
 
@@ -305,6 +309,10 @@ rail_hal_status_t rail_hal_init(
     if (RAIL_IEEE802154_Config2p4GHzRadio(g_rail_handle) != RAIL_STATUS_NO_ERROR) {
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
+    if (RAIL_ConfigTxPower(g_rail_handle, sl_rail_util_pa_get_tx_power_config_2p4ghz())
+        != RAIL_STATUS_NO_ERROR) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
     (void)RAIL_IEEE802154_SetPromiscuousMode(g_rail_handle, true);
 
     /* Keep raw FCS bytes in RX FIFO so MultipanRcp::on_frame_received verifies FCS-16. */
@@ -331,7 +339,10 @@ rail_hal_status_t rail_hal_init(
         | RAIL_EVENT_TX_SCHEDULED_TX_MISSED;
     (void)RAIL_ConfigEvents(g_rail_handle, RAIL_EVENTS_ALL, mask);
 
-    rail_hal_set_tx_power(g_active_tx_power_dbm);
+    if (RAIL_SetTxPowerDbm(g_rail_handle, (RAIL_TxPower_t)((int16_t)g_active_tx_power_dbm * 10))
+        != RAIL_STATUS_NO_ERROR) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
     if (RAIL_StartRx(g_rail_handle, g_active_channel, NULL) != RAIL_STATUS_NO_ERROR) {
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
@@ -339,6 +350,15 @@ rail_hal_status_t rail_hal_init(
 
     g_initialized = true;
     return RAIL_HAL_OK;
+}
+
+uint64_t rail_hal_get_eui64(void)
+{
+#ifdef EFR32MG24_GSDK_PRESENT
+    return ((uint64_t)DEVINFO->EUI64H << 32) | (uint64_t)DEVINFO->EUI64L;
+#else
+    return 0x0200000000000001ULL;
+#endif
 }
 
 uint64_t rail_hal_now_us(void)
@@ -413,16 +433,24 @@ rail_hal_status_t rail_hal_transmit_immediate(const uint8_t *frame, size_t len)
     }
 
 #ifdef EFR32MG24_GSDK_PRESENT
-    rail_hal_status_t st = load_tx_fifo(frame, len);
-    if (st != RAIL_HAL_OK) {
-        return st;
-    }
     CORE_DECLARE_IRQ_STATE;
     CORE_ENTER_ATOMIC();
+    if (g_ack_tx_in_flight
+        || g_host_tx_in_flight
+        || (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX_ACTIVE) != 0u) {
+        CORE_EXIT_ATOMIC();
+        return RAIL_HAL_ERR_RADIO_BUSY;
+    }
+    rail_hal_status_t st = load_tx_fifo(frame, len);
+    if (st != RAIL_HAL_OK) {
+        CORE_EXIT_ATOMIC();
+        return st;
+    }
     RAIL_Status_t rst = RAIL_StartTx(
         g_rail_handle, g_active_channel, RAIL_TX_OPTIONS_DEFAULT, NULL);
     if (rst == RAIL_STATUS_NO_ERROR) {
         g_ack_tx_in_flight = false;
+        g_host_tx_in_flight = true;
         g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     }
     CORE_EXIT_ATOMIC();
@@ -430,6 +458,7 @@ rail_hal_status_t rail_hal_transmit_immediate(const uint8_t *frame, size_t len)
 #else
     (void)frame;
     g_ack_tx_in_flight = false;
+    g_host_tx_in_flight = false;
     g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
     return RAIL_HAL_OK;
 #endif
@@ -449,15 +478,13 @@ static rail_hal_status_t start_scheduled_tx(
     }
 
     uint64_t now = rail_hal_now_us();
-    if (tx_time_us < now + RAIL_HAL_MIN_SCHEDULE_LEAD_US) {
+    if (tx_time_us <= now
+        || (tx_time_us - now) < RAIL_HAL_MIN_SCHEDULE_LEAD_US
+        || (tx_time_us - now) >= 0x80000000ULL) {
         return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
     }
 
 #ifdef EFR32MG24_GSDK_PRESENT
-    rail_hal_status_t st = load_tx_fifo(frame, len);
-    if (st != RAIL_HAL_OK) {
-        return st;
-    }
     RAIL_ScheduleTxConfig_t sched = {
         .when = (RAIL_Time_t)(tx_time_us & 0xFFFFFFFFULL),
         .mode = RAIL_TIME_ABSOLUTE,
@@ -465,6 +492,17 @@ static rail_hal_status_t start_scheduled_tx(
     };
     CORE_DECLARE_IRQ_STATE;
     CORE_ENTER_ATOMIC();
+    if (g_ack_tx_in_flight
+        || g_host_tx_in_flight
+        || (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX_ACTIVE) != 0u) {
+        CORE_EXIT_ATOMIC();
+        return RAIL_HAL_ERR_RADIO_BUSY;
+    }
+    rail_hal_status_t st = load_tx_fifo(frame, len);
+    if (st != RAIL_HAL_OK) {
+        CORE_EXIT_ATOMIC();
+        return st;
+    }
     RAIL_Status_t rst = RAIL_StartScheduledTx(
         g_rail_handle,
         g_active_channel,
@@ -476,6 +514,7 @@ static rail_hal_status_t start_scheduled_tx(
             g_ack_tx_in_flight = true;
         } else {
             g_ack_tx_in_flight = false;
+            g_host_tx_in_flight = true;
             g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
         }
     }
@@ -490,6 +529,7 @@ static rail_hal_status_t start_scheduled_tx(
         g_ack_tx_in_flight = false;
     } else {
         g_ack_tx_in_flight = false;
+        g_host_tx_in_flight = false;
         g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
     }
     return RAIL_HAL_OK;
@@ -522,17 +562,14 @@ rail_hal_status_t rail_hal_transmit_with_cca(
 
     if (has_tx_time) {
         uint64_t now = rail_hal_now_us();
-        if (tx_time_us < now + RAIL_HAL_MIN_SCHEDULE_LEAD_US) {
+        if (tx_time_us <= now
+            || (tx_time_us - now) < RAIL_HAL_MIN_SCHEDULE_LEAD_US
+            || (tx_time_us - now) >= 0x80000000ULL) {
             return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
         }
     }
 
 #ifdef EFR32MG24_GSDK_PRESENT
-    rail_hal_status_t st = load_tx_fifo(frame, len);
-    if (st != RAIL_HAL_OK) {
-        return st;
-    }
-
     RAIL_CsmaConfig_t rail_csma = RAIL_CSMA_CONFIG_802_15_4_2003_2p4_GHz_OQPSK_CSMA;
     rail_csma.csmaMinBoExp = csma->min_be;
     rail_csma.csmaMaxBoExp = csma->max_be;
@@ -542,6 +579,17 @@ rail_hal_status_t rail_hal_transmit_with_cca(
     RAIL_Status_t rst;
     CORE_DECLARE_IRQ_STATE;
     CORE_ENTER_ATOMIC();
+    if (g_ack_tx_in_flight
+        || g_host_tx_in_flight
+        || (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX_ACTIVE) != 0u) {
+        CORE_EXIT_ATOMIC();
+        return RAIL_HAL_ERR_RADIO_BUSY;
+    }
+    rail_hal_status_t st = load_tx_fifo(frame, len);
+    if (st != RAIL_HAL_OK) {
+        CORE_EXIT_ATOMIC();
+        return st;
+    }
     if (has_tx_time) {
         RAIL_ScheduleTxConfig_t sched = {
             .when = (RAIL_Time_t)(tx_time_us & 0xFFFFFFFFULL),
@@ -565,6 +613,7 @@ rail_hal_status_t rail_hal_transmit_with_cca(
     }
     if (rst == RAIL_STATUS_NO_ERROR) {
         g_ack_tx_in_flight = false;
+        g_host_tx_in_flight = true;
         g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     }
     CORE_EXIT_ATOMIC();
@@ -576,6 +625,7 @@ rail_hal_status_t rail_hal_transmit_with_cca(
 #else
     (void)frame;
     g_ack_tx_in_flight = false;
+    g_host_tx_in_flight = false;
     g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
     return RAIL_HAL_OK;
 #endif

@@ -7,7 +7,7 @@
 //!   Requests (replying with `end_device_capacity = false` when `max_end_device_children == 0`).
 
 use std::collections::hash_map::Entry;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use ieee802154_core::aes_ccm::Aes128;
 use ieee802154_core::frame::{
@@ -309,6 +309,7 @@ pub struct ZigbeeHost {
     device_link_keys: FxHashMap<u64, [u8; 16]>,
     pending_tclk_keys: FxHashMap<u64, [u8; 16]>,
     permit_join_until_us: Option<u64>,
+    end_device_children: BTreeSet<u64>,
     current_end_device_children: u8,
     next_router_short: u16,
     spinel_tid: u8,
@@ -356,6 +357,7 @@ impl ZigbeeHost {
             device_link_keys: FxHashMap::default(),
             pending_tclk_keys: FxHashMap::default(),
             permit_join_until_us: None,
+            end_device_children: BTreeSet::new(),
             current_end_device_children: 0,
             next_router_short: 0x1000,
             spinel_tid: 1,
@@ -752,6 +754,15 @@ impl ZigbeeHost {
         self.short_to_ieee.get(&short_addr).copied()
     }
 
+    fn bind_short_to_ieee(&mut self, short_addr: u16, device_ieee: u64) {
+        if self.short_to_ieee.get(&short_addr) == Some(&device_ieee) {
+            return;
+        }
+        self.short_to_ieee
+            .retain(|&s, &mut i| i != device_ieee || s == short_addr);
+        self.short_to_ieee.insert(short_addr, device_ieee);
+    }
+
     pub fn source_routes(&self) -> &SourceRouteCache {
         &self.source_routes
     }
@@ -1011,11 +1022,40 @@ impl ZigbeeHost {
                         } else {
                             let capability = mac.payload[1];
                             let is_ffd = (capability & (1 << 1)) != 0;
-                            if !is_ffd {
-                                // Enforce MAX_END_DEVICE_CHILDREN = 0: reject RFD end devices.
+                            let existing_short = self
+                                .short_to_ieee
+                                .iter()
+                                .find_map(|(&s, &i)| (i == device_ieee).then_some(s));
+                            let already_end_device_child =
+                                self.end_device_children.contains(&device_ieee);
+                            if !is_ffd
+                                && !already_end_device_child
+                                && self.end_device_children.len()
+                                    >= usize::from(self.config.max_end_device_children)
+                            {
                                 (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
                             } else if let Some(short_addr) = self.alloc_router_short_addr() {
-                                self.short_to_ieee.insert(short_addr, device_ieee);
+                                if let Some(old_s) = existing_short {
+                                    self.neighbors.remove(old_s);
+                                }
+                                self.bind_short_to_ieee(short_addr, device_ieee);
+                                if !is_ffd {
+                                    self.end_device_children.insert(device_ieee);
+                                    self.neighbors.upsert(NeighborEntry {
+                                        short_addr,
+                                        ext_addr: Some(device_ieee),
+                                        device_type: DeviceType::EndDevice,
+                                        incoming_cost: 1,
+                                        outgoing_cost: 1,
+                                        age: 0,
+                                        lqi: 255,
+                                        last_seen_us: now_us,
+                                    });
+                                } else {
+                                    self.end_device_children.remove(&device_ieee);
+                                }
+                                self.current_end_device_children =
+                                    self.end_device_children.len().min(u8::MAX as usize) as u8;
                                 (short_addr, MAC_ASSOC_STATUS_SUCCESS)
                             } else {
                                 (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
@@ -1132,12 +1172,12 @@ impl ZigbeeHost {
                         && mac_src < 0xFFF8
                         && fallback_ieee != Some(aux_ieee)
                     {
-                        self.short_to_ieee.insert(mac_src, aux_ieee);
+                        self.bind_short_to_ieee(mac_src, aux_ieee);
                     }
                 }
                 if src_addr != COORDINATOR_SHORT_ADDR && src_addr < 0xFFF8 {
                     if let Some(nwk_ieee) = nwk_header.src_ieee {
-                        self.short_to_ieee.insert(src_addr, nwk_ieee);
+                        self.bind_short_to_ieee(src_addr, nwk_ieee);
                     }
                 }
 
@@ -1193,11 +1233,17 @@ impl ZigbeeHost {
                         }
                         NWK_CMD_LEAVE => {
                             let leave = parse_leave_cmd(nwk_payload)?;
+                            if leave.request {
+                                return Ok(HostEvent::NwkCommand { src_addr, cmd_id });
+                            }
                             let device_ieee = nwk_header
                                 .src_ieee
                                 .or_else(|| self.short_to_ieee.get(&src_addr).copied())
                                 .or(aux.source_ieee)
                                 .unwrap_or(auth_src_ieee);
+                            if device_ieee != auth_src_ieee {
+                                return Ok(HostEvent::NwkCommand { src_addr, cmd_id });
+                            }
                             if !leave.rejoin {
                                 self.purge_device_state(src_addr, device_ieee);
                             } else {
@@ -1288,6 +1334,13 @@ impl ZigbeeHost {
                                 return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                             }
                             let upd = UpdateDeviceCommand::parse(cmd_payload)?;
+                            if !aps.security
+                                && (upd.status == UpdateDeviceStatus::DeviceLeft
+                                    || self.device_link_keys.contains_key(&upd.device_ieee)
+                                    || self.install_code_keys.contains_key(&upd.device_ieee))
+                            {
+                                return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
+                            }
                             let event = self.handle_update_device(src_addr, upd, now_us)?;
                             self.maybe_enqueue_aps_ack(src_addr, &aps);
                             return Ok(event);
@@ -1374,7 +1427,7 @@ impl ZigbeeHost {
                         Some(ZDO_DEVICE_ANNCE) => {
                             let annce = DeviceAnnce::parse(aps_payload)?;
                             if annce.nwk_addr != COORDINATOR_SHORT_ADDR && annce.nwk_addr < 0xFFF8 {
-                                self.short_to_ieee.insert(annce.nwk_addr, annce.ieee_addr);
+                                self.bind_short_to_ieee(annce.nwk_addr, annce.ieee_addr);
                                 let dev_type = if annce.is_ffd() {
                                     DeviceType::Router
                                 } else {
@@ -1582,6 +1635,9 @@ impl ZigbeeHost {
         self.incoming_frame_counters.remove(&device_ieee);
         self.incoming_aps_frame_counters.remove(&device_ieee);
         self.neighbors.remove(short_addr);
+        self.end_device_children.remove(&device_ieee);
+        self.current_end_device_children =
+            self.end_device_children.len().min(u8::MAX as usize) as u8;
         self.neighbor_link_costs.remove(&short_addr);
     }
 
@@ -1603,7 +1659,7 @@ impl ZigbeeHost {
             UpdateDeviceStatus::StandardUnsecuredJoin => {
                 if self.is_permit_join_open(now_us) {
                     if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
-                        self.short_to_ieee.insert(upd.device_short, upd.device_ieee);
+                        self.bind_short_to_ieee(upd.device_short, upd.device_ieee);
                     }
                     self.incoming_frame_counters.remove(&upd.device_ieee);
                     self.incoming_aps_frame_counters.remove(&upd.device_ieee);
@@ -1647,7 +1703,7 @@ impl ZigbeeHost {
                     || self.install_code_keys.contains_key(&upd.device_ieee);
                 if is_known || self.is_permit_join_open(now_us) {
                     if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
-                        self.short_to_ieee.insert(upd.device_short, upd.device_ieee);
+                        self.bind_short_to_ieee(upd.device_short, upd.device_ieee);
                     }
                     let aps_fc = self.alloc_aps_frame_counter()?;
                     let cmd = TransportKeyCommand {

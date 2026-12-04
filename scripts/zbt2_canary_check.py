@@ -166,9 +166,13 @@ def _parse_timestamp_seconds(raw: str) -> float:
     if not text:
         raise ValueError("empty timestamp")
     try:
-        return float(text)
+        val = float(text)
     except ValueError:
         pass
+    else:
+        if not math.isfinite(val):
+            raise ValueError("non-finite timestamp")
+        return val
     iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
     parsed = dt.datetime.fromisoformat(iso)
     if parsed.tzinfo is None:
@@ -322,9 +326,20 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
         sample_count = 0
 
         for row_idx, row in enumerate(reader, start=2):
-            if not any((v or "").strip() for v in row.values()):
+            surplus = row.pop(None, None)
+            has_named_value = any(
+                (v or "").strip() for v in row.values() if isinstance(v, str)
+            )
+            has_surplus_value = bool(
+                surplus and any((item or "").strip() for item in surplus)
+            )
+            if not has_named_value and not has_surplus_value:
                 continue
             sample_count += 1
+            if surplus is not None:
+                reasons.append(
+                    f"Row {row_idx}: {len(surplus)} surplus CSV column(s) beyond header ({surplus!r})"
+                )
 
             ts_val: Optional[float] = None
             if time_col is not None:
@@ -811,6 +826,31 @@ def run_self_test() -> int:
             res_malformed.go is False and any("malformed numeric value" in r for r in res_malformed.reasons),
             f"reasons={res_malformed.reasons}",
         )
+
+        # 12. Surplus CSV columns (DictReader key=None -> list[str]) -> NO-GO without AttributeError
+        surplus_csv = root / "soak_surplus_cols.csv"
+        surplus_rows = [list(r) for r in soak_rows]
+        surplus_rows[2] = list(surplus_rows[2]) + ["extra_col_1", "extra_col_2"]
+        _write_csv(surplus_csv, soak_header, surplus_rows)
+        res_surplus = evaluate_csv(surplus_csv)
+        check(
+            "nogo_surplus_csv_columns_no_crash",
+            res_surplus.go is False and any("surplus CSV column" in r for r in res_surplus.reasons),
+            f"reasons={res_surplus.reasons}",
+        )
+
+        # 13. Non-finite timestamps (nan / inf / -inf) -> NO-GO
+        for label, bad_ts in (("nan", "nan"), ("inf", "inf"), ("neg_inf", "-inf")):
+            nonfinite_csv = root / f"soak_ts_{label}.csv"
+            nonfinite_rows = [list(r) for r in soak_rows]
+            nonfinite_rows[1][0] = bad_ts
+            _write_csv(nonfinite_csv, soak_header, nonfinite_rows)
+            res_nf = evaluate_csv(nonfinite_csv)
+            check(
+                f"nogo_nonfinite_timestamp_{label}",
+                res_nf.go is False and any("unparseable timestamp" in r for r in res_nf.reasons),
+                f"reasons={res_nf.reasons}",
+            )
 
     if failures:
         print(f"\nSelf-test FAILED ({len(failures)} failure(s)).", file=sys.stderr)

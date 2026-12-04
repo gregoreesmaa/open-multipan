@@ -517,6 +517,8 @@ pub fn decode_stream_raw_rx(data: &[u8]) -> Result<(&[u8], StreamRawRxMeta), Spi
             let (err_val, _) = decode_uint21(vdata)?;
             u8::try_from(err_val).unwrap_or(u8::MAX)
         }
+    } else if !after_s.is_empty() {
+        return Err(SpinelError::TooShort);
     } else {
         0
     };
@@ -1349,6 +1351,16 @@ mod tests {
         bad_struct[struct_len_off..struct_len_off + 2].copy_from_slice(&9u16.to_le_bytes());
         assert_eq!(
             decode_stream_raw_rx(&bad_struct[..rx_n]),
+            Err(SpinelError::TooShort)
+        );
+        // 1-byte truncated vendor struct `t(i)` length prefix must fail with TooShort.
+        assert_eq!(
+            decode_stream_raw_rx(&rx_buf[..struct_len_off + 13]),
+            Err(SpinelError::TooShort)
+        );
+        // 1-byte truncated trailing `t(C L)` length prefix must fail with TooShort.
+        assert_eq!(
+            decode_stream_raw_rx(&rx_buf[..struct_len_off + 16]),
             Err(SpinelError::TooShort)
         );
 

@@ -289,6 +289,9 @@ impl RfPeer {
         if self.tx_off >= self.tx_buf.len() {
             self.tx_buf.clear();
             self.tx_off = 0;
+        } else if self.tx_off > 1024 {
+            self.tx_buf.drain(..self.tx_off);
+            self.tx_off = 0;
         }
         true
     }
@@ -308,13 +311,14 @@ impl RfPeer {
     fn read_frames(&mut self, out: &mut Vec<RfPacket>) -> bool {
         let mut tmp = [0u8; 512];
         for _ in 0..16 {
-            match self.stream.read(&mut tmp) {
+            let unread = self.rx_buf.len().saturating_sub(self.rx_off);
+            let cap = RF_HUB_MAX_RX_BUF.saturating_sub(unread).min(tmp.len());
+            if cap == 0 {
+                break;
+            }
+            match self.stream.read(&mut tmp[..cap]) {
                 Ok(0) => return false,
                 Ok(n) => {
-                    let unread = self.rx_buf.len().saturating_sub(self.rx_off);
-                    if unread.saturating_add(n) > RF_HUB_MAX_RX_BUF {
-                        return false;
-                    }
                     self.rx_buf.extend_from_slice(&tmp[..n]);
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -1261,5 +1265,76 @@ mod tests {
         );
         assert_eq!(parsed.group_id, 0x0007);
         assert!(parsed.drop_next_groupcast);
+    }
+
+    #[test]
+    fn test_nwk_command_frame_not_misinterpreted_as_aps_zcl_on_off() {
+        let cfg = test_config();
+        let mut bulb = VirtualZigbeeBulb::new(&cfg);
+        assert!(bulb.on);
+
+        // Craft NWK payload bytes that would decode as a valid APS unicast (ack_request=true) + ZCL OnOff::Off.
+        let zcl_off = build_zcl_on_off(0x11, OnOffCmd::Off);
+        let mut aps_payload = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 0x25, true).encode();
+        aps_payload.extend_from_slice(&zcl_off);
+
+        let mut frame_ctrl = NwkFrameControl::data_secured();
+        frame_ctrl.frame_type = NwkFrameType::Command;
+        let nwk_hdr = NwkHeader {
+            frame_ctrl,
+            dst_addr: cfg.short_addr,
+            src_addr: 0x0000,
+            radius: 10,
+            seq_num: 0x12,
+            dst_ieee: None,
+            src_ieee: None,
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        let aux = NwkAuxSecHeader::network_key(400, COORD_IEEE, 0);
+        let aes = Aes128::new(&cfg.nwk_key);
+        let enc_nwk =
+            encrypt_nwk_frame_with_cipher(&nwk_hdr, &aux, &aps_payload, &aes).expect("nwk enc");
+
+        let mac_fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x55),
+            dst_pan_id: Some(cfg.pan_id),
+            dst_addr: Addr::Short(cfg.short_addr),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x0000),
+            aux_security: None,
+            header_ies: &[],
+            payload: &enc_nwk,
+        };
+        let mut psdu = [0u8; MAX_PSDU_LEN];
+        let n = build_frame(&mac_fb, &mut psdu).expect("mac build");
+
+        let (replies, events) = bulb.handle_rx_psdu(&psdu[..n]);
+        assert!(
+            bulb.on,
+            "NWK Command frame must not mutate bulb on_off state"
+        );
+        assert_eq!(
+            replies.len(),
+            1,
+            "expected only 5-byte MAC Imm-Ack and no APS ACK / ZCL response"
+        );
+        assert_eq!(replies[0].len(), 5);
+        assert!(
+            events.is_empty(),
+            "NWK Command frame must not emit ZCL events, got {events:?}"
+        );
     }
 }

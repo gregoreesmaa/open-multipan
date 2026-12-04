@@ -82,7 +82,7 @@ use zigbee_host::aps_zcl::{
 };
 use zigbee_host::{
     decrypt_nwk_frame_with_cipher, encrypt_nwk_frame_with_cipher, ApsDeliveryMode, ApsHeader,
-    NwkAuxSecHeader, NwkFrameControl, NwkHeader, OnOffCmd, CLUSTER_ON_OFF,
+    NwkAuxSecHeader, NwkFrameControl, NwkFrameType, NwkHeader, OnOffCmd, CLUSTER_ON_OFF,
 };
 
 use crate::medium::{verify_ack_timing, NodeId, OnAirFrame, ACK_TURNAROUND_US};
@@ -418,6 +418,10 @@ impl SimZigbeeBulb {
                     self.relayed_frames += 1;
                 }
             }
+            return replies;
+        }
+
+        if nwk.header.frame_ctrl.frame_type != NwkFrameType::Data {
             return replies;
         }
 

@@ -173,6 +173,9 @@ impl RfPeer {
         if self.tx_off >= self.tx_buf.len() {
             self.tx_buf.clear();
             self.tx_off = 0;
+        } else if self.tx_off > 1024 {
+            self.tx_buf.drain(..self.tx_off);
+            self.tx_off = 0;
         }
         true
     }
@@ -192,13 +195,14 @@ impl RfPeer {
     fn read_frames(&mut self, out: &mut Vec<RfPacket>) -> bool {
         let mut tmp = [0u8; 512];
         for _ in 0..16 {
-            match self.stream.read(&mut tmp) {
+            let unread = self.rx_buf.len().saturating_sub(self.rx_off);
+            let cap = RF_HUB_MAX_RX_BUF.saturating_sub(unread).min(tmp.len());
+            if cap == 0 {
+                break;
+            }
+            match self.stream.read(&mut tmp[..cap]) {
                 Ok(0) => return false,
                 Ok(n) => {
-                    let unread = self.rx_buf.len().saturating_sub(self.rx_off);
-                    if unread.saturating_add(n) > RF_HUB_MAX_RX_BUF {
-                        return false;
-                    }
                     self.rx_buf.extend_from_slice(&tmp[..n]);
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -2825,7 +2829,7 @@ mod tests {
             (2, SpinelProp::PhyChan, &[SHARED_CHANNEL][..]),
             (3, SpinelProp::Mac154PanId, &our_pan.to_le_bytes()[..]),
             (4, SpinelProp::Mac154Saddr, &our_short.to_le_bytes()[..]),
-            (5, SpinelProp::Mac154Laddr, &our_ext.to_le_bytes()[..]),
+            (5, SpinelProp::Mac154Laddr, &our_ext.to_be_bytes()[..]),
             (6, SpinelProp::MacRawStreamEnabled, &[1u8][..]),
         ] {
             state.feed_thread_bytes(&encode_host_hdlc(
@@ -2956,6 +2960,143 @@ mod tests {
         let good_ack = make_short_enh_ack(dsn, our_pan, our_short, true);
         state.handle_rf_rx(&good_ack, now_us, &mut hub);
         assert!(state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_none());
+        let replies = drain_thread(&mut state);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            decode_spinel_frame(&replies[0]).unwrap().payload[0],
+            SPINEL_STATUS_OK
+        );
+
+        // 7. Re-arm pending_ack_wait and verify Enh-Ack addressed to our extended address correlates positively.
+        let dsn_ext = 0x43u8;
+        let normal_psdu_2 = [
+            0x61u8, 0x88, dsn_ext, pan[0], pan[1], 0x02, 0x00, 0x01, 0x00, 0xCA, 0xFE, 0x00, 0x00,
+        ];
+        let tx_len_2 = encode_stream_raw_tx(&normal_psdu_2, &tx_meta, &mut tx_buf).unwrap();
+        now_us += 5_000;
+        state.advance_clock_with_hub(now_us, Some(&mut hub));
+        state.feed_thread_bytes(&encode_host_hdlc(
+            Iid::Thread,
+            9,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &tx_buf[..tx_len_2],
+        ));
+        state.pump_bridge_to_rcp();
+        state.poll_rcp_tx_with_hub(true);
+        assert!(state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_some());
+
+        now_us += 500;
+        let good_ext_ack = make_ext_enh_ack(dsn_ext, our_pan, our_ext);
+        state.handle_rf_rx(&good_ext_ack, now_us, &mut hub);
+        assert!(
+            state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_none(),
+            "Enh-Ack addressed to our extended address must complete pending_ack_wait"
+        );
+        let ext_replies = drain_thread(&mut state);
+        assert_eq!(ext_replies.len(), 1);
+        assert_eq!(
+            decode_spinel_frame(&ext_replies[0]).unwrap().payload[0],
+            SPINEL_STATUS_OK
+        );
+    }
+
+    #[test]
+    fn max_127_byte_psdu_tx_arms_and_clears_pending_ack_wait() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        let mut state = StdioBridgeState::with_node_id(false, 1);
+        let server = RfHubServer::bind("127.0.0.1:0").unwrap();
+        let mut hub = RfHub::Server(server);
+
+        let drain_thread = |state: &mut StdioBridgeState| -> Vec<Vec<u8>> {
+            let mut raw = Vec::new();
+            state.drain_thread_stdout(&mut raw).unwrap();
+            decode_all_hdlc(&raw)
+        };
+        let _ = drain_thread(&mut state);
+
+        let our_pan = 0xB18Fu16;
+        let our_short = 0x0001u16;
+        for (tid, prop, payload) in [
+            (1u8, SpinelProp::PhyEnabled, &[1u8][..]),
+            (2, SpinelProp::PhyChan, &[SHARED_CHANNEL][..]),
+            (3, SpinelProp::Mac154PanId, &our_pan.to_le_bytes()[..]),
+            (4, SpinelProp::Mac154Saddr, &our_short.to_le_bytes()[..]),
+            (5, SpinelProp::MacRawStreamEnabled, &[1u8][..]),
+        ] {
+            state.feed_thread_bytes(&encode_host_hdlc(
+                Iid::Thread,
+                tid,
+                SpinelCmd::PropValueSet,
+                Some(prop),
+                payload,
+            ));
+        }
+        state.pump_bridge_to_rcp();
+        let _ = drain_thread(&mut state);
+
+        // Build a max-length 127-byte IEEE 802.15.4 PSDU (125-byte header+payload + 2-byte FCS) with ack_request=1.
+        let dsn = 0x5Bu8;
+        let pan = our_pan.to_le_bytes();
+        let mut psdu = [0xA5u8; RF_HUB_MAX_PSDU_LEN];
+        psdu[0] = 0x61; // Data | AckReq | PanIdComp
+        psdu[1] = 0x88; // Dst=Short | Ver=2003 | Src=Short
+        psdu[2] = dsn;
+        psdu[3] = pan[0];
+        psdu[4] = pan[1];
+        psdu[5] = 0x02;
+        psdu[6] = 0x00;
+        psdu[7] = 0x01;
+        psdu[8] = 0x00;
+        let fcs = ieee802154_fcs(&psdu[..125]).to_le_bytes();
+        psdu[125] = fcs[0];
+        psdu[126] = fcs[1];
+
+        let tx_meta = StreamRawTxMeta {
+            channel: SHARED_CHANNEL,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut tx_buf = [0u8; 256];
+        let tx_len = encode_stream_raw_tx(&psdu, &tx_meta, &mut tx_buf).unwrap();
+
+        let mut now_us = 20_000u64;
+        state.advance_clock_with_hub(now_us, Some(&mut hub));
+        state.feed_thread_bytes(&encode_host_hdlc(
+            Iid::Thread,
+            6,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &tx_buf[..tx_len],
+        ));
+        state.pump_bridge_to_rcp();
+        state.poll_rcp_tx_with_hub(true);
+
+        let wait = state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()]
+            .as_ref()
+            .expect("127-byte AckReq TX must arm pending_ack_wait");
+        assert_eq!(wait.dsn, dsn);
+
+        // Deliver a valid 5-byte Imm-Ack matching DSN and verify pending_ack_wait clears with SPINEL_STATUS_OK.
+        let mut imm_ack = [0x02u8, 0x00, dsn, 0x00, 0x00];
+        let ack_fcs = ieee802154_fcs(&imm_ack[..3]).to_le_bytes();
+        imm_ack[3] = ack_fcs[0];
+        imm_ack[4] = ack_fcs[1];
+        let ack_pkt = RfPacket::from_parts(SHARED_CHANNEL, RF_DEFAULT_RSSI, &imm_ack).unwrap();
+
+        now_us += 500;
+        state.handle_rf_rx(&ack_pkt, now_us, &mut hub);
+        assert!(
+            state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_none(),
+            "valid Imm-Ack must clear pending_ack_wait for 127-byte TX"
+        );
         let replies = drain_thread(&mut state);
         assert_eq!(replies.len(), 1);
         assert_eq!(

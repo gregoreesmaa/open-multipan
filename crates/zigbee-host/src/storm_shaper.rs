@@ -274,6 +274,7 @@ struct PendingVerification {
     expected_on: bool,
     due_at_us: u64,
     probe_sent: bool,
+    probe_aps_counter: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -518,10 +519,11 @@ impl PendingOnOffMap {
 
 /// O(M + T) two-pointer safety check over sorted `members` and sorted `targets`:
 /// every group member must be either in `targets` or freshly known (within `state_ttl_us`)
-/// to be in `target_on`.
+/// to be in `target_on` and NOT commanded to the opposite polarity in the same window.
 fn group_safe_two_pointer(
     members: &[u16],
     targets: &[u16],
+    opposite_targets: &[u16],
     known_light_states: &FxHashMap<u16, (bool, u64)>,
     target_on: bool,
     now_us: u64,
@@ -537,6 +539,9 @@ fn group_safe_two_pointer(
         if ti < targets.len() && targets[ti] == m {
             ti += 1;
         } else {
+            if !opposite_targets.is_empty() && opposite_targets.binary_search(&m).is_ok() {
+                return false;
+            }
             let fresh_match = state_ttl_us > 0
                 && matches!(
                     known_light_states.get(&m),
@@ -594,8 +599,14 @@ pub struct StormShaper {
     last_unicast_tx_us: Option<u64>,
     /// In-flight unicasts awaiting APS ACK, keyed by `(dst_addr, aps_counter)`.
     in_flight: FxHashMap<(u16, u8), UnicastTx>,
+    /// Earliest timeout timestamp across `in_flight` (`u64::MAX` when empty) for O(1) idle ticks.
+    next_in_flight_timeout_us: u64,
     /// Optional post-Groupcast staggered unicast verification probes.
     pending_verifications: Vec<PendingVerification>,
+    /// Count of `pending_verifications` entries with `!probe_sent`.
+    unsent_verifications: usize,
+    /// Earliest `due_at_us` across unsent `pending_verifications` (`u64::MAX` when none).
+    next_verification_due_us: u64,
     next_aps_counter: u8,
     next_zcl_tsn: u8,
     stats: StormShaperStats,
@@ -625,7 +636,10 @@ impl StormShaper {
             unicast_queue: VecDeque::new(),
             last_unicast_tx_us: None,
             in_flight: FxHashMap::default(),
+            next_in_flight_timeout_us: u64::MAX,
             pending_verifications: Vec::new(),
+            unsent_verifications: 0,
+            next_verification_due_us: u64::MAX,
             next_aps_counter: 1,
             next_zcl_tsn: 1,
             stats: StormShaperStats::default(),
@@ -710,7 +724,24 @@ impl StormShaper {
         self.config.verification_stagger_us = stagger_us;
         if !enabled {
             self.pending_verifications.clear();
+            self.unsent_verifications = 0;
+            self.next_verification_due_us = u64::MAX;
         }
+    }
+
+    fn refresh_verification_wakeup(&mut self) {
+        let mut unsent = 0usize;
+        let mut min_due = u64::MAX;
+        for v in &self.pending_verifications {
+            if !v.probe_sent {
+                unsent += 1;
+                if v.due_at_us < min_due {
+                    min_due = v.due_at_us;
+                }
+            }
+        }
+        self.unsent_verifications = unsent;
+        self.next_verification_due_us = min_due;
     }
 
     /// Return the number of unconfirmed post-Groupcast verification entries currently tracked.
@@ -732,6 +763,14 @@ impl StormShaper {
             .position(|v| v.dst_addr == short_addr)
         {
             let pending = self.pending_verifications.swap_remove(pos);
+            if !pending.probe_sent {
+                self.unsent_verifications = self.unsent_verifications.saturating_sub(1);
+                if self.unsent_verifications == 0 {
+                    self.next_verification_due_us = u64::MAX;
+                } else if pending.due_at_us == self.next_verification_due_us {
+                    self.refresh_verification_wakeup();
+                }
+            }
             if actual_on != pending.expected_on {
                 let tsn = self.alloc_zcl_tsn();
                 let cmd = if pending.expected_on {
@@ -767,6 +806,9 @@ impl StormShaper {
         if !self.in_flight.is_empty() {
             self.in_flight
                 .retain(|_, tx| !(tx.dst_addr == short_addr && tx.cluster_id == CLUSTER_ON_OFF));
+            if self.in_flight.is_empty() {
+                self.next_in_flight_timeout_us = u64::MAX;
+            }
         }
         if !self.unicast_queue.is_empty() {
             self.unicast_queue
@@ -782,8 +824,12 @@ impl StormShaper {
     pub fn enqueue_light_on_off(&mut self, short_addr: u16, on: bool, now_us: u64) -> bool {
         self.cancel_on_off_unicasts(short_addr);
         if !self.pending_verifications.is_empty() {
+            let before = self.pending_verifications.len();
             self.pending_verifications
-                .retain(|v| !(v.dst_addr == short_addr && v.expected_on != on));
+                .retain(|v| !(v.dst_addr == short_addr && (v.expected_on != on || v.probe_sent)));
+            if self.pending_verifications.len() != before {
+                self.refresh_verification_wakeup();
+            }
         }
         if self.is_fresh_state_match(short_addr, on, now_us) {
             self.pending_on_off.remove(short_addr);
@@ -792,6 +838,14 @@ impl StormShaper {
             }
             self.stats.deduped_commands += 1;
             return false;
+        }
+        if !self.pending_verifications.is_empty() {
+            let before = self.pending_verifications.len();
+            self.pending_verifications
+                .retain(|v| v.dst_addr != short_addr);
+            if self.pending_verifications.len() != before {
+                self.refresh_verification_wakeup();
+            }
         }
         if self.coalesce_window_start_us.is_none() {
             self.coalesce_window_start_us = Some(now_us);
@@ -818,6 +872,9 @@ impl StormShaper {
             self.in_flight.retain(|_, tx| {
                 !(tx.dst_addr == dst_addr && tx.dst_ep == dst_ep && tx.cluster_id == cluster_id)
             });
+            if self.in_flight.is_empty() {
+                self.next_in_flight_timeout_us = u64::MAX;
+            }
         }
 
         // Deduplicate against queued (untransmitted) unicast to the same endpoint & cluster.
@@ -864,6 +921,9 @@ impl StormShaper {
     /// Notify the shaper that an APS ACK arrived from `src_addr` for `aps_counter`.
     pub fn on_aps_ack(&mut self, src_addr: u16, aps_counter: u8) -> bool {
         if self.in_flight.remove(&(src_addr, aps_counter)).is_some() {
+            if self.in_flight.is_empty() {
+                self.next_in_flight_timeout_us = u64::MAX;
+            }
             self.stats.aps_acks_received += 1;
             true
         } else {
@@ -898,27 +958,39 @@ impl StormShaper {
             }
         }
 
-        // 2. Check in-flight APS unicasts for retry timeouts in a single pass.
-        if !self.in_flight.is_empty() {
+        // 2. Check in-flight APS unicasts for retry timeouts in a single pass (O(1) gated).
+        if !self.in_flight.is_empty() && now_us >= self.next_in_flight_timeout_us {
             let ack_timeout_us = self.config.aps_ack_timeout_us;
             let max_retries = self.config.max_aps_retries;
             let stats = &mut self.stats;
+            let pending_verifications = &mut self.pending_verifications;
+            let mut next_timeout = u64::MAX;
             self.in_flight.retain(|_, tx| {
                 if now_us.saturating_sub(tx.last_tx_us) >= ack_timeout_us {
                     if tx.retries < max_retries {
                         tx.retries += 1;
                         tx.last_tx_us = now_us;
+                        next_timeout = next_timeout.min(now_us.saturating_add(ack_timeout_us));
                         stats.aps_retries_sent += 1;
                         out.push_unicast_retry(tx);
                         true
                     } else {
                         stats.aps_tx_failures += 1;
+                        if !pending_verifications.is_empty() {
+                            let dst = tx.dst_addr;
+                            let cnt = tx.aps_counter;
+                            pending_verifications.retain(|v| {
+                                !(v.dst_addr == dst && v.probe_aps_counter == Some(cnt))
+                            });
+                        }
                         false
                     }
                 } else {
+                    next_timeout = next_timeout.min(tx.last_tx_us.saturating_add(ack_timeout_us));
                     true
                 }
             });
+            self.next_in_flight_timeout_us = next_timeout;
         }
 
         // 3. Drain NWK broadcast queue respecting token bucket.
@@ -940,7 +1012,9 @@ impl StormShaper {
         }
 
         // 4. Drain paced unicast queue (or emit a due post-Groupcast verification probe).
-        if !self.unicast_queue.is_empty() || !self.pending_verifications.is_empty() {
+        let has_due_verification =
+            self.unsent_verifications > 0 && now_us >= self.next_verification_due_us;
+        if !self.unicast_queue.is_empty() || has_due_verification {
             let can_send_unicast = match self.last_unicast_tx_us {
                 None => true,
                 Some(last) => now_us.saturating_sub(last) >= self.config.unicast_pacing_us,
@@ -950,8 +1024,11 @@ impl StormShaper {
                     tx.last_tx_us = now_us;
                     self.last_unicast_tx_us = Some(now_us);
                     self.stats.unicasts_sent += 1;
+                    self.next_in_flight_timeout_us = self
+                        .next_in_flight_timeout_us
+                        .min(now_us.saturating_add(self.config.aps_ack_timeout_us));
                     out.insert_and_push_unicast(&mut self.in_flight, tx);
-                } else if !self.pending_verifications.is_empty() {
+                } else if has_due_verification {
                     let mut best_idx: Option<usize> = None;
                     for (i, v) in self.pending_verifications.iter().enumerate() {
                         if !v.probe_sent && now_us >= v.due_at_us {
@@ -968,9 +1045,16 @@ impl StormShaper {
                     }
                     if let Some(idx) = best_idx {
                         let dst_addr = self.pending_verifications[idx].dst_addr;
-                        self.pending_verifications[idx].probe_sent = true;
                         let tsn = self.alloc_zcl_tsn();
                         let aps_counter = self.alloc_aps_counter();
+                        self.pending_verifications[idx].probe_sent = true;
+                        self.pending_verifications[idx].probe_aps_counter = Some(aps_counter);
+                        self.unsent_verifications = self.unsent_verifications.saturating_sub(1);
+                        if self.unsent_verifications == 0 {
+                            self.next_verification_due_us = u64::MAX;
+                        } else {
+                            self.refresh_verification_wakeup();
+                        }
                         let payload = build_zcl_read_attributes(tsn, &[ZCL_ATTR_ON_OFF]);
                         let tx = UnicastTx {
                             dst_addr,
@@ -986,6 +1070,9 @@ impl StormShaper {
                         self.last_unicast_tx_us = Some(now_us);
                         self.stats.unicasts_sent += 1;
                         self.stats.verification_probes_sent += 1;
+                        self.next_in_flight_timeout_us = self
+                            .next_in_flight_timeout_us
+                            .min(now_us.saturating_add(self.config.aps_ack_timeout_us));
                         out.insert_and_push_unicast(&mut self.in_flight, tx);
                     }
                 }
@@ -1009,6 +1096,7 @@ impl StormShaper {
         };
         let base_due = now_us.saturating_add(self.config.verification_delay_us);
         let stagger = self.config.verification_stagger_us;
+        let mut need_refresh = false;
         for (idx, &dst_addr) in members.iter().enumerate() {
             let due_at_us = base_due.saturating_add((idx as u64).saturating_mul(stagger));
             if let Some(existing) = self
@@ -1016,17 +1104,32 @@ impl StormShaper {
                 .iter_mut()
                 .find(|v| v.dst_addr == dst_addr)
             {
+                if existing.probe_sent {
+                    self.unsent_verifications += 1;
+                } else if existing.due_at_us == self.next_verification_due_us
+                    && due_at_us > existing.due_at_us
+                {
+                    need_refresh = true;
+                }
                 existing.expected_on = expected_on;
                 existing.due_at_us = due_at_us;
                 existing.probe_sent = false;
+                existing.probe_aps_counter = None;
+                self.next_verification_due_us = self.next_verification_due_us.min(due_at_us);
             } else {
                 self.pending_verifications.push(PendingVerification {
                     dst_addr,
                     expected_on,
                     due_at_us,
                     probe_sent: false,
+                    probe_aps_counter: None,
                 });
+                self.unsent_verifications += 1;
+                self.next_verification_due_us = self.next_verification_due_us.min(due_at_us);
             }
+        }
+        if need_refresh {
+            self.refresh_verification_wakeup();
         }
     }
 
@@ -1041,18 +1144,28 @@ impl StormShaper {
         self.pending_on_off
             .drain_split(&mut self.targets_off_scratch, &mut self.targets_on_scratch);
 
-        if !self.targets_off_scratch.is_empty() {
-            let mut targets = std::mem::take(&mut self.targets_off_scratch);
-            self.coalesce_polarity(false, now_us, &mut targets, out);
-            targets.clear();
-            self.targets_off_scratch = targets;
+        let mut targets_off = std::mem::take(&mut self.targets_off_scratch);
+        let mut targets_on = std::mem::take(&mut self.targets_on_scratch);
+        let mixed = !targets_off.is_empty() && !targets_on.is_empty();
+        if mixed {
+            targets_off.sort_unstable();
+            targets_on.sort_unstable();
         }
-        if !self.targets_on_scratch.is_empty() {
-            let mut targets = std::mem::take(&mut self.targets_on_scratch);
-            self.coalesce_polarity(true, now_us, &mut targets, out);
-            targets.clear();
-            self.targets_on_scratch = targets;
+
+        if mixed {
+            let off_orig = targets_off.clone();
+            self.coalesce_polarity(false, now_us, &mut targets_off, &targets_on, true, out);
+            self.coalesce_polarity(true, now_us, &mut targets_on, &off_orig, true, out);
+        } else if !targets_off.is_empty() {
+            self.coalesce_polarity(false, now_us, &mut targets_off, &[], false, out);
+        } else if !targets_on.is_empty() {
+            self.coalesce_polarity(true, now_us, &mut targets_on, &[], false, out);
         }
+
+        targets_off.clear();
+        targets_on.clear();
+        self.targets_off_scratch = targets_off;
+        self.targets_on_scratch = targets_on;
     }
 
     fn coalesce_polarity<S: ScheduledSink>(
@@ -1060,10 +1173,10 @@ impl StormShaper {
         target_on: bool,
         now_us: u64,
         targets: &mut Vec<u16>,
+        opposite_targets: &[u16],
+        mut targets_sorted: bool,
         out: &mut S,
     ) {
-        let mut targets_sorted = false;
-
         // Greedily collapse matching registered groups (largest coverage first)
         // using the reverse member->groups index, O(1) full-group fast paths, and
         // O(M + T) two-pointer merges for partial groups.
@@ -1112,6 +1225,7 @@ impl StormShaper {
                     group_safe_two_pointer(
                         members,
                         targets,
+                        opposite_targets,
                         &self.known_light_states,
                         target_on,
                         now_us,
@@ -1135,6 +1249,9 @@ impl StormShaper {
                                 !(tx.cluster_id == CLUSTER_ON_OFF
                                     && members.binary_search(&tx.dst_addr).is_ok())
                             });
+                            if self.in_flight.is_empty() {
+                                self.next_in_flight_timeout_us = u64::MAX;
+                            }
                         }
                         if !self.unicast_queue.is_empty() {
                             self.unicast_queue.retain(|tx| {

@@ -825,3 +825,606 @@ test('StormShaperExtension /set/<attribute> subtopics (e.g. /set/brightness) sup
 
     await ext.stop();
 });
+
+test('opposite-polarity same-group burst (requireFullGroupMatch: false) excludes group and falls back to unicasts', async () => {
+    // Case A: opposite-polarity member references the same group via entry.groupIds
+    {
+        const clock = new FakeClock();
+        const radioState = new Map([
+            ['bulb_01', 'ON'],
+            ['bulb_02', 'ON'],
+            ['bulb_03', 'OFF'],
+        ]);
+        const groupcasts = [];
+        const unicasts = [];
+
+        const core = new StormShaperCore(
+            {
+                async sendGroupcast(groupId, targetState) {
+                    groupcasts.push({ groupId, targetState });
+                    for (const id of radioState.keys()) radioState.set(id, targetState);
+                },
+                async sendUnicast(deviceId, targetState) {
+                    unicasts.push({ deviceId, targetState });
+                    radioState.set(deviceId, targetState);
+                },
+                async readState(deviceId) {
+                    return radioState.get(deviceId);
+                },
+                getGroupMembers: () => ['bulb_01', 'bulb_02', 'bulb_03'],
+            },
+            { coalesceWindowMs: 100, requireFullGroupMatch: false },
+            clock,
+        );
+
+        core.enqueue('bulb_01', 'OFF', ['living_room']);
+        core.enqueue('bulb_02', 'OFF', ['living_room']);
+        core.enqueue('bulb_03', 'ON', ['living_room']);
+
+        await clock.advance(100);
+
+        assert.equal(groupcasts.length, 0, 'group with opposite-polarity members must not be groupcast');
+        assert.deepEqual(
+            unicasts,
+            [
+                { deviceId: 'bulb_03', targetState: 'ON' },
+                { deviceId: 'bulb_01', targetState: 'OFF' },
+                { deviceId: 'bulb_02', targetState: 'OFF' },
+            ],
+            'all members must fall back to direct unicasts with exact target states',
+        );
+        assert.equal(radioState.get('bulb_01'), 'OFF');
+        assert.equal(radioState.get('bulb_02'), 'OFF');
+        assert.equal(radioState.get('bulb_03'), 'ON', 'bulb_03 must NOT be clobbered to OFF');
+    }
+
+    // Case B: opposite-polarity member omits groupId from entry.groupIds, detected via transport.getGroupMembers
+    {
+        const clock = new FakeClock();
+        const radioState = new Map([
+            ['bulb_01', 'ON'],
+            ['bulb_02', 'ON'],
+            ['bulb_03', 'OFF'],
+        ]);
+        const groupcasts = [];
+        const unicasts = [];
+
+        const core = new StormShaperCore(
+            {
+                async sendGroupcast(groupId, targetState) {
+                    groupcasts.push({ groupId, targetState });
+                    for (const id of radioState.keys()) radioState.set(id, targetState);
+                },
+                async sendUnicast(deviceId, targetState) {
+                    unicasts.push({ deviceId, targetState });
+                    radioState.set(deviceId, targetState);
+                },
+                async readState(deviceId) {
+                    return radioState.get(deviceId);
+                },
+                getGroupMembers: (groupId) =>
+                    groupId === 'living_room' ? ['bulb_01', 'bulb_02', 'bulb_03'] : undefined,
+            },
+            { coalesceWindowMs: 100, requireFullGroupMatch: false },
+            clock,
+        );
+
+        core.enqueue('bulb_01', 'OFF', ['living_room']);
+        core.enqueue('bulb_02', 'OFF', ['living_room']);
+        core.enqueue('bulb_03', 'ON', []);
+
+        await clock.advance(100);
+
+        assert.equal(groupcasts.length, 0, 'getGroupMembers overlap must exclude group from groupcast');
+        assert.equal(unicasts.length, 3);
+        assert.equal(radioState.get('bulb_03'), 'ON');
+    }
+});
+
+test('plain-text TOGGLE on /set supersedes pending verification and passes through', async () => {
+    const publishCalls = [];
+    const unicasts = [];
+    const deviceStates = new Map([
+        ['desk_1', 1],
+        ['desk_2', 1],
+    ]);
+
+    const makeDevice = (name, ieeeAddr) => ({
+        name,
+        ieeeAddr,
+        endpoint: () => ({
+            async command(_cluster, cmd) {
+                unicasts.push({ name, cmd });
+                deviceStates.set(name, cmd === 'on' ? 1 : 0);
+            },
+            async read() {
+                return { onOff: deviceStates.get(name) };
+            },
+        }),
+    });
+
+    const devices = new Map([
+        ['desk_1', makeDevice('desk_1', '0x0001')],
+        ['desk_2', makeDevice('desk_2', '0x0002')],
+    ]);
+
+    const officeGroup = {
+        name: 'office_lights',
+        isGroup: () => true,
+        zh: {
+            members: [
+                { deviceIeeeAddress: '0x0001', name: 'desk_1' },
+                { deviceIeeeAddress: '0x0002', name: 'desk_2' },
+            ],
+            async command() {
+                // desk_1 drops groupcast (stays ON), desk_2 turns OFF.
+                deviceStates.set('desk_2', 0);
+            },
+        },
+    };
+
+    const zigbee = {
+        resolveEntity(id) {
+            if (id === 'office_lights') return officeGroup;
+            if (devices.has(id)) return devices.get(id);
+            for (const dev of devices.values()) {
+                if (dev.ieeeAddr === id) return dev;
+            }
+            return null;
+        },
+        groupsIterator: () => [officeGroup],
+    };
+
+    const eventBus = {
+        emitMQTTMessage(data) {
+            publishCalls.push(data);
+        },
+    };
+
+    const settings = {
+        get: () => ({
+            mqtt: { base_topic: 'zigbee2mqtt' },
+            storm_shaper: { coalesceWindowMs: 20, verifyDelayMs: 60, staggerMs: 10, retryDelayMs: 20 },
+        }),
+    };
+
+    const ext = new StormShaperExtension(zigbee, null, null, null, eventBus, settings, {
+        debug() {},
+        info() {},
+        warn() {},
+        error() {},
+    });
+
+    await ext.start();
+
+    eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_1/set', message: '{"state":"OFF"}' });
+    eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_2/set', message: '{"state":"OFF"}' });
+    assert.equal(publishCalls.length, 0);
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(ext.core.getPendingVerificationCount(), 2);
+
+    const toggleMsg = { topic: 'zigbee2mqtt/desk_1/set', message: 'TOGGLE' };
+    eventBus.emitMQTTMessage(toggleMsg);
+
+    assert.equal(publishCalls.length, 1, 'plain-text TOGGLE must pass through to Z2M Publish');
+    assert.deepEqual(publishCalls[0], toggleMsg);
+    assert.equal(ext.core.getStats().superseded, 1, 'plain-text TOGGLE must supersede desk_1');
+    assert.equal(ext.core.getPendingVerificationCount(), 1, 'desk_1 pending verification must be cancelled');
+
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(unicasts.length, 0, 'desk_1 must not receive stale corrective OFF unicast after TOGGLE');
+
+    await ext.stop();
+});
+
+test('emitMQTTMessage fail-open, this-preservation, start() idempotency, stop->start restart, non-clobbering restore, and _epochs cleanup', async () => {
+    // 1. Exception fail-open + `this` preservation + prototype-inherited emitMQTTMessage restore
+    {
+        const errors = [];
+        const emitted = [];
+        class ProtoEventBus {
+            emitMQTTMessage(data) {
+                emitted.push({ receiver: this, data });
+                return 'orig-return';
+            }
+        }
+        const eventBus = new ProtoEventBus();
+        const zigbee = {
+            resolveEntity() {
+                throw new Error('boom in resolveEntity');
+            },
+        };
+        const ext = new StormShaperExtension(zigbee, null, null, null, eventBus, null, {
+            debug() {},
+            info() {},
+            warn() {},
+            error(msg) {
+                errors.push(msg);
+            },
+        });
+
+        await ext.start();
+        assert.equal(Object.prototype.hasOwnProperty.call(eventBus, 'emitMQTTMessage'), true);
+        const firstWrapped = eventBus.emitMQTTMessage;
+
+        // Idempotent start() on emitMQTTMessage mode
+        await ext.start();
+        assert.equal(eventBus.emitMQTTMessage, firstWrapped, 'second start() must not double-wrap emitMQTTMessage');
+
+        const msg = { topic: 'zigbee2mqtt/lamp_1/set', message: '{"state":"ON"}' };
+        const customReceiver = { tag: 'custom' };
+        const ret = eventBus.emitMQTTMessage.call(customReceiver, msg);
+        assert.equal(ret, 'orig-return');
+        assert.equal(errors.length, 1, 'exception must be logged');
+        assert.equal(emitted.length, 1, 'must fail open to original emitMQTTMessage');
+        assert.equal(emitted[0].receiver, customReceiver, '`this` must be preserved');
+        assert.deepEqual(emitted[0].data, msg);
+
+        // stop() deletes shadowed own property for prototype-inherited emitMQTTMessage
+        await ext.stop();
+        assert.equal(
+            Object.prototype.hasOwnProperty.call(eventBus, 'emitMQTTMessage'),
+            false,
+            'stop() must delete own property when emitMQTTMessage was inherited',
+        );
+        assert.equal(eventBus.emitMQTTMessage, ProtoEventBus.prototype.emitMQTTMessage);
+    }
+
+    // 2. Non-clobbering restore when another extension wrapped emitMQTTMessage after start()
+    {
+        const origCalls = [];
+        const outerCalls = [];
+        const eventBus = {
+            emitMQTTMessage(data) {
+                origCalls.push(data);
+            },
+        };
+        const ext = new StormShaperExtension(
+            { resolveEntity: () => null },
+            null,
+            null,
+            null,
+            eventBus,
+            null,
+            { debug() {}, info() {}, warn() {}, error() {} },
+        );
+
+        await ext.start();
+        const stormWrapped = eventBus.emitMQTTMessage;
+        const outerWrapped = function (data) {
+            outerCalls.push(data);
+            return stormWrapped.call(this, data);
+        };
+        eventBus.emitMQTTMessage = outerWrapped;
+
+        await ext.stop();
+        assert.equal(
+            eventBus.emitMQTTMessage,
+            outerWrapped,
+            'stop() must not clobber an outer wrapper installed after StormShaper',
+        );
+
+        const msg = { topic: 'zigbee2mqtt/lamp_1/set', message: '{"state":"OFF"}' };
+        eventBus.emitMQTTMessage(msg);
+        assert.equal(outerCalls.length, 1);
+        assert.equal(origCalls.length, 1, 'stopped wrapper must pass through to original emit');
+    }
+
+    // 3. start() idempotency on onMQTTMessage mode
+    {
+        const listeners = [];
+        const eventBus = {
+            onMQTTMessage(_owner, cb) {
+                listeners.push(cb);
+            },
+            removeListeners() {
+                listeners.length = 0;
+            },
+        };
+        const ext = new StormShaperExtension(
+            { resolveEntity: () => null },
+            null,
+            null,
+            null,
+            eventBus,
+            null,
+            { debug() {}, info() {}, warn() {}, error() {} },
+        );
+
+        await ext.start();
+        await ext.start();
+        assert.equal(listeners.length, 1, 'second start() must not register duplicate onMQTTMessage listener');
+        await ext.stop();
+        assert.equal(listeners.length, 0);
+    }
+
+    // 4. Clean stop() -> start() restart
+    {
+        const groupCommands = [];
+        const deviceStates = new Map([
+            ['desk_1', 1],
+            ['desk_2', 1],
+        ]);
+        const makeDevice = (name, ieeeAddr) => ({
+            name,
+            ieeeAddr,
+            endpoint: () => ({
+                async command() {},
+                async read() {
+                    return { onOff: deviceStates.get(name) };
+                },
+            }),
+        });
+        const devices = new Map([
+            ['desk_1', makeDevice('desk_1', '0x0001')],
+            ['desk_2', makeDevice('desk_2', '0x0002')],
+        ]);
+        const group = {
+            name: 'office_lights',
+            isGroup: () => true,
+            zh: {
+                members: [
+                    { deviceIeeeAddress: '0x0001', name: 'desk_1' },
+                    { deviceIeeeAddress: '0x0002', name: 'desk_2' },
+                ],
+                async command(_c, cmd) {
+                    groupCommands.push(cmd);
+                    deviceStates.set('desk_1', cmd === 'on' ? 1 : 0);
+                    deviceStates.set('desk_2', cmd === 'on' ? 1 : 0);
+                },
+            },
+        };
+        const zigbee = {
+            resolveEntity(id) {
+                if (id === 'office_lights') return group;
+                return devices.get(id) ?? [...devices.values()].find((d) => d.ieeeAddr === id) ?? null;
+            },
+            groupsIterator: () => [group],
+        };
+        const publishCalls = [];
+        const eventBus = {
+            emitMQTTMessage(data) {
+                publishCalls.push(data);
+            },
+        };
+        const settings = {
+            get: () => ({
+                mqtt: { base_topic: 'zigbee2mqtt' },
+                storm_shaper: { coalesceWindowMs: 20, verifyDelayMs: 25, staggerMs: 5, retryDelayMs: 20 },
+            }),
+        };
+        const ext = new StormShaperExtension(zigbee, null, null, null, eventBus, settings, {
+            debug() {},
+            info() {},
+            warn() {},
+            error() {},
+        });
+
+        await ext.start();
+        await ext.stop();
+        await ext.start();
+
+        eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_1/set', message: '{"state":"OFF"}' });
+        eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_2/set', message: '{"state":"OFF"}' });
+        assert.equal(publishCalls.length, 0, 'restarted extension must intercept grouped commands');
+
+        await new Promise((r) => setTimeout(r, 100));
+        assert.deepEqual(groupCommands, ['off'], 'restarted extension must flush groupcast cleanly');
+        await ext.stop();
+    }
+
+    // 5. Bounded _epochs Map cleanup
+    {
+        const clock = new FakeClock();
+        const radioState = new Map([
+            ['b1', 'ON'],
+            ['b2', 'ON'],
+            ['solo', 'ON'],
+        ]);
+        const core = new StormShaperCore(
+            {
+                async sendGroupcast(_g, targetState) {
+                    radioState.set('b1', targetState);
+                    radioState.set('b2', targetState);
+                },
+                async sendUnicast(id, targetState) {
+                    radioState.set(id, targetState);
+                },
+                async readState(id) {
+                    return radioState.get(id);
+                },
+            },
+            { coalesceWindowMs: 50, verifyDelayMs: 100, staggerMs: 10, retryDelayMs: 50, maxRetries: 1 },
+            clock,
+        );
+
+        // Superseding unknown devices must not populate _epochs
+        core.supersede('unknown_device_1');
+        core.supersede('unknown_device_2');
+        assert.equal(core._epochs.size, 0, 'supersede on unknown device must not leak into _epochs');
+
+        // Enqueue group + solo device, run through full sweep
+        core.enqueue('b1', 'OFF', ['g1']);
+        core.enqueue('b2', 'OFF', ['g1']);
+        core.enqueue('solo', 'OFF', ['g_solo']);
+        assert.equal(core._epochs.size, 3);
+
+        await clock.advance(50);
+        // solo finished direct unicast -> cleaned up; b1 & b2 still have verification timers
+        assert.equal(core._epochs.has('solo'), false, 'direct unicast device epoch must be cleaned up after flush');
+        assert.equal(core._epochs.size, 2);
+
+        await clock.advance(300);
+        assert.equal(core._epochs.size, 0, 'all epochs must be cleaned up once verifications finish');
+        assert.equal(core._activeAsync.size, 0, 'no active async refcounts may remain');
+
+        // Superseding pending batch entry cleans up epoch immediately
+        core.enqueue('b1', 'ON', ['g1']);
+        assert.equal(core._epochs.size, 1);
+        core.supersede('b1');
+        assert.equal(core._epochs.size, 0, 'supersede of idle pending device must delete its epoch');
+
+        // stop() clears _epochs
+        core.enqueue('b1', 'ON', ['g1']);
+        core.stop();
+        assert.equal(core._epochs.size, 0, 'stop() must clear _epochs');
+    }
+});
+
+test('sendGroupcast rejection triggers verification/unicast recovery and in-flight corrective sendUnicast respects supersede', async () => {
+    // 1. sendGroupcast rejection recovery path
+    {
+        const clock = new FakeClock();
+        const radioState = new Map([
+            ['bulb_01', 'ON'],
+            ['bulb_02', 'ON'],
+        ]);
+        const unicasts = [];
+
+        const core = new StormShaperCore(
+            {
+                async sendGroupcast() {
+                    throw new Error('MAC_NO_ACK');
+                },
+                async sendUnicast(deviceId, targetState) {
+                    unicasts.push({ at: clock.now, deviceId, targetState });
+                    radioState.set(deviceId, targetState);
+                },
+                async readState(deviceId) {
+                    return radioState.get(deviceId);
+                },
+            },
+            { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, retryDelayMs: 150, maxRetries: 2 },
+            clock,
+        );
+
+        core.enqueue('bulb_01', 'OFF', ['hallway']);
+        core.enqueue('bulb_02', 'OFF', ['hallway']);
+
+        await clock.advance(100);
+        assert.equal(core.getStats().groupcastsSent, 0, 'rejected groupcast must not increment groupcastsSent');
+        assert.equal(core.getPendingVerificationCount(), 2, 'verification sweep must still be scheduled after rejection');
+
+        await clock.advance(1000);
+        assert.equal(unicasts.length, 2, 'both bulbs must be healed via corrective unicasts');
+        assert.equal(radioState.get('bulb_01'), 'OFF');
+        assert.equal(radioState.get('bulb_02'), 'OFF');
+        assert.equal(core.getStats().healed, 2);
+        assert.equal(core._epochs.size, 0);
+        assert.equal(clock.pendingCount, 0);
+    }
+
+    // 2. In-flight corrective sendUnicast superseded before completion cancels follow-up verification
+    {
+        const clock = new FakeClock();
+        let resolveInFlightUnicast;
+        let readCount = 0;
+
+        const core = new StormShaperCore(
+            {
+                async sendGroupcast() {
+                    // Both bulbs drop groupcast (stay ON)
+                },
+                sendUnicast(deviceId) {
+                    if (deviceId === 'bulb_01') {
+                        return new Promise((resolve) => {
+                            resolveInFlightUnicast = resolve;
+                        });
+                    }
+                    return Promise.resolve();
+                },
+                async readState(deviceId) {
+                    readCount += 1;
+                    return deviceId === 'bulb_01' ? 'ON' : 'OFF';
+                },
+            },
+            { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, retryDelayMs: 150, maxRetries: 2 },
+            clock,
+        );
+
+        core.enqueue('bulb_01', 'OFF', ['hallway']);
+        core.enqueue('bulb_02', 'OFF', ['hallway']);
+
+        // Advance to t=300ms: bulb_01 reads ON and starts corrective sendUnicast (in-flight).
+        await clock.advance(300);
+        assert.equal(typeof resolveInFlightUnicast, 'function', 'bulb_01 corrective sendUnicast should be in-flight');
+
+        // User supersedes bulb_01 while corrective sendUnicast is awaiting radio ACK.
+        core.supersede('bulb_01');
+        resolveInFlightUnicast();
+        await clock.flushMicrotasks();
+
+        // Advance past bulb_02 verification (t=325) and what would have been bulb_01 retry (t=450).
+        const readsBeforeAdvance = readCount;
+        await clock.advance(1000);
+
+        assert.equal(readCount, readsBeforeAdvance + 1, 'only bulb_02 should run its verification; bulb_01 must not schedule a follow-up retry');
+        assert.equal(core.getPendingVerificationCount(), 0);
+        assert.equal(clock.pendingCount, 0);
+        assert.equal(core._epochs.size, 0, 'bulb_01 epoch must be cleaned up after in-flight corrective unicast finishes');
+    }
+});
+
+test('start() -> outer-wrap -> stop() -> start() never reactivates superseded inner wrapper', async () => {
+    const origCalls = [];
+    const outerCalls = [];
+    const onMsgCalls = [];
+    const supersedeCalls = [];
+
+    const eventBus = {
+        emitMQTTMessage(data) {
+            origCalls.push(data);
+        },
+    };
+    const lamp1 = { name: 'lamp_1', ieeeAddr: '0x0011' };
+    const ext = new StormShaperExtension(
+        { resolveEntity: (id) => (id === 'lamp_1' ? lamp1 : null) },
+        null,
+        null,
+        null,
+        eventBus,
+        null,
+        { debug() {}, info() {}, warn() {}, error() {} },
+    );
+
+    const origOnMQTTMessage = ext._onMQTTMessage.bind(ext);
+    ext._onMQTTMessage = (data) => {
+        onMsgCalls.push(data);
+        return origOnMQTTMessage(data);
+    };
+    const origSupersede = ext.core.supersede.bind(ext.core);
+    ext.core.supersede = (deviceId) => {
+        supersedeCalls.push(deviceId);
+        return origSupersede(deviceId);
+    };
+
+    // 1. Start installs inner wrapper; another extension wraps outside it.
+    await ext.start();
+    const innerWrapped = eventBus.emitMQTTMessage;
+    const outerWrapped = function (data) {
+        outerCalls.push(data);
+        return innerWrapped.call(this, data);
+    };
+    eventBus.emitMQTTMessage = outerWrapped;
+
+    // 2. Stop leaves outerWrapped intact; restart installs a fresh wrapper outside outerWrapped.
+    await ext.stop();
+    await ext.start();
+    assert.notEqual(eventBus.emitMQTTMessage, innerWrapped);
+    assert.notEqual(eventBus.emitMQTTMessage, outerWrapped);
+
+    // 3. Pass-through message (/set/brightness) flows: newWrapped -> outerWrapped -> innerWrapped -> orig.
+    //    Only newWrapped should invoke _onMQTTMessage / supersede (once, not twice).
+    const msg = { topic: 'zigbee2mqtt/lamp_1/set/brightness', message: '180' };
+    eventBus.emitMQTTMessage(msg);
+
+    assert.equal(onMsgCalls.length, 1, '_onMQTTMessage must run only once per pass-through message');
+    assert.equal(supersedeCalls.length, 1, 'supersede must run only once per pass-through message');
+    assert.deepEqual(supersedeCalls, ['lamp_1']);
+    assert.equal(outerCalls.length, 1, 'outer wrapper must still be called once');
+    assert.equal(origCalls.length, 1, 'original emitMQTTMessage must be called once');
+    assert.deepEqual(origCalls[0], msg);
+
+    await ext.stop();
+});

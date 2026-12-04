@@ -18,4 +18,6 @@ multipan-rcp = { path = "../../crates/multipan-rcp", default-features = false }
 [profile.release]
 opt-level = "z"
 lto = true
+codegen-units = 1
+debug = false
 panic = "abort"

@@ -694,6 +694,21 @@ pub fn parse_frame(bytes: &[u8]) -> Result<ParsedFrame<'_>, FrameError> {
     if !verify_ieee802154_fcs(bytes) {
         return Err(FrameError::InvalidFcs);
     }
+    parse_frame_without_fcs_check(bytes)
+}
+
+/// Parse a complete IEEE 802.15.4 MAC frame (including a 2-byte trailing FCS slot)
+/// **without** verifying the trailing FCS bytes.
+///
+/// Useful on the TX security hot path where the host supplies placeholder FCS bytes
+/// that will be overwritten after CCM* encryption and final FCS computation.
+pub fn parse_frame_without_fcs_check(bytes: &[u8]) -> Result<ParsedFrame<'_>, FrameError> {
+    if bytes.len() < 4 {
+        return Err(FrameError::TooShort);
+    }
+    if bytes.len() > MAX_PSDU_LEN {
+        return Err(FrameError::TooLong);
+    }
     let body_end = bytes.len() - 2;
     let fcs = u16::from_le_bytes([bytes[body_end], bytes[body_end + 1]]);
     let body = &bytes[..body_end];

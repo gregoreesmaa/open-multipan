@@ -43,9 +43,9 @@ count_filter() {
     local filter=\"\$1\"
     local out
     if [[ -z \"\$filter\" ]]; then
-        out=\"\$(tshark -r \"\$PCAP_PATH\" -T fields -e frame.number 2>/dev/null || true)\"
+        out=\"\$(tshark -r \"\$PCAP_PATH\" -T fields -e frame.number)\"
     else
-        out=\"\$(tshark -r \"\$PCAP_PATH\" -Y \"\$filter\" -T fields -e frame.number 2>/dev/null || true)\"
+        out=\"\$(tshark -r \"\$PCAP_PATH\" -Y \"\$filter\" -T fields -e frame.number)\"
     fi
     if [[ -z \"\$out\" ]]; then
         echo 0
@@ -55,12 +55,12 @@ count_filter() {
 }
 TOTAL_PKTS=\"\$(count_filter '')\"
 MALFORMED_PKTS=\"\$(count_filter '_ws.malformed')\"
-FCS_BAD_PKTS=\"\$(count_filter 'wpan.fcs_bad')\"
+FCS_BAD_PKTS=\"\$(count_filter 'wpan.fcs.bad')\"
 echo '=== Live Bridge PCAP tshark Audit ==='
 echo \"PCAP:                      \$PCAP_PATH\"
 echo \"Total packets:             \$TOTAL_PKTS\"
 echo \"Malformed (_ws.malformed): \$MALFORMED_PKTS\"
-echo \"Bad FCS (wpan.fcs_bad):    \$FCS_BAD_PKTS\"
+echo \"Bad FCS (wpan.fcs.bad):    \$FCS_BAD_PKTS\"
 FAIL=0
 if [[ \"\$TOTAL_PKTS\" -le 20 ]]; then
     echo 'FAIL: expected total_pkts > 20' >&2

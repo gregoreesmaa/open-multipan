@@ -26,6 +26,8 @@ const NOOP_LOGGER = Object.freeze({
     error() {},
 });
 
+const SET_SUBTOPIC_RE = /^(.+?)\/set\/([^/]+)$/;
+
 /**
  * Normalize an ON/OFF state value to `'ON' | 'OFF' | null`.
  * @param {unknown} value
@@ -76,6 +78,9 @@ export class StormShaperCore {
 
         /** @type {Map<string, number>} */
         this._epochs = new Map();
+        this._epochSeq = 0;
+        /** @type {Map<string, number>} */
+        this._activeAsync = new Map();
         /** @type {Map<string, { deviceId: string, targetState: 'ON' | 'OFF', groupIds: string[], epoch: number }>} */
         this._pendingBatch = new Map();
         /** @type {ReturnType<typeof setTimeout> | null} */
@@ -147,7 +152,10 @@ export class StormShaperCore {
     supersede(deviceId) {
         const hadPending = this._pendingBatch.delete(deviceId);
         const hadTimer = this._cancelDeviceTimer(deviceId, true);
-        this._bumpEpoch(deviceId);
+        if (this._epochs.has(deviceId)) {
+            this._bumpEpoch(deviceId);
+            this._maybeCleanupEpoch(deviceId);
+        }
 
         if (hadPending || hadTimer) {
             this._stats.superseded += 1;
@@ -157,6 +165,13 @@ export class StormShaperCore {
             this.timers.clearTimeout(this._coalesceTimer);
             this._coalesceTimer = null;
         }
+    }
+
+    /**
+     * Allow the engine to accept commands (e.g. after a previous stop()).
+     */
+    start() {
+        this._stopped = false;
     }
 
     /**
@@ -173,6 +188,7 @@ export class StormShaperCore {
             this.timers.clearTimeout(timer);
         }
         this._deviceTimers.clear();
+        this._epochs.clear();
     }
 
     /**
@@ -194,9 +210,33 @@ export class StormShaperCore {
     }
 
     _bumpEpoch(deviceId) {
-        const next = this._getEpoch(deviceId) + 1;
+        const next = ++this._epochSeq;
         this._epochs.set(deviceId, next);
         return next;
+    }
+
+    _acquireAsync(deviceId) {
+        this._activeAsync.set(deviceId, (this._activeAsync.get(deviceId) ?? 0) + 1);
+    }
+
+    _releaseAsync(deviceId) {
+        const next = (this._activeAsync.get(deviceId) ?? 0) - 1;
+        if (next <= 0) {
+            this._activeAsync.delete(deviceId);
+        } else {
+            this._activeAsync.set(deviceId, next);
+        }
+        this._maybeCleanupEpoch(deviceId);
+    }
+
+    _maybeCleanupEpoch(deviceId) {
+        if (
+            !this._pendingBatch.has(deviceId) &&
+            !this._deviceTimers.has(deviceId) &&
+            (this._activeAsync.get(deviceId) ?? 0) === 0
+        ) {
+            this._epochs.delete(deviceId);
+        }
     }
 
     _cancelDeviceTimer(deviceId, countAsCancelled) {
@@ -218,40 +258,81 @@ export class StormShaperCore {
         const snapshot = [...this._pendingBatch.values()];
         this._pendingBatch.clear();
 
-        /** @type {Record<'ON' | 'OFF', typeof snapshot>} */
-        const byPolarity = { ON: [], OFF: [] };
         for (const entry of snapshot) {
-            if (this._getEpoch(entry.deviceId) === entry.epoch) {
-                byPolarity[entry.targetState].push(entry);
-            }
+            this._acquireAsync(entry.deviceId);
         }
 
-        for (const targetState of /** @type {const} */ (['ON', 'OFF'])) {
-            if (this._stopped) return;
-            const entries = byPolarity[targetState].filter(
-                (entry) => this._getEpoch(entry.deviceId) === entry.epoch,
-            );
-            if (entries.length === 0) continue;
-
-            const { selectedGroups, uncovered } = this._planGroupcasts(entries);
-
-            for (const { groupId, members } of selectedGroups) {
-                if (this._stopped) return;
-                const activeMembers = members.filter(
-                    (entry) => this._getEpoch(entry.deviceId) === entry.epoch,
-                );
-                if (activeMembers.length === 0) continue;
-                if (activeMembers.length < members.length) {
-                    uncovered.push(...activeMembers);
-                    continue;
+        try {
+            /** @type {Record<'ON' | 'OFF', typeof snapshot>} */
+            const byPolarity = { ON: [], OFF: [] };
+            for (const entry of snapshot) {
+                if (this._getEpoch(entry.deviceId) === entry.epoch) {
+                    byPolarity[entry.targetState].push(entry);
                 }
-                await this._dispatchGroupcast(groupId, targetState, activeMembers);
             }
 
-            for (const entry of uncovered) {
+            for (const targetState of /** @type {const} */ (['ON', 'OFF'])) {
                 if (this._stopped) return;
-                if (this._getEpoch(entry.deviceId) !== entry.epoch) continue;
-                await this._dispatchDirectUnicast(entry);
+                const entries = byPolarity[targetState].filter(
+                    (entry) => this._getEpoch(entry.deviceId) === entry.epoch,
+                );
+                if (entries.length === 0) continue;
+
+                const oppositeState = targetState === 'ON' ? 'OFF' : 'ON';
+                const oppositeEntries = byPolarity[oppositeState];
+                /** @type {Set<string> | null} */
+                let excludedGroups = null;
+                if (oppositeEntries.length > 0) {
+                    excludedGroups = new Set();
+                    const oppositeIds = new Set();
+                    for (const opp of oppositeEntries) {
+                        oppositeIds.add(opp.deviceId);
+                        for (const g of opp.groupIds) {
+                            excludedGroups.add(g);
+                        }
+                    }
+                    if (typeof this.transport.getGroupMembers === 'function') {
+                        const candidateGroups = new Set();
+                        for (const entry of entries) {
+                            for (const g of entry.groupIds) {
+                                if (!excludedGroups.has(g)) {
+                                    candidateGroups.add(g);
+                                }
+                            }
+                        }
+                        for (const g of candidateGroups) {
+                            const members = this.transport.getGroupMembers(g);
+                            if (Array.isArray(members) && members.some((id) => oppositeIds.has(id))) {
+                                excludedGroups.add(g);
+                            }
+                        }
+                    }
+                }
+
+                const { selectedGroups, uncovered } = this._planGroupcasts(entries, excludedGroups);
+
+                for (const { groupId, members } of selectedGroups) {
+                    if (this._stopped) return;
+                    const activeMembers = members.filter(
+                        (entry) => this._getEpoch(entry.deviceId) === entry.epoch,
+                    );
+                    if (activeMembers.length === 0) continue;
+                    if (activeMembers.length < members.length) {
+                        uncovered.push(...activeMembers);
+                        continue;
+                    }
+                    await this._dispatchGroupcast(groupId, targetState, activeMembers);
+                }
+
+                for (const entry of uncovered) {
+                    if (this._stopped) return;
+                    if (this._getEpoch(entry.deviceId) !== entry.epoch) continue;
+                    await this._dispatchDirectUnicast(entry);
+                }
+            }
+        } finally {
+            for (const entry of snapshot) {
+                this._releaseAsync(entry.deviceId);
             }
         }
     }
@@ -260,18 +341,28 @@ export class StormShaperCore {
      * Greedily cover burst entries with qualifying Z2M groups.
      *
      * @param {Array<{ deviceId: string, targetState: 'ON' | 'OFF', groupIds: string[], epoch: number }>} entries
+     * @param {Set<string> | null} [excludedGroups]
      */
-    _planGroupcasts(entries) {
+    _planGroupcasts(entries, excludedGroups = null) {
         /** @type {Map<string, typeof entries>} */
         const candidates = new Map();
         for (const entry of entries) {
             for (const groupId of entry.groupIds) {
+                if (excludedGroups && excludedGroups.has(groupId)) continue;
                 let list = candidates.get(groupId);
                 if (!list) {
                     list = [];
                     candidates.set(groupId, list);
                 }
                 list.push(entry);
+            }
+        }
+
+        /** @type {Map<string, string[] | undefined>} */
+        const knownMembersByGroup = new Map();
+        if (typeof this.transport.getGroupMembers === 'function') {
+            for (const groupId of candidates.keys()) {
+                knownMembersByGroup.set(groupId, this.transport.getGroupMembers(groupId));
             }
         }
 
@@ -287,10 +378,9 @@ export class StormShaperCore {
             for (const [groupId, allMatching] of candidates) {
                 const eligible = allMatching.filter((e) => uncoveredSet.has(e.deviceId));
                 if (eligible.length < this.config.minCoalesceCount) continue;
+                if (eligible.length < bestMembers.length) continue;
 
-                const knownMembers = typeof this.transport.getGroupMembers === 'function'
-                    ? this.transport.getGroupMembers(groupId)
-                    : undefined;
+                const knownMembers = knownMembersByGroup.get(groupId);
 
                 if (this.config.requireFullGroupMatch) {
                     if (!Array.isArray(knownMembers) || knownMembers.length === 0) continue;
@@ -330,29 +420,39 @@ export class StormShaperCore {
      * Send a single Groupcast and schedule the staggered verification sweep.
      */
     async _dispatchGroupcast(groupId, targetState, members) {
-        if (this._stopped) return;
-        try {
-            await this.transport.sendGroupcast(groupId, targetState);
-            this._stats.groupcastsSent += 1;
-            this.logger.debug(
-                `StormShaper: groupcast ${targetState} -> group "${groupId}" (${members.length} devices)`,
-            );
-        } catch (err) {
-            this.logger.warn(
-                `StormShaper: groupcast ${targetState} -> group "${groupId}" failed (${err?.message ?? err}); falling back to verification/unicast recovery`,
-            );
+        for (const entry of members) {
+            this._acquireAsync(entry.deviceId);
         }
+        try {
+            if (this._stopped) return;
+            try {
+                await this.transport.sendGroupcast(groupId, targetState);
+                this._stats.groupcastsSent += 1;
+                this.logger.debug(
+                    `StormShaper: groupcast ${targetState} -> group "${groupId}" (${members.length} devices)`,
+                );
+            } catch (err) {
+                this.logger.warn(
+                    `StormShaper: groupcast ${targetState} -> group "${groupId}" failed (${err?.message ?? err}); falling back to verification/unicast recovery`,
+                );
+            }
 
-        if (this._stopped) return;
+            if (this._stopped) return;
 
-        members.forEach((entry, index) => {
-            if (this._getEpoch(entry.deviceId) !== entry.epoch) return;
-            const delayMs = this.config.verifyDelayMs + index * this.config.staggerMs;
-            this._scheduleVerification(entry.deviceId, targetState, entry.epoch, 0, delayMs);
-        });
+            members.forEach((entry, index) => {
+                if (this._getEpoch(entry.deviceId) !== entry.epoch) return;
+                const delayMs = this.config.verifyDelayMs + index * this.config.staggerMs;
+                this._scheduleVerification(entry.deviceId, targetState, entry.epoch, 0, delayMs);
+            });
+        } finally {
+            for (const entry of members) {
+                this._releaseAsync(entry.deviceId);
+            }
+        }
     }
 
     async _dispatchDirectUnicast(entry) {
+        this._acquireAsync(entry.deviceId);
         try {
             await this.transport.sendUnicast(entry.deviceId, entry.targetState);
             this._stats.unicastsSent += 1;
@@ -360,6 +460,8 @@ export class StormShaperCore {
             this.logger.warn(
                 `StormShaper: direct unicast ${entry.targetState} -> "${entry.deviceId}" failed: ${err?.message ?? err}`,
             );
+        } finally {
+            this._releaseAsync(entry.deviceId);
         }
     }
 
@@ -378,58 +480,63 @@ export class StormShaperCore {
     }
 
     async _runVerification(deviceId, targetState, epoch, attempt) {
-        if (this._stopped || this._getEpoch(deviceId) !== epoch) return;
-
-        this._stats.verificationsRun += 1;
-
-        let actualState = null;
+        this._acquireAsync(deviceId);
         try {
-            const raw = await this.transport.readState(deviceId);
-            actualState = normalizeState(raw);
-        } catch (err) {
-            this.logger.warn(
-                `StormShaper: verify read failed for "${deviceId}" (attempt ${attempt}): ${err?.message ?? err}`,
-            );
-        }
+            if (this._stopped || this._getEpoch(deviceId) !== epoch) return;
 
-        // Re-check epoch after async read: a newer command may have arrived mid-flight.
-        if (this._stopped || this._getEpoch(deviceId) !== epoch) return;
+            this._stats.verificationsRun += 1;
 
-        if (actualState === targetState) {
-            if (attempt > 0) {
-                this._stats.healed += 1;
-                this.logger.info(
-                    `StormShaper: healed "${deviceId}" -> ${targetState} after ${attempt} corrective unicast(s)`,
+            let actualState = null;
+            try {
+                const raw = await this.transport.readState(deviceId);
+                actualState = normalizeState(raw);
+            } catch (err) {
+                this.logger.warn(
+                    `StormShaper: verify read failed for "${deviceId}" (attempt ${attempt}): ${err?.message ?? err}`,
                 );
             }
-            return;
+
+            // Re-check epoch after async read: a newer command may have arrived mid-flight.
+            if (this._stopped || this._getEpoch(deviceId) !== epoch) return;
+
+            if (actualState === targetState) {
+                if (attempt > 0) {
+                    this._stats.healed += 1;
+                    this.logger.info(
+                        `StormShaper: healed "${deviceId}" -> ${targetState} after ${attempt} corrective unicast(s)`,
+                    );
+                }
+                return;
+            }
+
+            if (attempt >= this.config.maxRetries) {
+                this._stats.exhausted += 1;
+                this.logger.warn(
+                    `StormShaper: "${deviceId}" still ${actualState ?? 'UNKNOWN'} (wanted ${targetState}) after ${this.config.maxRetries} retries`,
+                );
+                return;
+            }
+
+            const nextAttempt = attempt + 1;
+            try {
+                await this.transport.sendUnicast(deviceId, targetState);
+                this._stats.correctiveUnicastsSent += 1;
+                this.logger.debug(
+                    `StormShaper: corrective unicast #${nextAttempt} ${targetState} -> "${deviceId}" (reported ${actualState ?? 'UNKNOWN'})`,
+                );
+            } catch (err) {
+                this.logger.warn(
+                    `StormShaper: corrective unicast #${nextAttempt} ${targetState} -> "${deviceId}" failed: ${err?.message ?? err}`,
+                );
+            }
+
+            // Re-check epoch after async unicast before scheduling follow-up verification.
+            if (this._stopped || this._getEpoch(deviceId) !== epoch) return;
+
+            this._scheduleVerification(deviceId, targetState, epoch, nextAttempt, this.config.retryDelayMs);
+        } finally {
+            this._releaseAsync(deviceId);
         }
-
-        if (attempt >= this.config.maxRetries) {
-            this._stats.exhausted += 1;
-            this.logger.warn(
-                `StormShaper: "${deviceId}" still ${actualState ?? 'UNKNOWN'} (wanted ${targetState}) after ${this.config.maxRetries} retries`,
-            );
-            return;
-        }
-
-        const nextAttempt = attempt + 1;
-        try {
-            await this.transport.sendUnicast(deviceId, targetState);
-            this._stats.correctiveUnicastsSent += 1;
-            this.logger.debug(
-                `StormShaper: corrective unicast #${nextAttempt} ${targetState} -> "${deviceId}" (reported ${actualState ?? 'UNKNOWN'})`,
-            );
-        } catch (err) {
-            this.logger.warn(
-                `StormShaper: corrective unicast #${nextAttempt} ${targetState} -> "${deviceId}" failed: ${err?.message ?? err}`,
-            );
-        }
-
-        // Re-check epoch after async unicast before scheduling follow-up verification.
-        if (this._stopped || this._getEpoch(deviceId) !== epoch) return;
-
-        this._scheduleVerification(deviceId, targetState, epoch, nextAttempt, this.config.retryDelayMs);
     }
 }
 
@@ -467,9 +574,20 @@ export class StormShaperExtension {
 
         this._boundOnMQTTMessage = (data) => this._onMQTTMessage(data);
         this._originalEmitMQTTMessage = null;
+        this._wrappedEmitMQTTMessage = null;
+        this._hadOwnEmitMQTTMessage = false;
+        this._started = false;
+        this._baseTopic = this._getBaseTopic();
+        this._baseTopicPrefix = `${this._baseTopic}/`;
     }
 
     async start() {
+        if (this._started) return;
+        this._started = true;
+        this.core.start();
+        this._baseTopic = this._getBaseTopic();
+        this._baseTopicPrefix = `${this._baseTopic}/`;
+
         this.logger.info?.(
             `StormShaper extension started (coalesce=${this.core.config.coalesceWindowMs}ms, ` +
             `verifyDelay=${this.core.config.verifyDelayMs}ms, stagger=${this.core.config.staggerMs}ms, ` +
@@ -477,16 +595,29 @@ export class StormShaperExtension {
         );
 
         if (typeof this.eventBus?.emitMQTTMessage === 'function') {
-            if (!this._originalEmitMQTTMessage) {
-                const originalEmit = this.eventBus.emitMQTTMessage;
-                this._originalEmitMQTTMessage = originalEmit;
-                this.eventBus.emitMQTTMessage = (data) => {
-                    if (this._onMQTTMessage(data)) {
-                        return;
+            const originalEmit = this.eventBus.emitMQTTMessage;
+            const self = this;
+            this._hadOwnEmitMQTTMessage = Object.prototype.hasOwnProperty.call(
+                this.eventBus,
+                'emitMQTTMessage',
+            );
+            this._originalEmitMQTTMessage = originalEmit;
+            const wrapped = function (data) {
+                if (self._started && self._wrappedEmitMQTTMessage === wrapped) {
+                    try {
+                        if (self._onMQTTMessage(data)) {
+                            return;
+                        }
+                    } catch (err) {
+                        self.logger.error?.(
+                            `StormShaper: error intercepting MQTT message (${err?.message ?? err}); failing open`,
+                        );
                     }
-                    return originalEmit.call(this.eventBus, data);
-                };
-            }
+                }
+                return originalEmit.call(this, data);
+            };
+            this._wrappedEmitMQTTMessage = wrapped;
+            this.eventBus.emitMQTTMessage = wrapped;
         } else if (typeof this.eventBus?.onMQTTMessage === 'function') {
             this.eventBus.onMQTTMessage(this, this._boundOnMQTTMessage);
         } else if (typeof this.eventBus?.on === 'function') {
@@ -495,10 +626,23 @@ export class StormShaperExtension {
     }
 
     async stop() {
+        if (!this._started) {
+            this.core.stop();
+            return;
+        }
+        this._started = false;
         this.core.stop();
-        if (this._originalEmitMQTTMessage && this.eventBus) {
-            this.eventBus.emitMQTTMessage = this._originalEmitMQTTMessage;
+        if (this._wrappedEmitMQTTMessage && this.eventBus) {
+            if (this.eventBus.emitMQTTMessage === this._wrappedEmitMQTTMessage) {
+                if (this._hadOwnEmitMQTTMessage) {
+                    this.eventBus.emitMQTTMessage = this._originalEmitMQTTMessage;
+                } else {
+                    delete this.eventBus.emitMQTTMessage;
+                }
+            }
             this._originalEmitMQTTMessage = null;
+            this._wrappedEmitMQTTMessage = null;
+            this._hadOwnEmitMQTTMessage = false;
         }
         if (typeof this.eventBus?.removeListeners === 'function') {
             this.eventBus.removeListeners(this);
@@ -514,11 +658,18 @@ export class StormShaperExtension {
 
     _onMQTTMessage(data) {
         if (!data || typeof data.topic !== 'string') return false;
-        const baseTopic = this._getBaseTopic();
-        const prefix = `${baseTopic}/`;
-        if (!data.topic.startsWith(prefix)) return false;
+        const topic = data.topic;
+        if (!topic.endsWith('/set') && !topic.includes('/set/')) return false;
 
-        const relative = data.topic.slice(prefix.length);
+        const baseTopic = this._getBaseTopic();
+        if (baseTopic !== this._baseTopic) {
+            this._baseTopic = baseTopic;
+            this._baseTopicPrefix = `${baseTopic}/`;
+        }
+        const prefix = this._baseTopicPrefix;
+        if (!topic.startsWith(prefix)) return false;
+
+        const relative = topic.slice(prefix.length);
         if (relative.startsWith('bridge/')) return false;
 
         let entityName = null;
@@ -529,7 +680,7 @@ export class StormShaperExtension {
             entityName = relative.slice(0, -'/set'.length);
             payload = this._parsePayload(data.message);
         } else {
-            const subMatch = relative.match(/^(.+?)\/set\/([^/]+)$/);
+            const subMatch = relative.match(SET_SUBTOPIC_RE);
             if (!subMatch) return false;
             entityName = subMatch[1];
             subtopicAttr = subMatch[2];
@@ -561,7 +712,10 @@ export class StormShaperExtension {
             return false;
         }
 
-        if (!payload || typeof payload !== 'object') return false;
+        if (!payload || typeof payload !== 'object') {
+            this.core.supersede(deviceId);
+            return false;
+        }
 
         const keys = Object.keys(payload);
         const isPureOnOff = keys.length === 1 && keys[0] === 'state';

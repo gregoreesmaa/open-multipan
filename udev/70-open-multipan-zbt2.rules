@@ -1,7 +1,7 @@
 # Open-MultiPAN udev rules for Nabu Casa Connect ZBT-2 / ESP32-S3 Dual-CDC Bridge
 #
 # Install on Linux / Home Assistant OS host:
-#   sudo cp udev/99-open-multipan-zbt2.rules /etc/udev/rules.d/
+#   sudo cp udev/70-open-multipan-zbt2.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules && sudo udevadm trigger
 #
 # Verify symlinks:

@@ -24,8 +24,11 @@ use core::slice;
 use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
 
 use ieee802154_core::aes_ccm::Aes128BlockCipher;
-use ieee802154_core::spinel::{encode_hdlc, HdlcDecoder};
-use multipan_rcp::{CsmaParams, HalError, MultipanRcp, RadioHal, RxOutcome, MAX_SPINEL_PACKET_LEN};
+use ieee802154_core::crc::{hdlc_fcs_update, HDLC_FCS_INIT};
+use ieee802154_core::spinel::{
+    needs_escape, HdlcDecoder, Iid, HDLC_ESCAPE, HDLC_ESCAPE_XOR, HDLC_FLAG,
+};
+use multipan_rcp::{CsmaParams, HalError, MultipanRcp, RadioHal, RxOutcome};
 
 #[cfg(not(test))]
 #[panic_handler]
@@ -129,6 +132,7 @@ extern "C" {
         initial_channel: u8,
         initial_tx_power_dbm: i8,
     ) -> RailHalStatus;
+    fn rail_hal_get_eui64() -> u64;
     fn rail_hal_now_us() -> u64;
     fn rail_hal_set_channel(channel: u8);
     fn rail_hal_set_tx_power(dbm: i8);
@@ -430,11 +434,6 @@ unsafe extern "C" fn trampoline_rx_abort(ctx: *mut c_void) {
 /// Capacity of the UART HDLC-Lite TX byte ring (power of 2).
 const UART_TX_RING_CAP: usize = 2048;
 
-/// Maximum HDLC-Lite encoded frame size for a [`MAX_SPINEL_PACKET_LEN`] payload:
-/// opening flag (1) + worst-case escaped payload (`2 * MAX_SPINEL_PACKET_LEN`) +
-/// worst-case escaped 2-byte FCS (4) + closing flag (1) = 326 bytes (rounded to 328).
-const MAX_HDLC_FRAME_LEN: usize = MAX_SPINEL_PACKET_LEN * 2 + 8;
-
 /// Internal `Sync` wrapper for single-core Cortex-M33 static state synchronized
 /// via PRIMASK critical sections.
 struct SyncCell<T>(UnsafeCell<T>);
@@ -479,25 +478,76 @@ impl<const N: usize> ByteRing<N> {
         self.len = 0;
     }
 
-    #[inline]
-    fn free_space(&self) -> usize {
-        N - self.len
-    }
+    /// Streams an HDLC-Lite encoded `spinel_frame` (`0x7E`, escaped payload +
+    /// running PPP FCS-16, escaped FCS, `0x7E`) directly into `self.buf`,
+    /// rolling back atomically if insufficient space remains.
+    fn push_hdlc_frame(&mut self, spinel_frame: &[u8]) -> bool {
+        let mut tail = self.tail;
+        let mut len = self.len;
 
-    /// Atomically pushes `data` into the ring, or drops the whole frame if
-    /// insufficient space remains (preventing half-encoded HDLC frames).
-    fn push_all(&mut self, data: &[u8]) -> bool {
-        if data.len() > self.free_space() {
+        #[inline(always)]
+        fn push_raw<const M: usize>(
+            buf: &mut [u8; M],
+            tail: &mut usize,
+            len: &mut usize,
+            b: u8,
+        ) -> bool {
+            if *len >= M {
+                return false;
+            }
+            buf[*tail] = b;
+            *tail = (*tail + 1) % M;
+            *len += 1;
+            true
+        }
+
+        #[inline(always)]
+        fn push_escaped<const M: usize>(
+            buf: &mut [u8; M],
+            tail: &mut usize,
+            len: &mut usize,
+            b: u8,
+        ) -> bool {
+            if needs_escape(b) {
+                if *len + 2 > M {
+                    return false;
+                }
+                buf[*tail] = HDLC_ESCAPE;
+                *tail = (*tail + 1) % M;
+                buf[*tail] = b ^ HDLC_ESCAPE_XOR;
+                *tail = (*tail + 1) % M;
+                *len += 2;
+                true
+            } else {
+                push_raw(buf, tail, len, b)
+            }
+        }
+
+        if len + 4 > N {
             return false;
         }
-        let first = (N - self.tail).min(data.len());
-        self.buf[self.tail..self.tail + first].copy_from_slice(&data[..first]);
-        let second = data.len() - first;
-        if second > 0 {
-            self.buf[..second].copy_from_slice(&data[first..]);
+        if !push_raw(&mut self.buf, &mut tail, &mut len, HDLC_FLAG) {
+            return false;
         }
-        self.tail = (self.tail + data.len()) % N;
-        self.len += data.len();
+
+        let mut fcs = HDLC_FCS_INIT;
+        for &b in spinel_frame {
+            fcs = hdlc_fcs_update(fcs, b);
+            if !push_escaped(&mut self.buf, &mut tail, &mut len, b) {
+                return false;
+            }
+        }
+
+        let fcs_bytes = (fcs ^ 0xFFFF).to_le_bytes();
+        if !push_escaped(&mut self.buf, &mut tail, &mut len, fcs_bytes[0])
+            || !push_escaped(&mut self.buf, &mut tail, &mut len, fcs_bytes[1])
+            || !push_raw(&mut self.buf, &mut tail, &mut len, HDLC_FLAG)
+        {
+            return false;
+        }
+
+        self.tail = tail;
+        self.len = len;
         true
     }
 
@@ -561,13 +611,10 @@ fn with_critical_section<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-/// HDLC-Lite encodes `spinel_frame` and pushes the complete frame into `tx_ring`.
+/// HDLC-Lite encodes `spinel_frame` directly into `tx_ring` without a stack scratch buffer.
 #[inline]
 fn enqueue_spinel_hdlc(tx_ring: &mut ByteRing<UART_TX_RING_CAP>, spinel_frame: &[u8]) {
-    let mut hdlc_buf = [0u8; MAX_HDLC_FRAME_LEN];
-    if let Ok(n) = encode_hdlc(spinel_frame, &mut hdlc_buf) {
-        let _ = tx_ring.push_all(&hdlc_buf[..n]);
-    }
+    let _ = tx_ring.push_hdlc_frame(spinel_frame);
 }
 
 /// Initializes the static `MultipanRcp<Efr32RailHal>`, `HdlcDecoder<512>`, UART TX ring,
@@ -586,6 +633,10 @@ pub extern "C" fn open_multipan_rcp_init() {
                 ptr::drop_in_place((*rcp_slot).as_mut_ptr());
             }
             MultipanRcp::init_in_place((*rcp_slot).as_mut_ptr(), Efr32RailHal { _private: () });
+            let eui64 = rail_hal_get_eui64();
+            let rcp = (*rcp_slot).assume_init_mut();
+            rcp.set_hw_addr(Iid::Thread, eui64);
+            rcp.set_hw_addr(Iid::Zigbee, eui64 ^ 0x0200_0000_0000_0001);
             RCP_INITIALIZED.store(true, Ordering::Release);
         }
     });
@@ -676,7 +727,7 @@ pub extern "C" fn open_multipan_rcp_tick() {
         // serializes access against RAIL radio ISRs.
         let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
         let tx_ring = unsafe { &mut *UART_TX_RING.get() };
-        let mut spinel_buf = [0u8; MAX_SPINEL_PACKET_LEN];
+        let mut spinel_buf = [0u8; 40];
         let (_outcome, maybe_len) = rcp.poll_tx_with_spinel(&mut spinel_buf);
         if let Some(n) = maybe_len {
             enqueue_spinel_hdlc(tx_ring, &spinel_buf[..n]);

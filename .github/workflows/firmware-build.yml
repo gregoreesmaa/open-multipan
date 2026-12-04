@@ -19,6 +19,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Build and run host C99 RAIL HAL shim unit tests
+        run: |
+          gcc -std=c99 -Wall -Wextra -Werror \
+            -DEFR32MG24_GSDK_PRESENT \
+            -Ifirmware/efr32mg24-rail-shim/include \
+            -Ifirmware/efr32mg24-rail-shim/tests/mocks \
+            firmware/efr32mg24-rail-shim/tests/test_rail_hal_shim.c \
+            -o /tmp/test_rail_hal_shim
+          /tmp/test_rail_hal_shim
+
       - name: Install Rust toolchain (Cortex-M33)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -53,22 +63,30 @@ jobs:
 
               test -s "${GBL}"
               test -s "${ELF}"
+              test -x "${NM}"
 
-              RUST_ALLOC_MATCHES=$("${NM}" "${ELF}" | grep -F "__rust_alloc" || true)
+              NM_OUT=$("${NM}" "${ELF}")
+
+              RUST_ALLOC_MATCHES=$(printf "%s\n" "${NM_OUT}" | grep -F "__rust_alloc" || true)
               if [[ -n "${RUST_ALLOC_MATCHES}" ]]; then
                 echo "ERROR: Unexpected __rust_alloc symbols found in ${ELF}:" >&2
                 echo "${RUST_ALLOC_MATCHES}" >&2
                 exit 1
               fi
 
-              NVM3_MATCHES=$("${NM}" "${ELF}" | grep -E " [TtDdBbRrWw] .*nvm3_" || true)
+              NVM3_MATCHES=$(printf "%s\n" "${NM_OUT}" | grep -E " [TtDdBbRrWw] .*nvm3_" || true)
               if [[ -n "${NVM3_MATCHES}" ]]; then
                 echo "ERROR: Unexpected nvm3_ code/data symbols found in ${ELF}:" >&2
                 echo "${NVM3_MATCHES}" >&2
                 exit 1
               fi
 
-              echo "Verified: ${GBL} exists, 0 __rust_alloc symbols, 0 nvm3_ code/data symbols."
+              if ! printf "%s\n" "${NM_OUT}" | grep -E " [TtWw] RAIL_ConfigTxPower$" >/dev/null; then
+                echo "ERROR: Expected RAIL_ConfigTxPower symbol missing from ${ELF} (PA config dead-stripped?)" >&2
+                exit 1
+              fi
+
+              echo "Verified: ${GBL} exists, 0 __rust_alloc symbols, 0 nvm3_ code/data symbols, RAIL_ConfigTxPower present."
             '
 
       - name: Upload open_multipan_zbt2.gbl artifact
@@ -91,6 +109,7 @@ jobs:
           cc -std=c99 -Wall -Wextra -Werror -Wpedantic \
             -Ifirmware/zbt2-stock-multipan/esp32s3/main \
             firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
+            firmware/zbt2-stock-multipan/esp32s3/main/cmd_mode_parser.c \
             firmware/zbt2-stock-multipan/esp32s3/tests/test_spinel_iid_mux.c \
             -o /tmp/test_spinel_iid_mux
           /tmp/test_spinel_iid_mux

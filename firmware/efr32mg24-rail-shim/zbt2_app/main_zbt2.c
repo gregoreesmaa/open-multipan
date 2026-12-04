@@ -23,7 +23,6 @@
 
 #define ZBT2_UART_RX_CHUNK_BYTES 64u
 #define ZBT2_UART_TX_CHUNK_BYTES 64u
-#define ZBT2_UART_TX_SPIN_LIMIT  64u
 
 static uint8_t g_tx_pending[ZBT2_UART_TX_CHUNK_BYTES];
 static size_t g_tx_pending_pos = 0u;
@@ -44,12 +43,9 @@ static void zbt2_drain_uart_tx_bounded(void)
     }
 
     while (g_tx_pending_pos < g_tx_pending_len) {
-        uint32_t spins = 0u;
-        while ((eusart->STATUS & EUSART_STATUS_TXFL) == 0u) {
-            if (++spins >= ZBT2_UART_TX_SPIN_LIMIT) {
-                /* TX FIFO full (or CTS deasserted): yield to main loop. */
-                return;
-            }
+        if ((eusart->STATUS & EUSART_STATUS_TXFL) == 0u) {
+            /* TX FIFO full (or CTS deasserted): yield to main loop. */
+            return;
         }
         eusart->TXDATA = (uint32_t)g_tx_pending[g_tx_pending_pos++];
     }

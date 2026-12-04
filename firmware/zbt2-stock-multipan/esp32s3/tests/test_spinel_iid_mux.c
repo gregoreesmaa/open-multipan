@@ -1,12 +1,14 @@
 /*
- * Comprehensive C99 unit test suite for spinel_iid_mux.
+ * Comprehensive C99 unit test suite for spinel_iid_mux and cmd_mode_parser.
  *
  * Build & run on host:
  *   cc -std=c99 -Wall -Wextra -Werror -Wpedantic -I../main \
- *      test_spinel_iid_mux.c ../main/spinel_iid_mux.c -o test_spinel_iid_mux
+ *      test_spinel_iid_mux.c ../main/spinel_iid_mux.c ../main/cmd_mode_parser.c \
+ *      -o test_spinel_iid_mux
  *   ./test_spinel_iid_mux
  */
 
+#include "cmd_mode_parser.h"
 #include "spinel_iid_mux.h"
 
 #include <stdint.h>
@@ -945,16 +947,375 @@ static void test_10k_dual_stack_chaos_simulation(void)
            g_sim.payload_special_mask, g_sim.fcs_special_mask);
 }
 
+static uint16_t ref_crc16_bitwise(uint16_t crc, uint8_t byte)
+{
+    crc ^= (uint16_t)byte;
+    for (int i = 0; i < 8; i++) {
+        if ((crc & 0x0001U) != 0U) {
+            crc = (uint16_t)((crc >> 1) ^ 0x8408U);
+        } else {
+            crc >>= 1;
+        }
+    }
+    return crc;
+}
+
+static void test_crc16_lut_matches_bitwise_reference(void)
+{
+    const uint16_t seeds[] = {0xFFFFU, 0x0000U, 0x1234U, 0xA55AU, 0xF0B8U};
+    for (size_t s = 0U; s < (sizeof(seeds) / sizeof(seeds[0])); s++) {
+        for (unsigned b = 0U; b < 256U; b++) {
+            uint16_t expected = ref_crc16_bitwise(seeds[s], (uint8_t)b);
+            uint16_t actual = spinel_hdlc_crc16_update(seeds[s], (uint8_t)b);
+            ASSERT_EQ_U(actual, expected);
+        }
+    }
+}
+
+static void test_hdlc_double_escape_abort_counter_separation(void)
+{
+    const uint8_t valid_payload[] = {0x83, 0x06, 0x01, 0xBE, 0xEF};
+    uint8_t valid_hdlc[64];
+    size_t valid_len = spinel_hdlc_encode(valid_payload, sizeof(valid_payload), valid_hdlc, sizeof(valid_hdlc));
+    ASSERT_TRUE(valid_len > 0U);
+
+    spinel_hdlc_decoder_t dec;
+    spinel_hdlc_decoder_init(&dec);
+    uint8_t out[SPINEL_HDLC_MAX_FRAME];
+    size_t out_len = 0U;
+
+    /* Leading flag + partial data + double escape 0x7D 0x7D + garbage + 0x7E */
+    ASSERT_EQ_U(spinel_hdlc_decoder_feed(&dec, SPINEL_HDLC_FLAG, out, sizeof(out), &out_len), SPINEL_HDLC_RESULT_INCOMPLETE);
+    ASSERT_EQ_U(spinel_hdlc_decoder_feed(&dec, 0x81U, out, sizeof(out), &out_len), SPINEL_HDLC_RESULT_INCOMPLETE);
+    ASSERT_EQ_U(spinel_hdlc_decoder_feed(&dec, SPINEL_HDLC_ESCAPE, out, sizeof(out), &out_len), SPINEL_HDLC_RESULT_INCOMPLETE);
+    ASSERT_EQ_U(spinel_hdlc_decoder_feed(&dec, SPINEL_HDLC_ESCAPE, out, sizeof(out), &out_len), SPINEL_HDLC_RESULT_ABORT);
+    ASSERT_EQ_U(dec.state, SPINEL_HDLC_STATE_ABORTED);
+    ASSERT_EQ_U(dec.abort_count, 1U);
+    ASSERT_EQ_U(dec.overflow_count, 0U);
+
+    /* Bytes before next 0x7E are silently ignored (even another 0x7D) */
+    const uint8_t trailing_garbage[] = {0x41U, 0x42U, SPINEL_HDLC_ESCAPE, 0x43U};
+    for (size_t i = 0U; i < sizeof(trailing_garbage); i++) {
+        ASSERT_EQ_U(
+            spinel_hdlc_decoder_feed(&dec, trailing_garbage[i], out, sizeof(out), &out_len),
+            SPINEL_HDLC_RESULT_INCOMPLETE
+        );
+    }
+
+    /* Closing 0x7E resets frame and returns INCOMPLETE without incrementing overflow_count */
+    ASSERT_EQ_U(
+        spinel_hdlc_decoder_feed(&dec, SPINEL_HDLC_FLAG, out, sizeof(out), &out_len),
+        SPINEL_HDLC_RESULT_INCOMPLETE
+    );
+    ASSERT_EQ_U(dec.state, SPINEL_HDLC_STATE_DATA);
+    ASSERT_EQ_U(dec.abort_count, 1U);
+    ASSERT_EQ_U(dec.overflow_count, 0U);
+
+    /* Immediately followed by a valid frame (skipping leading flag since previous 0x7E synchronized) */
+    spinel_hdlc_result_t last = SPINEL_HDLC_RESULT_INCOMPLETE;
+    for (size_t i = 1U; i < valid_len; i++) {
+        last = spinel_hdlc_decoder_feed(&dec, valid_hdlc[i], out, sizeof(out), &out_len);
+    }
+    ASSERT_EQ_U(last, SPINEL_HDLC_RESULT_FRAME_OK);
+    ASSERT_EQ_U(dec.frame_count, 1U);
+    ASSERT_EQ_U(dec.abort_count, 1U);
+    ASSERT_EQ_U(dec.overflow_count, 0U);
+    ASSERT_EQ_U(out_len, sizeof(valid_payload));
+    ASSERT_TRUE(memcmp(out, valid_payload, sizeof(valid_payload)) == 0);
+}
+
+static void test_hdlc_exact_512_roundtrip_and_513_rejection(void)
+{
+    uint8_t payload[SPINEL_HDLC_MAX_FRAME + 1U];
+    payload[0] = 0x85U;
+    payload[1] = 0x02U;
+    for (size_t i = 2U; i < sizeof(payload); i++) {
+        payload[i] = (uint8_t)(i & 0xFFU);
+    }
+    /* Ensure special bytes appear in exact-512 payload */
+    payload[10] = SPINEL_HDLC_FLAG;
+    payload[11] = SPINEL_HDLC_ESCAPE;
+    payload[12] = SPINEL_HDLC_XON;
+    payload[13] = SPINEL_HDLC_XOFF;
+    payload[14] = SPINEL_HDLC_SPECIAL;
+
+    /* Exact 512-byte encode + decode roundtrip */
+    uint8_t encoded[SPINEL_HDLC_MAX_ENCODED];
+    size_t enc_len = spinel_hdlc_encode(payload, SPINEL_HDLC_MAX_FRAME, encoded, sizeof(encoded));
+    ASSERT_TRUE(enc_len > SPINEL_HDLC_MAX_FRAME + 4U);
+    ASSERT_TRUE(enc_len <= SPINEL_HDLC_MAX_ENCODED);
+
+    spinel_hdlc_decoder_t dec;
+    spinel_hdlc_decoder_init(&dec);
+    uint8_t decoded[SPINEL_HDLC_MAX_FRAME];
+    size_t dec_len = 0U;
+    spinel_hdlc_result_t last = SPINEL_HDLC_RESULT_INCOMPLETE;
+    for (size_t i = 0U; i < enc_len; i++) {
+        last = spinel_hdlc_decoder_feed(&dec, encoded[i], decoded, sizeof(decoded), &dec_len);
+    }
+    ASSERT_EQ_U(last, SPINEL_HDLC_RESULT_FRAME_OK);
+    ASSERT_EQ_U(dec_len, SPINEL_HDLC_MAX_FRAME);
+    ASSERT_TRUE(memcmp(decoded, payload, SPINEL_HDLC_MAX_FRAME) == 0);
+
+    /* 513-byte rejection across encode, host_to_rcp, rcp_to_host */
+    ASSERT_EQ_U(spinel_hdlc_encode(payload, SPINEL_HDLC_MAX_FRAME + 1U, encoded, sizeof(encoded)), 0U);
+    uint8_t mux_out[SPINEL_HDLC_MAX_FRAME + 1U];
+    uint8_t port_iid = 0U;
+    ASSERT_EQ_U(
+        spinel_mux_host_to_rcp(SPINEL_MUX_IID_THREAD, payload, SPINEL_HDLC_MAX_FRAME + 1U, mux_out, sizeof(mux_out)),
+        0U
+    );
+    ASSERT_EQ_U(
+        spinel_mux_rcp_to_host(payload, SPINEL_HDLC_MAX_FRAME + 1U, &port_iid, mux_out, sizeof(mux_out)),
+        0U
+    );
+
+    /* 513-byte payload + 2-byte FCS (= 515 bytes) fed to HDLC decoder triggers OVERFLOW */
+    spinel_hdlc_decoder_feed(&dec, SPINEL_HDLC_FLAG, decoded, sizeof(decoded), &dec_len);
+    for (size_t i = 0U; i < SPINEL_HDLC_MAX_FRAME + SPINEL_HDLC_FCS_SIZE + 1U; i++) {
+        ASSERT_EQ_U(
+            spinel_hdlc_decoder_feed(&dec, 0x33U, decoded, sizeof(decoded), &dec_len),
+            SPINEL_HDLC_RESULT_INCOMPLETE
+        );
+    }
+    ASSERT_EQ_U(
+        spinel_hdlc_decoder_feed(&dec, SPINEL_HDLC_FLAG, decoded, sizeof(decoded), &dec_len),
+        SPINEL_HDLC_RESULT_OVERFLOW
+    );
+    ASSERT_EQ_U(dec.overflow_count, 1U);
+}
+
+static void test_insufficient_out_cap_across_all_apis(void)
+{
+    /* 1) spinel_hdlc_encode: every cap < enc_len returns 0 */
+    const uint8_t payload[] = {0x81, 0x02, SPINEL_HDLC_FLAG, SPINEL_HDLC_ESCAPE, 0x55};
+    uint8_t full_enc[64];
+    size_t full_len = spinel_hdlc_encode(payload, sizeof(payload), full_enc, sizeof(full_enc));
+    ASSERT_TRUE(full_len > 0U);
+
+    uint8_t small_enc[64];
+    for (size_t cap = 0U; cap < full_len; cap++) {
+        ASSERT_EQ_U(spinel_hdlc_encode(payload, sizeof(payload), small_enc, cap), 0U);
+    }
+    ASSERT_EQ_U(spinel_hdlc_encode(payload, sizeof(payload), small_enc, full_len), full_len);
+
+    /* 2) spinel_hdlc_decoder_feed: out_cap < payload_len -> OVERFLOW */
+    spinel_hdlc_decoder_t dec;
+    spinel_hdlc_decoder_init(&dec);
+    uint8_t small_dec[4];
+    size_t dec_len = 0U;
+    spinel_hdlc_result_t last = SPINEL_HDLC_RESULT_INCOMPLETE;
+    for (size_t i = 0U; i < full_len; i++) {
+        last = spinel_hdlc_decoder_feed(&dec, full_enc[i], small_dec, sizeof(small_dec), &dec_len);
+    }
+    ASSERT_EQ_U(last, SPINEL_HDLC_RESULT_OVERFLOW);
+    ASSERT_EQ_U(dec.overflow_count, 1U);
+
+    /* 3) spinel_mux_host_to_rcp: insufficient out_cap (normal and Zigbee bare reset expansion) */
+    uint8_t out[8];
+    ASSERT_EQ_U(
+        spinel_mux_host_to_rcp(SPINEL_MUX_IID_THREAD, payload, sizeof(payload), out, sizeof(payload) - 1U),
+        0U
+    );
+    const uint8_t zb_bare_reset[] = {0x81, SPINEL_CMD_RESET};
+    ASSERT_EQ_U(
+        spinel_mux_host_to_rcp(SPINEL_MUX_IID_ZIGBEE, zb_bare_reset, sizeof(zb_bare_reset), out, 2U),
+        0U
+    );
+    ASSERT_EQ_U(
+        spinel_mux_host_to_rcp(SPINEL_MUX_IID_ZIGBEE, zb_bare_reset, sizeof(zb_bare_reset), out, 3U),
+        3U
+    );
+
+    /* 4) spinel_mux_rcp_to_host: insufficient out_cap */
+    uint8_t port_iid = 0xFFU;
+    ASSERT_EQ_U(
+        spinel_mux_rcp_to_host(payload, sizeof(payload), &port_iid, out, sizeof(payload) - 1U),
+        0U
+    );
+
+    /* 5) spinel_mux_build_reset_stack: every cap < reset_len returns 0 */
+    uint8_t rst[32];
+    size_t rst_len = spinel_mux_build_reset_stack(SPINEL_MUX_IID_ZIGBEE, rst, sizeof(rst));
+    ASSERT_TRUE(rst_len > 0U);
+    for (size_t cap = 0U; cap < rst_len; cap++) {
+        ASSERT_EQ_U(spinel_mux_build_reset_stack(SPINEL_MUX_IID_ZIGBEE, rst, cap), 0U);
+    }
+}
+
+static void test_in_place_short_frame_and_null_args(void)
+{
+    /* 1) In-place spinel_mux_host_to_rcp (Thread, Zigbee normal, Zigbee bare reset 2->3) */
+    uint8_t buf[16] = {0x85, 0x02, 0xAA, 0xBB};
+    size_t len = spinel_mux_host_to_rcp(SPINEL_MUX_IID_ZIGBEE, buf, 4U, buf, sizeof(buf));
+    ASSERT_EQ_U(len, 4U);
+    ASSERT_EQ_U(buf[0], 0x95U);
+    ASSERT_EQ_U(buf[1], 0x02U);
+    ASSERT_EQ_U(buf[2], 0xAAU);
+    ASSERT_EQ_U(buf[3], 0xBBU);
+
+    buf[0] = 0x86U;
+    buf[1] = SPINEL_CMD_RESET;
+    len = spinel_mux_host_to_rcp(SPINEL_MUX_IID_ZIGBEE, buf, 2U, buf, sizeof(buf));
+    ASSERT_EQ_U(len, 3U);
+    ASSERT_EQ_U(buf[0], 0x96U);
+    ASSERT_EQ_U(buf[1], SPINEL_CMD_RESET);
+    ASSERT_EQ_U(buf[2], SPINEL_RESET_STACK);
+
+    /* 2) In-place spinel_mux_rcp_to_host */
+    uint8_t port_iid = 0xFFU;
+    uint8_t rcp_buf[16] = {0x9DU, 0x06U, 0x11U, 0x22U};
+    len = spinel_mux_rcp_to_host(rcp_buf, 4U, &port_iid, rcp_buf, sizeof(rcp_buf));
+    ASSERT_EQ_U(len, 4U);
+    ASSERT_EQ_U(port_iid, SPINEL_MUX_IID_ZIGBEE);
+    ASSERT_EQ_U(rcp_buf[0], 0x8DU);
+    ASSERT_EQ_U(rcp_buf[1], 0x06U);
+    ASSERT_EQ_U(rcp_buf[2], 0x11U);
+    ASSERT_EQ_U(rcp_buf[3], 0x22U);
+
+    /* 3) Short frames (len 0 and 1) rejected */
+    uint8_t short_in[2] = {0x81, 0x02};
+    uint8_t out[16];
+    ASSERT_EQ_U(spinel_mux_host_to_rcp(0U, short_in, 0U, out, sizeof(out)), 0U);
+    ASSERT_EQ_U(spinel_mux_host_to_rcp(0U, short_in, 1U, out, sizeof(out)), 0U);
+    ASSERT_EQ_U(spinel_mux_rcp_to_host(short_in, 0U, &port_iid, out, sizeof(out)), 0U);
+    ASSERT_EQ_U(spinel_mux_rcp_to_host(short_in, 1U, &port_iid, out, sizeof(out)), 0U);
+
+    /* Short HDLC frame (<= 2 bytes between flags) -> FCS_ERROR */
+    spinel_hdlc_decoder_t dec;
+    spinel_hdlc_decoder_init(&dec);
+    size_t dec_len = 0U;
+    spinel_hdlc_decoder_feed(&dec, SPINEL_HDLC_FLAG, out, sizeof(out), &dec_len);
+    spinel_hdlc_decoder_feed(&dec, 0x81U, out, sizeof(out), &dec_len);
+    spinel_hdlc_decoder_feed(&dec, 0x02U, out, sizeof(out), &dec_len);
+    ASSERT_EQ_U(
+        spinel_hdlc_decoder_feed(&dec, SPINEL_HDLC_FLAG, out, sizeof(out), &dec_len),
+        SPINEL_HDLC_RESULT_FCS_ERROR
+    );
+    ASSERT_EQ_U(dec.fcs_error_count, 1U);
+
+    /* 4) NULL / 0 argument checks across all APIs */
+    spinel_hdlc_decoder_init(NULL);
+    ASSERT_EQ_U(spinel_hdlc_decoder_feed(NULL, 0x7EU, out, sizeof(out), &dec_len), SPINEL_HDLC_RESULT_INCOMPLETE);
+
+    /* Valid frame with NULL out_frame or NULL out_len -> OVERFLOW */
+    uint8_t enc[32];
+    size_t enc_len = spinel_hdlc_encode(short_in, 2U, enc, sizeof(enc));
+    ASSERT_TRUE(enc_len > 0U);
+    spinel_hdlc_decoder_init(&dec);
+    spinel_hdlc_result_t r = SPINEL_HDLC_RESULT_INCOMPLETE;
+    for (size_t i = 0U; i < enc_len; i++) {
+        r = spinel_hdlc_decoder_feed(&dec, enc[i], NULL, sizeof(out), &dec_len);
+    }
+    ASSERT_EQ_U(r, SPINEL_HDLC_RESULT_OVERFLOW);
+
+    spinel_hdlc_decoder_init(&dec);
+    for (size_t i = 0U; i < enc_len; i++) {
+        r = spinel_hdlc_decoder_feed(&dec, enc[i], out, sizeof(out), NULL);
+    }
+    ASSERT_EQ_U(r, SPINEL_HDLC_RESULT_OVERFLOW);
+
+    ASSERT_EQ_U(spinel_hdlc_encode(NULL, 2U, enc, sizeof(enc)), 0U);
+    ASSERT_EQ_U(spinel_hdlc_encode(short_in, 0U, enc, sizeof(enc)), 0U);
+    ASSERT_EQ_U(spinel_hdlc_encode(short_in, 2U, NULL, sizeof(enc)), 0U);
+
+    ASSERT_EQ_U(spinel_mux_host_to_rcp(0U, NULL, 2U, out, sizeof(out)), 0U);
+    ASSERT_EQ_U(spinel_mux_host_to_rcp(0U, short_in, 2U, NULL, sizeof(out)), 0U);
+
+    ASSERT_EQ_U(spinel_mux_rcp_to_host(NULL, 2U, &port_iid, out, sizeof(out)), 0U);
+    ASSERT_EQ_U(spinel_mux_rcp_to_host(short_in, 2U, NULL, out, sizeof(out)), 0U);
+    ASSERT_EQ_U(spinel_mux_rcp_to_host(short_in, 2U, &port_iid, NULL, sizeof(out)), 0U);
+
+    ASSERT_EQ_U(spinel_mux_build_reset_stack(0U, NULL, sizeof(enc)), 0U);
+}
+
+static void test_cmd_mode_parser(void)
+{
+    cmd_mode_parser_t p;
+
+    /* NULL safety */
+    cmd_mode_parser_init(NULL);
+    ASSERT_EQ_U(cmd_mode_parser_feed(NULL, (uint8_t)'i'), CMD_MODE_EVENT_NONE);
+
+    /* 'i' / 'I' with CR/LF stays in command mode, followed by 'x' which exits */
+    cmd_mode_parser_init(&p);
+    ASSERT_EQ_U(cmd_mode_parser_feed(&p, (uint8_t)'\r'), CMD_MODE_EVENT_NONE);
+    ASSERT_EQ_U(cmd_mode_parser_feed(&p, (uint8_t)'\n'), CMD_MODE_EVENT_NONE);
+    cmd_mode_event_t ev = cmd_mode_parser_feed(&p, (uint8_t)'i');
+    ASSERT_EQ_U(ev, CMD_MODE_EVENT_INFO);
+    ASSERT_TRUE(!cmd_mode_event_exits(ev));
+    ev = cmd_mode_parser_feed(&p, (uint8_t)'I');
+    ASSERT_EQ_U(ev, CMD_MODE_EVENT_INFO);
+    ASSERT_TRUE(!cmd_mode_event_exits(ev));
+    ev = cmd_mode_parser_feed(&p, (uint8_t)'x');
+    ASSERT_EQ_U(ev, CMD_MODE_EVENT_EXIT);
+    ASSERT_TRUE(cmd_mode_event_exits(ev));
+
+    /* Split 1-byte reads with intervening CR/LF for be, bz, re, rz (case-insensitive) */
+    cmd_mode_parser_init(&p);
+    ASSERT_EQ_U(cmd_mode_parser_feed(&p, (uint8_t)'b'), CMD_MODE_EVENT_NONE);
+    ASSERT_EQ_U(cmd_mode_parser_feed(&p, (uint8_t)'\r'), CMD_MODE_EVENT_NONE);
+    ASSERT_EQ_U(cmd_mode_parser_feed(&p, (uint8_t)'\n'), CMD_MODE_EVENT_NONE);
+    ev = cmd_mode_parser_feed(&p, (uint8_t)'E');
+    ASSERT_EQ_U(ev, CMD_MODE_EVENT_ESP_BOOTLOADER);
+    ASSERT_TRUE(cmd_mode_event_exits(ev));
+    ASSERT_EQ_U(p.pending, 0U);
+
+    cmd_mode_parser_init(&p);
+    ASSERT_EQ_U(cmd_mode_parser_feed(&p, (uint8_t)'B'), CMD_MODE_EVENT_NONE);
+    ev = cmd_mode_parser_feed(&p, (uint8_t)'z');
+    ASSERT_EQ_U(ev, CMD_MODE_EVENT_MG24_BOOTLOADER);
+    ASSERT_TRUE(cmd_mode_event_exits(ev));
+
+    cmd_mode_parser_init(&p);
+    ASSERT_EQ_U(cmd_mode_parser_feed(&p, (uint8_t)'r'), CMD_MODE_EVENT_NONE);
+    ev = cmd_mode_parser_feed(&p, (uint8_t)'e');
+    ASSERT_EQ_U(ev, CMD_MODE_EVENT_ESP_REBOOT);
+    ASSERT_TRUE(cmd_mode_event_exits(ev));
+
+    cmd_mode_parser_init(&p);
+    ASSERT_EQ_U(cmd_mode_parser_feed(&p, (uint8_t)'R'), CMD_MODE_EVENT_NONE);
+    ev = cmd_mode_parser_feed(&p, (uint8_t)'Z');
+    ASSERT_EQ_U(ev, CMD_MODE_EVENT_MG24_REBOOT);
+    ASSERT_TRUE(cmd_mode_event_exits(ev));
+
+    /* Unknown 1-byte and 2-byte commands exit and clear pending */
+    cmd_mode_parser_init(&p);
+    ev = cmd_mode_parser_feed(&p, (uint8_t)'q');
+    ASSERT_EQ_U(ev, CMD_MODE_EVENT_UNKNOWN);
+    ASSERT_TRUE(cmd_mode_event_exits(ev));
+
+    cmd_mode_parser_init(&p);
+    ASSERT_EQ_U(cmd_mode_parser_feed(&p, (uint8_t)'b'), CMD_MODE_EVENT_NONE);
+    ev = cmd_mode_parser_feed(&p, (uint8_t)'x');
+    ASSERT_EQ_U(ev, CMD_MODE_EVENT_UNKNOWN);
+    ASSERT_TRUE(cmd_mode_event_exits(ev));
+    ASSERT_EQ_U(p.pending, 0U);
+
+    cmd_mode_parser_init(&p);
+    ASSERT_EQ_U(cmd_mode_parser_feed(&p, (uint8_t)'r'), CMD_MODE_EVENT_NONE);
+    ev = cmd_mode_parser_feed(&p, (uint8_t)'q');
+    ASSERT_EQ_U(ev, CMD_MODE_EVENT_UNKNOWN);
+    ASSERT_TRUE(cmd_mode_event_exits(ev));
+    ASSERT_EQ_U(p.pending, 0U);
+}
+
 int main(void)
 {
+    RUN_TEST(test_crc16_lut_matches_bitwise_reference);
     RUN_TEST(test_hdlc_roundtrip_all_special_bytes);
     RUN_TEST(test_hdlc_abort_recovery);
+    RUN_TEST(test_hdlc_double_escape_abort_counter_separation);
     RUN_TEST(test_hdlc_fcs_error_and_overflow);
+    RUN_TEST(test_hdlc_exact_512_roundtrip_and_513_rejection);
+    RUN_TEST(test_insufficient_out_cap_across_all_apis);
+    RUN_TEST(test_in_place_short_frame_and_null_args);
     RUN_TEST(test_host_to_rcp_iid_stamping);
     RUN_TEST(test_zigbee_cmd_reset_normalization);
     RUN_TEST(test_packed_uint21_cmd_validation_and_overlong_reset_isolation);
     RUN_TEST(test_rcp_to_host_demux_and_stripping);
     RUN_TEST(test_dtr_reset_stack_builder);
+    RUN_TEST(test_cmd_mode_parser);
     RUN_TEST(test_10k_dual_stack_chaos_simulation);
 
     printf("\nSummary: %d/%d tests passed\n", g_tests_run - g_tests_failed, g_tests_run);

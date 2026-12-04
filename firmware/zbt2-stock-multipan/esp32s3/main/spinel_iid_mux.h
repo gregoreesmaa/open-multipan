@@ -60,7 +60,8 @@ extern "C" {
 typedef enum {
     SPINEL_HDLC_STATE_DATA = 0,
     SPINEL_HDLC_STATE_ESCAPE = 1,
-    SPINEL_HDLC_STATE_OVERFLOW = 2
+    SPINEL_HDLC_STATE_OVERFLOW = 2,
+    SPINEL_HDLC_STATE_ABORTED = 3
 } spinel_hdlc_state_t;
 
 typedef enum {

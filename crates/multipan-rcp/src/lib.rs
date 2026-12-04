@@ -5159,22 +5159,35 @@ mod tests {
     #[test]
     fn rcp_enable_csl_12_byte_updates_short_and_ext_addr() {
         let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        let pan_id = 0x1234u16;
+        let local_short = 0x1001u16;
+        let local_ext = 0xAABB_CCDD_EEFF_0011u64;
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = pan_id;
+            pan.short_addr = local_short;
+            pan.ext_addr = local_ext;
+            pan.enabled = true;
+            pan.csl_phase_ref_us = 20_000;
+        }
 
-        // Initial addresses before 12-byte RcpEnableCsl.
+        // Initial CSL state before 12-byte RcpEnableCsl.
         let pan_before = rcp.pan_config(Iid::Thread).unwrap();
         assert_eq!(pan_before.csl_period, 0);
-        assert_eq!(pan_before.short_addr, 0xFFFF);
-        assert_eq!(pan_before.ext_addr, 0);
+        assert_eq!(pan_before.short_addr, local_short);
+        assert_eq!(pan_before.ext_addr, local_ext);
+        assert_eq!(pan_before.csl_peer_short_addr, 0xFFFF);
+        assert_eq!(pan_before.csl_peer_ext_addr, 0);
 
         // Build 12-byte RcpEnableCsl payload:
-        // [csl_period: u16 LE, short_addr: u16 LE, ext_addr: E (8 bytes BE)]
+        // [csl_period: u16 LE, peer_short_addr: u16 LE, peer_ext_addr: E (8 bytes BE)]
         let csl_period: u16 = 3125;
-        let short_addr: u16 = 0x4801;
-        let ext_addr: u64 = 0x1122_3344_5566_7788;
+        let peer_short: u16 = 0x4801;
+        let peer_ext: u64 = 0x1122_3344_5566_7788;
         let mut payload = [0u8; 12];
         payload[0..2].copy_from_slice(&csl_period.to_le_bytes());
-        payload[2..4].copy_from_slice(&short_addr.to_le_bytes());
-        payload[4..12].copy_from_slice(&ext_addr.to_be_bytes());
+        payload[2..4].copy_from_slice(&peer_short.to_le_bytes());
+        payload[4..12].copy_from_slice(&peer_ext.to_be_bytes());
 
         let resp = rcp
             .handle_spinel_frame(&spinel_cmd(
@@ -5191,27 +5204,138 @@ mod tests {
         assert_eq!(decoded.prop, Some(SpinelProp::RcpEnableCsl));
         assert_eq!(decoded.payload, &csl_period.to_le_bytes());
 
+        // Local short_addr / ext_addr MUST be preserved; CSL peer filter fields updated.
         let pan_after = rcp.pan_config(Iid::Thread).unwrap();
         assert_eq!(pan_after.csl_period, csl_period);
-        assert_eq!(pan_after.short_addr, short_addr);
-        assert_eq!(pan_after.ext_addr, ext_addr);
+        assert_eq!(pan_after.short_addr, local_short);
+        assert_eq!(pan_after.ext_addr, local_ext);
+        assert_eq!(pan_after.csl_peer_short_addr, peer_short);
+        assert_eq!(pan_after.csl_peer_ext_addr, peer_ext);
 
-        // Subsequent 2-byte RcpEnableCsl updates csl_period without clobbering addresses.
-        let resp2 = rcp
+        let build_2015_rx = |src_addr: Addr, seq: u8| -> ([u8; 48], usize) {
+            let mut buf = [0u8; 48];
+            let len = build_frame(
+                &FrameBuilder {
+                    fcf: FrameControl {
+                        frame_type: FrameType::Data,
+                        security_enabled: false,
+                        frame_pending: false,
+                        ack_request: true,
+                        pan_id_compression: true,
+                        seq_num_suppression: false,
+                        ie_present: false,
+                        dst_addr_mode: AddrMode::Short,
+                        frame_version: FrameVersion::Ieee2015,
+                        src_addr_mode: src_addr.mode(),
+                    },
+                    seq_num: Some(seq),
+                    dst_pan_id: Some(pan_id),
+                    dst_addr: Addr::Short(local_short),
+                    src_pan_id: None,
+                    src_addr,
+                    aux_security: None,
+                    header_ies: &[],
+                    payload: &[0xDE, 0xAD],
+                },
+                &mut buf,
+            )
+            .unwrap();
+            (buf, len)
+        };
+
+        // Frame from matching peer short address -> Enh-Ack includes CSL IE.
+        let (rx_match_short, len_ms) = build_2015_rx(Addr::Short(peer_short), 10);
+        let out_ms = rcp.on_frame_received(&rx_match_short[..len_ms], 12_000);
+        assert!(matches!(
+            out_ms,
+            RxOutcome::Received {
+                ack_sent: true,
+                ack_was_enh: true,
+                ..
+            }
+        ));
+        let ack_ms = parse_frame(&rcp.hal().tx_log.last().unwrap().frame).unwrap();
+        assert_eq!(ack_ms.csl_ie.map(|ie| ie.csl_period), Some(csl_period));
+
+        // Frame from matching peer ext address -> Enh-Ack includes CSL IE.
+        let (rx_match_ext, len_me) = build_2015_rx(Addr::Extended(peer_ext), 11);
+        let out_me = rcp.on_frame_received(&rx_match_ext[..len_me], 13_000);
+        assert!(matches!(
+            out_me,
+            RxOutcome::Received {
+                ack_sent: true,
+                ack_was_enh: true,
+                ..
+            }
+        ));
+        let ack_me = parse_frame(&rcp.hal().tx_log.last().unwrap().frame).unwrap();
+        assert_eq!(ack_me.csl_ie.map(|ie| ie.csl_period), Some(csl_period));
+
+        // Frame from non-matching peer -> Enh-Ack omits CSL IE.
+        let (rx_other, len_o) = build_2015_rx(Addr::Short(0x9999), 12);
+        let out_o = rcp.on_frame_received(&rx_other[..len_o], 14_000);
+        assert!(matches!(
+            out_o,
+            RxOutcome::Received {
+                ack_sent: true,
+                ack_was_enh: true,
+                ..
+            }
+        ));
+        let ack_o = parse_frame(&rcp.hal().tx_log.last().unwrap().frame).unwrap();
+        assert_eq!(ack_o.csl_ie, None);
+
+        // 12-byte disable (0, 0xFFFF, 0) clears CSL peer filter while preserving local addresses.
+        let mut disable_payload = [0u8; 12];
+        disable_payload[0..2].copy_from_slice(&0u16.to_le_bytes());
+        disable_payload[2..4].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        disable_payload[4..12].copy_from_slice(&0u64.to_be_bytes());
+        let resp_dis = rcp
             .handle_spinel_frame(&spinel_cmd(
                 Iid::Thread,
                 4,
                 SpinelCmd::PropValueSet,
                 Some(SpinelProp::RcpEnableCsl),
-                &0u16.to_le_bytes(),
+                &disable_payload,
             ))
             .unwrap();
-        let decoded2 = decode_spinel_frame(resp2.as_bytes()).unwrap();
-        assert_eq!(decoded2.payload, &0u16.to_le_bytes());
-        let pan_final = rcp.pan_config(Iid::Thread).unwrap();
-        assert_eq!(pan_final.csl_period, 0);
-        assert_eq!(pan_final.short_addr, short_addr);
-        assert_eq!(pan_final.ext_addr, ext_addr);
+        assert_eq!(
+            decode_spinel_frame(resp_dis.as_bytes()).unwrap().payload,
+            &0u16.to_le_bytes()
+        );
+        let pan_dis = rcp.pan_config(Iid::Thread).unwrap();
+        assert_eq!(pan_dis.csl_period, 0);
+        assert_eq!(pan_dis.short_addr, local_short);
+        assert_eq!(pan_dis.ext_addr, local_ext);
+        assert_eq!(pan_dis.csl_peer_short_addr, 0xFFFF);
+        assert_eq!(pan_dis.csl_peer_ext_addr, 0);
+
+        // Subsequent 2-byte RcpEnableCsl with unset peer filter emits CSL IE for any peer.
+        let resp_2b = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                5,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::RcpEnableCsl),
+                &csl_period.to_le_bytes(),
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(resp_2b.as_bytes()).unwrap().payload,
+            &csl_period.to_le_bytes()
+        );
+        let (rx_any, len_a) = build_2015_rx(Addr::Short(0x9999), 13);
+        let out_a = rcp.on_frame_received(&rx_any[..len_a], 15_000);
+        assert!(matches!(
+            out_a,
+            RxOutcome::Received {
+                ack_sent: true,
+                ack_was_enh: true,
+                ..
+            }
+        ));
+        let ack_a = parse_frame(&rcp.hal().tx_log.last().unwrap().frame).unwrap();
+        assert_eq!(ack_a.csl_ie.map(|ie| ie.csl_period), Some(csl_period));
     }
 
     #[test]
@@ -5257,5 +5381,53 @@ mod tests {
             }
         );
         assert_eq!(arb.poll_next(t + 10_000), ArbiterDecision::Idle);
+    }
+
+    #[test]
+    fn mac_csl_window_reserve_expires_stale_windows_without_tx_poll() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+
+        // Reserve all 8 CSL window slots without ever polling TX.
+        for i in 0..8u64 {
+            let start_us = 12_000 + i * 3_000;
+            let end_us = start_us + 2_000;
+            let mut win_payload = [0u8; 16];
+            win_payload[0..8].copy_from_slice(&start_us.to_le_bytes());
+            win_payload[8..16].copy_from_slice(&end_us.to_le_bytes());
+            let resp = rcp
+                .handle_spinel_frame(&spinel_cmd(
+                    Iid::Thread,
+                    (i as u8) + 1,
+                    SpinelCmd::PropValueSet,
+                    Some(SpinelProp::MacCslWindowReserve),
+                    &win_payload,
+                ))
+                .unwrap();
+            assert_eq!(
+                decode_spinel_frame(resp.as_bytes()).unwrap().payload,
+                &[SPINEL_STATUS_OK]
+            );
+        }
+
+        // Advance time past all 8 windows without calling `poll_tx()`.
+        rcp.hal_mut().now_us += 100_000;
+
+        // Reserving a 9th window must expire the stale windows first and succeed with OK.
+        let mut win9 = [0u8; 16];
+        win9[0..8].copy_from_slice(&120_000u64.to_le_bytes());
+        win9[8..16].copy_from_slice(&122_000u64.to_le_bytes());
+        let resp9 = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                9,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacCslWindowReserve),
+                &win9,
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(resp9.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_OK]
+        );
     }
 }

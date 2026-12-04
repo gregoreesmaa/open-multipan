@@ -5,9 +5,9 @@
 use ieee802154_core::aes_ccm::{build_nonce, ccm_star_encrypt_with_cipher, Aes128, SecurityLevel};
 use ieee802154_core::crc::{ieee802154_fcs, verify_ieee802154_fcs};
 use ieee802154_core::frame::{
-    build_enh_ack_with_cipher, build_imm_ack, parse_frame, parse_header_prefix, Addr,
-    AuxSecurityHeader, CslIe, EnhAckParams, EnhAckSecurity, FrameType, FrameVersion, HeaderPrefix,
-    KeyIdentifier, MAX_PSDU_LEN,
+    build_enh_ack_with_cipher, build_imm_ack, parse_frame_without_fcs_check, parse_header_prefix,
+    Addr, AuxSecurityHeader, CslIe, EnhAckParams, EnhAckSecurity, FrameType, FrameVersion,
+    HeaderPrefix, KeyIdentifier, MAX_PSDU_LEN,
 };
 use ieee802154_core::spinel::{
     decode_eui64_be, decode_spinel_frame, decode_stream_raw_tx, encode_eui64_be,
@@ -15,7 +15,7 @@ use ieee802154_core::spinel::{
     SpinelProp, StreamRawRxMeta, RADIO_CAPS_ACK_TIMEOUT, RADIO_CAPS_CSMA_BACKOFF,
     RADIO_CAPS_ENERGY_SCAN, RADIO_CAPS_RECEIVE_TIMING, RADIO_CAPS_TRANSMIT_RETRIES,
     RADIO_CAPS_TRANSMIT_SEC, RADIO_CAPS_TRANSMIT_TIMING, SPINEL_MD_FLAG_ACKED_FP,
-    SPINEL_MD_FLAG_ACKED_SEC, STREAM_RAW_RX_META_OVERHEAD,
+    SPINEL_MD_FLAG_ACKED_SEC, STREAM_RAW_RX_META_OVERHEAD, STREAM_RAW_RX_STRUCT_LEN,
 };
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
@@ -186,6 +186,10 @@ pub struct PanConfig {
     pub csl_timeout_s: u32,
     /// Thread CSL channel (`SPINEL_PROP_THREAD_CSL_CHANNEL`; `0` = network channel or `11..=26`).
     pub csl_channel: u8,
+    /// CSL peer short address filter (`0xFFFF` = unset / wildcard when `csl_peer_ext_addr == 0`).
+    pub csl_peer_short_addr: u16,
+    /// CSL peer extended address filter (`0` = unset / wildcard when `csl_peer_short_addr == 0xFFFF`).
+    pub csl_peer_ext_addr: u64,
     /// Radio PHY enabled state (`SPINEL_PROP_PHY_ENABLED`).
     pub phy_enabled: bool,
     /// MAC promiscuous mode (`0 = OFF`, `1 = NETWORK`, `2 = FULL`).
@@ -214,6 +218,8 @@ impl PartialEq for PanConfig {
             && self.csl_phase_ref_us == other.csl_phase_ref_us
             && self.csl_timeout_s == other.csl_timeout_s
             && self.csl_channel == other.csl_channel
+            && self.csl_peer_short_addr == other.csl_peer_short_addr
+            && self.csl_peer_ext_addr == other.csl_peer_ext_addr
             && self.phy_enabled == other.phy_enabled
             && self.promiscuous_mode == other.promiscuous_mode
             && self.rx_on_when_idle == other.rx_on_when_idle
@@ -250,6 +256,8 @@ impl core::fmt::Debug for PanConfig {
             .field("csl_phase_ref_us", &self.csl_phase_ref_us)
             .field("csl_timeout_s", &self.csl_timeout_s)
             .field("csl_channel", &self.csl_channel)
+            .field("csl_peer_short_addr", &self.csl_peer_short_addr)
+            .field("csl_peer_ext_addr", &self.csl_peer_ext_addr)
             .field("phy_enabled", &self.phy_enabled)
             .field("promiscuous_mode", &self.promiscuous_mode)
             .field("rx_on_when_idle", &self.rx_on_when_idle)
@@ -297,10 +305,32 @@ impl PanConfig {
             csl_phase_ref_us: 0,
             csl_timeout_s: 20,
             csl_channel: 0,
+            csl_peer_short_addr: 0xFFFF,
+            csl_peer_ext_addr: 0,
             phy_enabled: true,
             promiscuous_mode: 0,
             rx_on_when_idle: true,
             stream_raw_ot_metadata: false,
+        }
+    }
+
+    /// Returns `true` if Enh-Acks for frames from `src_addr` should include a Thread CSL IE.
+    ///
+    /// Emits CSL IE when `csl_period > 0` and either no peer filter is configured
+    /// (`csl_peer_short_addr == 0xFFFF && csl_peer_ext_addr == 0`, preserving 2-byte
+    /// `RcpEnableCsl` callers) or `src_addr` matches the configured CSL peer address.
+    #[inline]
+    pub const fn should_emit_csl_ie(&self, src_addr: Addr) -> bool {
+        if self.csl_period == 0 {
+            return false;
+        }
+        if self.csl_peer_short_addr == 0xFFFF && self.csl_peer_ext_addr == 0 {
+            return true;
+        }
+        match src_addr {
+            Addr::Short(s) => s != 0xFFFF && s == self.csl_peer_short_addr,
+            Addr::Extended(e) => e != 0 && e == self.csl_peer_ext_addr,
+            Addr::None => false,
         }
     }
 
@@ -404,6 +434,78 @@ impl SpinelPacket {
             *ptr.add(1) = 0x06;
             *ptr.add(2) = 0x71;
             core::ptr::copy_nonoverlapping(raw_frame.as_ptr(), ptr.add(3), raw_frame.len());
+        }
+        pkt.len = total as u16;
+        Ok(pkt)
+    }
+
+    /// Directly encodes a Spinel `PROP_VALUE_IS(STREAM_RAW)` packet with OpenThread RX metadata
+    /// (`d c c S t(C C X) t(i) t(C L)`) straight into `SpinelPacket::uninit()`, eliminating the
+    /// intermediate `[0u8; MAX_SPINEL_PACKET_LEN]` stack buffer zero-init and copy.
+    #[inline]
+    pub fn from_stream_raw_with_rx_meta(
+        iid: Iid,
+        raw_frame: &[u8],
+        meta: &StreamRawRxMeta,
+    ) -> Result<Self, SpinelError> {
+        if raw_frame.len() > u16::MAX as usize {
+            return Err(SpinelError::FrameTooLong);
+        }
+        let mut err_buf = [0u8; 3];
+        let err_len = encode_uint21(u32::from(meta.rx_error), &mut err_buf)?;
+        let tail_len = 18 + err_len + 7;
+        let payload_len = (2 + tail_len)
+            .checked_add(raw_frame.len())
+            .ok_or(SpinelError::BufferTooSmall)?;
+        let total = 3usize
+            .checked_add(payload_len)
+            .ok_or(SpinelError::BufferTooSmall)?;
+        if total > MAX_SPINEL_PACKET_LEN {
+            return Err(SpinelError::BufferTooSmall);
+        }
+
+        let psdu_len_bytes = (raw_frame.len() as u16).to_le_bytes();
+        let flags = meta.flags.to_le_bytes();
+        let slen = (STREAM_RAW_RX_STRUCT_LEN as u16).to_le_bytes();
+        let ts = meta.timestamp_us.to_le_bytes();
+        let vlen = (err_len as u16).to_le_bytes();
+        let mut tail = [0u8; 18 + 3 + 7];
+        tail[..18].copy_from_slice(&[
+            meta.rssi as u8,
+            meta.noise_floor as u8,
+            flags[0],
+            flags[1],
+            slen[0],
+            slen[1],
+            meta.channel,
+            meta.lqi,
+            ts[0],
+            ts[1],
+            ts[2],
+            ts[3],
+            ts[4],
+            ts[5],
+            ts[6],
+            ts[7],
+            vlen[0],
+            vlen[1],
+        ]);
+        tail[18..18 + err_len].copy_from_slice(&err_buf[..err_len]);
+        // OpenThread 1.4 `t(C L)` trailing struct (ack_key_id: u8, ack_frame_counter: u32 LE).
+        tail[18 + err_len..tail_len].copy_from_slice(&[5, 0, 0, 0, 0, 0, 0]);
+
+        let mut pkt = Self::uninit();
+        let ptr = pkt.buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `total == 3 + 2 + raw_frame.len() + tail_len <= MAX_SPINEL_PACKET_LEN`,
+        // so all writes are strictly in-bounds and non-overlapping, initializing `0..total`.
+        unsafe {
+            *ptr = 0x80 | ((iid as u8) << 4);
+            *ptr.add(1) = 0x06;
+            *ptr.add(2) = 0x71;
+            *ptr.add(3) = psdu_len_bytes[0];
+            *ptr.add(4) = psdu_len_bytes[1];
+            core::ptr::copy_nonoverlapping(raw_frame.as_ptr(), ptr.add(5), raw_frame.len());
+            core::ptr::copy_nonoverlapping(tail.as_ptr(), ptr.add(5 + raw_frame.len()), tail_len);
         }
         pkt.len = total as u16;
         Ok(pkt)
@@ -550,9 +652,11 @@ pub struct RcpTelemetry {
 struct PendingHeaderCache {
     ext_addr: u64,
     csl_phase_ref_us: u64,
+    csl_peer_ext_addr: u64,
     pan_id: u16,
     short_addr: u16,
     csl_period: u16,
+    csl_peer_short_addr: u16,
     hdr_len: u8,
     hdr_bytes: [u8; 23],
 }
@@ -561,9 +665,11 @@ impl PendingHeaderCache {
     const EMPTY: Self = Self {
         ext_addr: 0,
         csl_phase_ref_us: 0,
+        csl_peer_ext_addr: 0,
         pan_id: 0,
         short_addr: 0,
         csl_period: 0,
+        csl_peer_short_addr: 0xFFFF,
         hdr_len: 0,
         hdr_bytes: [0u8; 23],
     };
@@ -985,6 +1091,8 @@ impl<H: RadioHal> MultipanRcp<H> {
             self.pending_hdr_cache.ext_addr = pan.ext_addr;
             self.pending_hdr_cache.csl_period = pan.csl_period;
             self.pending_hdr_cache.csl_phase_ref_us = pan.csl_phase_ref_us;
+            self.pending_hdr_cache.csl_peer_short_addr = pan.csl_peer_short_addr;
+            self.pending_hdr_cache.csl_peer_ext_addr = pan.csl_peer_ext_addr;
         }
 
         Some(self.pending_ack)
@@ -1039,6 +1147,8 @@ impl<H: RadioHal> MultipanRcp<H> {
                 && pan.ext_addr == self.pending_hdr_cache.ext_addr
                 && pan.csl_period == self.pending_hdr_cache.csl_period
                 && pan.csl_phase_ref_us == self.pending_hdr_cache.csl_phase_ref_us
+                && pan.csl_peer_short_addr == self.pending_hdr_cache.csl_peer_short_addr
+                && pan.csl_peer_ext_addr == self.pending_hdr_cache.csl_peer_ext_addr
             {
                 let iid = plan.iid;
                 let plan_frame_pending = plan.frame_pending;
@@ -1137,7 +1247,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 _ => 0,
             };
             let actual_csl_phase = if prefix.fcf.frame_version == FrameVersion::Ieee2015
-                && self.pans[idx].csl_period > 0
+                && self.pans[idx].should_emit_csl_ie(prefix.src_addr)
             {
                 Some(compute_csl_phase(
                     &self.pans[idx],
@@ -2144,8 +2254,8 @@ impl<H: RadioHal> MultipanRcp<H> {
                     };
                     pan.csl_period = csl_period;
                     if let Some((short_addr, ext_addr)) = addr_update {
-                        pan.short_addr = short_addr;
-                        pan.ext_addr = ext_addr;
+                        pan.csl_peer_short_addr = short_addr;
+                        pan.csl_peer_ext_addr = ext_addr;
                     }
                     pan.csl_phase_ref_us
                 };
@@ -2308,6 +2418,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 if end_us <= start_us {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
+                self.arbiter.expire_csl_windows(self.hal.now_us());
                 match self.arbiter.reserve_csl_window(start_us, end_us) {
                     Ok(()) => self.reply_status(iid, tid, SPINEL_STATUS_OK),
                     Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_NOMEM),
@@ -2341,13 +2452,10 @@ impl<H: RadioHal> MultipanRcp<H> {
                                 return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
                             }
                         };
-                        // Stamp a temporary valid FCS so `parse_frame` can parse MHR, AuxSec, and Header IEs
-                        // regardless of placeholder FCS bytes provided by the host.
-                        let tmp_fcs = ieee802154_fcs(&tx_buf[..len - 2]);
-                        tx_buf[len - 2..len].copy_from_slice(&tmp_fcs.to_le_bytes());
-
+                        // Parse MHR, AuxSec, and Header IEs without verifying the host's
+                        // placeholder FCS bytes; final FCS is computed once after CCM* encryption.
                         let (aux, prefix_len, mhr_len, mic_len, is_legacy_mac_cmd) = {
-                            let Ok(parsed) = parse_frame(&tx_buf[..len]) else {
+                            let Ok(parsed) = parse_frame_without_fcs_check(&tx_buf[..len]) else {
                                 return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                             };
                             let Some(aux) = parsed.aux_security else {
@@ -2672,14 +2780,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 timestamp_us: rx_end_us,
                 rx_error: 0,
             };
-            let mut buf = [0u8; MAX_SPINEL_PACKET_LEN];
-            if raw_frame.len().saturating_add(STREAM_RAW_RX_META_OVERHEAD)
-                > MAX_SPINEL_PACKET_LEN - 3
-            {
-                return Err(SpinelError::BufferTooSmall);
-            }
-            let n = encode_stream_raw_rx(raw_frame, &meta, &mut buf)?;
-            SpinelPacket::from_stream_raw(iid, &buf[..n])
+            SpinelPacket::from_stream_raw_with_rx_meta(iid, raw_frame, &meta)
         } else {
             SpinelPacket::from_stream_raw(iid, raw_frame)
         }
@@ -2842,7 +2943,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 .saturating_add(A_TURNAROUND_TIME_US)
                 .saturating_add(192);
 
-            let (csl_ie, csl_phase) = if self.pans[idx].csl_period > 0 {
+            let (csl_ie, csl_phase) = if self.pans[idx].should_emit_csl_ie(prefix.src_addr) {
                 let phase = compute_csl_phase(&self.pans[idx], ack_mhr_tx_us);
                 (
                     Some(CslIe {
@@ -3055,6 +3156,23 @@ mod tests {
             SpinelPacket::from_stream_raw(Iid::Thread, &oversized),
             Err(SpinelError::BufferTooSmall)
         );
+
+        // `from_stream_raw_with_rx_meta` matches `encode_stream_raw_rx` + `from_stream_raw`.
+        let meta = StreamRawRxMeta {
+            rssi: -55,
+            noise_floor: -95,
+            flags: SPINEL_MD_FLAG_ACKED_FP | SPINEL_MD_FLAG_ACKED_SEC,
+            channel: 15,
+            lqi: 255,
+            timestamp_us: 0x0123_4567_89AB_CDEF,
+            rx_error: 0,
+        };
+        let direct_meta =
+            SpinelPacket::from_stream_raw_with_rx_meta(Iid::Thread, &payload, &meta).unwrap();
+        let mut meta_buf = [0u8; MAX_SPINEL_PACKET_LEN];
+        let meta_n = encode_stream_raw_rx(&payload, &meta, &mut meta_buf).unwrap();
+        let via_two_step = SpinelPacket::from_stream_raw(Iid::Thread, &meta_buf[..meta_n]).unwrap();
+        assert_eq!(direct_meta, via_two_step);
     }
 
     #[test]

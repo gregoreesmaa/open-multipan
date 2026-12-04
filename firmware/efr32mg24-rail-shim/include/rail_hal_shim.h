@@ -134,6 +134,12 @@ rail_hal_status_t rail_hal_init(
     int8_t initial_tx_power_dbm);
 
 /**
+ * Returns the factory IEEE EUI-64 burned into EFR32MG24 `DEVINFO->EUI64H/L`
+ * (or a deterministic non-zero locally-administered fallback in stub builds).
+ */
+uint64_t rail_hal_get_eui64(void);
+
+/**
  * Returns a monotonic 64-bit microsecond radio timestamp derived from
  * `RAIL_GetTime()` with atomic 32-bit wrap-around extension.
  */
