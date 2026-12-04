@@ -469,10 +469,11 @@ impl ZigbeeHost {
     /// Must be called before the joining device sends APS `Request-Key` (`0x08`).
     /// The staged key is NOT promoted to `device_link_keys` until `Verify-Key` (`0x0F`)
     /// succeeds with a valid `HMAC-AES-MMO(TCLK, 0x03)` hash.
-    pub fn register_pending_tclk(&mut self, device_ieee: u64, new_tclk: [u8; 16]) {
+    pub fn register_pending_tclk(&mut self, device_ieee: u64, mut new_tclk: [u8; 16]) {
         if let Some(mut old_key) = self.pending_tclk_keys.insert(device_ieee, new_tclk) {
             old_key.zeroize();
         }
+        new_tclk.zeroize();
     }
 
     fn device_link_key_ref(&self, device_ieee: u64) -> &[u8; 16] {
@@ -1263,22 +1264,24 @@ impl ZigbeeHost {
                     match aps.cluster_id {
                         Some(ZDO_DEVICE_ANNCE) => {
                             let annce = DeviceAnnce::parse(aps_payload)?;
-                            self.short_to_ieee.insert(annce.nwk_addr, annce.ieee_addr);
-                            let dev_type = if annce.is_ffd() {
-                                DeviceType::Router
-                            } else {
-                                DeviceType::EndDevice
-                            };
-                            self.neighbors.upsert(NeighborEntry {
-                                short_addr: annce.nwk_addr,
-                                ext_addr: Some(annce.ieee_addr),
-                                device_type: dev_type,
-                                incoming_cost: 1,
-                                outgoing_cost: 1,
-                                age: 0,
-                                lqi: 255,
-                                last_seen_us: now_us,
-                            });
+                            if annce.nwk_addr != COORDINATOR_SHORT_ADDR && annce.nwk_addr < 0xFFF8 {
+                                self.short_to_ieee.insert(annce.nwk_addr, annce.ieee_addr);
+                                let dev_type = if annce.is_ffd() {
+                                    DeviceType::Router
+                                } else {
+                                    DeviceType::EndDevice
+                                };
+                                self.neighbors.upsert(NeighborEntry {
+                                    short_addr: annce.nwk_addr,
+                                    ext_addr: Some(annce.ieee_addr),
+                                    device_type: dev_type,
+                                    incoming_cost: 1,
+                                    outgoing_cost: 1,
+                                    age: 0,
+                                    lqi: 255,
+                                    last_seen_us: now_us,
+                                });
+                            }
                             return Ok(HostEvent::DeviceAnnounced(annce));
                         }
                         Some(ZDO_NODE_DESC_REQ) => {
@@ -1453,7 +1456,9 @@ impl ZigbeeHost {
             }
             UpdateDeviceStatus::StandardUnsecuredJoin => {
                 if self.is_permit_join_open(now_us) {
-                    self.short_to_ieee.insert(upd.device_short, upd.device_ieee);
+                    if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
+                        self.short_to_ieee.insert(upd.device_short, upd.device_ieee);
+                    }
                     self.incoming_frame_counters.remove(&upd.device_ieee);
                     self.incoming_aps_frame_counters.remove(&upd.device_ieee);
                     let aps_fc = self.alloc_aps_frame_counter()?;
@@ -1495,7 +1500,9 @@ impl ZigbeeHost {
                 let is_known = self.device_link_keys.contains_key(&upd.device_ieee)
                     || self.install_code_keys.contains_key(&upd.device_ieee);
                 if is_known || self.is_permit_join_open(now_us) {
-                    self.short_to_ieee.insert(upd.device_short, upd.device_ieee);
+                    if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
+                        self.short_to_ieee.insert(upd.device_short, upd.device_ieee);
+                    }
                     let aps_fc = self.alloc_aps_frame_counter()?;
                     let cmd = TransportKeyCommand {
                         network_key: self.config.network_key,

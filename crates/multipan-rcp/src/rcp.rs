@@ -1459,6 +1459,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 if self.channel != ch {
                     self.channel = ch;
                     self.hal.set_channel(ch);
+                    self.clear_pending_ack();
                 }
                 self.reply_prop(iid, tid, SpinelProp::PhyChan, &[self.channel])
             }
@@ -1616,6 +1617,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
                 pan.src_match_enabled = enabled;
+                if self.pending_ack_valid && self.pending_ack.iid == iid {
+                    self.clear_pending_ack();
+                }
                 self.reply_prop(iid, tid, SpinelProp::MacSrcMatchEnabled, &[enabled as u8])
             }
             SpinelProp::MacPromiscuousMode => {
@@ -1655,6 +1659,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                 // OpenThread Spinel: setting entries with empty payload clears only short entries.
                 if payload.is_empty() {
                     self.src_match.clear_iid_short(iid);
+                    if self.pending_ack_valid && self.pending_ack.iid == iid {
+                        self.clear_pending_ack();
+                    }
                     self.reply_status(iid, tid, SPINEL_STATUS_OK)
                 } else {
                     self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
@@ -1664,6 +1671,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                 // OpenThread Spinel: setting entries with empty payload clears only extended entries.
                 if payload.is_empty() {
                     self.src_match.clear_iid_ext(iid);
+                    if self.pending_ack_valid && self.pending_ack.iid == iid {
+                        self.clear_pending_ack();
+                    }
                     self.reply_status(iid, tid, SPINEL_STATUS_OK)
                 } else {
                     self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
@@ -1861,7 +1871,12 @@ impl<H: RadioHal> MultipanRcp<H> {
                 }
                 let addr = u16::from_le_bytes([payload[0], payload[1]]);
                 match self.src_match.insert(iid, pan_id, MatchAddr::Short(addr)) {
-                    Ok(_) => self.reply_status(iid, tid, SPINEL_STATUS_OK),
+                    Ok(_) => {
+                        if self.pending_ack_valid && self.pending_ack.iid == iid {
+                            self.clear_pending_ack();
+                        }
+                        self.reply_status(iid, tid, SPINEL_STATUS_OK)
+                    }
                     Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_NOMEM),
                 }
             }
@@ -1873,7 +1888,12 @@ impl<H: RadioHal> MultipanRcp<H> {
                 raw.copy_from_slice(payload);
                 let addr = u64::from_le_bytes(raw);
                 match self.src_match.insert(iid, pan_id, MatchAddr::Ext(addr)) {
-                    Ok(_) => self.reply_status(iid, tid, SPINEL_STATUS_OK),
+                    Ok(_) => {
+                        if self.pending_ack_valid && self.pending_ack.iid == iid {
+                            self.clear_pending_ack();
+                        }
+                        self.reply_status(iid, tid, SPINEL_STATUS_OK)
+                    }
                     Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_NOMEM),
                 }
             }
@@ -1897,7 +1917,12 @@ impl<H: RadioHal> MultipanRcp<H> {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
                 let addr = u16::from_le_bytes([payload[0], payload[1]]);
-                let _ = self.src_match.remove(iid, pan_id, MatchAddr::Short(addr));
+                if self.src_match.remove(iid, pan_id, MatchAddr::Short(addr))
+                    && self.pending_ack_valid
+                    && self.pending_ack.iid == iid
+                {
+                    self.clear_pending_ack();
+                }
                 self.reply_status(iid, tid, SPINEL_STATUS_OK)
             }
             Some(SpinelProp::MacSrcMatchExtEntries) => {
@@ -1907,7 +1932,12 @@ impl<H: RadioHal> MultipanRcp<H> {
                 let mut raw = [0u8; 8];
                 raw.copy_from_slice(payload);
                 let addr = u64::from_le_bytes(raw);
-                let _ = self.src_match.remove(iid, pan_id, MatchAddr::Ext(addr));
+                if self.src_match.remove(iid, pan_id, MatchAddr::Ext(addr))
+                    && self.pending_ack_valid
+                    && self.pending_ack.iid == iid
+                {
+                    self.clear_pending_ack();
+                }
                 self.reply_status(iid, tid, SPINEL_STATUS_OK)
             }
             _ => self.reply_status(iid, tid, SPINEL_STATUS_UNIMPLEMENTED),

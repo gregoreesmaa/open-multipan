@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 use ieee802154_core::aes_ccm::{
     ccm_star_decrypt, ccm_star_encrypt, Aes128, CcmError, SecurityLevel,
 };
+use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
 use crate::nwk::{build_zigbee_nonce, NwkAuxSecHeader, NwkError, ZigbeeKeyType};
@@ -697,7 +698,7 @@ pub fn derive_key_verify_hash(tclk: &[u8; 16]) -> [u8; 16] {
 
 #[inline]
 fn resolve_key_transport_key(tc_link_key: &[u8; 16]) -> [u8; 16] {
-    if tc_link_key == &ZIGBEE_ALLIANCE_09_KEY {
+    if bool::from(tc_link_key.ct_eq(&ZIGBEE_ALLIANCE_09_KEY)) {
         *zigbee_alliance_09_key_transport_key()
     } else {
         derive_key_transport_key(tc_link_key)
