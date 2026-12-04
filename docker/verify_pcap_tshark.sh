@@ -51,19 +51,23 @@ MALFORMED_PKTS="$(count_filter "_ws.malformed")"
 FCS_BAD_PKTS="$(count_filter "wpan.fcs_bad")"
 DECRYPT_FAIL_PKTS="$(count_filter "zbee_nwk.decryption_failed")"
 
-CSL_PHASES="$(tshark -r "$PCAP_PATH" -Y "wpan.ie.csl_phase" -T fields -e wpan.ie.csl_phase 2>/dev/null | tr '\n' ',' | sed 's/,$//' || true)"
+CSL_PHASES="$(tshark -r "$PCAP_PATH" -Y "wpan.header_ie.csl.phase" -T fields -e wpan.header_ie.csl.phase 2>/dev/null | tr '\n' ',' | sed 's/,$//' || true)"
+CSL_PERIODS="$(tshark -r "$PCAP_PATH" -Y "wpan.header_ie.csl.period" -T fields -e wpan.header_ie.csl.period 2>/dev/null | tr '\n' ',' | sed 's/,$//' || true)"
 APS_CLUSTERS="$(tshark -r "$PCAP_PATH" -Y "zbee_aps.cluster" -T fields -e zbee_aps.cluster 2>/dev/null | tr '\n' ',' | sed 's/,$//' || true)"
-ZCL_CMDS="$(tshark -r "$PCAP_PATH" -Y "zbee_zcl.cmd.id" -T fields -e zbee_zcl.cmd.id 2>/dev/null | tr '\n' ',' | sed 's/,$//' || true)"
+ZCL_CMDS="$(tshark -r "$PCAP_PATH" -Y "zbee_zcl_general.onoff.cmd.srv_rx.id" -T fields -e zbee_zcl_general.onoff.cmd.srv_rx.id 2>/dev/null | tr '\n' ',' | sed 's/,$//' || true)"
+NWK_CMDS="$(tshark -r "$PCAP_PATH" -Y "zbee_nwk.cmd.id" -T fields -e zbee_nwk.cmd.id 2>/dev/null | tr '\n' ',' | sed 's/,$//' || true)"
 
 echo "=== Wireshark tshark Wire-Format Oracle Summary ==="
-echo "PCAP:                     $PCAP_PATH"
-echo "Total packets:            $TOTAL_PKTS"
-echo "Malformed (_ws.malformed): $MALFORMED_PKTS"
-echo "Bad FCS (wpan.fcs_bad):   $FCS_BAD_PKTS"
-echo "NWK decrypt failures:     $DECRYPT_FAIL_PKTS"
-echo "Decoded wpan.ie.csl_phase: ${CSL_PHASES:-<none>}"
-echo "Decoded zbee_aps.cluster:  ${APS_CLUSTERS:-<none>}"
-echo "Decoded zbee_zcl.cmd.id:   ${ZCL_CMDS:-<none>}"
+echo "PCAP:                            $PCAP_PATH"
+echo "Total packets:                   $TOTAL_PKTS"
+echo "Malformed (_ws.malformed):       $MALFORMED_PKTS"
+echo "Bad FCS (wpan.fcs_bad):          $FCS_BAD_PKTS"
+echo "NWK decrypt failures:            $DECRYPT_FAIL_PKTS"
+echo "Decoded CSL phase:               ${CSL_PHASES:-<none>}"
+echo "Decoded CSL period:              ${CSL_PERIODS:-<none>}"
+echo "Decoded zbee_aps.cluster:        ${APS_CLUSTERS:-<none>}"
+echo "Decoded ZCL OnOff cmd:           ${ZCL_CMDS:-<none>}"
+echo "Decoded zbee_nwk.cmd.id:         ${NWK_CMDS:-<none>}"
 
 FAIL=0
 if [[ "$TOTAL_PKTS" -le 0 ]]; then
@@ -84,7 +88,11 @@ if [[ "$DECRYPT_FAIL_PKTS" -ne 0 ]]; then
     FAIL=1
 fi
 if [[ -z "$CSL_PHASES" ]]; then
-    echo "FAIL: expected non-empty decoded wpan.ie.csl_phase" >&2
+    echo "FAIL: expected non-empty decoded wpan.header_ie.csl.phase" >&2
+    FAIL=1
+fi
+if [[ -z "$CSL_PERIODS" ]]; then
+    echo "FAIL: expected non-empty decoded wpan.header_ie.csl.period" >&2
     FAIL=1
 fi
 if [[ -z "$APS_CLUSTERS" ]]; then
@@ -92,7 +100,11 @@ if [[ -z "$APS_CLUSTERS" ]]; then
     FAIL=1
 fi
 if [[ -z "$ZCL_CMDS" ]]; then
-    echo "FAIL: expected non-empty decoded zbee_zcl.cmd.id" >&2
+    echo "FAIL: expected non-empty decoded zbee_zcl_general.onoff.cmd.srv_rx.id" >&2
+    FAIL=1
+fi
+if [[ -z "$NWK_CMDS" ]]; then
+    echo "FAIL: expected non-empty decoded zbee_nwk.cmd.id" >&2
     FAIL=1
 fi
 
