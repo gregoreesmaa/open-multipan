@@ -101,6 +101,61 @@ fn parse_spinel_data_wlen(data: &[u8]) -> Option<(&[u8], &[u8])> {
     rest.split_at_checked(len)
 }
 
+/// Computes the previous IEEE 802.15.4 / Thread MAC key index in the `1..=128` ring
+/// (`key_id = (keySequence & 0x7f) + 1`), where `prev_mac_key_id(1) == 128`.
+#[inline]
+pub const fn prev_mac_key_id(key_id: u8) -> u8 {
+    if key_id <= 1 || key_id > 128 {
+        128
+    } else {
+        key_id - 1
+    }
+}
+
+/// Computes the next IEEE 802.15.4 / Thread MAC key index in the `1..=128` ring
+/// (`key_id = (keySequence & 0x7f) + 1`), where `next_mac_key_id(128) == 1`.
+#[inline]
+pub const fn next_mac_key_id(key_id: u8) -> u8 {
+    if key_id == 0 || key_id >= 128 {
+        1
+    } else {
+        key_id + 1
+    }
+}
+
+/// Extracts `(SecurityLevel, Option<key_index>)` from an IEEE 802.15.4 Auxiliary Security
+/// Header starting at `bytes[header_len..]` when enough bytes are available.
+#[inline]
+fn extract_incoming_aux_sec(
+    bytes: &[u8],
+    header_len: usize,
+) -> (Option<SecurityLevel>, Option<u8>) {
+    if bytes.len() <= header_len {
+        return (None, None);
+    }
+    let sec_ctrl = bytes[header_len];
+    let sec_level = SecurityLevel::from_u8(sec_ctrl & 0x07);
+    let fc_len = if (sec_ctrl & 0x20) != 0 { 0 } else { 4 };
+    let key_id_mode = (sec_ctrl >> 3) & 0x03;
+    let key_idx_offset = match key_id_mode {
+        1 => Some(header_len + 1 + fc_len),
+        2 => Some(header_len + 1 + fc_len + 4),
+        3 => Some(header_len + 1 + fc_len + 8),
+        _ => None,
+    };
+    let key_id = key_idx_offset.and_then(|off| bytes.get(off).copied());
+    (sec_level, key_id)
+}
+
+#[inline]
+fn ct_opt_key_eq(a: &Option<[u8; 16]>, b: &Option<[u8; 16]>) -> bool {
+    match (a, b) {
+        (Some(ka), Some(kb)) => bool::from(ka.ct_eq(kb)),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Per-IID IEEE 802.15.4 PAN configuration and Thread CSL/security state.
 #[derive(Clone)]
 pub struct PanConfig {
@@ -111,6 +166,8 @@ pub struct PanConfig {
     pub src_match_enabled: bool,
     pub max_children: u8,
     pub security_key: Option<[u8; 16]>,
+    pub security_key_prev: Option<[u8; 16]>,
+    pub security_key_next: Option<[u8; 16]>,
     pub key_index: u8,
     pub frame_counter: u32,
     /// Thread CSL period in units of 10 symbol periods (160 us). `0` disables CSL IE.
@@ -130,12 +187,9 @@ pub struct PanConfig {
 
 impl PartialEq for PanConfig {
     fn eq(&self, other: &Self) -> bool {
-        let key_eq = match (&self.security_key, &other.security_key) {
-            (Some(a), Some(b)) => bool::from(a.ct_eq(b)),
-            (None, None) => true,
-            _ => false,
-        };
-        key_eq
+        ct_opt_key_eq(&self.security_key, &other.security_key)
+            && ct_opt_key_eq(&self.security_key_prev, &other.security_key_prev)
+            && ct_opt_key_eq(&self.security_key_next, &other.security_key_next)
             && self.pan_id == other.pan_id
             && self.short_addr == other.short_addr
             && self.ext_addr == other.ext_addr
@@ -168,6 +222,14 @@ impl core::fmt::Debug for PanConfig {
                 "security_key",
                 &self.security_key.as_ref().map(|_| "[REDACTED]"),
             )
+            .field(
+                "security_key_prev",
+                &self.security_key_prev.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "security_key_next",
+                &self.security_key_next.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("key_index", &self.key_index)
             .field("frame_counter", &self.frame_counter)
             .field("csl_period", &self.csl_period)
@@ -183,6 +245,12 @@ impl core::fmt::Debug for PanConfig {
 impl Drop for PanConfig {
     fn drop(&mut self) {
         if let Some(ref mut key) = self.security_key {
+            key.zeroize();
+        }
+        if let Some(ref mut key) = self.security_key_prev {
+            key.zeroize();
+        }
+        if let Some(ref mut key) = self.security_key_next {
             key.zeroize();
         }
     }
@@ -205,6 +273,8 @@ impl PanConfig {
             src_match_enabled: false,
             max_children: 32,
             security_key: None,
+            security_key_prev: None,
+            security_key_next: None,
             key_index: 1,
             frame_counter: 0,
             csl_period: 0,
@@ -213,6 +283,23 @@ impl PanConfig {
             promiscuous_mode: 0,
             rx_on_when_idle: true,
             stream_raw_ot_metadata: false,
+        }
+    }
+
+    /// Selects the MAC key matching `key_id` across the active key rotation window
+    /// (`prev`, `curr`, `next`) using the Thread `1..=128` key index ring.
+    ///
+    /// When `key_id == 0` (implicit / unspecified), returns the current `security_key`.
+    #[inline]
+    pub fn key_for_id(&self, key_id: u8) -> Option<&[u8; 16]> {
+        if key_id == 0 || key_id == self.key_index {
+            self.security_key.as_ref()
+        } else if key_id == prev_mac_key_id(self.key_index) {
+            self.security_key_prev.as_ref()
+        } else if key_id == next_mac_key_id(self.key_index) {
+            self.security_key_next.as_ref()
+        } else {
+            None
         }
     }
 }
@@ -343,6 +430,7 @@ pub struct PendingAckPlan {
     pub frame_version: FrameVersion,
     pub security_enabled: bool,
     pub sec_level: Option<SecurityLevel>,
+    pub key_id: Option<u8>,
     pub frame_pending: bool,
     pub is_enh_ack: bool,
     pub used_fc: Option<u32>,
@@ -360,6 +448,7 @@ impl PendingAckPlan {
         frame_version: FrameVersion::Ieee2003,
         security_enabled: false,
         sec_level: None,
+        key_id: None,
         frame_pending: false,
         is_enh_ack: false,
         used_fc: None,
@@ -790,11 +879,23 @@ impl<H: RadioHal> MultipanRcp<H> {
                 if let Some(ref mut key) = self.pans[0].security_key {
                     key.zeroize();
                 }
+                if let Some(ref mut key) = self.pans[0].security_key_prev {
+                    key.zeroize();
+                }
+                if let Some(ref mut key) = self.pans[0].security_key_next {
+                    key.zeroize();
+                }
                 self.pans[0] = PanConfig::default();
                 self.cached_aes[0] = None;
             }
             Iid::Zigbee => {
                 if let Some(ref mut key) = self.pans[1].security_key {
+                    key.zeroize();
+                }
+                if let Some(ref mut key) = self.pans[1].security_key_prev {
+                    key.zeroize();
+                }
+                if let Some(ref mut key) = self.pans[1].security_key_next {
                     key.zeroize();
                 }
                 self.pans[1] = PanConfig::default();
@@ -839,17 +940,17 @@ impl<H: RadioHal> MultipanRcp<H> {
                 .saturating_add(192)
                 .saturating_add((len as u64) * 32)
         });
-        let incoming_sec_level =
-            if prefix.fcf.security_enabled && prefix_bytes.len() > prefix.header_len {
-                SecurityLevel::from_u8(prefix_bytes[prefix.header_len] & 0x07)
-            } else {
-                None
-            };
+        let (incoming_sec_level, incoming_key_id) = if prefix.fcf.security_enabled {
+            extract_incoming_aux_sec(prefix_bytes, prefix.header_len)
+        } else {
+            (None, None)
+        };
         if !self.build_ack_plan_into_idx(
             iid,
             idx,
             &prefix,
             incoming_sec_level,
+            incoming_key_id,
             rx_start_us,
             expected_rx_end_us,
         ) {
@@ -894,9 +995,15 @@ impl<H: RadioHal> MultipanRcp<H> {
             let pan = &self.pans[idx];
             let sibling = &self.pans[1 - idx];
             let sibling_promisc = sibling.phy_enabled && sibling.promiscuous_mode != 0;
+            let (body_sec_level, body_key_id) = if plan.security_enabled {
+                extract_incoming_aux_sec(body, hdr_len)
+            } else {
+                (None, None)
+            };
             let sec_level_ok = !plan.security_enabled
-                || (body.len() > hdr_len
-                    && SecurityLevel::from_u8(body[hdr_len] & 0x07) == plan.sec_level);
+                || (body_sec_level.is_some()
+                    && body_sec_level == plan.sec_level
+                    && body_key_id.is_none_or(|k| plan.key_id == Some(k)));
             if plan.ack_tx_time_us == Some(tx_time)
                 && hdr_len > 0
                 && body.len() >= hdr_len
@@ -992,10 +1099,10 @@ impl<H: RadioHal> MultipanRcp<H> {
         let mut ack_tx_time_us = None;
         let mut ack_frame_pending = false;
 
-        let incoming_sec_level = if prefix.fcf.security_enabled && body.len() > prefix.header_len {
-            SecurityLevel::from_u8(body[prefix.header_len] & 0x07)
+        let (incoming_sec_level, incoming_key_id) = if prefix.fcf.security_enabled {
+            extract_incoming_aux_sec(body, prefix.header_len)
         } else {
-            None
+            (None, None)
         };
 
         let needs_ack =
@@ -1026,6 +1133,8 @@ impl<H: RadioHal> MultipanRcp<H> {
                     && p.frame_version == prefix.fcf.frame_version
                     && p.security_enabled == prefix.fcf.security_enabled
                     && p.sec_level == incoming_sec_level
+                    && (!prefix.fcf.security_enabled
+                        || incoming_key_id.is_none_or(|k| p.key_id == Some(k)))
                     && p.csl_phase == actual_csl_phase
             };
 
@@ -1071,6 +1180,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                     idx,
                     &prefix,
                     incoming_sec_level,
+                    incoming_key_id,
                     rx_end_us,
                     Some(rx_end_us),
                 ) {
@@ -1625,28 +1735,59 @@ impl<H: RadioHal> MultipanRcp<H> {
                 }
                 let _key_id_mode = payload[0];
                 let key_id = payload[1];
-                let Some((_prev_key, rest)) = parse_spinel_data_wlen(&payload[2..]) else {
+                let Some((prev_key, rest)) = parse_spinel_data_wlen(&payload[2..]) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
                 let Some((curr_key, rest)) = parse_spinel_data_wlen(rest) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
-                let Some((_next_key, _rest)) = parse_spinel_data_wlen(rest) else {
+                let Some((next_key, _rest)) = parse_spinel_data_wlen(rest) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
-                if curr_key.len() != 16 {
+                if curr_key.len() != 16
+                    || (!prev_key.is_empty() && prev_key.len() != 16)
+                    || (!next_key.is_empty() && next_key.len() != 16)
+                {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
                 let mut key = [0u8; 16];
                 key.copy_from_slice(curr_key);
+                let mut prev = if prev_key.len() == 16 {
+                    let mut k = [0u8; 16];
+                    k.copy_from_slice(prev_key);
+                    Some(k)
+                } else {
+                    None
+                };
+                let mut next = if next_key.len() == 16 {
+                    let mut k = [0u8; 16];
+                    k.copy_from_slice(next_key);
+                    Some(k)
+                } else {
+                    None
+                };
                 let pan = &mut self.pans[idx];
-                if let Some(ref mut prev_key) = pan.security_key {
-                    prev_key.zeroize();
+                if let Some(ref mut old_key) = pan.security_key {
+                    old_key.zeroize();
+                }
+                if let Some(ref mut old_key) = pan.security_key_prev {
+                    old_key.zeroize();
+                }
+                if let Some(ref mut old_key) = pan.security_key_next {
+                    old_key.zeroize();
                 }
                 pan.key_index = key_id;
                 pan.security_key = Some(key);
+                pan.security_key_prev = prev;
+                pan.security_key_next = next;
                 self.cached_aes[idx] = Some(Aes128::new(&key));
                 key.zeroize();
+                if let Some(ref mut k) = prev {
+                    k.zeroize();
+                }
+                if let Some(ref mut k) = next {
+                    k.zeroize();
+                }
                 if self.pending_ack_valid && self.pending_ack.iid == iid {
                     self.clear_pending_ack();
                 }
@@ -1815,7 +1956,15 @@ impl<H: RadioHal> MultipanRcp<H> {
                     if let Some(ref mut key) = self.pans[idx].security_key {
                         key.zeroize();
                     }
+                    if let Some(ref mut key) = self.pans[idx].security_key_prev {
+                        key.zeroize();
+                    }
+                    if let Some(ref mut key) = self.pans[idx].security_key_next {
+                        key.zeroize();
+                    }
                     self.pans[idx].security_key = None;
+                    self.pans[idx].security_key_prev = None;
+                    self.pans[idx].security_key_next = None;
                     self.cached_aes[idx] = None;
                     if self.pending_ack_valid && self.pending_ack.iid == iid {
                         self.clear_pending_ack();
@@ -1839,8 +1988,16 @@ impl<H: RadioHal> MultipanRcp<H> {
                 if let Some(ref mut prev_key) = pan.security_key {
                     prev_key.zeroize();
                 }
+                if let Some(ref mut old_key) = pan.security_key_prev {
+                    old_key.zeroize();
+                }
+                if let Some(ref mut old_key) = pan.security_key_next {
+                    old_key.zeroize();
+                }
                 pan.key_index = key_index;
                 pan.security_key = Some(key);
+                pan.security_key_prev = None;
+                pan.security_key_next = None;
                 pan.frame_counter = if same_key_or_index {
                     pan.frame_counter.max(initial_fc)
                 } else {
@@ -1946,9 +2103,16 @@ impl<H: RadioHal> MultipanRcp<H> {
                             )
                         };
 
-                        // Verify a security key is configured BEFORE advancing the frame counter.
+                        let tx_key_id = match aux.key_id {
+                            KeyIdentifier::KeyIndex(k) => k,
+                            KeyIdentifier::KeySource4Index { key_index, .. }
+                            | KeyIdentifier::KeySource8Index { key_index, .. } => key_index,
+                            KeyIdentifier::Implicit => 0,
+                        };
+
+                        // Verify a matching security key is configured BEFORE advancing the frame counter.
                         if aux.sec_level != SecurityLevel::None
-                            && self.pans[idx].security_key.is_none()
+                            && self.pans[idx].key_for_id(tx_key_id).is_none()
                         {
                             return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_STATE);
                         }
@@ -1967,7 +2131,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                         };
 
                         if aux.sec_level != SecurityLevel::None {
-                            let Some(ref key) = self.pans[idx].security_key else {
+                            let Some(key) = self.pans[idx].key_for_id(tx_key_id) else {
                                 return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_STATE);
                             };
                             let nonce = build_nonce(self.pans[idx].ext_addr, fc, aux.sec_level);
@@ -2371,12 +2535,14 @@ impl<H: RadioHal> MultipanRcp<H> {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn build_ack_plan_into_idx(
         &mut self,
         iid: Iid,
         idx: usize,
         prefix: &HeaderPrefix,
         incoming_sec_level: Option<SecurityLevel>,
+        incoming_key_id: Option<u8>,
         rx_start_us: u64,
         expected_rx_end_us: Option<u64>,
     ) -> bool {
@@ -2418,38 +2584,57 @@ impl<H: RadioHal> MultipanRcp<H> {
                 (None, None)
             };
 
-            let (security, sec_level, cached_cipher, used_fc) = if prefix.fcf.security_enabled {
-                // Never silently downgrade a secured frame to an unsecured Enh-Ack.
-                let Some(ref key) = self.pans[idx].security_key else {
-                    return false;
-                };
-                let fc = self.pans[idx].frame_counter;
-                if fc == u32::MAX {
-                    return false;
-                }
-                let level = incoming_sec_level.unwrap_or(SecurityLevel::EncMic32);
-                if level.mic_len() == 0 {
-                    return false;
-                }
-                let cached = self.cached_aes[idx].as_ref().filter(|c| c.matches_key(key));
-                (
-                    Some(EnhAckSecurity {
-                        key: *key,
-                        source_ext_addr: self.pans[idx].ext_addr,
-                        aux_security: AuxSecurityHeader {
-                            sec_level: level,
-                            key_id: KeyIdentifier::KeyIndex(self.pans[idx].key_index),
-                            frame_counter: Some(fc),
-                            asn_in_nonce: false,
+            let (security, sec_level, ack_key_id, cached_cipher, used_fc) =
+                if prefix.fcf.security_enabled {
+                    // Never silently downgrade a secured frame to an unsecured Enh-Ack.
+                    let (effective_key_id, key) = match incoming_key_id {
+                        Some(k) => match self.pans[idx].key_for_id(k) {
+                            Some(key) => (k, key),
+                            None if self.pans[idx].security_key_prev.is_none()
+                                && self.pans[idx].security_key_next.is_none() =>
+                            {
+                                let Some(ref key) = self.pans[idx].security_key else {
+                                    return false;
+                                };
+                                (self.pans[idx].key_index, key)
+                            }
+                            None => return false,
                         },
-                    }),
-                    Some(level),
-                    cached,
-                    Some(fc),
-                )
-            } else {
-                (None, None, None, None)
-            };
+                        None => {
+                            let Some(ref key) = self.pans[idx].security_key else {
+                                return false;
+                            };
+                            (self.pans[idx].key_index, key)
+                        }
+                    };
+                    let fc = self.pans[idx].frame_counter;
+                    if fc == u32::MAX {
+                        return false;
+                    }
+                    let level = incoming_sec_level.unwrap_or(SecurityLevel::EncMic32);
+                    if level.mic_len() == 0 {
+                        return false;
+                    }
+                    let cached = self.cached_aes[idx].as_ref().filter(|c| c.matches_key(key));
+                    (
+                        Some(EnhAckSecurity {
+                            key: *key,
+                            source_ext_addr: self.pans[idx].ext_addr,
+                            aux_security: AuxSecurityHeader {
+                                sec_level: level,
+                                key_id: KeyIdentifier::KeyIndex(effective_key_id),
+                                frame_counter: Some(fc),
+                                asn_in_nonce: false,
+                            },
+                        }),
+                        Some(level),
+                        Some(effective_key_id),
+                        cached,
+                        Some(fc),
+                    )
+                } else {
+                    (None, None, None, None, None)
+                };
 
             let mut params = EnhAckParams {
                 seq_num: prefix.seq_num,
@@ -2478,6 +2663,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                     slot.frame_version = prefix.fcf.frame_version;
                     slot.security_enabled = prefix.fcf.security_enabled;
                     slot.sec_level = sec_level;
+                    slot.key_id = ack_key_id;
                     slot.frame_pending = frame_pending;
                     slot.is_enh_ack = true;
                     slot.used_fc = used_fc;
@@ -2508,6 +2694,7 @@ impl<H: RadioHal> MultipanRcp<H> {
             slot.frame_version = prefix.fcf.frame_version;
             slot.security_enabled = prefix.fcf.security_enabled;
             slot.sec_level = None;
+            slot.key_id = None;
             slot.frame_pending = frame_pending;
             slot.is_enh_ack = false;
             slot.used_fc = None;

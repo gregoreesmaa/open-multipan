@@ -33,8 +33,9 @@ pub use scenarios::{
     export_oracle_pcap, scenario_apartment_door_26_bulb_burst_and_verification_sweep,
     scenario_asymmetric_rf_and_cross_protocol_hidden_node,
     scenario_coordinator_reboot_nv_frame_counter_persistence,
-    scenario_csl_window_protection_and_pcap_export, scenario_multihop_router_relay_and_hidden_node,
-    scenario_sed_poll_storm_and_192us_enh_ack, scenario_siri_20_bulb_plus_10_thread_burst,
-    scenario_zigbee_crash_hot_restart_zero_thread_loss, verify_pcap_bytes, ScenarioMetrics,
-    SimHarness, THREAD_KEY, THREAD_KEY_INDEX, ZIGBEE_NWK_KEY,
+    scenario_csl_window_protection_and_pcap_export,
+    scenario_dirigera_closed_door_stubborn_desk_lamp, scenario_megascale_200_zigbee_200_thread,
+    scenario_multihop_router_relay_and_hidden_node, scenario_sed_poll_storm_and_192us_enh_ack,
+    scenario_siri_20_bulb_plus_10_thread_burst, scenario_zigbee_crash_hot_restart_zero_thread_loss,
+    verify_pcap_bytes, ScenarioMetrics, SimHarness, THREAD_KEY, THREAD_KEY_INDEX, ZIGBEE_NWK_KEY,
 };

@@ -79,6 +79,14 @@ const fn zigbee_hw_addr(node_id: u8) -> u64 {
     ZIGBEE_HW_ADDR_BASE | (node_id as u64)
 }
 
+const fn iid_idx(iid: Iid) -> Option<usize> {
+    match iid {
+        Iid::Thread => Some(0),
+        Iid::Zigbee => Some(1),
+        Iid::Control | Iid::Reserved => None,
+    }
+}
+
 struct PendingAckWait {
     iid: Iid,
     tid: u8,
@@ -491,7 +499,7 @@ struct StdioBridgeState {
     bridge: DualCdcBridge<4096, 4096, 512>,
     zigbee_host: ZigbeeHost,
     completed_scratch: Vec<usize>,
-    pending_ack_wait: Option<PendingAckWait>,
+    pending_ack_wait: [Option<PendingAckWait>; 2],
     trace_file: Option<File>,
     pcap: Option<PcapSink>,
     chaos_cycles: u64,
@@ -533,7 +541,7 @@ impl StdioBridgeState {
             bridge,
             zigbee_host,
             completed_scratch: Vec::with_capacity(16),
-            pending_ack_wait: None,
+            pending_ack_wait: [None, None],
             trace_file,
             pcap: None,
             chaos_cycles: 0,
@@ -680,14 +688,22 @@ impl StdioBridgeState {
         }
     }
 
+    fn clear_pending_ack_wait(&mut self, iid: Iid) {
+        if let Some(slot) = iid_idx(iid) {
+            self.pending_ack_wait[slot] = None;
+        }
+    }
+
     fn check_pending_ack_timeout(&mut self) {
-        if self
-            .pending_ack_wait
-            .as_ref()
-            .is_some_and(|p| Instant::now() >= p.deadline)
-        {
-            if let Some(pending) = self.pending_ack_wait.take() {
-                self.emit_tx_done_no_ack(pending);
+        let now = Instant::now();
+        for idx in 0..self.pending_ack_wait.len() {
+            if self.pending_ack_wait[idx]
+                .as_ref()
+                .is_some_and(|p| now >= p.deadline)
+            {
+                if let Some(pending) = self.pending_ack_wait[idx].take() {
+                    self.emit_tx_done_no_ack(pending);
+                }
             }
         }
     }
@@ -700,17 +716,17 @@ impl StdioBridgeState {
         if let Some(ref mut pcap) = self.pcap {
             pcap.record_frame(now_us, psdu);
         }
-        if psdu.len() >= 5
-            && (psdu[0] & 0x07) == 0x02
-            && self
+        if psdu.len() >= 5 && (psdu[0] & 0x07) == 0x02 {
+            if let Some(slot) = self
                 .pending_ack_wait
-                .as_ref()
-                .is_some_and(|p| psdu[2] == p.dsn)
-        {
-            if let Some(pending) = self.pending_ack_wait.take() {
-                self.emit_tx_done_with_ack(pending, pkt.channel, pkt.rssi, psdu, now_us);
+                .iter_mut()
+                .find(|slot| slot.as_ref().is_some_and(|p| psdu[2] == p.dsn))
+            {
+                if let Some(pending) = slot.take() {
+                    self.emit_tx_done_with_ack(pending, pkt.channel, pkt.rssi, psdu, now_us);
+                }
+                return;
             }
-            return;
         }
 
         let rx_now_us = now_us
@@ -797,6 +813,11 @@ impl StdioBridgeState {
 
             match self.rcp.handle_spinel_frame(raw) {
                 Ok(resp) => {
+                    if let Some((iid, _, SpinelCmd::SoftResetIid | SpinelCmd::Reset, _, _)) =
+                        decoded_meta
+                    {
+                        self.clear_pending_ack_wait(iid);
+                    }
                     // For accepted `StreamRaw` TX commands, suppress the immediate 1-byte
                     // `SPINEL_STATUS_OK` reply so the host receives the single 3-byte
                     // TX-done `PropValueIs(LastStatus, [status, fp, hdr_updated])` emitted
@@ -862,14 +883,14 @@ impl StdioBridgeState {
                                 None
                             }
                         };
-                        if let Some(dsn) = ack_req_dsn {
-                            if let Some(old) = self.pending_ack_wait.take() {
+                        if let (Some(dsn), Some(slot)) = (ack_req_dsn, iid_idx(iid)) {
+                            if let Some(old) = self.pending_ack_wait[slot].take() {
                                 self.emit_tx_done_no_ack(old);
                             }
                             let (hdr_upd, tx_key_id, tx_frame_counter) =
                                 self.rcp.last_tx_sec_meta();
                             let header_updated = u8::from(hdr_upd);
-                            self.pending_ack_wait = Some(PendingAckWait {
+                            self.pending_ack_wait[slot] = Some(PendingAckWait {
                                 iid,
                                 tid,
                                 dsn,
@@ -938,6 +959,7 @@ impl StdioBridgeState {
     }
 
     fn on_zigbee_tcp_connect(&mut self) {
+        self.clear_pending_ack_wait(Iid::Zigbee);
         self.drain_zigbee_rx_discard();
         self.bridge
             .on_control_line_state(HostPort::Zigbee, true, true);
@@ -946,6 +968,7 @@ impl StdioBridgeState {
     }
 
     fn on_zigbee_tcp_disconnect(&mut self) {
+        self.clear_pending_ack_wait(Iid::Zigbee);
         self.bridge.on_host_disconnect(HostPort::Zigbee);
         self.pump_bridge_to_rcp();
         self.log_trace(format_args!(
@@ -981,20 +1004,24 @@ impl StdioBridgeState {
         self.poll_rcp_tx();
 
         // Simulate Zigbee host crash / USB CDC DTR drop -> injects SoftResetIid on IID 1 only.
+        self.clear_pending_ack_wait(Iid::Zigbee);
         self.bridge.on_host_disconnect(HostPort::Zigbee);
         self.pump_bridge_to_rcp();
         self.drain_zigbee_rx(now_us);
 
-        let soft_resets = self.rcp.telemetry().soft_resets;
-        let tx_frames = self.rcp.telemetry().tx_frames;
+        let t = self.rcp.telemetry();
+        let soft_resets = t.soft_resets;
+        let tx_frames = t.tx_frames;
+        let csl_deferrals = t.csl_deferrals;
         let cycles = self.chaos_cycles;
         self.log_trace(format_args!(
-            "[zigbee-chaos] cycle={} init={} burst={} soft_resets={} rcp_tx={}",
+            "[zigbee-chaos] cycle={} init={} burst={} soft_resets={} rcp_tx={} csl_deferrals={}",
             cycles,
             init_frames.len(),
             burst_frames.len(),
             soft_resets,
             tx_frames,
+            csl_deferrals,
         ));
     }
 }
@@ -1369,8 +1396,13 @@ fn main() -> ExitCode {
         let t = state.rcp.telemetry();
         let pcap_packets = state.pcap.as_ref().map_or(0, PcapSink::packet_count);
         eprintln!(
-            "[otbr_stdio_bridge] exiting rcp_tx={} rcp_rx={} soft_resets={} chaos_cycles={} pcap_packets={}",
-            t.tx_frames, t.rx_frames, t.soft_resets, state.chaos_cycles, pcap_packets
+            "[otbr_stdio_bridge] exiting rcp_tx={} rcp_rx={} soft_resets={} csl_deferrals={} chaos_cycles={} pcap_packets={}",
+            t.tx_frames,
+            t.rx_frames,
+            t.soft_resets,
+            t.csl_deferrals,
+            state.chaos_cycles,
+            pcap_packets
         );
     }
 
@@ -1768,7 +1800,7 @@ mod tests {
         node1.poll_rcp_tx_with_hub(true);
 
         // TX-done must be held while waiting for ACK over the RF hub.
-        assert!(node1.pending_ack_wait.is_some());
+        assert!(node1.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_some());
         let mut node1_out = Vec::new();
         node1.drain_thread_stdout(&mut node1_out).unwrap();
         assert!(
@@ -1825,7 +1857,7 @@ mod tests {
         assert_eq!(rx_meta.channel, SHARED_CHANNEL);
 
         // Verify Node 1 received PropValueIs(LastStatus) with SPINEL_STATUS_OK + real ACK PSDU.
-        assert!(node1.pending_ack_wait.is_none());
+        assert!(node1.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_none());
         let node1_frames = decode_all_hdlc(&node1_out);
         assert_eq!(
             node1_frames.len(),
@@ -1900,5 +1932,246 @@ mod tests {
         assert_eq!(u32::from_le_bytes(raw[32..36].try_into().unwrap()), 5);
         assert_eq!(u32::from_le_bytes(raw[36..40].try_into().unwrap()), 5);
         assert_eq!(&raw[40..45], &sample_ack);
+    }
+
+    #[test]
+    fn concurrent_per_iid_pending_ack_wait_isolated_and_correlated() {
+        use ieee802154_core::spinel::{
+            decode_stream_raw_rx, encode_stream_raw_tx, StreamRawTxMeta,
+        };
+
+        let mut state = StdioBridgeState::with_node_id(false, 1);
+        let server = RfHubServer::bind("127.0.0.1:0").unwrap();
+        let mut hub = RfHub::Server(server);
+
+        let drain_port = |state: &mut StdioBridgeState, port: HostPort| -> Vec<Vec<u8>> {
+            let mut raw = Vec::new();
+            let mut out_buf = [0u8; 1040];
+            while let Ok(Some(n)) = state.bridge.poll_host_rx_hdlc(port, &mut out_buf) {
+                raw.extend_from_slice(&out_buf[..n]);
+            }
+            decode_all_hdlc(&raw)
+        };
+
+        // Drain initial power-on reset on Thread.
+        let _ = drain_port(&mut state, HostPort::Thread);
+
+        // Configure both IID 0 (Thread) and IID 1 (Zigbee) for StreamRaw TX on SHARED_CHANNEL.
+        for (port, pan_id) in [(HostPort::Thread, 0xB18Fu16), (HostPort::Zigbee, 0x1A62u16)] {
+            state.bridge.feed_host_bytes(
+                port,
+                &encode_host_hdlc(
+                    Iid::Thread,
+                    1,
+                    SpinelCmd::PropValueSet,
+                    Some(SpinelProp::PhyEnabled),
+                    &[1],
+                ),
+            );
+            state.bridge.feed_host_bytes(
+                port,
+                &encode_host_hdlc(
+                    Iid::Thread,
+                    2,
+                    SpinelCmd::PropValueSet,
+                    Some(SpinelProp::PhyChan),
+                    &[SHARED_CHANNEL],
+                ),
+            );
+            state.bridge.feed_host_bytes(
+                port,
+                &encode_host_hdlc(
+                    Iid::Thread,
+                    3,
+                    SpinelCmd::PropValueSet,
+                    Some(SpinelProp::Mac154PanId),
+                    &pan_id.to_le_bytes(),
+                ),
+            );
+            state.bridge.feed_host_bytes(
+                port,
+                &encode_host_hdlc(
+                    Iid::Thread,
+                    4,
+                    SpinelCmd::PropValueSet,
+                    Some(SpinelProp::MacRawStreamEnabled),
+                    &[1],
+                ),
+            );
+        }
+        state.pump_bridge_to_rcp();
+        let _ = drain_port(&mut state, HostPort::Thread);
+        let _ = drain_port(&mut state, HostPort::Zigbee);
+
+        let make_tx_payload = |dsn: u8, pan_id: u16| -> (Vec<u8>, usize) {
+            let pan = pan_id.to_le_bytes();
+            let psdu = [
+                0x61u8, 0x88, dsn, // Data | AckReq | PanIdComp
+                pan[0], pan[1], 0x02, 0x00, 0x01, 0x00, 0xCA, 0xFE, 0x00, 0x00,
+            ];
+            let tx_meta = StreamRawTxMeta {
+                channel: SHARED_CHANNEL,
+                max_csma_backoffs: 4,
+                max_frame_retries: 0,
+                csma_ca_enabled: true,
+                is_header_updated: false,
+                is_a_retransmit: false,
+                is_security_processed: true,
+                tx_delay_us: 0,
+                tx_delay_base_time_us: 0,
+            };
+            let mut buf = [0u8; 64];
+            let n = encode_stream_raw_tx(&psdu, &tx_meta, &mut buf).unwrap();
+            (buf[..n].to_vec(), n)
+        };
+
+        let make_ack_pkt = |dsn: u8| -> RfPacket {
+            let mut ack = [0x02u8, 0x00, dsn, 0x00, 0x00];
+            let fcs = ieee802154_fcs(&ack[..3]).to_le_bytes();
+            ack[3] = fcs[0];
+            ack[4] = fcs[1];
+            RfPacket::from_parts(SHARED_CHANNEL, RF_DEFAULT_RSSI, &ack).unwrap()
+        };
+
+        let seq_a = 0xA1u8;
+        let seq_b = 0xB2u8;
+        let (tx_a, _) = make_tx_payload(seq_a, 0xB18F);
+        let (tx_b, _) = make_tx_payload(seq_b, 0x1A62);
+
+        // 1. Thread (IID 0) transmits unicast seq A (TID 5).
+        let mut now_us = 10_000u64;
+        state.advance_clock_with_hub(now_us, Some(&mut hub));
+        state.bridge.feed_host_bytes(
+            HostPort::Thread,
+            &encode_host_hdlc(
+                Iid::Thread,
+                5,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &tx_a,
+            ),
+        );
+        state.pump_bridge_to_rcp();
+        state.poll_rcp_tx_with_hub(true);
+        assert_eq!(
+            state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()]
+                .as_ref()
+                .map(|p| (p.iid, p.tid, p.dsn)),
+            Some((Iid::Thread, 5, seq_a))
+        );
+
+        // 2. Advance past Thread TX airtime; Zigbee (IID 1) transmits unicast seq B (TID 9).
+        now_us += 5_000;
+        state.advance_clock_with_hub(now_us, Some(&mut hub));
+        state.bridge.feed_host_bytes(
+            HostPort::Zigbee,
+            &encode_host_hdlc(
+                Iid::Thread,
+                9,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &tx_b,
+            ),
+        );
+        state.pump_bridge_to_rcp();
+        state.poll_rcp_tx_with_hub(true);
+
+        // Both IID 0 and IID 1 must hold concurrent pending_ack_wait entries simultaneously.
+        assert_eq!(
+            state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()]
+                .as_ref()
+                .map(|p| (p.iid, p.tid, p.dsn)),
+            Some((Iid::Thread, 5, seq_a))
+        );
+        assert_eq!(
+            state.pending_ack_wait[iid_idx(Iid::Zigbee).unwrap()]
+                .as_ref()
+                .map(|p| (p.iid, p.tid, p.dsn)),
+            Some((Iid::Zigbee, 9, seq_b))
+        );
+        assert!(drain_port(&mut state, HostPort::Thread).is_empty());
+        assert!(drain_port(&mut state, HostPort::Zigbee).is_empty());
+
+        // 3. Incoming ACK for seq B completes IID 1 (Zigbee) without clobbering IID 0 (Thread).
+        now_us += 1_000;
+        let ack_b = make_ack_pkt(seq_b);
+        state.handle_rf_rx(&ack_b, now_us, &mut hub);
+
+        assert!(state.pending_ack_wait[iid_idx(Iid::Zigbee).unwrap()].is_none());
+        assert_eq!(
+            state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()]
+                .as_ref()
+                .map(|p| (p.iid, p.tid, p.dsn)),
+            Some((Iid::Thread, 5, seq_a)),
+            "ACK for Zigbee must not clobber Thread pending_ack_wait"
+        );
+        assert!(drain_port(&mut state, HostPort::Thread).is_empty());
+
+        let zb_replies = drain_port(&mut state, HostPort::Zigbee);
+        assert_eq!(zb_replies.len(), 1);
+        let zb_done = decode_spinel_frame(&zb_replies[0]).unwrap();
+        assert_eq!(zb_done.header.tid, 9);
+        assert_eq!(zb_done.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(zb_done.payload[0], SPINEL_STATUS_OK);
+        let (zb_ack_psdu, _) = decode_stream_raw_rx(&zb_done.payload[3..]).unwrap();
+        assert_eq!(zb_ack_psdu[2], seq_b);
+
+        // 4. Incoming ACK for seq A completes IID 0 (Thread).
+        now_us += 1_000;
+        let ack_a = make_ack_pkt(seq_a);
+        state.handle_rf_rx(&ack_a, now_us, &mut hub);
+
+        assert!(state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_none());
+        let th_replies = drain_port(&mut state, HostPort::Thread);
+        assert_eq!(th_replies.len(), 1);
+        let th_done = decode_spinel_frame(&th_replies[0]).unwrap();
+        assert_eq!(th_done.header.iid, Iid::Thread);
+        assert_eq!(th_done.header.tid, 5);
+        assert_eq!(th_done.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(th_done.payload[0], SPINEL_STATUS_OK);
+        let (th_ack_psdu, _) = decode_stream_raw_rx(&th_done.payload[3..]).unwrap();
+        assert_eq!(th_ack_psdu[2], seq_a);
+
+        // 5. Zigbee disconnect / SoftResetIid clears only IID 1's slot, preserving IID 0.
+        now_us += 5_000;
+        state.advance_clock_with_hub(now_us, Some(&mut hub));
+        state.bridge.feed_host_bytes(
+            HostPort::Thread,
+            &encode_host_hdlc(
+                Iid::Thread,
+                6,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &tx_a,
+            ),
+        );
+        state.pump_bridge_to_rcp();
+        state.poll_rcp_tx_with_hub(true);
+        now_us += 5_000;
+        state.advance_clock_with_hub(now_us, Some(&mut hub));
+        state.bridge.feed_host_bytes(
+            HostPort::Zigbee,
+            &encode_host_hdlc(
+                Iid::Thread,
+                10,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &tx_b,
+            ),
+        );
+        state.pump_bridge_to_rcp();
+        state.poll_rcp_tx_with_hub(true);
+        assert!(state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_some());
+        assert!(state.pending_ack_wait[iid_idx(Iid::Zigbee).unwrap()].is_some());
+
+        state.on_zigbee_tcp_disconnect();
+        assert!(state.pending_ack_wait[iid_idx(Iid::Zigbee).unwrap()].is_none());
+        assert_eq!(
+            state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()]
+                .as_ref()
+                .map(|p| (p.iid, p.tid, p.dsn)),
+            Some((Iid::Thread, 6, seq_a)),
+            "Zigbee disconnect must not clear Thread pending_ack_wait"
+        );
     }
 }

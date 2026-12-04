@@ -2212,6 +2212,483 @@ pub fn scenario_asymmetric_rf_and_cross_protocol_hidden_node() -> ScenarioMetric
     }
 }
 
+/// Scenario 9: Closed-Apartment-Door DIRIGERA Regression ("Stubborn Desk Lamp").
+///
+/// Reproduces the exact real-world failure that motivated Open-MultiPAN (README: "The Mystery
+/// Behind the Closed Apartment Door"):
+/// - 26 parallel `Off` commands fired over 280 ms: 20 Zigbee bulbs (`0x1001..=0x1014`, all
+///   initially physically ON in Group `0x0001`, with bulb #20 `0x1014` as the stubborn desk lamp)
+///   plus 6 encrypted IEEE 802.15.4-2015 Thread devices (`0x2001..=0x2006`) on Channel 15.
+/// - Proves the 20 Zigbee `Off` commands coalesce into **1 APS Groupcast** (no 20-unicast popcorn
+///   storm).
+/// - Injects transient RF loss ONLY on the desk lamp (`0x1014`) during the Groupcast window and
+///   proves right after Groupcast delivery that 19/20 bulbs are physically OFF while the desk lamp
+///   is still physically ON.
+/// - Proves Open-MultiPAN's staggered post-Groupcast `ReadAttributes(OnOff)` verification sweep
+///   catches the stubborn desk lamp (`ReadAttributesResponse(OnOff = true)`), automatically sends
+///   a corrective confirmed APS unicast `Off`, receives the APS ACK, and heals it well under
+///   DIRIGERA's 8.2 s snap-back: **20/20 Zigbee bulbs OFF** and **6/6 Thread devices OFF** with
+///   0 Thread drops and 0 RF collisions.
+pub fn scenario_dirigera_closed_door_stubborn_desk_lamp() -> ScenarioMetrics {
+    let mut h = SimHarness::new();
+
+    // 20 Zigbee bulbs (0x1001..=0x1014) are already registered in ZIGBEE_GROUP_ID and ON.
+    // Designate bulb #20 (0x1014, index 19) as the "stubborn desk lamp".
+    const DESK_LAMP_IDX: usize = 19;
+    assert_eq!(h.bulbs.len(), 20);
+    assert_eq!(h.bulbs[DESK_LAMP_IDX].short_addr, 0x1014);
+    assert!(h.bulbs.iter().all(|b| b.on), "all 20 bulbs start ON");
+
+    // Enable staggered post-Groupcast ReadAttributes(OnOff) verification sweep.
+    h.zigbee_host.set_verification_sweep(true, 150_000, 25_000);
+
+    // Inject transient RF loss ONLY on the desk lamp during the initial Groupcast window.
+    h.bulbs[DESK_LAMP_IDX].drop_next_groupcast = true;
+
+    h.step_to(10_000);
+
+    // 26 parallel `Off` commands across a 280 ms window (t = 10 ms ..= 290 ms):
+    // - 20 Zigbee `Off` commands at t = 10..=86 ms (4 ms spacing, inside the 100 ms coalescing window).
+    // - 6 encrypted Thread `Off` commands staggered across the full 280 ms span (10..=290 ms).
+    let zb_schedule: Vec<(u64, u16)> = (0x1001u16..=0x1014u16)
+        .enumerate()
+        .map(|(i, addr)| (10_000 + (i as u64) * 4_000, addr))
+        .collect();
+    let thread_schedule: Vec<(u64, u64)> = h.thread_nodes[..6]
+        .iter()
+        .enumerate()
+        .map(|(i, node)| (10_000 + (i as u64) * 56_000, node.ext_addr))
+        .collect();
+    assert_eq!(zb_schedule.len() + thread_schedule.len(), 26);
+    assert_eq!(
+        thread_schedule.last().unwrap().0 - zb_schedule.first().unwrap().0,
+        280_000,
+        "26-command burst must span 280 ms"
+    );
+
+    let mut next_zb = 0usize;
+    let mut next_th = 0usize;
+
+    // Phase 1: Deliver the 20 Zigbee commands -> 1 coalesced APS Groupcast (flushes at 110 ms),
+    // stopping at 145 ms (after Groupcast delivery, before the first verification probe at 260 ms).
+    let mut t = 10_000u64;
+    while t <= 140_000 {
+        while next_zb < zb_schedule.len() && zb_schedule[next_zb].0 <= t {
+            let (cmd_t, addr) = zb_schedule[next_zb];
+            assert!(h.zigbee_host.command_light_on_off(addr, false, cmd_t));
+            next_zb += 1;
+        }
+        while next_th < thread_schedule.len() && thread_schedule[next_th].0 <= t {
+            let ext = thread_schedule[next_th].1;
+            let sp = h.thread_host.build_light_command_spinel(ext, false);
+            h.send_host_spinel(HostPort::Thread, &sp);
+            next_th += 1;
+        }
+        h.step_to(t);
+        let tx_frames = h.zigbee_host.tick(t);
+        for f in &tx_frames {
+            h.send_host_spinel(HostPort::Zigbee, f);
+        }
+        t += 10_000;
+    }
+    h.step_to(145_000);
+
+    // Prove NO 20-unicast popcorn storm AND prove the transient desk-lamp failure happened!
+    assert_eq!(
+        h.zigbee_host.shaper_stats().coalesced_groupcasts,
+        1,
+        "20 Zigbee Off commands must coalesce into 1 APS Groupcast (not 20 unicasts)"
+    );
+    assert_eq!(
+        h.bulbs.iter().filter(|b| !b.on).count(),
+        19,
+        "19/20 Zigbee bulbs must be physically OFF right after the Groupcast"
+    );
+    assert!(
+        h.bulbs[DESK_LAMP_IDX].on,
+        "stubborn desk lamp (0x1014) must still be physically ON after missing the Groupcast"
+    );
+    assert_eq!(
+        h.bulbs[DESK_LAMP_IDX].groupcast_rx, 0,
+        "stubborn desk lamp must have missed the initial APS Groupcast"
+    );
+    assert!(
+        !h.bulbs[DESK_LAMP_IDX].drop_next_groupcast,
+        "transient RF drop flag cleared after Groupcast window"
+    );
+
+    // Phase 2: Advance through the remainder of the 280 ms Thread burst and the staggered
+    // ReadAttributes(OnOff) verification sweep (well under DIRIGERA's 8.2 s snap-back).
+    let mut desk_lamp_healed_us: Option<u64> = None;
+    while t <= 2_500_000 {
+        while next_th < thread_schedule.len() && thread_schedule[next_th].0 <= t {
+            let ext = thread_schedule[next_th].1;
+            let sp = h.thread_host.build_light_command_spinel(ext, false);
+            h.send_host_spinel(HostPort::Thread, &sp);
+            next_th += 1;
+        }
+        h.step_to(t);
+        let tx_frames = h.zigbee_host.tick(t);
+        for f in &tx_frames {
+            h.send_host_spinel(HostPort::Zigbee, f);
+        }
+        if desk_lamp_healed_us.is_none() && !h.bulbs[DESK_LAMP_IDX].on {
+            desk_lamp_healed_us = Some(t);
+        }
+        t += 10_000;
+    }
+    h.step_to(2_600_000);
+
+    let healed_us =
+        desk_lamp_healed_us.expect("stubborn desk lamp must be healed by verification sweep");
+    assert!(
+        healed_us < 8_200_000,
+        "stubborn desk lamp must heal well under DIRIGERA's 8.2 s snap-back (healed at {} ms)",
+        healed_us / 1_000
+    );
+
+    let bulbs_off = h.bulbs.iter().filter(|b| !b.on).count();
+    let thread_off = h.thread_nodes[..6].iter().filter(|n| !n.on).count();
+    let thread_acks = h.thread_host.rx_enh_ack_count;
+    let collisions = h.medium.borrow().collision_count();
+    let stats = h.zigbee_host.shaper_stats();
+
+    assert_eq!(
+        bulbs_off, 20,
+        "20/20 Zigbee bulbs must be physically OFF (including stubborn desk lamp 0x1014)"
+    );
+    assert!(
+        !h.bulbs[DESK_LAMP_IDX].on,
+        "stubborn desk lamp 0x1014 must be physically OFF"
+    );
+    assert_eq!(
+        stats.coalesced_groupcasts, 1,
+        "20 Zigbee commands must stay collapsed into exactly 1 APS Groupcast"
+    );
+    assert!(
+        stats.verification_probes_sent >= 20,
+        "verification sweep must probe all 20 bulbs (got {})",
+        stats.verification_probes_sent
+    );
+    assert!(
+        stats.verification_retries_enqueued >= 1,
+        "ReadAttributesResponse(OnOff=true) from desk lamp must enqueue corrective APS unicast Off"
+    );
+    assert_eq!(
+        stats.aps_tx_failures, 0,
+        "corrective unicast and all verification probes must receive APS ACKs"
+    );
+    assert_eq!(
+        h.zigbee_host.in_flight_count(),
+        0,
+        "no stale in-flight APS transactions"
+    );
+    assert!(
+        h.bulbs[DESK_LAMP_IDX].unicast_rx >= 2,
+        "desk lamp must receive ReadAttributes probe + corrective Off unicast"
+    );
+    assert!(
+        h.bulbs[DESK_LAMP_IDX].aps_acks_sent >= 2,
+        "desk lamp must send APS ACKs for probe + corrective Off"
+    );
+    assert_eq!(thread_off, 6, "6/6 Thread devices must turn OFF");
+    assert_eq!(
+        thread_acks, 6,
+        "6/6 Thread Enh-Acks received (0 Thread drops)"
+    );
+    assert_eq!(collisions, 0, "0 RF collisions");
+
+    let total_air_frames = h.medium.borrow().total_frames();
+    ScenarioMetrics {
+        name: "9. DIRIGERA Stubborn Desk Lamp",
+        passed: true,
+        total_air_frames,
+        rf_collisions: collisions,
+        thread_enh_acks: thread_acks,
+        imm_acks: h.rcp.telemetry().imm_acks_sent,
+        csl_deferrals: h.rcp.telemetry().csl_deferrals,
+        soft_resets: h.rcp.telemetry().soft_resets,
+        detail: format!(
+            "20/20 OFF (1 Groupcast, desk lamp healed in {} ms < 8200 ms), 6/6 Thread",
+            healed_us / 1_000
+        ),
+    }
+}
+
+/// Scenario 10: MegaScale-400 — 200 Zigbee 3.0 Bulbs (10 Room Groups) + 200 Encrypted
+/// Matter-over-Thread 1.4 Devices on One Shared Channel 15 Radio.
+///
+/// Stress-tests the entire MultiPAN stack (`ZigbeeHost` + `SimThreadHost` -> `DualCdcBridge` ->
+/// `MultipanRcp<SimRadioHal>` -> `VirtualRfMedium`) under a whole-mansion "Hey Siri, turn off all
+/// 400 devices" burst:
+/// - 200 Zigbee bulbs (`0x1001..=0x10C8`) across 10 room groups (`0x0001..=0x000A`, 20/room),
+///   with 10 stubborn bulbs (1 per room, 5% RF loss) dropping their initial APS Groupcast.
+/// - 200 encrypted IEEE 802.15.4-2015 Thread 1.4 devices (`0x2001..=0x20C8`) streamed under
+///   real `DualCdcBridge` / `TxArbiter` backpressure alongside the 10 Zigbee Groupcasts.
+/// - Proves 200 Zigbee commands collapse into **10 APS Groupcasts** (95% airtime reduction),
+///   all 10 stubborn bulbs are caught by `StormShaper`'s post-Groupcast `ReadAttributes(OnOff)`
+///   verification sweep and healed via corrective confirmed APS unicast `Off`, and final state is
+///   **200/200 Zigbee OFF**, **200/200 Thread OFF & Enh-ACKed**, **0 RF collisions**.
+pub fn scenario_megascale_200_zigbee_200_thread() -> ScenarioMetrics {
+    let wall_start = std::time::Instant::now();
+
+    const ROOM_COUNT: usize = 10;
+    const BULBS_PER_ROOM: usize = 20;
+    const TOTAL_BULBS: usize = ROOM_COUNT * BULBS_PER_ROOM; // 200
+    const TOTAL_THREAD: usize = 200;
+
+    let mut h = SimHarness::new();
+    h.medium.borrow_mut().advance_to(0);
+
+    // 1. Provision 200 Zigbee 3.0 bulbs (0x1001..=0x10C8) across 10 room groups (0x0001..=0x000A).
+    h.bulbs = (0..TOTAL_BULBS)
+        .map(|i| {
+            let short_addr = 0x1001u16 + (i as u16);
+            let group_id = ((i / BULBS_PER_ROOM) + 1) as u16;
+            SimZigbeeBulb::new(short_addr, ZIGBEE_PAN_ID, group_id, ZIGBEE_NWK_KEY)
+        })
+        .collect();
+    for room in 0..ROOM_COUNT {
+        let gid = (room + 1) as u16;
+        let start = 0x1001u16 + (room * BULBS_PER_ROOM) as u16;
+        let end = start + (BULBS_PER_ROOM as u16) - 1;
+        h.zigbee_host.register_group(gid, start..=end);
+    }
+
+    // Designate 10 stubborn bulbs (last bulb in each room: 5% transient Groupcast RF loss).
+    let stubborn_indices: Vec<usize> = (0..ROOM_COUNT)
+        .map(|r| r * BULBS_PER_ROOM + (BULBS_PER_ROOM - 1))
+        .collect();
+    for &idx in &stubborn_indices {
+        h.bulbs[idx].drop_next_groupcast = true;
+    }
+
+    // 2. Provision 200 Matter-over-Thread 1.4 devices (0x2001..=0x20C8) on shared Channel 15.
+    h.thread_nodes = (1u16..=(TOTAL_THREAD as u16))
+        .map(|i| {
+            let short = 0x2000 + i;
+            let ext = 0x1122_3344_5566_0000 | (i as u64);
+            SimThreadNode::new(
+                short,
+                ext,
+                THREAD_PAN_ID,
+                THREAD_COORD_EXT,
+                THREAD_KEY,
+                THREAD_KEY_INDEX,
+            )
+        })
+        .collect();
+
+    assert_eq!(h.bulbs.len(), TOTAL_BULBS);
+    assert_eq!(h.thread_nodes.len(), TOTAL_THREAD);
+    assert!(h.bulbs.iter().all(|b| b.on), "all 200 bulbs start ON");
+    assert!(
+        h.thread_nodes.iter().all(|n| n.on),
+        "all 200 Thread devices start ON"
+    );
+
+    // Enable staggered post-Groupcast ReadAttributes(OnOff) verification sweep.
+    // Start 750 ms after Groupcasts flush (t = 860 ms) so the 200-device Thread burst finishes
+    // interleaving with the 10 Groupcasts first, then sweep all 200 bulbs at 20 ms pacing.
+    h.zigbee_host.set_verification_sweep(true, 750_000, 20_000);
+
+    h.step_to(10_000);
+
+    // Schedule all 200 Zigbee Off commands inside a single 80 ms burst (t = 10..89.6 ms),
+    // inside the 100 ms coalescing window so all 10 room Groupcasts flush together at 110 ms.
+    let zb_schedule: Vec<(u64, u16)> = (0..TOTAL_BULBS)
+        .map(|i| (10_000 + (i as u64) * 400, 0x1001u16 + (i as u16)))
+        .collect();
+    let thread_exts: Vec<u64> = h.thread_nodes.iter().map(|n| n.ext_addr).collect();
+
+    let mut next_zb = 0usize;
+    let mut next_th = 0usize;
+    let mut t = 10_000u64;
+
+    // Phase 1: Simultaneous 400-device burst (t = 10 ms ..= 750 ms).
+    // Stream all 200 Thread 1.4 commands as fast as RCP TxArbiter backpressure allows (keeping
+    // <= 4 Thread frames queued so the 16-slot queue never overflows while saturating Ch 15),
+    // while ZigbeeHost flushes all 10 APS Groupcasts right into the middle of the Thread burst!
+    while t <= 750_000 {
+        while next_zb < zb_schedule.len() && zb_schedule[next_zb].0 <= t {
+            let (cmd_t, addr) = zb_schedule[next_zb];
+            assert!(
+                h.zigbee_host.command_light_on_off(addr, false, cmd_t),
+                "Zigbee bulb {:#06x} command must be accepted",
+                addr
+            );
+            next_zb += 1;
+        }
+
+        // Backpressure-paced Thread TX feeding (like real otbr-agent respecting RCP queue depth).
+        while next_th < thread_exts.len() && h.rcp.arbiter().pending_count(Iid::Thread) < 4 {
+            let sp = h
+                .thread_host
+                .build_light_command_spinel(thread_exts[next_th], false);
+            h.send_host_spinel(HostPort::Thread, &sp);
+            h.pump_bridge_to_rcp();
+            next_th += 1;
+        }
+
+        h.step_to(t);
+
+        let tx_frames = h.zigbee_host.tick(t);
+        for f in &tx_frames {
+            h.send_host_spinel(HostPort::Zigbee, f);
+        }
+        if !tx_frames.is_empty() {
+            h.pump_bridge_to_rcp();
+        }
+
+        // Fine 2 ms stepping while Thread burst is actively draining, 10 ms once Thread is done.
+        t += if next_th < thread_exts.len() || h.rcp.arbiter().pending_count(Iid::Thread) > 0 {
+            2_000
+        } else {
+            10_000
+        };
+    }
+    h.step_to(800_000);
+
+    // Mid-scenario checkpoint (after 10 Groupcasts + 200 Thread commands, before sweep at 860 ms):
+    assert_eq!(next_zb, TOTAL_BULBS, "all 200 Zigbee commands submitted");
+    assert_eq!(next_th, TOTAL_THREAD, "all 200 Thread commands submitted");
+    assert_eq!(
+        h.zigbee_host.shaper_stats().coalesced_groupcasts,
+        ROOM_COUNT as u64,
+        "200 Zigbee Off commands must coalesce into exactly 10 APS Groupcasts (1 per room)"
+    );
+    assert_eq!(
+        h.bulbs.iter().filter(|b| !b.on).count(),
+        TOTAL_BULBS - stubborn_indices.len(),
+        "190/200 Zigbee bulbs must be physically OFF right after the 10 Groupcasts"
+    );
+    for &idx in &stubborn_indices {
+        assert!(
+            h.bulbs[idx].on,
+            "stubborn bulb {:#06x} must still be physically ON after dropping Groupcast",
+            h.bulbs[idx].short_addr
+        );
+        assert_eq!(
+            h.bulbs[idx].groupcast_rx, 0,
+            "stubborn bulb {:#06x} must have missed its Groupcast",
+            h.bulbs[idx].short_addr
+        );
+        assert!(
+            !h.bulbs[idx].drop_next_groupcast,
+            "transient RF drop flag must clear after Groupcast window"
+        );
+    }
+    assert_eq!(
+        h.thread_nodes.iter().filter(|n| !n.on).count(),
+        TOTAL_THREAD,
+        "200/200 Thread devices must be OFF after burst"
+    );
+    assert_eq!(
+        h.thread_host.rx_enh_ack_count, TOTAL_THREAD as u64,
+        "200/200 Thread Enh-Acks must be verified after burst"
+    );
+
+    // Phase 2: Staggered post-Groupcast ReadAttributes(OnOff) verification sweep across all 200
+    // bulbs + corrective confirmed APS unicast Off rescue of all 10 stubborn bulbs.
+    let mut completed_sim_us: Option<u64> = None;
+    t = 820_000;
+    while t <= 6_500_000 {
+        h.step_to(t);
+        let tx_frames = h.zigbee_host.tick(t);
+        for f in &tx_frames {
+            h.send_host_spinel(HostPort::Zigbee, f);
+        }
+        if !tx_frames.is_empty() {
+            h.pump_bridge_to_rcp();
+        }
+        if completed_sim_us.is_none()
+            && h.zigbee_host.shaper_stats().verification_probes_sent >= TOTAL_BULBS as u64
+            && h.zigbee_host.in_flight_count() == 0
+            && h.bulbs.iter().all(|b| !b.on)
+        {
+            completed_sim_us = Some(t);
+            break;
+        }
+        t += 20_000;
+    }
+    h.step_to(t.saturating_add(50_000));
+
+    let sim_done_us =
+        completed_sim_us.expect("all 200 Zigbee bulbs must be verified & healed within 6.5 s");
+    let wall_ms = wall_start.elapsed().as_secs_f64() * 1_000.0;
+
+    let bulbs_off = h.bulbs.iter().filter(|b| !b.on).count();
+    let thread_off = h.thread_nodes.iter().filter(|n| !n.on).count();
+    let thread_acks = h.thread_host.rx_enh_ack_count;
+    let collisions = h.medium.borrow().collision_count();
+    let stats = h.zigbee_host.shaper_stats();
+
+    assert_eq!(bulbs_off, TOTAL_BULBS, "200/200 Zigbee bulbs must be OFF");
+    assert_eq!(
+        stats.coalesced_groupcasts, ROOM_COUNT as u64,
+        "200 Zigbee commands must stay collapsed into exactly 10 APS Groupcasts"
+    );
+    assert!(
+        stats.verification_probes_sent >= TOTAL_BULBS as u64,
+        "verification sweep must probe all 200 bulbs (got {})",
+        stats.verification_probes_sent
+    );
+    assert!(
+        stats.verification_retries_enqueued >= stubborn_indices.len() as u64,
+        "all 10 stubborn bulbs must trigger corrective APS unicast Off (got {})",
+        stats.verification_retries_enqueued
+    );
+    assert_eq!(
+        stats.aps_tx_failures, 0,
+        "all 200 verification probes and 10 corrective unicasts must receive APS ACKs"
+    );
+    assert_eq!(
+        h.zigbee_host.in_flight_count(),
+        0,
+        "no stale in-flight APS transactions"
+    );
+    for &idx in &stubborn_indices {
+        assert!(
+            h.bulbs[idx].unicast_rx >= 2,
+            "stubborn bulb {:#06x} must receive ReadAttributes probe + corrective Off",
+            h.bulbs[idx].short_addr
+        );
+        assert!(
+            h.bulbs[idx].aps_acks_sent >= 2,
+            "stubborn bulb {:#06x} must send APS ACKs for probe + corrective Off",
+            h.bulbs[idx].short_addr
+        );
+    }
+    assert_eq!(
+        thread_off, TOTAL_THREAD,
+        "200/200 Thread devices must be OFF"
+    );
+    assert_eq!(
+        thread_acks, TOTAL_THREAD as u64,
+        "200/200 Thread Enh-Acks received (0 Thread drops)"
+    );
+    assert_eq!(h.thread_host.crypto_errors, 0, "0 Thread crypto errors");
+    assert_eq!(h.thread_host.replay_drops, 0, "0 Thread replay drops");
+    assert_eq!(collisions, 0, "0 RF collisions across 400 devices");
+
+    let total_air_frames = h.medium.borrow().total_frames();
+    ScenarioMetrics {
+        name: "10. MegaScale 200 ZB + 200 Thread",
+        passed: true,
+        total_air_frames,
+        rf_collisions: collisions,
+        thread_enh_acks: thread_acks,
+        imm_acks: h.rcp.telemetry().imm_acks_sent,
+        csl_deferrals: h.rcp.telemetry().csl_deferrals,
+        soft_resets: h.rcp.telemetry().soft_resets,
+        detail: format!(
+            "200/200 ZB OFF (10 Grpc, 10/10 stubborn healed), 200/200 Thread, sim={}ms wall={:.1}ms",
+            sim_done_us / 1_000,
+            wall_ms
+        ),
+    }
+}
+
 /// Exports a deterministic Wireshark `tshark` oracle `.pcap` (`LINKTYPE_IEEE802_15_4_WITHFCS = 195`)
 /// exercising every IEEE 802.15.4 / Thread / Zigbee PRO wire format produced by Open-MultiPAN:
 /// 1. 802.15.4-2006 Data (encrypted Zigbee PRO NWK + APS + ZCL Unicast `OnOff::Off`)
@@ -2527,6 +3004,22 @@ mod tests {
         let m = scenario_asymmetric_rf_and_cross_protocol_hidden_node();
         assert!(m.passed);
         assert_eq!(m.rf_collisions, 1);
+    }
+
+    #[test]
+    fn test_scenario_dirigera_closed_door_stubborn_desk_lamp() {
+        let m = scenario_dirigera_closed_door_stubborn_desk_lamp();
+        assert!(m.passed);
+        assert_eq!(m.rf_collisions, 0);
+        assert_eq!(m.thread_enh_acks, 6);
+    }
+
+    #[test]
+    fn test_scenario_megascale_200_zigbee_200_thread() {
+        let m = scenario_megascale_200_zigbee_200_thread();
+        assert!(m.passed);
+        assert_eq!(m.rf_collisions, 0);
+        assert_eq!(m.thread_enh_acks, 200);
     }
 
     #[test]

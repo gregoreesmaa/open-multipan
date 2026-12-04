@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=docker/lib.sh
+source "${SCRIPT_DIR}/lib.sh"
+
+REPO_ROOT="$(mpan_docker_path "$(mpan_repo_root)")"
+
+if [[ "${SKIP_BUILD:-0}" == "1" ]]; then
+    mpan_log "SKIP_BUILD=1 set; skipping Docker image builds."
+    exit 0
+fi
+
+mpan_log "Building ${OTBR_IMAGE} from docker/Dockerfile.otbr-test..."
+docker build -f "${REPO_ROOT}/docker/Dockerfile.otbr-test" -t "${OTBR_IMAGE}" "${REPO_ROOT}"
+
+mpan_log "Building ${ZOH_IMAGE} from docker/Dockerfile.zoh-client..."
+docker build -f "${REPO_ROOT}/docker/Dockerfile.zoh-client" -t "${ZOH_IMAGE}" "${REPO_ROOT}"
+
+mpan_log "Building ${ORACLE_IMAGE} from docker/Dockerfile.wireshark-oracle..."
+docker build -f "${REPO_ROOT}/docker/Dockerfile.wireshark-oracle" -t "${ORACLE_IMAGE}" "${REPO_ROOT}"
+
+mpan_log "PASS: Built all Open-MultiPAN E2E Docker images."

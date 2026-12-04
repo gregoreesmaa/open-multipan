@@ -27,14 +27,15 @@ pub use arbiter::{
 };
 pub use hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US, MAX_ACK_GEN_BUDGET_US};
 pub use rcp::{
-    resolve_tx_delay_time_us, MultipanRcp, PanConfig, PendingAckPlan, RcpTelemetry, RxOutcome,
-    SpinelPacket, TxPollOutcome, MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN, NCP_VERSION_STRING,
-    PHY_CHANNELS_24GHZ, RCP_API_VERSION, RCP_MIN_HOST_API_VERSION, RCP_RADIO_CAPS,
-    SPINEL_CAP_802_15_4_2450MHZ_OQPSK, SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW,
-    SPINEL_INTERFACE_TYPE_802_15_4, SPINEL_RCP_API_VERSION, SPINEL_RESET_STACK,
-    SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_FAILURE, SPINEL_STATUS_INVALID_ARGUMENT,
-    SPINEL_STATUS_INVALID_STATE, SPINEL_STATUS_NOMEM, SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK,
-    SPINEL_STATUS_RESET_SOFTWARE, SPINEL_STATUS_UNIMPLEMENTED,
+    next_mac_key_id, prev_mac_key_id, resolve_tx_delay_time_us, MultipanRcp, PanConfig,
+    PendingAckPlan, RcpTelemetry, RxOutcome, SpinelPacket, TxPollOutcome, MAX_ACK_LEN,
+    MAX_SPINEL_PACKET_LEN, NCP_VERSION_STRING, PHY_CHANNELS_24GHZ, RCP_API_VERSION,
+    RCP_MIN_HOST_API_VERSION, RCP_RADIO_CAPS, SPINEL_CAP_802_15_4_2450MHZ_OQPSK,
+    SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW, SPINEL_INTERFACE_TYPE_802_15_4,
+    SPINEL_RCP_API_VERSION, SPINEL_RESET_STACK, SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_FAILURE,
+    SPINEL_STATUS_INVALID_ARGUMENT, SPINEL_STATUS_INVALID_STATE, SPINEL_STATUS_NOMEM,
+    SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK, SPINEL_STATUS_RESET_SOFTWARE,
+    SPINEL_STATUS_UNIMPLEMENTED,
 };
 pub use src_match::{MatchAddr, MatchKey, SourceMatchTable, SrcMatchError};
 
@@ -4060,5 +4061,344 @@ mod tests {
         assert!(!rcp
             .src_match()
             .contains(Iid::Thread, pan_id, MatchAddr::Ext(ext)));
+    }
+
+    #[test]
+    fn rcp_mac_key_prev_curr_next_rotation_and_wraparound_for_enh_ack_and_tx() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        let pan_id: u16 = 0xB18F;
+        let coord_ext: u64 = 0xDEAD_BEEF_CAFE_0001;
+        let child_ext: u64 = 0x1122_3344_5566_7788;
+
+        let prev_key = [0x11u8; 16];
+        let curr_key = [0x22u8; 16];
+        let next_key = [0x33u8; 16];
+
+        // Configure Thread PAN via Spinel.
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &pan_id.to_le_bytes(),
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154Laddr),
+            &coord_ext.to_be_bytes(),
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacRawStreamEnabled),
+            &[1],
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            4,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::RcpMacFrameCounter),
+            &100u32.to_le_bytes(),
+        ))
+        .unwrap();
+
+        let set_mac_keys = |rcp: &mut MultipanRcp<MockRadioHal>,
+                            key_id: u8,
+                            prev: &[u8; 16],
+                            curr: &[u8; 16],
+                            next: &[u8; 16]| {
+            let mut payload = [0u8; 2 + (2 + 16) * 3];
+            payload[0] = 1; // key_id_mode = KeyIndex
+            payload[1] = key_id;
+            payload[2..4].copy_from_slice(&16u16.to_le_bytes());
+            payload[4..20].copy_from_slice(prev);
+            payload[20..22].copy_from_slice(&16u16.to_le_bytes());
+            payload[22..38].copy_from_slice(curr);
+            payload[38..40].copy_from_slice(&16u16.to_le_bytes());
+            payload[40..56].copy_from_slice(next);
+            let resp = rcp
+                .handle_spinel_frame(&spinel_cmd(
+                    Iid::Thread,
+                    5,
+                    SpinelCmd::PropValueSet,
+                    Some(SpinelProp::RcpMacKey),
+                    &payload,
+                ))
+                .unwrap();
+            assert_eq!(
+                decode_spinel_frame(resp.as_bytes()).unwrap().payload,
+                &[SPINEL_STATUS_OK]
+            );
+        };
+
+        let verify_enh_ack_for_key =
+            |rcp: &mut MultipanRcp<MockRadioHal>, key_id: u8, expected_key: &[u8; 16], seq: u8| {
+                let ts = rcp.hal().now_us + 2_000;
+                let fb = FrameBuilder {
+                    fcf: FrameControl {
+                        frame_type: FrameType::Data,
+                        security_enabled: true,
+                        frame_pending: false,
+                        ack_request: true,
+                        pan_id_compression: true,
+                        seq_num_suppression: false,
+                        ie_present: false,
+                        dst_addr_mode: AddrMode::Extended,
+                        frame_version: FrameVersion::Ieee2015,
+                        src_addr_mode: AddrMode::Extended,
+                    },
+                    seq_num: Some(seq),
+                    dst_pan_id: None,
+                    dst_addr: Addr::Extended(coord_ext),
+                    src_pan_id: None,
+                    src_addr: Addr::Extended(child_ext),
+                    aux_security: Some(AuxSecurityHeader {
+                        sec_level: SecurityLevel::EncMic32,
+                        key_id: KeyIdentifier::KeyIndex(key_id),
+                        frame_counter: Some(10),
+                        asn_in_nonce: false,
+                    }),
+                    header_ies: &[],
+                    payload: b"thread-rot-rx",
+                };
+                let mut raw = [0u8; 127];
+                let len = build_frame(&fb, &mut raw).unwrap();
+                let rx_end_us = ts + 192 + (len as u64) * 32;
+
+                // Exercise BCMATCH with only 19 header bytes (before AuxSec arrives),
+                // ensuring EOF detects key_id mismatch and rebuilds Enh-Ack with the matching key.
+                let _ = rcp.on_header_prefix(&raw[..19], ts, Some(len));
+                let before_tx = rcp.hal().tx_log.len();
+                let outcome = rcp.on_frame_received(&raw[..len], rx_end_us);
+                match outcome {
+                    RxOutcome::Received {
+                        ack_sent,
+                        ack_was_enh,
+                        ..
+                    } => {
+                        assert!(ack_sent, "Enh-Ack must be sent for key_id={key_id}");
+                        assert!(ack_was_enh);
+                    }
+                    other => panic!("unexpected outcome: {other:?}"),
+                }
+                assert_eq!(rcp.hal().tx_log.len(), before_tx + 1);
+                let enh_bytes = &rcp.hal().tx_log[before_tx].frame;
+                let parsed = parse_frame(enh_bytes).unwrap();
+                let aux = parsed.aux_security.unwrap();
+                assert_eq!(aux.key_id, KeyIdentifier::KeyIndex(key_id));
+                let fc = aux.frame_counter.unwrap();
+                let nonce = build_nonce(coord_ext, fc, SecurityLevel::EncMic32);
+                let mut empty = [];
+                ccm_star_decrypt(
+                    expected_key,
+                    &nonce,
+                    &enh_bytes[..parsed.mhr_len],
+                    &mut empty,
+                    parsed.mic,
+                    SecurityLevel::EncMic32,
+                )
+                .expect("Enh-Ack MIC must verify under expected rotation key");
+                rcp.hal_mut().now_us = rx_end_us + 5_000;
+            };
+
+        let verify_tx_for_key =
+            |rcp: &mut MultipanRcp<MockRadioHal>, key_id: u8, expected_key: &[u8; 16], seq: u8| {
+                let plaintext = b"thread-rot-tx-payload";
+                let mut payload_with_mic = Vec::with_capacity(plaintext.len() + 4);
+                payload_with_mic.extend_from_slice(plaintext);
+                payload_with_mic.extend_from_slice(&[0u8; 4]);
+
+                let fb = FrameBuilder {
+                    fcf: FrameControl {
+                        frame_type: FrameType::Data,
+                        security_enabled: true,
+                        frame_pending: false,
+                        ack_request: true,
+                        pan_id_compression: true,
+                        seq_num_suppression: false,
+                        ie_present: false,
+                        dst_addr_mode: AddrMode::Extended,
+                        frame_version: FrameVersion::Ieee2015,
+                        src_addr_mode: AddrMode::Extended,
+                    },
+                    seq_num: Some(seq),
+                    dst_pan_id: None,
+                    dst_addr: Addr::Extended(child_ext),
+                    src_pan_id: None,
+                    src_addr: Addr::Extended(coord_ext),
+                    aux_security: Some(AuxSecurityHeader {
+                        sec_level: SecurityLevel::EncMic32,
+                        key_id: KeyIdentifier::KeyIndex(key_id),
+                        frame_counter: Some(0),
+                        asn_in_nonce: false,
+                    }),
+                    header_ies: &[],
+                    payload: &payload_with_mic,
+                };
+                let mut raw_tx = [0u8; 127];
+                let raw_len = build_frame(&fb, &mut raw_tx).unwrap();
+                let tx_meta = StreamRawTxMeta {
+                    channel: 15,
+                    max_csma_backoffs: 4,
+                    max_frame_retries: 0,
+                    csma_ca_enabled: true,
+                    is_header_updated: false,
+                    is_a_retransmit: false,
+                    is_security_processed: false,
+                    tx_delay_us: 0,
+                    tx_delay_base_time_us: 0,
+                };
+                let mut sp_buf = [0u8; 160];
+                let sp_len =
+                    encode_stream_raw_tx(&raw_tx[..raw_len], &tx_meta, &mut sp_buf).unwrap();
+                let resp = rcp
+                    .handle_spinel_frame(&spinel_cmd(
+                        Iid::Thread,
+                        7,
+                        SpinelCmd::PropValueSet,
+                        Some(SpinelProp::StreamRaw),
+                        &sp_buf[..sp_len],
+                    ))
+                    .unwrap();
+                assert_eq!(
+                    decode_spinel_frame(resp.as_bytes()).unwrap().payload,
+                    &[SPINEL_STATUS_OK]
+                );
+
+                let before_tx = rcp.hal().tx_log.len();
+                let mut tx_done = [0u8; 64];
+                let (outcome, _) = rcp.poll_tx_with_spinel(&mut tx_done);
+                assert!(matches!(outcome, TxPollOutcome::Transmitted { .. }));
+                let on_air = &rcp.hal().tx_log[before_tx].frame;
+                let parsed = parse_frame(on_air).unwrap();
+                let aux = parsed.aux_security.unwrap();
+                assert_eq!(aux.key_id, KeyIdentifier::KeyIndex(key_id));
+                let fc = aux.frame_counter.unwrap();
+                let nonce = build_nonce(coord_ext, fc, SecurityLevel::EncMic32);
+                let mut decrypted = parsed.payload.to_vec();
+                ccm_star_decrypt(
+                    expected_key,
+                    &nonce,
+                    &on_air[..parsed.mhr_len],
+                    &mut decrypted,
+                    parsed.mic,
+                    SecurityLevel::EncMic32,
+                )
+                .expect("TX frame must decrypt under expected rotation key");
+                assert_eq!(decrypted.as_slice(), plaintext);
+                // Advance mock clock past active TX airtime before next TX.
+                rcp.hal_mut().now_us += 10_000;
+            };
+
+        // 1. Standard rotation window: key_id = 2 -> prev = 1, curr = 2, next = 3.
+        set_mac_keys(&mut rcp, 2, &prev_key, &curr_key, &next_key);
+        {
+            let pan = rcp.pan_config(Iid::Thread).unwrap();
+            assert_eq!(pan.key_for_id(1), Some(&prev_key));
+            assert_eq!(pan.key_for_id(2), Some(&curr_key));
+            assert_eq!(pan.key_for_id(3), Some(&next_key));
+            assert_eq!(pan.key_for_id(4), None);
+        }
+        verify_enh_ack_for_key(&mut rcp, 1, &prev_key, 0x10);
+        verify_enh_ack_for_key(&mut rcp, 2, &curr_key, 0x11);
+        verify_enh_ack_for_key(&mut rcp, 3, &next_key, 0x12);
+        verify_tx_for_key(&mut rcp, 1, &prev_key, 0x20);
+        verify_tx_for_key(&mut rcp, 2, &curr_key, 0x21);
+        verify_tx_for_key(&mut rcp, 3, &next_key, 0x22);
+
+        // Unknown key_id = 4 must reject TX with INVALID_STATE without advancing frame_counter.
+        let fc_before = rcp.pan_config(Iid::Thread).unwrap().frame_counter;
+        let bad_fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Extended,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(0x23),
+            dst_pan_id: None,
+            dst_addr: Addr::Extended(child_ext),
+            src_pan_id: None,
+            src_addr: Addr::Extended(coord_ext),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(4),
+                frame_counter: Some(0),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: &[0xAA, 0xBB, 0, 0, 0, 0],
+        };
+        let mut raw_bad = [0u8; 127];
+        let bad_len = build_frame(&bad_fb, &mut raw_bad).unwrap();
+        let tx_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: false,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut sp_bad = [0u8; 160];
+        let sp_bad_len = encode_stream_raw_tx(&raw_bad[..bad_len], &tx_meta, &mut sp_bad).unwrap();
+        let bad_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                8,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &sp_bad[..sp_bad_len],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(bad_resp.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_INVALID_STATE]
+        );
+        assert_eq!(
+            rcp.pan_config(Iid::Thread).unwrap().frame_counter,
+            fc_before
+        );
+
+        // 2. Wraparound at lower boundary: key_id = 1 -> prev = 128, curr = 1, next = 2.
+        assert_eq!(prev_mac_key_id(1), 128);
+        assert_eq!(next_mac_key_id(1), 2);
+        set_mac_keys(&mut rcp, 1, &prev_key, &curr_key, &next_key);
+        verify_enh_ack_for_key(&mut rcp, 128, &prev_key, 0x30);
+        verify_enh_ack_for_key(&mut rcp, 1, &curr_key, 0x31);
+        verify_enh_ack_for_key(&mut rcp, 2, &next_key, 0x32);
+        verify_tx_for_key(&mut rcp, 128, &prev_key, 0x33);
+
+        // 3. Wraparound at upper boundary: key_id = 128 -> prev = 127, curr = 128, next = 1.
+        assert_eq!(prev_mac_key_id(128), 127);
+        assert_eq!(next_mac_key_id(128), 1);
+        set_mac_keys(&mut rcp, 128, &prev_key, &curr_key, &next_key);
+        verify_enh_ack_for_key(&mut rcp, 127, &prev_key, 0x40);
+        verify_enh_ack_for_key(&mut rcp, 128, &curr_key, 0x41);
+        verify_enh_ack_for_key(&mut rcp, 1, &next_key, 0x42);
+        verify_tx_for_key(&mut rcp, 1, &next_key, 0x43);
+
+        // 4. SoftResetIid clears prev/curr/next keys.
+        rcp.soft_reset_iid(Iid::Thread);
+        let pan = rcp.pan_config(Iid::Thread).unwrap();
+        assert_eq!(pan.security_key, None);
+        assert_eq!(pan.security_key_prev, None);
+        assert_eq!(pan.security_key_next, None);
     }
 }
