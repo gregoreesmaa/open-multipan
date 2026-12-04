@@ -1,0 +1,197 @@
+/**
+ * @file rail_hal_shim.h
+ * @brief C ABI shim bridging Silicon Labs EFR32MG24 RAIL 2.x + CRYPTOACC/SE
+ *        to the pure-Rust `multipan_rcp::RadioHal` and
+ *        `ieee802154_core::aes_ccm::Aes128BlockCipher` traits.
+ *
+ * Design contract (Nabu Casa ZBT-2 / EFR32MG24B210F1536IM48):
+ * - RAIL is configured in promiscuous IEEE 802.15.4 2.4 GHz mode with
+ *   hardware auto-ACK DISABLED (`autoAckConfig.enable = false`) and hardware
+ *   address filtering bypassed. `multipan_rcp::MultipanRcp` owns all Multi-PAN
+ *   filtering, 256-entry O(1) `SourceMatchTable` FPB lookup, and Imm-Ack /
+ *   encrypted Thread 2015 Enh-Ack construction.
+ * - `RAIL_EVENT_RX_FIFO_ALMOST_FULL` (threshold = 24 bytes) acts as the
+ *   `BCMATCH` pre-EOF trigger, invoking `on_header_prefix` so ACK assembly and
+ *   CRYPTOACC AES-128-CCM* MIC generation finish inside the 152 us CPU budget
+ *   (`MAX_ACK_GEN_BUDGET_US`), leaving 40 us for RX->TX ramp inside the 192 us
+ *   IEEE 802.15.4 `aTurnaroundTime` window.
+ * - All frames passed across the TX boundary include the trailing 2-byte
+ *   IEEE 802.15.4 FCS-16 (PSDU <= 127 bytes).
+ */
+
+#ifndef OPEN_MULTIPAN_RAIL_HAL_SHIM_H
+#define OPEN_MULTIPAN_RAIL_HAL_SHIM_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** IEEE 802.15.4 `aTurnaroundTime` (12 symbols * 16 us = 192 us). */
+#define RAIL_HAL_A_TURNAROUND_TIME_US 192u
+
+/** Maximum IEEE 802.15.4 PHY PSDU length in bytes (including 2-byte FCS). */
+#define RAIL_HAL_MAX_PSDU_LEN 127u
+
+/**
+ * Pre-EOF header prefix threshold in bytes (`BCMATCH` equivalent).
+ * 24 bytes covers PHR (1) + FCF (2) + Seq (1) + Dst PAN (2) + Dst Ext (8) +
+ * Src Ext (8) + AuxSec Ctrl (1) + KeyId peek (1).
+ */
+#define RAIL_HAL_BCMATCH_THRESHOLD_BYTES 24u
+
+/**
+ * Status codes mapped 1-to-1 to `multipan_rcp::HalError`.
+ */
+typedef enum {
+    RAIL_HAL_OK = 0,
+    RAIL_HAL_ERR_CHANNEL_BUSY = 1,      /**< HalError::ChannelBusy */
+    RAIL_HAL_ERR_RADIO_BUSY = 2,        /**< HalError::RadioBusy */
+    RAIL_HAL_ERR_TX_DEADLINE_MISSED = 3,/**< HalError::TxDeadlineMissed */
+    RAIL_HAL_ERR_FRAME_TOO_LONG = 4,    /**< HalError::FrameTooLong */
+    RAIL_HAL_ERR_RADIO_DISABLED = 5,    /**< HalError::RadioDisabled */
+    RAIL_HAL_ERR_HARDWARE_FAULT = 6,    /**< HalError::HardwareFault */
+} rail_hal_status_t;
+
+/**
+ * Asynchronous DMA TX completion poll state mapped to
+ * `Option<Result<(), multipan_rcp::HalError>>`.
+ */
+typedef enum {
+    RAIL_HAL_TX_IN_FLIGHT = 0,          /**< None (idle or TX still active) */
+    RAIL_HAL_TX_COMPLETE_OK = 1,        /**< Some(Ok(())) */
+    RAIL_HAL_TX_COMPLETE_CHANNEL_BUSY = 2, /**< Some(Err(HalError::ChannelBusy)) */
+    RAIL_HAL_TX_COMPLETE_FAULT = 3,     /**< Some(Err(HalError::HardwareFault)) */
+} rail_hal_tx_poll_t;
+
+/**
+ * IEEE 802.15.4 CSMA-CA parameters matching `multipan_rcp::CsmaParams`.
+ */
+typedef struct {
+    uint8_t max_backoffs;
+    uint8_t min_be;
+    uint8_t max_be;
+    bool cca_enabled;
+} rail_hal_csma_t;
+
+/**
+ * Radio ISR callback table registered by Rust so RAIL interrupts dispatch
+ * directly into `multipan_rcp::MultipanRcp` with minimal latency.
+ *
+ * All callbacks execute in RAIL radio ISR context (high NVIC priority).
+ */
+typedef struct {
+    /** Invoked on SFD/PHR detection (`RAIL_EVENT_RX_SYNC1_DETECT`). */
+    void (*on_rx_frame_start)(void *ctx);
+
+    /**
+     * Invoked when the first `prefix_len` PSDU bytes are in the RX FIFO
+     * (`BCMATCH` pre-EOF trigger via `RAIL_EVENT_RX_FIFO_ALMOST_FULL`).
+     * `rx_start_us` is the SFD/PHR timestamp; `phr_psdu_len` is the PHR length.
+     */
+    void (*on_header_prefix)(
+        void *ctx,
+        const uint8_t *prefix,
+        size_t prefix_len,
+        uint64_t rx_start_us,
+        uint8_t phr_psdu_len);
+
+    /**
+     * Invoked on complete packet reception (`RAIL_EVENT_RX_PACKET_RECEIVED`).
+     * `psdu` contains `psdu_len` bytes including trailing 2-byte FCS-16.
+     * `rx_end_us` is the hardware packet-end timestamp used to compute
+     * `rx_end_us + 192` for Imm-Ack / Enh-Ack transmission.
+     */
+    void (*on_frame_received)(
+        void *ctx,
+        const uint8_t *psdu,
+        size_t psdu_len,
+        uint64_t rx_end_us,
+        int8_t rssi_dbm,
+        uint8_t lqi);
+
+    /**
+     * Invoked on aborted/corrupted reception (`RAIL_EVENT_RX_PACKET_ABORTED`,
+     * `RAIL_EVENT_RX_FRAME_ERROR`, or `RAIL_EVENT_RX_FIFO_OVERFLOW`).
+     */
+    void (*on_rx_abort)(void *ctx);
+
+    /** Opaque context pointer passed verbatim to every callback. */
+    void *ctx;
+} rail_hal_rx_callbacks_t;
+
+/**
+ * Initialize RAIL for IEEE 802.15.4 2.4 GHz promiscuous Multi-PAN operation,
+ * disable hardware auto-ACK, configure the BCMATCH RX FIFO threshold, and
+ * enter RX on `initial_channel` (11..=26).
+ */
+rail_hal_status_t rail_hal_init(
+    const rail_hal_rx_callbacks_t *callbacks,
+    uint8_t initial_channel,
+    int8_t initial_tx_power_dbm);
+
+/**
+ * Returns a monotonic 64-bit microsecond radio timestamp derived from
+ * `RAIL_GetTime()` with atomic 32-bit wrap-around extension.
+ */
+uint64_t rail_hal_now_us(void);
+
+/** Tunes the EFR32MG24 transceiver to IEEE 802.15.4 channel `channel` (11..=26). */
+void rail_hal_set_channel(uint8_t channel);
+
+/** Sets the PA transmit output power in dBm (converted to deci-dBm for RAIL). */
+void rail_hal_set_tx_power(int8_t dbm);
+
+/** Performs a single-shot Clear Channel Assessment (`RAIL_GetRssi` vs threshold). */
+bool rail_hal_cca_clear(void);
+
+/** Transmits `frame` (`len` bytes, including 2-byte FCS) immediately without CCA. */
+rail_hal_status_t rail_hal_transmit_immediate(const uint8_t *frame, size_t len);
+
+/**
+ * Schedules `frame` (`len` bytes, including 2-byte FCS) to begin over-the-air TX
+ * at exact 64-bit hardware timestamp `tx_time_us` (used for 192 us Imm-Ack / Enh-Ack).
+ */
+rail_hal_status_t rail_hal_transmit_at(uint64_t tx_time_us, const uint8_t *frame, size_t len);
+
+/**
+ * Atomic hardware CCA/CSMA-CA + TX via `RAIL_StartCcaCsmaTx` (or scheduled
+ * `RAIL_StartScheduledCcaCsmaTx` when `has_tx_time` is true), eliminating
+ * software TOCTOU between CCA and TX ramp-up.
+ */
+rail_hal_status_t rail_hal_transmit_with_cca(
+    bool has_tx_time,
+    uint64_t tx_time_us,
+    const uint8_t *frame,
+    size_t len,
+    const rail_hal_csma_t *csma);
+
+/** Radio ISR lifecycle hook invoked on frame reception start (coex/DMA prep). */
+void rail_hal_on_rx_frame_start(void);
+
+/** Radio ISR lifecycle hook invoked on frame reception end/abort (release RX handle). */
+void rail_hal_on_rx_frame_end(void);
+
+/** Non-blocking poll for asynchronous DMA TX completion. */
+rail_hal_tx_poll_t rail_hal_poll_tx_complete(void);
+
+/**
+ * Hardware AES-128-ECB encryption of `num_blocks` contiguous 16-byte blocks
+ * in place using the EFR32MG24 CRYPTOACC / Secure Element (`sl_se_aes_crypt_ecb`).
+ *
+ * Used by `Efr32CryptoAccAes` implementing `ieee802154_core::aes_ccm::Aes128BlockCipher`
+ * to accelerate Thread 2015 Enh-Ack CCM* MIC computation inside the 152 us budget.
+ */
+rail_hal_status_t efr32_cryptoacc_aes128_ecb_encrypt_blocks(
+    const uint8_t key[16],
+    uint8_t *blocks,
+    size_t num_blocks);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OPEN_MULTIPAN_RAIL_HAL_SHIM_H */

@@ -44,6 +44,12 @@ jobs:
           -p multipan-rcp
           --no-default-features
 
+      - name: Check Cortex-M33 (EFR32MG24) no_std target
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          rustup target add thumbv8m.main-none-eabihf
+          cargo check --target thumbv8m.main-none-eabihf -p ieee802154-core -p multipan-rcp --no-default-features
+
       - name: Check embedded crates with all features
         run: >
           cargo check

@@ -1,0 +1,572 @@
+/**
+ * @file rail_hal_shim.c
+ * @brief Silicon Labs EFR32MG24 RAIL 2.x + CRYPTOACC/SE implementation of
+ *        `rail_hal_shim.h` for `open-multipan`.
+ *
+ * Compile with `-DEFR32MG24_GSDK_PRESENT` inside a Simplicity SDK / Gecko SDK
+ * project (Cortex-M33 `thumbv8m.main-none-eabihf`) that links `librail_efr32xg24`
+ * and `sl_se_manager`. Without `-DEFR32MG24_GSDK_PRESENT`, the file compiles
+ * as a clean diagnostic stub so syntax and ABI checks can run on host toolchains.
+ */
+
+#include "rail_hal_shim.h"
+
+#include <string.h>
+
+#ifdef EFR32MG24_GSDK_PRESENT
+#include "em_core.h"
+#include "rail.h"
+#include "rail_ieee802154.h"
+#include "sl_se_manager.h"
+#include "sl_se_manager_cipher.h"
+#endif
+
+/** Default IEEE 802.15.4 2.4 GHz CCA energy-detect threshold (-75 dBm). */
+#define RAIL_HAL_CCA_THRESHOLD_DBM (-75)
+
+/** TX FIFO buffer size (power of 2, >= 64 and >= 128 + PHR). */
+#define RAIL_HAL_TX_FIFO_BYTES 256u
+
+/** Minimum lead time (us) required by RAIL for scheduled TX ramp-up. */
+#define RAIL_HAL_MIN_SCHEDULE_LEAD_US 30u
+
+static rail_hal_rx_callbacks_t g_callbacks;
+static uint8_t g_active_channel = 15u;
+static int8_t g_active_tx_power_dbm = 0;
+static volatile rail_hal_tx_poll_t g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+static volatile bool g_initialized = false;
+
+/* 32-bit RAIL_GetTime() -> 64-bit monotonic microsecond extension state. */
+static uint32_t g_last_rail_time_32 = 0u;
+static uint64_t g_time_high_32 = 0u;
+
+#ifdef EFR32MG24_GSDK_PRESENT
+
+static RAIL_Handle_t g_rail_handle = NULL;
+static uint8_t g_tx_fifo[RAIL_HAL_TX_FIFO_BYTES] __attribute__((aligned(4)));
+static uint8_t g_rx_scratch[RAIL_HAL_MAX_PSDU_LEN + 1u];
+static volatile bool g_bcmatch_fired = false;
+static volatile uint64_t g_rx_start_us = 0u;
+
+/**
+ * Extend 32-bit `RAIL_GetTime()` (wraps every ~71.58 minutes) into a monotonic
+ * 64-bit microsecond counter under an IRQ-safe critical section.
+ */
+static uint64_t extend_rail_time_us(uint32_t now32)
+{
+    CORE_DECLARE_IRQ_STATE;
+    CORE_ENTER_ATOMIC();
+    if (now32 < g_last_rail_time_32) {
+        g_time_high_32 += (1ULL << 32);
+    }
+    g_last_rail_time_32 = now32;
+    uint64_t full = g_time_high_32 | (uint64_t)now32;
+    CORE_EXIT_ATOMIC();
+    return full;
+}
+
+static rail_hal_status_t map_rail_status(RAIL_Status_t st)
+{
+    switch (st) {
+        case RAIL_STATUS_NO_ERROR:
+            return RAIL_HAL_OK;
+        case RAIL_STATUS_INVALID_STATE:
+            return RAIL_HAL_ERR_RADIO_BUSY;
+        case RAIL_STATUS_INVALID_PARAMETER:
+            return RAIL_HAL_ERR_HARDWARE_FAULT;
+        default:
+            return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
+}
+
+/**
+ * Write IEEE 802.15.4 PHR + PSDU into RAIL's TX FIFO.
+ *
+ * `RadioHal` frames include the trailing 2-byte IEEE 802.15.4 FCS-16.
+ * RAIL appends hardware CRC-16-CCITT when `RAIL_TX_OPTION_NONE` is used, so we
+ * strip the software FCS (writing `len - 2` payload bytes with PHR = `len`).
+ * If your RAIL PHY config disables hardware CRC (`RAIL_TX_OPTION_REMOVE_CRC`),
+ * write all `len` bytes verbatim instead.
+ */
+static rail_hal_status_t load_tx_fifo(const uint8_t *frame, size_t len)
+{
+    if (frame == NULL || len < 3u) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
+    if (len > RAIL_HAL_MAX_PSDU_LEN) {
+        return RAIL_HAL_ERR_FRAME_TOO_LONG;
+    }
+
+    RAIL_ResetFifo(g_rail_handle, true, false);
+
+    uint8_t phr = (uint8_t)len; /* IEEE 802.15.4 PHR = PSDU length incl. 2B FCS */
+    size_t body_len = len - 2u; /* Hardware appends matching IEEE 802.15.4 FCS */
+
+    if (RAIL_WriteTxFifo(g_rail_handle, &phr, 1u, true) != 1u) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
+    if (RAIL_WriteTxFifo(g_rail_handle, frame, (uint16_t)body_len, false) != body_len) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
+    return RAIL_HAL_OK;
+}
+
+/**
+ * Primary RAIL radio interrupt callback (runs at high NVIC priority).
+ */
+static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
+{
+    /* 1. Frame start (SFD/PHR detected): latch rx_start_us and arm BCMATCH. */
+    if ((events & RAIL_EVENT_RX_SYNC1_DETECT) != 0u) {
+        g_rx_start_us = extend_rail_time_us(RAIL_GetTime());
+        g_bcmatch_fired = false;
+        if (g_callbacks.on_rx_frame_start != NULL) {
+            g_callbacks.on_rx_frame_start(g_callbacks.ctx);
+        }
+    }
+
+    /* 2. BCMATCH pre-EOF trigger: peek PHR + MHR prefix while payload is still on air. */
+    if ((events & RAIL_EVENT_RX_FIFO_ALMOST_FULL) != 0u && !g_bcmatch_fired) {
+        g_bcmatch_fired = true;
+        uint16_t avail = RAIL_GetRxFifoBytesAvailable(handle);
+        if (avail >= 4u) {
+            uint16_t peek_len = avail > (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u)
+                ? (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u)
+                : avail;
+            uint16_t got = RAIL_PeekRxPacket(
+                handle,
+                RAIL_RX_PACKET_HANDLE_OLDEST,
+                g_rx_scratch,
+                peek_len,
+                0u);
+            if (got >= 4u && g_callbacks.on_header_prefix != NULL) {
+                uint8_t phr_psdu_len = g_rx_scratch[0] & 0x7Fu;
+                g_callbacks.on_header_prefix(
+                    g_callbacks.ctx,
+                    &g_rx_scratch[1],
+                    (size_t)(got - 1u),
+                    g_rx_start_us,
+                    phr_psdu_len);
+            }
+        }
+    }
+
+    /* 3. Complete packet received (EOF): extract hardware packet-end timestamp + PSDU. */
+    if ((events & RAIL_EVENT_RX_PACKET_RECEIVED) != 0u) {
+        RAIL_RxPacketInfo_t pkt_info;
+        RAIL_RxPacketHandle_t pkt_handle = RAIL_GetRxPacketInfo(
+            handle,
+            RAIL_RX_PACKET_HANDLE_NEWEST,
+            &pkt_info);
+
+        if (pkt_handle != RAIL_RX_PACKET_HANDLE_INVALID) {
+            RAIL_RxPacketDetails_t details = {
+                .timeReceived = {
+                    .timePosition = RAIL_PACKET_TIME_AT_PACKET_END,
+                    .totalPacketBytes = pkt_info.packetBytes,
+                },
+            };
+            RAIL_Status_t det_st = RAIL_GetRxPacketDetailsAlt(handle, pkt_handle, &details);
+            uint64_t rx_end_us = (det_st == RAIL_STATUS_NO_ERROR)
+                ? extend_rail_time_us(details.timeReceived.packetTime)
+                : extend_rail_time_us(RAIL_GetTime());
+
+            /* Copy PHR + PSDU (packetBytes includes 1-byte PHR). */
+            uint16_t total = pkt_info.packetBytes;
+            if (total >= 2u && total <= (RAIL_HAL_MAX_PSDU_LEN + 1u)) {
+                RAIL_CopyRxPacket(g_rx_scratch, &pkt_info);
+                size_t psdu_len = (size_t)(total - 1u);
+                if (g_callbacks.on_frame_received != NULL) {
+                    g_callbacks.on_frame_received(
+                        g_callbacks.ctx,
+                        &g_rx_scratch[1],
+                        psdu_len,
+                        rx_end_us,
+                        details.rssi,
+                        details.lqi);
+                }
+            } else if (g_callbacks.on_rx_abort != NULL) {
+                g_callbacks.on_rx_abort(g_callbacks.ctx);
+            }
+
+            RAIL_ReleaseRxPacket(handle, pkt_handle);
+        }
+        g_bcmatch_fired = false;
+    }
+
+    /* 4. RX abort / frame error / FIFO overflow: cancel any pending BCMATCH ACK plan. */
+    if ((events & (RAIL_EVENT_RX_PACKET_ABORTED
+                   | RAIL_EVENT_RX_FRAME_ERROR
+                   | RAIL_EVENT_RX_FIFO_OVERFLOW)) != 0u) {
+        g_bcmatch_fired = false;
+        if (g_callbacks.on_rx_abort != NULL) {
+            g_callbacks.on_rx_abort(g_callbacks.ctx);
+        }
+    }
+
+    /* 5. Asynchronous DMA TX completion events. */
+    if ((events & RAIL_EVENT_TX_PACKET_SENT) != 0u) {
+        g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
+    } else if ((events & RAIL_EVENT_TX_CHANNEL_BUSY) != 0u) {
+        g_tx_poll_state = RAIL_HAL_TX_COMPLETE_CHANNEL_BUSY;
+    } else if ((events & (RAIL_EVENT_TX_ABORTED
+                          | RAIL_EVENT_TX_BLOCKED
+                          | RAIL_EVENT_TX_UNDERFLOW
+                          | RAIL_EVENT_TX_SCHEDULED_TX_MISSED)) != 0u) {
+        g_tx_poll_state = RAIL_HAL_TX_COMPLETE_FAULT;
+    }
+}
+
+#endif /* EFR32MG24_GSDK_PRESENT */
+
+rail_hal_status_t rail_hal_init(
+    const rail_hal_rx_callbacks_t *callbacks,
+    uint8_t initial_channel,
+    int8_t initial_tx_power_dbm)
+{
+    if (callbacks != NULL) {
+        g_callbacks = *callbacks;
+    } else {
+        memset(&g_callbacks, 0, sizeof(g_callbacks));
+    }
+    g_active_channel = (initial_channel >= 11u && initial_channel <= 26u) ? initial_channel : 15u;
+    g_active_tx_power_dbm = initial_tx_power_dbm;
+    g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+    g_last_rail_time_32 = 0u;
+    g_time_high_32 = 0u;
+
+#ifdef EFR32MG24_GSDK_PRESENT
+    static RAIL_Config_t rail_cfg = {
+        .eventsCallback = &rail_event_handler,
+    };
+
+    g_rail_handle = RAIL_Init(&rail_cfg, NULL);
+    if (g_rail_handle == NULL) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
+
+    if (RAIL_SetTxFifo(g_rail_handle, g_tx_fifo, 0u, RAIL_HAL_TX_FIFO_BYTES)
+        < RAIL_HAL_TX_FIFO_BYTES) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
+
+    /* Configure IEEE 802.15.4 2.4 GHz PHY with promiscuous mode & NO hardware auto-ACK. */
+    RAIL_IEEE802154_Config_t cfg_154 = {
+        .addresses = NULL,
+        .ackConfig = {
+            .enable = false, /* MultipanRcp owns Imm-Ack & encrypted Enh-Ack */
+            .ackTimeout = 0u,
+            .rxTransitions = {
+                .success = RAIL_RF_STATE_RX,
+                .error = RAIL_RF_STATE_RX,
+            },
+            .txTransitions = {
+                .success = RAIL_RF_STATE_RX,
+                .error = RAIL_RF_STATE_RX,
+            },
+        },
+        .timings = {
+            .idleToTx = 100u,
+            .idleToRx = 100u,
+            .rxToTx = RAIL_HAL_A_TURNAROUND_TIME_US,
+            .txToRx = RAIL_HAL_A_TURNAROUND_TIME_US,
+            .rxSearchTimeout = 0u,
+            .txToRxSearchTimeout = 0u,
+        },
+        .framesMask = RAIL_IEEE802154_ACCEPT_STANDARD_FRAMES,
+        .promiscuousMode = true,
+        .isPanCoordinator = false,
+        .defaultFramePendingInOutgoingAcks = false,
+    };
+
+    if (RAIL_IEEE802154_Init(g_rail_handle, &cfg_154) != RAIL_STATUS_NO_ERROR) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
+    if (RAIL_IEEE802154_Config2p4GHzRadio(g_rail_handle) != RAIL_STATUS_NO_ERROR) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
+    (void)RAIL_IEEE802154_SetPromiscuousMode(g_rail_handle, true);
+
+    /* Keep raw FCS bytes in RX FIFO so MultipanRcp::on_frame_received verifies FCS-16. */
+    (void)RAIL_ConfigRxOptions(
+        g_rail_handle,
+        RAIL_RX_OPTION_STORE_CRC,
+        RAIL_RX_OPTION_STORE_CRC);
+
+    /* Arm BCMATCH pre-EOF threshold (1 byte PHR + 24 bytes header prefix). */
+    (void)RAIL_SetRxFifoThreshold(g_rail_handle, RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u);
+
+    RAIL_Events_t mask =
+        RAIL_EVENT_RX_SYNC1_DETECT
+        | RAIL_EVENT_RX_FIFO_ALMOST_FULL
+        | RAIL_EVENT_RX_PACKET_RECEIVED
+        | RAIL_EVENT_RX_PACKET_ABORTED
+        | RAIL_EVENT_RX_FRAME_ERROR
+        | RAIL_EVENT_RX_FIFO_OVERFLOW
+        | RAIL_EVENT_TX_PACKET_SENT
+        | RAIL_EVENT_TX_CHANNEL_BUSY
+        | RAIL_EVENT_TX_ABORTED
+        | RAIL_EVENT_TX_BLOCKED
+        | RAIL_EVENT_TX_UNDERFLOW
+        | RAIL_EVENT_TX_SCHEDULED_TX_MISSED;
+    (void)RAIL_ConfigEvents(g_rail_handle, RAIL_EVENTS_ALL, mask);
+
+    rail_hal_set_tx_power(g_active_tx_power_dbm);
+    if (RAIL_StartRx(g_rail_handle, g_active_channel, NULL) != RAIL_STATUS_NO_ERROR) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
+#endif
+
+    g_initialized = true;
+    return RAIL_HAL_OK;
+}
+
+uint64_t rail_hal_now_us(void)
+{
+#ifdef EFR32MG24_GSDK_PRESENT
+    if (g_rail_handle == NULL) {
+        return 0u;
+    }
+    return extend_rail_time_us(RAIL_GetTime());
+#else
+    return g_time_high_32;
+#endif
+}
+
+void rail_hal_set_channel(uint8_t channel)
+{
+    if (channel < 11u || channel > 26u) {
+        return;
+    }
+    g_active_channel = channel;
+#ifdef EFR32MG24_GSDK_PRESENT
+    if (g_rail_handle != NULL) {
+        (void)RAIL_StartRx(g_rail_handle, g_active_channel, NULL);
+    }
+#endif
+}
+
+void rail_hal_set_tx_power(int8_t dbm)
+{
+    g_active_tx_power_dbm = dbm;
+#ifdef EFR32MG24_GSDK_PRESENT
+    if (g_rail_handle != NULL) {
+        /* RAIL uses deci-dBm (tenths of a dBm). */
+        (void)RAIL_SetTxPowerDbm(g_rail_handle, (RAIL_TxPower_t)((int16_t)dbm * 10));
+    }
+#endif
+}
+
+bool rail_hal_cca_clear(void)
+{
+#ifdef EFR32MG24_GSDK_PRESENT
+    if (g_rail_handle == NULL) {
+        return false;
+    }
+    /* RAIL_GetRssi returns quarter-dBm; wait=true samples the active RX channel. */
+    int16_t rssi_qdbm = RAIL_GetRssi(g_rail_handle, true);
+    if (rssi_qdbm == RAIL_RSSI_INVALID) {
+        return false;
+    }
+    return (rssi_qdbm / 4) < RAIL_HAL_CCA_THRESHOLD_DBM;
+#else
+    return g_initialized;
+#endif
+}
+
+rail_hal_status_t rail_hal_transmit_immediate(const uint8_t *frame, size_t len)
+{
+    if (!g_initialized) {
+        return RAIL_HAL_ERR_RADIO_DISABLED;
+    }
+    if (len > RAIL_HAL_MAX_PSDU_LEN) {
+        return RAIL_HAL_ERR_FRAME_TOO_LONG;
+    }
+
+#ifdef EFR32MG24_GSDK_PRESENT
+    rail_hal_status_t st = load_tx_fifo(frame, len);
+    if (st != RAIL_HAL_OK) {
+        return st;
+    }
+    g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+    return map_rail_status(
+        RAIL_StartTx(g_rail_handle, g_active_channel, RAIL_TX_OPTIONS_DEFAULT, NULL));
+#else
+    (void)frame;
+    g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
+    return RAIL_HAL_OK;
+#endif
+}
+
+rail_hal_status_t rail_hal_transmit_at(uint64_t tx_time_us, const uint8_t *frame, size_t len)
+{
+    if (!g_initialized) {
+        return RAIL_HAL_ERR_RADIO_DISABLED;
+    }
+    if (len > RAIL_HAL_MAX_PSDU_LEN) {
+        return RAIL_HAL_ERR_FRAME_TOO_LONG;
+    }
+
+    uint64_t now = rail_hal_now_us();
+    if (tx_time_us < now + RAIL_HAL_MIN_SCHEDULE_LEAD_US) {
+        return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
+    }
+
+#ifdef EFR32MG24_GSDK_PRESENT
+    rail_hal_status_t st = load_tx_fifo(frame, len);
+    if (st != RAIL_HAL_OK) {
+        return st;
+    }
+    RAIL_ScheduleTxConfig_t sched = {
+        .when = (RAIL_Time_t)(tx_time_us & 0xFFFFFFFFULL),
+        .mode = RAIL_TIME_ABSOLUTE,
+        .txDuringRx = RAIL_SCHEDULED_TX_DURING_RX_POSTPONE_TX,
+    };
+    g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+    RAIL_Status_t rst = RAIL_StartScheduledTx(
+        g_rail_handle,
+        g_active_channel,
+        RAIL_TX_OPTIONS_DEFAULT,
+        &sched,
+        NULL);
+    if (rst == RAIL_STATUS_SCHED_ERROR) {
+        return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
+    }
+    return map_rail_status(rst);
+#else
+    (void)frame;
+    g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
+    return RAIL_HAL_OK;
+#endif
+}
+
+rail_hal_status_t rail_hal_transmit_with_cca(
+    bool has_tx_time,
+    uint64_t tx_time_us,
+    const uint8_t *frame,
+    size_t len,
+    const rail_hal_csma_t *csma)
+{
+    if (!g_initialized) {
+        return RAIL_HAL_ERR_RADIO_DISABLED;
+    }
+    if (len > RAIL_HAL_MAX_PSDU_LEN) {
+        return RAIL_HAL_ERR_FRAME_TOO_LONG;
+    }
+    if (csma == NULL || !csma->cca_enabled) {
+        return has_tx_time
+            ? rail_hal_transmit_at(tx_time_us, frame, len)
+            : rail_hal_transmit_immediate(frame, len);
+    }
+
+#ifdef EFR32MG24_GSDK_PRESENT
+    rail_hal_status_t st = load_tx_fifo(frame, len);
+    if (st != RAIL_HAL_OK) {
+        return st;
+    }
+
+    RAIL_CsmaConfig_t rail_csma = RAIL_CSMA_CONFIG_802_15_4_2003_2p4_GHz_OQPSK_CSMA;
+    rail_csma.csmaMinBoExp = csma->min_be;
+    rail_csma.csmaMaxBoExp = csma->max_be;
+    rail_csma.csmaTries = (uint8_t)(csma->max_backoffs + 1u);
+    rail_csma.ccaThreshold = RAIL_HAL_CCA_THRESHOLD_DBM;
+
+    g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+
+    if (has_tx_time) {
+        uint64_t now = rail_hal_now_us();
+        if (tx_time_us < now + RAIL_HAL_MIN_SCHEDULE_LEAD_US) {
+            return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
+        }
+        RAIL_ScheduleTxConfig_t sched = {
+            .when = (RAIL_Time_t)(tx_time_us & 0xFFFFFFFFULL),
+            .mode = RAIL_TIME_ABSOLUTE,
+            .txDuringRx = RAIL_SCHEDULED_TX_DURING_RX_POSTPONE_TX,
+        };
+        RAIL_Status_t rst = RAIL_StartScheduledCcaCsmaTx(
+            g_rail_handle,
+            g_active_channel,
+            RAIL_TX_OPTIONS_DEFAULT,
+            &sched,
+            &rail_csma,
+            NULL);
+        if (rst == RAIL_STATUS_SCHED_ERROR) {
+            return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
+        }
+        return map_rail_status(rst);
+    }
+
+    return map_rail_status(RAIL_StartCcaCsmaTx(
+        g_rail_handle,
+        g_active_channel,
+        RAIL_TX_OPTIONS_DEFAULT,
+        &rail_csma,
+        NULL));
+#else
+    (void)has_tx_time;
+    (void)tx_time_us;
+    (void)frame;
+    g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
+    return RAIL_HAL_OK;
+#endif
+}
+
+void rail_hal_on_rx_frame_start(void)
+{
+    /* Hook for PTA/coexistence RHO assertion or RX LED toggle if wired. */
+}
+
+void rail_hal_on_rx_frame_end(void)
+{
+    /* RAIL auto-transitions back to RX per `rxTransitions.success = RAIL_RF_STATE_RX`. */
+}
+
+rail_hal_tx_poll_t rail_hal_poll_tx_complete(void)
+{
+    rail_hal_tx_poll_t st = g_tx_poll_state;
+    if (st != RAIL_HAL_TX_IN_FLIGHT) {
+        g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+    }
+    return st;
+}
+
+rail_hal_status_t efr32_cryptoacc_aes128_ecb_encrypt_blocks(
+    const uint8_t key[16],
+    uint8_t *blocks,
+    size_t num_blocks)
+{
+    if (key == NULL || blocks == NULL || num_blocks == 0u) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
+
+#ifdef EFR32MG24_GSDK_PRESENT
+    sl_se_command_context_t cmd_ctx;
+    if (sl_se_init_command_context(&cmd_ctx) != SL_STATUS_OK) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
+
+    sl_se_key_descriptor_t key_desc = {
+        .type = SL_SE_KEY_TYPE_AES_128,
+        .size = 16u,
+        .storage.method = SL_SE_KEY_STORAGE_EXTERNAL_PLAINTEXT,
+        .storage.location.buffer.pointer = (uint8_t *)key,
+        .storage.location.buffer.size = 16u,
+    };
+
+    sl_status_t st = sl_se_aes_crypt_ecb(
+        &cmd_ctx,
+        &key_desc,
+        SL_SE_ENCRYPT,
+        num_blocks * 16u,
+        blocks,
+        blocks);
+
+    (void)sl_se_deinit_command_context(&cmd_ctx);
+    return (st == SL_STATUS_OK) ? RAIL_HAL_OK : RAIL_HAL_ERR_HARDWARE_FAULT;
+#else
+    (void)key;
+    (void)blocks;
+    (void)num_blocks;
+    return RAIL_HAL_ERR_RADIO_DISABLED;
+#endif
+}

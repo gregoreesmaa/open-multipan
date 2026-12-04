@@ -1,0 +1,764 @@
+#!/usr/bin/env python3
+"""ZBT-2 Tier 3 Canary & Soak Go/No-Go Evaluator.
+
+Stdlib-only Python 3 script that parses a soak/canary CSV log (matching
+``docker/run_soak.sh`` output) and evaluates the Tier 3 Go/No-Go thresholds:
+
+  - Thread dropouts : == 0
+  - VmRSS slope     : < 64.0 KB/hr (OLS linear regression)
+  - FD delta        : <= 2 (final - initial open FDs)
+  - p99 RTT         : < 150.0 ms
+
+Exits 0 on GO, 1 on NO-GO, and 2 on CLI usage errors.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import dataclasses
+import datetime as dt
+import math
+import pathlib
+import sys
+import tempfile
+from typing import Dict, List, Optional, Sequence, Tuple
+
+# Default Tier 3 Go/No-Go thresholds
+DEFAULT_MAX_DROPOUTS = 0
+DEFAULT_MAX_RSS_SLOPE_KB_PER_HR = 64.0
+DEFAULT_MAX_FD_DELTA = 2
+DEFAULT_MAX_P99_RTT_MS = 150.0
+
+HEALTHY_THREAD_STATES = frozenset({"leader", "router", "child"})
+
+# Flexible column aliases so the evaluator stays compatible with docker/run_soak.sh
+# and any live ZBT-2 canary collectors.
+TIME_COLUMNS = (
+    "elapsed_s",
+    "elapsed_sec",
+    "elapsed_seconds",
+    "time_s",
+    "timestamp",
+    "timestamp_utc",
+    "ts",
+)
+RSS_COLUMNS = (
+    "leader_rss_kb",
+    "vm_rss_kb",
+    "vmrss_kb",
+    "rss_kb",
+    "vm_rss",
+    "vmrss",
+    "rss",
+    "mem_rss_kb",
+    "otbr_rss_kb",
+    "bridge_rss_kb",
+)
+FD_COLUMNS = (
+    "leader_fds",
+    "fd_count",
+    "open_fds",
+    "fds",
+    "num_fds",
+    "otbr_fds",
+    "bridge_fds",
+)
+RTT_COLUMNS = (
+    "rtt_ms",
+    "sed1_rtt_ms",
+    "sed2_rtt_ms",
+    "ping_rtt_ms",
+    "ping_avg_ms",
+    "latency_ms",
+    "p99_rtt_ms",
+    "rtt_p99_ms",
+)
+DROPOUT_COUNT_COLUMNS = (
+    "thread_dropouts",
+    "dropouts",
+    "thread_dropout",
+    "dropout_count",
+)
+THREAD_STATE_COLUMNS = (
+    "leader_state",
+    "thread_state",
+    "ot_state",
+    "state",
+)
+PING_OK_COLUMNS = (
+    "ping_ok",
+    "thread_ping_ok",
+)
+PING_LOSS_COLUMNS = (
+    "ping_loss_pct",
+    "packet_loss_pct",
+    "ping_loss",
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class Thresholds:
+    max_dropouts: int = DEFAULT_MAX_DROPOUTS
+    max_rss_slope_kb_per_hr: float = DEFAULT_MAX_RSS_SLOPE_KB_PER_HR
+    max_fd_delta: int = DEFAULT_MAX_FD_DELTA
+    max_p99_rtt_ms: float = DEFAULT_MAX_P99_RTT_MS
+
+
+@dataclasses.dataclass(frozen=True)
+class EvaluationResult:
+    source_path: str
+    sample_count: int
+    duration_seconds: float
+    duration_hours: float
+    # Thread dropouts
+    thread_dropouts: int
+    dropout_details: List[str]
+    dropouts_pass: bool
+    # VmRSS
+    rss_start_kb: Optional[float]
+    rss_end_kb: Optional[float]
+    rss_min_kb: Optional[float]
+    rss_max_kb: Optional[float]
+    rss_slope_kb_per_hr: Optional[float]
+    rss_pass: bool
+    # Open FDs
+    fd_start: Optional[int]
+    fd_end: Optional[int]
+    fd_peak: Optional[int]
+    fd_delta: Optional[int]
+    fd_pass: bool
+    # RTT
+    rtt_count: int
+    rtt_min_ms: Optional[float]
+    rtt_p50_ms: Optional[float]
+    rtt_p95_ms: Optional[float]
+    rtt_p99_ms: Optional[float]
+    rtt_max_ms: Optional[float]
+    rtt_pass: bool
+    # Overall
+    go: bool
+    reasons: List[str]
+
+
+def _find_column(fieldnames: Sequence[str], candidates: Sequence[str]) -> Optional[str]:
+    lower_map: Dict[str, str] = {name.strip().lower(): name for name in fieldnames}
+    for cand in candidates:
+        if cand in lower_map:
+            return lower_map[cand]
+    return None
+
+
+def _parse_timestamp_seconds(raw: str) -> float:
+    text = raw.strip()
+    if not text:
+        raise ValueError("empty timestamp")
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    parsed = dt.datetime.fromisoformat(iso)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
+
+def _parse_optional_float(raw: Optional[str]) -> Optional[float]:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text or text.lower() in {"na", "n/a", "nan", "none", "null", "-"}:
+        return None
+    val = float(text)
+    if math.isnan(val) or math.isinf(val):
+        return None
+    return val
+
+
+def _parse_optional_int(raw: Optional[str]) -> Optional[int]:
+    val = _parse_optional_float(raw)
+    if val is None:
+        return None
+    return int(round(val))
+
+
+def _ols_slope(xs: Sequence[float], ys: Sequence[float]) -> Optional[float]:
+    """Ordinary least squares slope dy/dx. Returns None if fewer than 2 points or zero x-variance."""
+    n = len(xs)
+    if n < 2 or n != len(ys):
+        return None
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    sxx = sum((x - mean_x) ** 2 for x in xs)
+    if sxx <= 0.0:
+        return None
+    sxy = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    return sxy / sxx
+
+
+def _percentile(values: Sequence[float], pct: float) -> Optional[float]:
+    """Linear-interpolated percentile (matches numpy.percentile default)."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (pct / 100.0) * (len(ordered) - 1)
+    lo = int(math.floor(rank))
+    hi = int(math.ceil(rank))
+    if lo == hi:
+        return ordered[lo]
+    frac = rank - lo
+    return ordered[lo] + frac * (ordered[hi] - ordered[lo])
+
+
+def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) -> EvaluationResult:
+    """Parse a soak/canary CSV and evaluate all Tier 3 Go/No-Go criteria."""
+    reasons: List[str] = []
+
+    if not csv_path.is_file():
+        return EvaluationResult(
+            source_path=str(csv_path),
+            sample_count=0,
+            duration_seconds=0.0,
+            duration_hours=0.0,
+            thread_dropouts=0,
+            dropout_details=[],
+            dropouts_pass=False,
+            rss_start_kb=None,
+            rss_end_kb=None,
+            rss_min_kb=None,
+            rss_max_kb=None,
+            rss_slope_kb_per_hr=None,
+            rss_pass=False,
+            fd_start=None,
+            fd_end=None,
+            fd_peak=None,
+            fd_delta=None,
+            fd_pass=False,
+            rtt_count=0,
+            rtt_min_ms=None,
+            rtt_p50_ms=None,
+            rtt_p95_ms=None,
+            rtt_p99_ms=None,
+            rtt_max_ms=None,
+            rtt_pass=False,
+            go=False,
+            reasons=[f"CSV file not found: {csv_path}"],
+        )
+
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if not reader.fieldnames:
+            return EvaluationResult(
+                source_path=str(csv_path),
+                sample_count=0,
+                duration_seconds=0.0,
+                duration_hours=0.0,
+                thread_dropouts=0,
+                dropout_details=[],
+                dropouts_pass=False,
+                rss_start_kb=None,
+                rss_end_kb=None,
+                rss_min_kb=None,
+                rss_max_kb=None,
+                rss_slope_kb_per_hr=None,
+                rss_pass=False,
+                fd_start=None,
+                fd_end=None,
+                fd_peak=None,
+                fd_delta=None,
+                fd_pass=False,
+                rtt_count=0,
+                rtt_min_ms=None,
+                rtt_p50_ms=None,
+                rtt_p95_ms=None,
+                rtt_p99_ms=None,
+                rtt_max_ms=None,
+                rtt_pass=False,
+                go=False,
+                reasons=["CSV file is empty or missing header row"],
+            )
+
+        time_col = _find_column(reader.fieldnames, TIME_COLUMNS)
+        rss_col = _find_column(reader.fieldnames, RSS_COLUMNS)
+        fd_col = _find_column(reader.fieldnames, FD_COLUMNS)
+        rtt_col = _find_column(reader.fieldnames, RTT_COLUMNS)
+        dropout_col = _find_column(reader.fieldnames, DROPOUT_COUNT_COLUMNS)
+        state_col = _find_column(reader.fieldnames, THREAD_STATE_COLUMNS)
+        ping_ok_col = _find_column(reader.fieldnames, PING_OK_COLUMNS)
+        ping_loss_col = _find_column(reader.fieldnames, PING_LOSS_COLUMNS)
+
+        timestamps: List[float] = []
+        rss_pairs: List[Tuple[float, float]] = []
+        fd_values: List[int] = []
+        rtt_values: List[float] = []
+        explicit_dropouts: List[int] = []
+        unhealthy_state_rows = 0
+        ping_fail_rows = 0
+        sample_count = 0
+
+        for row_idx, row in enumerate(reader, start=2):
+            if not any((v or "").strip() for v in row.values()):
+                continue
+            sample_count += 1
+
+            ts_val: Optional[float] = None
+            if time_col is not None:
+                try:
+                    ts_val = _parse_timestamp_seconds(row.get(time_col, "") or "")
+                    timestamps.append(ts_val)
+                except ValueError:
+                    reasons.append(f"Row {row_idx}: unparseable timestamp {row.get(time_col)!r}")
+
+            if rss_col is not None:
+                rss_val = _parse_optional_float(row.get(rss_col))
+                if rss_val is not None and ts_val is not None:
+                    rss_pairs.append((ts_val, rss_val))
+
+            if fd_col is not None:
+                fd_val = _parse_optional_int(row.get(fd_col))
+                if fd_val is not None:
+                    fd_values.append(fd_val)
+
+            if rtt_col is not None:
+                rtt_val = _parse_optional_float(row.get(rtt_col))
+                if rtt_val is not None:
+                    rtt_values.append(rtt_val)
+
+            if dropout_col is not None:
+                d_val = _parse_optional_int(row.get(dropout_col))
+                if d_val is not None:
+                    explicit_dropouts.append(d_val)
+
+            if state_col is not None:
+                state_raw = (row.get(state_col) or "").strip().lower()
+                if state_raw not in HEALTHY_THREAD_STATES:
+                    unhealthy_state_rows += 1
+
+            if ping_ok_col is not None:
+                ok_raw = (row.get(ping_ok_col) or "").strip().lower()
+                if ok_raw in {"0", "false", "no", "fail", "failed", "down"}:
+                    ping_fail_rows += 1
+
+            if ping_loss_col is not None:
+                loss_val = _parse_optional_float(row.get(ping_loss_col))
+                if loss_val is not None and loss_val > 0.0:
+                    ping_fail_rows += 1
+
+    if sample_count < 2:
+        reasons.append(f"Insufficient samples ({sample_count}; at least 2 required)")
+
+    if time_col is None:
+        reasons.append(f"Missing timestamp column (expected one of {', '.join(TIME_COLUMNS)})")
+
+    duration_seconds = (max(timestamps) - min(timestamps)) if len(timestamps) >= 2 else 0.0
+    duration_hours = duration_seconds / 3600.0
+    if len(timestamps) >= 2 and duration_seconds <= 0.0:
+        reasons.append("Zero or non-increasing duration across timestamps")
+
+    # 1. Thread dropouts
+    dropout_details: List[str] = []
+    explicit_count = 0
+    if explicit_dropouts:
+        is_monotonic = all(
+            explicit_dropouts[i] <= explicit_dropouts[i + 1]
+            for i in range(len(explicit_dropouts) - 1)
+        )
+        if is_monotonic:
+            explicit_count = explicit_dropouts[-1]
+        else:
+            explicit_count = sum(v for v in explicit_dropouts if v > 0)
+        dropout_details.append(f"column `{dropout_col}`={explicit_count}")
+    if state_col is not None:
+        dropout_details.append(f"unhealthy `{state_col}` rows={unhealthy_state_rows}")
+    if ping_ok_col is not None or ping_loss_col is not None:
+        dropout_details.append(f"failed ping rows={ping_fail_rows}")
+
+    if not dropout_details:
+        thread_dropouts = 0
+        dropouts_pass = False
+        reasons.append(
+            "Missing Thread health/dropout column (expected thread_dropouts, thread_state, ping_ok, or ping_loss_pct)"
+        )
+    else:
+        thread_dropouts = max(explicit_count, unhealthy_state_rows, ping_fail_rows)
+        dropouts_pass = thread_dropouts <= thresholds.max_dropouts
+        if not dropouts_pass:
+            reasons.append(
+                f"Thread dropouts {thread_dropouts} > {thresholds.max_dropouts} ({', '.join(dropout_details)})"
+            )
+
+    # 2. VmRSS slope (KB/hr)
+    rss_start: Optional[float] = None
+    rss_end: Optional[float] = None
+    rss_min: Optional[float] = None
+    rss_max: Optional[float] = None
+    rss_slope: Optional[float] = None
+    if len(rss_pairs) >= 2:
+        t0 = rss_pairs[0][0]
+        xs_hours = [(t - t0) / 3600.0 for t, _ in rss_pairs]
+        ys_kb = [r for _, r in rss_pairs]
+        rss_start = ys_kb[0]
+        rss_end = ys_kb[-1]
+        rss_min = min(ys_kb)
+        rss_max = max(ys_kb)
+        rss_slope = _ols_slope(xs_hours, ys_kb)
+    if rss_slope is None:
+        rss_pass = False
+        reasons.append("Unable to compute VmRSS slope (missing column or < 2 timed samples)")
+    else:
+        rss_pass = rss_slope < thresholds.max_rss_slope_kb_per_hr
+        if not rss_pass:
+            reasons.append(
+                f"VmRSS slope {rss_slope:.2f} KB/hr >= {thresholds.max_rss_slope_kb_per_hr:.2f} KB/hr"
+            )
+
+    # 3. FD delta
+    fd_start: Optional[int] = None
+    fd_end: Optional[int] = None
+    fd_peak: Optional[int] = None
+    fd_delta: Optional[int] = None
+    if len(fd_values) >= 2:
+        fd_start = fd_values[0]
+        fd_end = fd_values[-1]
+        fd_peak = max(fd_values)
+        fd_delta = fd_end - fd_start
+    if fd_delta is None:
+        fd_pass = False
+        reasons.append("Unable to compute FD delta (missing column or < 2 samples)")
+    else:
+        fd_pass = fd_delta <= thresholds.max_fd_delta
+        if not fd_pass:
+            reasons.append(f"FD delta {fd_delta:+d} > +{thresholds.max_fd_delta}")
+
+    # 4. p99 RTT (ms)
+    rtt_min = min(rtt_values) if rtt_values else None
+    rtt_p50 = _percentile(rtt_values, 50.0)
+    rtt_p95 = _percentile(rtt_values, 95.0)
+    rtt_p99 = (
+        max(rtt_values)
+        if (rtt_col is not None and "p99" in rtt_col.lower() and rtt_values)
+        else _percentile(rtt_values, 99.0)
+    )
+    rtt_max = max(rtt_values) if rtt_values else None
+    if rtt_p99 is None:
+        rtt_pass = False
+        reasons.append("Unable to compute p99 RTT (missing column or no valid RTT samples)")
+    else:
+        rtt_pass = rtt_p99 < thresholds.max_p99_rtt_ms
+        if not rtt_pass:
+            reasons.append(f"p99 RTT {rtt_p99:.2f} ms >= {thresholds.max_p99_rtt_ms:.2f} ms")
+
+    go = (
+        sample_count >= 2
+        and duration_seconds > 0.0
+        and dropouts_pass
+        and rss_pass
+        and fd_pass
+        and rtt_pass
+        and not reasons
+    )
+
+    return EvaluationResult(
+        source_path=str(csv_path),
+        sample_count=sample_count,
+        duration_seconds=duration_seconds,
+        duration_hours=duration_hours,
+        thread_dropouts=thread_dropouts,
+        dropout_details=dropout_details,
+        dropouts_pass=dropouts_pass,
+        rss_start_kb=rss_start,
+        rss_end_kb=rss_end,
+        rss_min_kb=rss_min,
+        rss_max_kb=rss_max,
+        rss_slope_kb_per_hr=rss_slope,
+        rss_pass=rss_pass,
+        fd_start=fd_start,
+        fd_end=fd_end,
+        fd_peak=fd_peak,
+        fd_delta=fd_delta,
+        fd_pass=fd_pass,
+        rtt_count=len(rtt_values),
+        rtt_min_ms=rtt_min,
+        rtt_p50_ms=rtt_p50,
+        rtt_p95_ms=rtt_p95,
+        rtt_p99_ms=rtt_p99,
+        rtt_max_ms=rtt_max,
+        rtt_pass=rtt_pass,
+        go=go,
+        reasons=reasons,
+    )
+
+
+def format_markdown_report(result: EvaluationResult, thresholds: Thresholds = Thresholds()) -> str:
+    """Render a clear GitHub-Flavored Markdown Go/No-Go report."""
+    verdict = "GO" if result.go else "NO-GO"
+    badge = "PASS" if result.go else "FAIL"
+
+    def _status(ok: bool) -> str:
+        return "PASS" if ok else "FAIL"
+
+    rss_str = (
+        f"{result.rss_slope_kb_per_hr:.2f} KB/hr"
+        if result.rss_slope_kb_per_hr is not None
+        else "N/A"
+    )
+    fd_str = f"{result.fd_delta:+d}" if result.fd_delta is not None else "N/A"
+    rtt_str = f"{result.rtt_p99_ms:.2f} ms" if result.rtt_p99_ms is not None else "N/A"
+
+    lines = [
+        f"# ZBT-2 Tier 3 Canary Report: {verdict} ({badge})",
+        "",
+        f"- **Input CSV:** `{result.source_path}`",
+        f"- **Samples:** `{result.sample_count}`",
+        f"- **Duration:** `{result.duration_hours:.3f} hr` (`{result.duration_seconds:.1f} s`)",
+        "",
+        "## Go/No-Go Thresholds",
+        "",
+        "| Gate | Observed | Threshold | Status |",
+        "| --- | --- | --- | --- |",
+        f"| Thread dropouts | `{result.thread_dropouts}` | `<= {thresholds.max_dropouts}` | **{_status(result.dropouts_pass)}** |",
+        f"| VmRSS slope | `{rss_str}` | `< {thresholds.max_rss_slope_kb_per_hr:.1f} KB/hr` | **{_status(result.rss_pass)}** |",
+        f"| Open FD delta | `{fd_str}` | `<= {thresholds.max_fd_delta}` | **{_status(result.fd_pass)}** |",
+        f"| p99 RTT | `{rtt_str}` | `< {thresholds.max_p99_rtt_ms:.1f} ms` | **{_status(result.rtt_pass)}** |",
+        "",
+        "## Telemetry Summary",
+        "",
+    ]
+
+    if result.dropout_details:
+        lines.append(f"- **Thread health:** {', '.join(result.dropout_details)}")
+    if result.rss_start_kb is not None:
+        lines.append(
+            f"- **VmRSS (KB):** start={result.rss_start_kb:.1f}, end={result.rss_end_kb:.1f}, "
+            f"min={result.rss_min_kb:.1f}, max={result.rss_max_kb:.1f}"
+        )
+    if result.fd_start is not None:
+        lines.append(
+            f"- **Open FDs:** start={result.fd_start}, end={result.fd_end}, "
+            f"peak={result.fd_peak}, delta={result.fd_delta:+d}"
+        )
+    if result.rtt_p99_ms is not None:
+        lines.append(
+            f"- **RTT (ms, n={result.rtt_count}):** min={result.rtt_min_ms:.2f}, "
+            f"p50={result.rtt_p50_ms:.2f}, p95={result.rtt_p95_ms:.2f}, "
+            f"p99={result.rtt_p99_ms:.2f}, max={result.rtt_max_ms:.2f}"
+        )
+
+    if result.reasons:
+        lines.extend(["", "## Blocking Reasons", ""])
+        for reason in result.reasons:
+            lines.append(f"- {reason}")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _write_csv(path: pathlib.Path, header: Sequence[str], rows: Sequence[Sequence[object]]) -> None:
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(header)
+        writer.writerows(rows)
+
+
+def run_self_test() -> int:
+    """Exercise GO, NO-GO, boundary, and malformed-input cases offline."""
+    failures: List[str] = []
+
+    def check(name: str, condition: bool, detail: str = "") -> None:
+        if condition:
+            print(f"[PASS] {name}")
+        else:
+            msg = f"[FAIL] {name}" + (f": {detail}" if detail else "")
+            print(msg, file=sys.stderr)
+            failures.append(msg)
+
+    with tempfile.TemporaryDirectory(prefix="zbt2_canary_selftest_") as tmp:
+        root = pathlib.Path(tmp)
+        header = [
+            "timestamp_utc",
+            "elapsed_s",
+            "thread_state",
+            "thread_dropouts",
+            "vm_rss_kb",
+            "fd_count",
+            "ping_ok",
+            "rtt_ms",
+        ]
+
+        # 1. Clean 2-hour GO soak (slope ~12 KB/hr, FD delta +1, p99 RTT ~42 ms, 0 dropouts)
+        go_csv = root / "soak_go.csv"
+        rows = []
+        base = dt.datetime(2026, 12, 4, 0, 0, 0, tzinfo=dt.timezone.utc)
+        for i in range(25):
+            ts = (base + dt.timedelta(minutes=5 * i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rss = 18400 + i  # +12 KB/hr
+            fds = 24 + (1 if i >= 20 else 0)
+            rtt = 18.0 + (i % 6) * 4.5
+            rows.append([ts, i * 300, "leader", 0, rss, fds, 1, f"{rtt:.2f}"])
+        _write_csv(go_csv, header, rows)
+        res = evaluate_csv(go_csv)
+        report = format_markdown_report(res)
+        check("clean_go_verdict", res.go is True, f"reasons={res.reasons}")
+        check("clean_go_report_contains_GO", "Canary Report: GO (PASS)" in report)
+
+        # 2. NO-GO on Thread dropout (unhealthy state)
+        drop_csv = root / "soak_dropout.csv"
+        drop_rows = [list(r) for r in rows]
+        drop_rows[10][2] = "detached"
+        _write_csv(drop_csv, header, drop_rows)
+        res_drop = evaluate_csv(drop_csv)
+        check("nogo_thread_dropout", res_drop.go is False and not res_drop.dropouts_pass)
+
+        # 3. NO-GO on VmRSS leak (+120 KB/hr >= 64 KB/hr)
+        rss_csv = root / "soak_rss_leak.csv"
+        rss_rows = [list(r) for r in rows]
+        for idx, r in enumerate(rss_rows):
+            r[4] = 18400 + idx * 10  # +10 KB per 5 min = +120 KB/hr
+        _write_csv(rss_csv, header, rss_rows)
+        res_rss = evaluate_csv(rss_csv)
+        check(
+            "nogo_rss_leak",
+            res_rss.go is False
+            and not res_rss.rss_pass
+            and res_rss.rss_slope_kb_per_hr is not None
+            and abs(res_rss.rss_slope_kb_per_hr - 120.0) < 0.01,
+            f"slope={res_rss.rss_slope_kb_per_hr}",
+        )
+
+        # 4. NO-GO on FD leak (+4 > 2)
+        fd_csv = root / "soak_fd_leak.csv"
+        fd_rows = [list(r) for r in rows]
+        fd_rows[-1][5] = 28
+        _write_csv(fd_csv, header, fd_rows)
+        res_fd = evaluate_csv(fd_csv)
+        check(
+            "nogo_fd_leak",
+            res_fd.go is False and not res_fd.fd_pass and res_fd.fd_delta == 4,
+            f"fd_delta={res_fd.fd_delta}",
+        )
+
+        # 5. NO-GO on p99 RTT spike (210 ms >= 150 ms)
+        rtt_csv = root / "soak_rtt_spike.csv"
+        rtt_rows = [list(r) for r in rows]
+        rtt_rows[-1][7] = "210.0"
+        _write_csv(rtt_csv, header, rtt_rows)
+        res_rtt = evaluate_csv(rtt_csv)
+        check(
+            "nogo_p99_rtt_spike",
+            res_rtt.go is False and not res_rtt.rtt_pass and (res_rtt.rtt_p99_ms or 0) >= 150.0,
+            f"p99={res_rtt.rtt_p99_ms}",
+        )
+
+        # 6. Boundary check: exact FD delta == 2 passes; exact slope == 64.0 fails
+        bound_csv = root / "soak_boundary.csv"
+        _write_csv(
+            bound_csv,
+            ["timestamp", "thread_dropouts", "vmrss_kb", "fds", "ping_rtt_ms"],
+            [
+                ["2026-12-04T00:00:00Z", 0, 10000.0, 10, 40.0],
+                ["2026-12-04T01:00:00Z", 0, 10064.0, 12, 149.9],
+            ],
+        )
+        res_bound = evaluate_csv(bound_csv)
+        check(
+            "boundary_fd2_pass_and_slope64_fail",
+            res_bound.fd_pass is True
+            and res_bound.rtt_pass is True
+            and res_bound.rss_pass is False
+            and res_bound.go is False,
+            f"rss_slope={res_bound.rss_slope_kb_per_hr}, fd_delta={res_bound.fd_delta}",
+        )
+
+        # 7. Empty / single-row CSV -> NO-GO
+        short_csv = root / "soak_short.csv"
+        _write_csv(short_csv, header, [rows[0]])
+        res_short = evaluate_csv(short_csv)
+        check("nogo_single_sample", res_short.go is False)
+
+    if failures:
+        print(f"\nSelf-test FAILED ({len(failures)} failure(s)).", file=sys.stderr)
+        return 1
+    print("\nAll zbt2_canary_check.py self-tests PASSED.")
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Evaluate a ZBT-2 Tier 3 soak/canary CSV against Go/No-Go thresholds."
+    )
+    parser.add_argument(
+        "csv_file",
+        nargs="?",
+        type=pathlib.Path,
+        help="Path to the soak/canary CSV log (matching docker/run_soak.sh format).",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=pathlib.Path,
+        default=None,
+        help="Optional path to write the Markdown report in addition to stdout.",
+    )
+    parser.add_argument(
+        "--max-dropouts",
+        type=int,
+        default=DEFAULT_MAX_DROPOUTS,
+        help=f"Maximum allowed Thread dropouts (default: {DEFAULT_MAX_DROPOUTS}).",
+    )
+    parser.add_argument(
+        "--max-rss-slope",
+        type=float,
+        default=DEFAULT_MAX_RSS_SLOPE_KB_PER_HR,
+        help=f"Strict upper bound for VmRSS slope in KB/hr (default: {DEFAULT_MAX_RSS_SLOPE_KB_PER_HR}).",
+    )
+    parser.add_argument(
+        "--max-fd-delta",
+        type=int,
+        default=DEFAULT_MAX_FD_DELTA,
+        help=f"Maximum allowed open FD delta (default: {DEFAULT_MAX_FD_DELTA}).",
+    )
+    parser.add_argument(
+        "--max-p99-rtt",
+        type=float,
+        default=DEFAULT_MAX_P99_RTT_MS,
+        help=f"Strict upper bound for p99 RTT in ms (default: {DEFAULT_MAX_P99_RTT_MS}).",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in self-tests against synthetic GO/NO-GO CSV logs and exit.",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    if args.csv_file is None:
+        parser.error("csv_file is required unless --self-test is specified")
+
+    thresholds = Thresholds(
+        max_dropouts=args.max_dropouts,
+        max_rss_slope_kb_per_hr=args.max_rss_slope,
+        max_fd_delta=args.max_fd_delta,
+        max_p99_rtt_ms=args.max_p99_rtt,
+    )
+    result = evaluate_csv(args.csv_file, thresholds)
+    report = format_markdown_report(result, thresholds)
+    sys.stdout.write(report)
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(report, encoding="utf-8", newline="\n")
+
+    return 0 if result.go else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use esp32s3_bridge::{DualCdcBridge, HdlcEncoder, HostPort};
 use ieee802154_core::crc::{ieee802154_fcs, verify_ieee802154_fcs};
+use ieee802154_core::frame::parse_header_prefix;
 use ieee802154_core::spinel::{
     decode_spinel_frame, encode_spinel_frame, encode_stream_raw_rx, Iid, SpinelCmd, SpinelFrame,
     SpinelHeader, SpinelProp, StreamRawRxMeta,
@@ -500,6 +501,11 @@ impl RfHub {
 }
 
 struct StdioBridgeState {
+    start: Instant,
+    sim_time_offset_us: u64,
+    rf_clock_drift_ppm: i32,
+    rf_ack_drop_pct: u8,
+    ack_drop_rng: u64,
     medium: Rc<RefCell<VirtualRfMedium>>,
     rcp: MultipanRcp<SimRadioHal>,
     bridge: DualCdcBridge<4096, 4096, 512>,
@@ -541,7 +547,17 @@ impl StdioBridgeState {
         let mut zigbee_host = ZigbeeHost::new(zb_cfg);
         zigbee_host.register_group(ZIGBEE_GROUP_ID, 0x1001u16..=0x1014u16);
 
+        let ack_drop_seed = 0x9E37_79B9_7F4A_7C15u64 ^ (u64::from(node_id) << 32) ^ 0xA5A5_5A5A;
         let mut state = Self {
+            start: Instant::now(),
+            sim_time_offset_us: 0,
+            rf_clock_drift_ppm: 0,
+            rf_ack_drop_pct: 0,
+            ack_drop_rng: if ack_drop_seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                ack_drop_seed
+            },
             medium,
             rcp,
             bridge,
@@ -555,6 +571,47 @@ impl StdioBridgeState {
         };
         state.emit_power_on_reset(Iid::Thread);
         state
+    }
+
+    fn set_sim_time_offset_us(&mut self, offset_us: u64) {
+        self.sim_time_offset_us = offset_us;
+    }
+
+    fn set_rf_clock_drift_ppm(&mut self, drift_ppm: i32) {
+        self.rf_clock_drift_ppm = drift_ppm;
+    }
+
+    fn set_rf_ack_drop_pct(&mut self, drop_pct: u8) {
+        self.rf_ack_drop_pct = drop_pct.min(100);
+    }
+
+    fn sim_time_for_elapsed_us(&self, elapsed_us: u64) -> u64 {
+        let drift_delta =
+            (i128::from(elapsed_us) * i128::from(self.rf_clock_drift_ppm)) / 1_000_000;
+        let skewed_us =
+            u64::try_from((i128::from(elapsed_us) + drift_delta).max(0)).unwrap_or(u64::MAX);
+        self.sim_time_offset_us.wrapping_add(skewed_us)
+    }
+
+    fn now_us(&self) -> u64 {
+        self.sim_time_for_elapsed_us(self.start.elapsed().as_micros() as u64)
+    }
+
+    fn should_drop_ack(&mut self) -> bool {
+        if self.rf_ack_drop_pct == 0 {
+            return false;
+        }
+        if self.rf_ack_drop_pct >= 100 {
+            return true;
+        }
+        // Fast deterministic xorshift64*.
+        let mut x = self.ack_drop_rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.ack_drop_rng = x;
+        let roll = x.wrapping_mul(0x2545_F491_4F6C_DD1D) % 100;
+        roll < u64::from(self.rf_ack_drop_pct)
     }
 
     fn set_pcap_sink(&mut self, pcap: PcapSink) {
@@ -723,20 +780,49 @@ impl StdioBridgeState {
             pcap.record_frame(now_us, psdu);
         }
         if psdu.len() >= 5 && (psdu[0] & 0x07) == 0x02 {
-            if let Some(slot) = self
-                .pending_ack_wait
-                .iter_mut()
-                .find(|slot| slot.as_ref().is_some_and(|p| psdu[2] == p.dsn))
-            {
-                if let Some(pending) = slot.take() {
-                    if self.rcp.arbiter().active_tx_iid_at(self.rcp.hal().now_us())
-                        == Some(pending.iid)
-                    {
-                        self.rcp.arbiter_mut().mark_tx_complete();
-                    }
-                    self.emit_tx_done_with_ack(pending, pkt.channel, pkt.rssi, psdu, now_us);
-                }
+            if self.should_drop_ack() {
+                let drop_pct = self.rf_ack_drop_pct;
+                self.log_trace(format_args!(
+                    "[rf-hub ack-drop] pct={drop_pct} dsn={}",
+                    psdu[2]
+                ));
                 return;
+            }
+            if let Ok(ack_hdr) = parse_header_prefix(psdu) {
+                if let Some(ack_dsn) = ack_hdr.seq_num {
+                    let rcp = &self.rcp;
+                    if let Some(slot) = self.pending_ack_wait.iter_mut().find(|slot| {
+                        slot.as_ref().is_some_and(|p| {
+                            if ack_dsn != p.dsn {
+                                return false;
+                            }
+                            if let Some(ack_pan) = ack_hdr.dst_pan_id {
+                                if let Some(cfg) = rcp.pan_config(p.iid) {
+                                    if cfg.pan_id != 0xFFFF && cfg.pan_id != ack_pan {
+                                        return false;
+                                    }
+                                }
+                            }
+                            true
+                        })
+                    }) {
+                        if let Some(pending) = slot.take() {
+                            if self.rcp.arbiter().active_tx_iid_at(self.rcp.hal().now_us())
+                                == Some(pending.iid)
+                            {
+                                self.rcp.arbiter_mut().mark_tx_complete();
+                            }
+                            self.emit_tx_done_with_ack(
+                                pending,
+                                pkt.channel,
+                                pkt.rssi,
+                                psdu,
+                                now_us,
+                            );
+                        }
+                        return;
+                    }
+                }
             }
         }
 
@@ -1263,8 +1349,56 @@ fn main() -> ExitCode {
         },
         None => 1,
     };
+    let sim_time_offset_us: u64 = match parse_opt_arg(
+        &args,
+        "--sim-time-offset-us",
+        "OPEN_MULTIPAN_SIM_TIME_OFFSET_US",
+    ) {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("[otbr_stdio_bridge] invalid --sim-time-offset-us '{raw}': {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => 0,
+    };
+    let rf_clock_drift_ppm: i32 = match parse_opt_arg(
+        &args,
+        "--rf-clock-drift-ppm",
+        "OPEN_MULTIPAN_RF_CLOCK_DRIFT_PPM",
+    ) {
+        Some(raw) => match raw.parse::<i32>() {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("[otbr_stdio_bridge] invalid --rf-clock-drift-ppm '{raw}': {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => 0,
+    };
+    let rf_ack_drop_pct: u8 =
+        match parse_opt_arg(&args, "--rf-ack-drop-pct", "OPEN_MULTIPAN_RF_ACK_DROP_PCT") {
+            Some(raw) => match raw.parse::<u8>() {
+                Ok(v) if v <= 100 => v,
+                Ok(v) => {
+                    eprintln!(
+                        "[otbr_stdio_bridge] invalid --rf-ack-drop-pct '{v}': must be in 0..=100"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                Err(err) => {
+                    eprintln!("[otbr_stdio_bridge] invalid --rf-ack-drop-pct '{raw}': {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => 0,
+        };
 
     let mut state = StdioBridgeState::with_node_id(trace, node_id);
+    state.set_sim_time_offset_us(sim_time_offset_us);
+    state.set_rf_clock_drift_ppm(rf_clock_drift_ppm);
+    state.set_rf_ack_drop_pct(rf_ack_drop_pct);
     if let Some(ref path) = pcap_path {
         match PcapSink::create(path) {
             Ok(sink) => {
@@ -1321,7 +1455,7 @@ fn main() -> ExitCode {
     };
 
     state.log_trace(format_args!(
-        "[otbr_stdio_bridge] starting node_id={node_id} trace={trace} zigbee_chaos={zigbee_chaos} zigbee_tcp={:?} rf_hub_listen={:?} rf_hub_connect={:?} pcap={:?} ch={SHARED_CHANNEL}",
+        "[otbr_stdio_bridge] starting node_id={node_id} trace={trace} zigbee_chaos={zigbee_chaos} zigbee_tcp={:?} rf_hub_listen={:?} rf_hub_connect={:?} pcap={:?} ch={SHARED_CHANNEL} sim_time_offset_us={sim_time_offset_us} rf_clock_drift_ppm={rf_clock_drift_ppm} rf_ack_drop_pct={rf_ack_drop_pct}",
         zigbee_tcp_addr, rf_hub_listen, rf_hub_connect, pcap_path
     ));
 
@@ -1342,8 +1476,7 @@ fn main() -> ExitCode {
         }
     });
 
-    let start = Instant::now();
-    let mut last_chaos = start;
+    let mut last_chaos = Instant::now();
     let mut stdout = io::stdout().lock();
     let mut rf_rx_scratch: Vec<RfPacket> = Vec::with_capacity(16);
 
@@ -1368,7 +1501,7 @@ fn main() -> ExitCode {
             tcp.poll_accept_and_rx(&mut state);
         }
 
-        let now_us = start.elapsed().as_micros() as u64;
+        let now_us = state.now_us();
         state.advance_clock_with_hub(now_us, rf_hub.as_mut());
 
         if let Some(ref mut hub) = rf_hub {
@@ -2340,5 +2473,309 @@ mod tests {
             !state.rcp.arbiter().is_busy(now_us + 200),
             "arbiter should be released immediately once matching ACK is received"
         );
+    }
+
+    #[test]
+    fn sim_time_offset_us_crosses_u32_max_cleanly() {
+        let mut state = StdioBridgeState::new(false);
+        let seed_offset = 4_294_907_295u64; // u32::MAX - 60_000
+        state.set_sim_time_offset_us(seed_offset);
+
+        let before = state.sim_time_for_elapsed_us(0);
+        let at_max = state.sim_time_for_elapsed_us(60_000);
+        let after = state.sim_time_for_elapsed_us(100_000);
+
+        assert_eq!(before, seed_offset);
+        assert_eq!(at_max, u64::from(u32::MAX));
+        assert_eq!(after, seed_offset + 100_000);
+        assert!(before < at_max && at_max < after);
+        assert_eq!(at_max as u32, u32::MAX);
+        assert_eq!(after as u32, 39_999);
+        assert!(state.now_us() >= seed_offset);
+
+        // Also test 60 s before u32::MAX (u32::MAX - 60_000_000).
+        let sixty_sec_before = u64::from(u32::MAX) - 60_000_000;
+        state.set_sim_time_offset_us(sixty_sec_before);
+        let crossed = state.sim_time_for_elapsed_us(65_000_000);
+        assert_eq!(crossed, u64::from(u32::MAX) + 5_000_000);
+        assert_eq!(crossed as u32, 4_999_999);
+    }
+
+    #[test]
+    fn rf_clock_drift_ppm_applies_deterministic_skew() {
+        let mut fast = StdioBridgeState::new(false);
+        fast.set_rf_clock_drift_ppm(40);
+        assert_eq!(fast.sim_time_for_elapsed_us(1_000_000), 1_000_040);
+        assert_eq!(fast.sim_time_for_elapsed_us(1_000_000_000), 1_000_040_000);
+
+        let mut slow = StdioBridgeState::new(false);
+        slow.set_rf_clock_drift_ppm(-40);
+        assert_eq!(slow.sim_time_for_elapsed_us(1_000_000), 999_960);
+        assert_eq!(slow.sim_time_for_elapsed_us(1_000_000_000), 999_960_000);
+
+        // Drift combines cleanly with sim_time_offset_us across u32::MAX.
+        fast.set_sim_time_offset_us(u64::from(u32::MAX) - 500_000);
+        assert_eq!(
+            fast.sim_time_for_elapsed_us(1_000_000),
+            u64::from(u32::MAX) + 500_040
+        );
+    }
+
+    #[test]
+    fn rf_ack_drop_pct_100_drops_incoming_acks_cleanly() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        let mut state = StdioBridgeState::with_node_id(false, 1);
+        let server = RfHubServer::bind("127.0.0.1:0").unwrap();
+        let mut hub = RfHub::Server(server);
+
+        let mut drain = Vec::new();
+        state.drain_thread_stdout(&mut drain).unwrap();
+        for (tid, prop, payload) in [
+            (1u8, SpinelProp::PhyEnabled, &[1u8][..]),
+            (2, SpinelProp::PhyChan, &[SHARED_CHANNEL][..]),
+            (3, SpinelProp::Mac154PanId, &0xB18Fu16.to_le_bytes()[..]),
+            (4, SpinelProp::MacRawStreamEnabled, &[1u8][..]),
+        ] {
+            state.feed_thread_bytes(&encode_host_hdlc(
+                Iid::Thread,
+                tid,
+                SpinelCmd::PropValueSet,
+                Some(prop),
+                payload,
+            ));
+        }
+        state.pump_bridge_to_rcp();
+        drain.clear();
+        state.drain_thread_stdout(&mut drain).unwrap();
+
+        let dsn = 0x33u8;
+        let psdu = [
+            0x61u8, 0x88, dsn, 0x8F, 0xB1, 0x02, 0x00, 0x01, 0x00, 0xCA, 0xFE, 0x00, 0x00,
+        ];
+        let tx_meta = StreamRawTxMeta {
+            channel: SHARED_CHANNEL,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut tx_buf = [0u8; 64];
+        let tx_len = encode_stream_raw_tx(&psdu, &tx_meta, &mut tx_buf).unwrap();
+
+        let now_us = 10_000u64;
+        state.advance_clock_with_hub(now_us, Some(&mut hub));
+        state.feed_thread_bytes(&encode_host_hdlc(
+            Iid::Thread,
+            5,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &tx_buf[..tx_len],
+        ));
+        state.pump_bridge_to_rcp();
+        state.poll_rcp_tx_with_hub(true);
+        assert!(state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_some());
+
+        let mut ack = [0x02u8, 0x00, dsn, 0x00, 0x00];
+        let fcs = ieee802154_fcs(&ack[..3]).to_le_bytes();
+        ack[3] = fcs[0];
+        ack[4] = fcs[1];
+        let ack_pkt = RfPacket::from_parts(SHARED_CHANNEL, RF_DEFAULT_RSSI, &ack).unwrap();
+
+        // With 100% ACK drop, incoming ACK must be dropped cleanly and pending wait must remain.
+        state.set_rf_ack_drop_pct(100);
+        state.handle_rf_rx(&ack_pkt, now_us + 200, &mut hub);
+        assert!(
+            state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_some(),
+            "ACK must be dropped when rf_ack_drop_pct=100"
+        );
+        drain.clear();
+        state.drain_thread_stdout(&mut drain).unwrap();
+        assert!(
+            drain.is_empty(),
+            "no TX-done should be emitted when ACK is dropped"
+        );
+
+        // Once ACK drop is disabled, the retry ACK correlates and completes TX cleanly.
+        state.set_rf_ack_drop_pct(0);
+        state.handle_rf_rx(&ack_pkt, now_us + 400, &mut hub);
+        assert!(state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_none());
+        drain.clear();
+        state.drain_thread_stdout(&mut drain).unwrap();
+        let replies = decode_all_hdlc(&drain);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            decode_spinel_frame(&replies[0]).unwrap().payload[0],
+            SPINEL_STATUS_OK
+        );
+
+        // Deterministic PRNG check at 50%: two states with the same node_id match identically.
+        let mut s1 = StdioBridgeState::with_node_id(false, 7);
+        let mut s2 = StdioBridgeState::with_node_id(false, 7);
+        s1.set_rf_ack_drop_pct(50);
+        s2.set_rf_ack_drop_pct(50);
+        let mut drops = 0usize;
+        for _ in 0..1_000 {
+            let d1 = s1.should_drop_ack();
+            let d2 = s2.should_drop_ack();
+            assert_eq!(d1, d2);
+            if d1 {
+                drops += 1;
+            }
+        }
+        assert!(
+            (400..=600).contains(&drops),
+            "expected ~50% drops, got {drops}/1000"
+        );
+    }
+
+    #[test]
+    fn hardened_enh_ack_correlation_verifies_dst_pan_id() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        let mut state = StdioBridgeState::with_node_id(false, 1);
+        let server = RfHubServer::bind("127.0.0.1:0").unwrap();
+        let mut hub = RfHub::Server(server);
+
+        let drain_port = |state: &mut StdioBridgeState, port: HostPort| -> Vec<Vec<u8>> {
+            let mut raw = Vec::new();
+            let mut out_buf = [0u8; 1040];
+            while let Ok(Some(n)) = state.bridge.poll_host_rx_hdlc(port, &mut out_buf) {
+                raw.extend_from_slice(&out_buf[..n]);
+            }
+            decode_all_hdlc(&raw)
+        };
+
+        let _ = drain_port(&mut state, HostPort::Thread);
+
+        for (port, pan_id) in [(HostPort::Thread, 0xB18Fu16), (HostPort::Zigbee, 0x1A62u16)] {
+            for (tid, prop, payload) in [
+                (1u8, SpinelProp::PhyEnabled, &[1u8][..]),
+                (2, SpinelProp::PhyChan, &[SHARED_CHANNEL][..]),
+                (3, SpinelProp::Mac154PanId, &pan_id.to_le_bytes()[..]),
+                (4, SpinelProp::MacRawStreamEnabled, &[1u8][..]),
+            ] {
+                state.bridge.feed_host_bytes(
+                    port,
+                    &encode_host_hdlc(
+                        Iid::Thread,
+                        tid,
+                        SpinelCmd::PropValueSet,
+                        Some(prop),
+                        payload,
+                    ),
+                );
+            }
+        }
+        state.pump_bridge_to_rcp();
+        let _ = drain_port(&mut state, HostPort::Thread);
+        let _ = drain_port(&mut state, HostPort::Zigbee);
+
+        let make_tx_payload = |dsn: u8, pan_id: u16| -> Vec<u8> {
+            let pan = pan_id.to_le_bytes();
+            let psdu = [
+                0x61u8, 0x88, dsn, pan[0], pan[1], 0x02, 0x00, 0x01, 0x00, 0xCA, 0xFE, 0x00, 0x00,
+            ];
+            let tx_meta = StreamRawTxMeta {
+                channel: SHARED_CHANNEL,
+                max_csma_backoffs: 4,
+                max_frame_retries: 0,
+                csma_ca_enabled: true,
+                is_header_updated: false,
+                is_a_retransmit: false,
+                is_security_processed: true,
+                tx_delay_us: 0,
+                tx_delay_base_time_us: 0,
+            };
+            let mut buf = [0u8; 64];
+            let n = encode_stream_raw_tx(&psdu, &tx_meta, &mut buf).unwrap();
+            buf[..n].to_vec()
+        };
+
+        // Build a 2015 Enh-Ack carrying dst_pan_id + short dst_addr (FCF: Ack=2, Ver=2015(2<<12), Dst=Short(2<<10)).
+        let make_enh_ack_pkt = |dsn: u8, dst_pan: u16| -> RfPacket {
+            let pan = dst_pan.to_le_bytes();
+            let mut ack = [
+                0x02u8,
+                0x28, // FCF = 0x2802: Ack | Ieee2015 | Dst=Short | Src=None | PanIdComp=0 -> dst_pan present
+                dsn, pan[0], pan[1], 0x01, 0x00, // Dst Short 0x0001
+                0x00, 0x00, // FCS placeholder
+            ];
+            let fcs = ieee802154_fcs(&ack[..7]).to_le_bytes();
+            ack[7] = fcs[0];
+            ack[8] = fcs[1];
+            RfPacket::from_parts(SHARED_CHANNEL, RF_DEFAULT_RSSI, &ack).unwrap()
+        };
+
+        // Both Thread (0xB18F) and Zigbee (0x1A62) transmit with the SAME DSN 0x77.
+        let shared_dsn = 0x77u8;
+        let tx_thread = make_tx_payload(shared_dsn, 0xB18F);
+        let tx_zigbee = make_tx_payload(shared_dsn, 0x1A62);
+
+        let mut now_us = 10_000u64;
+        state.advance_clock_with_hub(now_us, Some(&mut hub));
+        state.bridge.feed_host_bytes(
+            HostPort::Thread,
+            &encode_host_hdlc(
+                Iid::Thread,
+                5,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &tx_thread,
+            ),
+        );
+        state.pump_bridge_to_rcp();
+        state.poll_rcp_tx_with_hub(true);
+
+        now_us += 5_000;
+        state.advance_clock_with_hub(now_us, Some(&mut hub));
+        state.bridge.feed_host_bytes(
+            HostPort::Zigbee,
+            &encode_host_hdlc(
+                Iid::Thread,
+                9,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &tx_zigbee,
+            ),
+        );
+        state.pump_bridge_to_rcp();
+        state.poll_rcp_tx_with_hub(true);
+
+        assert!(state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_some());
+        assert!(state.pending_ack_wait[iid_idx(Iid::Zigbee).unwrap()].is_some());
+
+        // 1. Enh-Ack for Zigbee's PAN (0x1A62) with colliding DSN 0x77 must match Zigbee, NOT Thread.
+        now_us += 1_000;
+        let enh_ack_zb = make_enh_ack_pkt(shared_dsn, 0x1A62);
+        state.handle_rf_rx(&enh_ack_zb, now_us, &mut hub);
+        assert!(
+            state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_some(),
+            "Enh-Ack for Zigbee PAN must not satisfy Thread pending_ack_wait"
+        );
+        assert!(
+            state.pending_ack_wait[iid_idx(Iid::Zigbee).unwrap()].is_none(),
+            "Enh-Ack for Zigbee PAN must satisfy Zigbee pending_ack_wait"
+        );
+        assert!(drain_port(&mut state, HostPort::Thread).is_empty());
+        assert_eq!(drain_port(&mut state, HostPort::Zigbee).len(), 1);
+
+        // 2. Enh-Ack for an unrelated PAN (0xDEAD) with DSN 0x77 must NOT satisfy Thread.
+        now_us += 500;
+        let enh_ack_wrong = make_enh_ack_pkt(shared_dsn, 0xDEAD);
+        state.handle_rf_rx(&enh_ack_wrong, now_us, &mut hub);
+        assert!(state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_some());
+        assert!(drain_port(&mut state, HostPort::Thread).is_empty());
+
+        // 3. Enh-Ack for Thread's PAN (0xB18F) with DSN 0x77 satisfies Thread cleanly.
+        now_us += 500;
+        let enh_ack_th = make_enh_ack_pkt(shared_dsn, 0xB18F);
+        state.handle_rf_rx(&enh_ack_th, now_us, &mut hub);
+        assert!(state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_none());
+        assert_eq!(drain_port(&mut state, HostPort::Thread).len(), 1);
     }
 }

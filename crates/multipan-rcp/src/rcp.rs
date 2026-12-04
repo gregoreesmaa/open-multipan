@@ -33,6 +33,14 @@ pub const MAX_SPINEL_PACKET_LEN: usize = 160;
 /// Maximum IEEE 802.15.4 ACK PSDU length (5-byte Imm-Ack or secured Enh-Ack with CSL IE).
 pub const MAX_ACK_LEN: usize = 64;
 
+/// Default Thread CSL sample guard window (us) reserved in [`TxArbiter`] when
+/// `RcpEnableCsl` enables a non-zero CSL period.
+pub const CSL_DEFAULT_SAMPLE_WINDOW_US: u64 = 2_000;
+
+/// Maximum signed 32-bit time offset (us) accepted by `SPINEL_PROP_MAC_RX_AT`
+/// (matching upstream OpenThread `NcpBase::HandlePropertySet<SPINEL_PROP_MAC_RX_AT>`).
+const MAC_RX_AT_MAX_TIME_OFFSET_US: u64 = 0x7FFF_FFFF;
+
 /// Spinel `SPINEL_STATUS_OK`.
 pub const SPINEL_STATUS_OK: u8 = 0;
 /// Spinel `SPINEL_STATUS_FAILURE`.
@@ -174,6 +182,10 @@ pub struct PanConfig {
     pub csl_period: u16,
     /// Reference timestamp (us) of a CSL sample point for computing `csl_phase`.
     pub csl_phase_ref_us: u64,
+    /// Thread CSL timeout in seconds (`SPINEL_PROP_THREAD_CSL_TIMEOUT`).
+    pub csl_timeout_s: u32,
+    /// Thread CSL channel (`SPINEL_PROP_THREAD_CSL_CHANNEL`; `0` = network channel or `11..=26`).
+    pub csl_channel: u8,
     /// Radio PHY enabled state (`SPINEL_PROP_PHY_ENABLED`).
     pub phy_enabled: bool,
     /// MAC promiscuous mode (`0 = OFF`, `1 = NETWORK`, `2 = FULL`).
@@ -200,6 +212,8 @@ impl PartialEq for PanConfig {
             && self.frame_counter == other.frame_counter
             && self.csl_period == other.csl_period
             && self.csl_phase_ref_us == other.csl_phase_ref_us
+            && self.csl_timeout_s == other.csl_timeout_s
+            && self.csl_channel == other.csl_channel
             && self.phy_enabled == other.phy_enabled
             && self.promiscuous_mode == other.promiscuous_mode
             && self.rx_on_when_idle == other.rx_on_when_idle
@@ -234,6 +248,8 @@ impl core::fmt::Debug for PanConfig {
             .field("frame_counter", &self.frame_counter)
             .field("csl_period", &self.csl_period)
             .field("csl_phase_ref_us", &self.csl_phase_ref_us)
+            .field("csl_timeout_s", &self.csl_timeout_s)
+            .field("csl_channel", &self.csl_channel)
             .field("phy_enabled", &self.phy_enabled)
             .field("promiscuous_mode", &self.promiscuous_mode)
             .field("rx_on_when_idle", &self.rx_on_when_idle)
@@ -279,6 +295,8 @@ impl PanConfig {
             frame_counter: 0,
             csl_period: 0,
             csl_phase_ref_us: 0,
+            csl_timeout_s: 20,
+            csl_channel: 0,
             phy_enabled: true,
             promiscuous_mode: 0,
             rx_on_when_idle: true,
@@ -1639,6 +1657,58 @@ impl<H: RadioHal> MultipanRcp<H> {
                 };
                 self.reply_prop(iid, tid, SpinelProp::MaxChildren, &[pan.max_children])
             }
+            SpinelProp::ThreadCslPeriod => {
+                let Some(pan) = self.pan_config(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                let period_us = u32::from(pan.csl_period) * 160;
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::ThreadCslPeriod,
+                    &period_us.to_le_bytes(),
+                )
+            }
+            SpinelProp::ThreadCslTimeout => {
+                let Some(pan) = self.pan_config(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::ThreadCslTimeout,
+                    &pan.csl_timeout_s.to_le_bytes(),
+                )
+            }
+            SpinelProp::ThreadCslChannel => {
+                let Some(pan) = self.pan_config(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                self.reply_prop(iid, tid, SpinelProp::ThreadCslChannel, &[pan.csl_channel])
+            }
+            SpinelProp::RcpEnableCsl => {
+                let Some(pan) = self.pan_config(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::RcpEnableCsl,
+                    &pan.csl_period.to_le_bytes(),
+                )
+            }
+            SpinelProp::RcpUpdateCslSampleTime => {
+                let Some(pan) = self.pan_config(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                let sample_u32 = pan.csl_phase_ref_us as u32;
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::RcpUpdateCslSampleTime,
+                    &sample_u32.to_le_bytes(),
+                )
+            }
             _ => self.reply_status(iid, tid, SPINEL_STATUS_UNIMPLEMENTED),
         }
     }
@@ -1895,6 +1965,54 @@ impl<H: RadioHal> MultipanRcp<H> {
                 pan.rx_on_when_idle = rx_on;
                 self.reply_prop(iid, tid, SpinelProp::MacRxOnWhenIdle, &[u8::from(rx_on)])
             }
+            SpinelProp::MacRxAt => {
+                // Upstream OpenThread `SPINEL_PROP_MAC_RX_AT` (`XLC`):
+                // `when_us: u64 LE` (8) || `duration_us: u32 LE` (4) || `channel: u8` (1) = 13 bytes.
+                if payload.len() != 13 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                if self.pan_config(iid).is_none() {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let mut when_bytes = [0u8; 8];
+                when_bytes.copy_from_slice(&payload[0..8]);
+                let when_us = u64::from_le_bytes(when_bytes);
+                let duration_us =
+                    u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                let channel = payload[12];
+                if duration_us == 0 || !(11..=26).contains(&channel) {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                if channel != self.channel {
+                    let sibling_active = match iid {
+                        Iid::Thread => self.pans[1].enabled && self.pans[1].phy_enabled,
+                        Iid::Zigbee => self.pans[0].enabled && self.pans[0].phy_enabled,
+                        _ => false,
+                    };
+                    if sibling_active {
+                        return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                    }
+                }
+                let now = self.hal.now_us();
+                let dur_u64 = u64::from(duration_us);
+                if when_us > now {
+                    if when_us - now > MAC_RX_AT_MAX_TIME_OFFSET_US {
+                        return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                    }
+                } else {
+                    let elapsed = now - when_us;
+                    if elapsed >= dur_u64 || elapsed > MAC_RX_AT_MAX_TIME_OFFSET_US {
+                        return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                    }
+                }
+                let Some(end_us) = when_us.checked_add(dur_u64) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                if iid == Iid::Thread && self.arbiter.reserve_csl_window(when_us, end_us).is_err() {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_NOMEM);
+                }
+                self.reply_status(iid, tid, SPINEL_STATUS_OK)
+            }
             SpinelProp::MacRawStreamEnabled => {
                 if payload.len() != 1 {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
@@ -1942,6 +2060,131 @@ impl<H: RadioHal> MultipanRcp<H> {
                 };
                 pan.max_children = max_children;
                 self.reply_prop(iid, tid, SpinelProp::MaxChildren, &[max_children])
+            }
+            SpinelProp::ThreadCslPeriod => {
+                if payload.len() != 4 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let period_us =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                if !period_us.is_multiple_of(160) {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let Ok(period_ten_symbols) = u16::try_from(period_us / 160) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                let Some(pan) = self.pan_config_mut(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                pan.csl_period = period_ten_symbols;
+                if self.pending_ack_valid && self.pending_ack.iid == iid {
+                    self.clear_pending_ack();
+                }
+                if iid == Iid::Thread && period_ten_symbols == 0 {
+                    self.arbiter.clear_csl_windows();
+                }
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::ThreadCslPeriod,
+                    &period_us.to_le_bytes(),
+                )
+            }
+            SpinelProp::ThreadCslTimeout => {
+                if payload.len() != 4 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let timeout_s =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let Some(pan) = self.pan_config_mut(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                pan.csl_timeout_s = timeout_s;
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::ThreadCslTimeout,
+                    &timeout_s.to_le_bytes(),
+                )
+            }
+            SpinelProp::ThreadCslChannel => {
+                if payload.len() != 1 || (payload[0] != 0 && !(11..=26).contains(&payload[0])) {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let ch = payload[0];
+                let Some(pan) = self.pan_config_mut(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                pan.csl_channel = ch;
+                self.reply_prop(iid, tid, SpinelProp::ThreadCslChannel, &[ch])
+            }
+            SpinelProp::RcpEnableCsl => {
+                if payload.len() != 2 && payload.len() != 12 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let csl_period = u16::from_le_bytes([payload[0], payload[1]]);
+                let csl_phase_ref_us = {
+                    let Some(pan) = self.pan_config_mut(iid) else {
+                        return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                    };
+                    pan.csl_period = csl_period;
+                    pan.csl_phase_ref_us
+                };
+                if self.pending_ack_valid && self.pending_ack.iid == iid {
+                    self.clear_pending_ack();
+                }
+                if iid == Iid::Thread {
+                    if csl_period == 0 {
+                        self.arbiter.clear_csl_windows();
+                    } else {
+                        let now = self.hal.now_us();
+                        let period_us = u64::from(csl_period) * 160;
+                        let start_us = if csl_phase_ref_us > 0 {
+                            if csl_phase_ref_us >= now {
+                                now.saturating_add((csl_phase_ref_us - now) % period_us)
+                            } else {
+                                let rem = (now - csl_phase_ref_us) % period_us;
+                                if rem == 0 {
+                                    now
+                                } else {
+                                    now.saturating_add(period_us - rem)
+                                }
+                            }
+                        } else {
+                            now.saturating_add(period_us)
+                        };
+                        let end_us = start_us.saturating_add(CSL_DEFAULT_SAMPLE_WINDOW_US);
+                        let _ = self.arbiter.reserve_csl_window(start_us, end_us);
+                    }
+                }
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::RcpEnableCsl,
+                    &csl_period.to_le_bytes(),
+                )
+            }
+            SpinelProp::RcpUpdateCslSampleTime => {
+                if payload.len() != 4 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let sample_time_u32 =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let now = self.hal.now_us();
+                let sample_time_us = resolve_tx_delay_time_us(now, sample_time_u32, 0);
+                let Some(pan) = self.pan_config_mut(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                pan.csl_phase_ref_us = sample_time_us;
+                if self.pending_ack_valid && self.pending_ack.iid == iid {
+                    self.clear_pending_ack();
+                }
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::RcpUpdateCslSampleTime,
+                    &sample_time_u32.to_le_bytes(),
+                )
             }
             SpinelProp::MacSecurityKey => {
                 let idx = match iid {

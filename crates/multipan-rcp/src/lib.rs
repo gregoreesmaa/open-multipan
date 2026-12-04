@@ -28,14 +28,14 @@ pub use arbiter::{
 pub use hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US, MAX_ACK_GEN_BUDGET_US};
 pub use rcp::{
     next_mac_key_id, prev_mac_key_id, resolve_tx_delay_time_us, MultipanRcp, PanConfig,
-    PendingAckPlan, RcpTelemetry, RxOutcome, SpinelPacket, TxPollOutcome, MAX_ACK_LEN,
-    MAX_SPINEL_PACKET_LEN, NCP_VERSION_STRING, PHY_CHANNELS_24GHZ, RCP_API_VERSION,
-    RCP_MIN_HOST_API_VERSION, RCP_RADIO_CAPS, SPINEL_CAP_802_15_4_2450MHZ_OQPSK,
-    SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW, SPINEL_INTERFACE_TYPE_802_15_4,
-    SPINEL_RCP_API_VERSION, SPINEL_RESET_STACK, SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_FAILURE,
-    SPINEL_STATUS_INVALID_ARGUMENT, SPINEL_STATUS_INVALID_STATE, SPINEL_STATUS_NOMEM,
-    SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK, SPINEL_STATUS_RESET_SOFTWARE,
-    SPINEL_STATUS_UNIMPLEMENTED,
+    PendingAckPlan, RcpTelemetry, RxOutcome, SpinelPacket, TxPollOutcome,
+    CSL_DEFAULT_SAMPLE_WINDOW_US, MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN, NCP_VERSION_STRING,
+    PHY_CHANNELS_24GHZ, RCP_API_VERSION, RCP_MIN_HOST_API_VERSION, RCP_RADIO_CAPS,
+    SPINEL_CAP_802_15_4_2450MHZ_OQPSK, SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW,
+    SPINEL_INTERFACE_TYPE_802_15_4, SPINEL_RCP_API_VERSION, SPINEL_RESET_STACK,
+    SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_FAILURE, SPINEL_STATUS_INVALID_ARGUMENT,
+    SPINEL_STATUS_INVALID_STATE, SPINEL_STATUS_NOMEM, SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK,
+    SPINEL_STATUS_RESET_SOFTWARE, SPINEL_STATUS_UNIMPLEMENTED,
 };
 pub use src_match::{MatchAddr, MatchKey, SourceMatchTable, SrcMatchError};
 
@@ -4813,5 +4813,283 @@ mod tests {
         assert_eq!(written, None);
         assert_eq!(short_buf, [0xEEu8; 16]);
         assert_eq!(rcp.last_tx_sec_meta(), (true, 3, 0x0000_0200));
+    }
+
+    #[test]
+    fn ssed_csl_spinel_props_stamp_enh_ack_ie_and_defer_zigbee_tx() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(100_000));
+        let key: [u8; 16] = [
+            0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE, 0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45,
+            0x23, 0x01,
+        ];
+        let ssed_ext: u64 = 0xAA11_2233_4455_6677;
+        let parent_ext: u64 = 0xBB88_99AA_BBCC_DDEE;
+
+        // Configure Thread SSED PAN & Zigbee sibling PAN on shared channel 15.
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &0xB18Fu16.to_le_bytes(),
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154Saddr),
+            &0x0401u16.to_le_bytes(),
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154Laddr),
+            &ssed_ext.to_be_bytes(),
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Zigbee,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &0x1234u16.to_le_bytes(),
+        ))
+        .unwrap();
+
+        // Install Thread MAC security key + initial frame counter.
+        let mut key_payload = [0u8; 21];
+        key_payload[0] = 2; // key_index
+        key_payload[1..17].copy_from_slice(&key);
+        key_payload[17..21].copy_from_slice(&0x0000_0050u32.to_le_bytes());
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                4,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacSecurityKey),
+                &key_payload,
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(resp.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_OK]
+        );
+
+        // 1. UpdateCslSampleTime (u32 LE = 200_000 us) populates pan.csl_phase_ref_us.
+        let sample_time_u32: u32 = 200_000;
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                5,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::RcpUpdateCslSampleTime),
+                &sample_time_u32.to_le_bytes(),
+            ))
+            .unwrap();
+        let dec = decode_spinel_frame(resp.as_bytes()).unwrap();
+        assert_eq!(dec.prop, Some(SpinelProp::RcpUpdateCslSampleTime));
+        assert_eq!(dec.payload, &sample_time_u32.to_le_bytes());
+        assert_eq!(
+            rcp.pan_config(Iid::Thread).unwrap().csl_phase_ref_us,
+            200_000
+        );
+
+        // 2. EnableCsl (csl_period = 3125 -> 500 ms in 160 us units) populates pan.csl_period
+        //    and reserves the upcoming CSL sample window.
+        let csl_period: u16 = 3125;
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                6,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::RcpEnableCsl),
+                &csl_period.to_le_bytes(),
+            ))
+            .unwrap();
+        let dec = decode_spinel_frame(resp.as_bytes()).unwrap();
+        assert_eq!(dec.prop, Some(SpinelProp::RcpEnableCsl));
+        assert_eq!(dec.payload, &csl_period.to_le_bytes());
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().csl_period, 3125);
+
+        // Verify standard ThreadCslPeriod / ThreadCslTimeout / ThreadCslChannel GET/SET.
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                7,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::ThreadCslPeriod),
+                &[],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(resp.as_bytes()).unwrap().payload,
+            &(3125u32 * 160).to_le_bytes()
+        );
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                8,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::ThreadCslTimeout),
+                &30u32.to_le_bytes(),
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(resp.as_bytes()).unwrap().payload,
+            &30u32.to_le_bytes()
+        );
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                9,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::ThreadCslChannel),
+                &[15u8],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(resp.as_bytes()).unwrap().payload,
+            &[15u8]
+        );
+
+        // 3. ReceiveAt (SPINEL_PROP_MAC_RX_AT, format XLC: when=110_000, dur=4_000, ch=15)
+        //    reserves [110_000, 114_000) in arbiter so overlapping Zigbee TX is deferred.
+        let rx_when_us: u64 = 110_000;
+        let rx_duration_us: u32 = 4_000;
+        let mut rx_at_payload = [0u8; 13];
+        rx_at_payload[0..8].copy_from_slice(&rx_when_us.to_le_bytes());
+        rx_at_payload[8..12].copy_from_slice(&rx_duration_us.to_le_bytes());
+        rx_at_payload[12] = 15;
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                10,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacRxAt),
+                &rx_at_payload,
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(resp.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_OK]
+        );
+
+        // Verify an incoming secured IEEE 802.15.4-2015 frame from parent -> SSED gets an
+        // encrypted Enh-Ack stamped with the exact CSL IE (csl_period=3125, csl_phase).
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Extended,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(0x33),
+            dst_pan_id: None,
+            dst_addr: Addr::Extended(ssed_ext),
+            src_pan_id: None,
+            src_addr: Addr::Extended(parent_ext),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(2),
+                frame_counter: Some(9),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: b"csl-parent-to-ssed",
+        };
+        let mut raw = [0u8; 127];
+        let len = build_frame(&fb, &mut raw).unwrap();
+
+        let rx_start_us = 104_000;
+        let rx_end_us = rx_start_us + 192 + (len as u64) * 32;
+        let ack_mhr_tx_us = rx_end_us + 192 + 192;
+        let expected_csl_phase = ((200_000 - ack_mhr_tx_us) / 160) as u16;
+
+        let plan = rcp
+            .on_header_prefix(&raw[..19], rx_start_us, Some(len))
+            .unwrap();
+        assert!(plan.is_enh_ack);
+        assert_eq!(plan.csl_phase, Some(expected_csl_phase));
+
+        match rcp.on_frame_received(&raw[..len], rx_end_us) {
+            RxOutcome::Received {
+                iid,
+                ack_sent,
+                ack_was_enh,
+                ..
+            } => {
+                assert_eq!(iid, Iid::Thread);
+                assert!(ack_sent);
+                assert!(ack_was_enh);
+            }
+            other => panic!("unexpected RxOutcome: {other:?}"),
+        }
+
+        let enh_bytes = &rcp.hal().tx_log[0].frame;
+        let parsed = parse_frame(enh_bytes).unwrap();
+        assert_eq!(
+            parsed.csl_ie,
+            Some(CslIe {
+                csl_phase: expected_csl_phase,
+                csl_period: 3125,
+            })
+        );
+        let nonce = build_nonce(ssed_ext, 0x0000_0050, SecurityLevel::EncMic32);
+        let mut empty_payload = [];
+        ccm_star_decrypt(
+            &key,
+            &nonce,
+            &enh_bytes[..parsed.mhr_len],
+            &mut empty_payload,
+            parsed.mic,
+            SecurityLevel::EncMic32,
+        )
+        .unwrap();
+
+        // 4. Queue a 100-byte Zigbee TX (airtime = 100 * 32 + 1000 = 4200 us) at t = 108_000:
+        //    tx_end = 112_200 overlaps ReceiveAt window [110_000, 114_000) -> MUST defer!
+        rcp.hal_mut().now_us = 108_000;
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Zigbee,
+                2,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &[0xCC; 100],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(resp.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_OK]
+        );
+
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::DeferredLocal {
+                iid: Iid::Zigbee,
+                retry_after_us: 114_000,
+            }
+        );
+        assert!(rcp.telemetry().csl_deferrals > 0);
+        assert_eq!(rcp.arbiter().peek_zigbee().unwrap().csma_retries, 0);
+
+        // Once clock advances past ReceiveAt window (t = 114_000), Zigbee TX proceeds cleanly.
+        rcp.hal_mut().now_us = 114_000;
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::Transmitted {
+                iid: Iid::Zigbee,
+                tid: 2,
+            }
+        );
     }
 }

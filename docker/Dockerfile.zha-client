@@ -1,0 +1,18 @@
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1
+
+WORKDIR /opt/zha-harness
+
+# Install zigpy and zigpy-ziggurat (ZHA's Spinel/Ziggurat radio library).
+# Override ZIGPY_ZIGGURAT_SPEC (e.g. git+https://github.com/zigpy/zigpy-ziggurat.git)
+# if testing an unreleased branch. zigpy-ziggurat bundles or launches the
+# `ziggurat` Spinel coordinator binary; set ZIGGURAT_BIN if overriding it with
+# a custom prebuilt binary inside the container.
+ARG ZIGPY_ZIGGURAT_SPEC=zigpy-ziggurat
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir zigpy "${ZIGPY_ZIGGURAT_SPEC}"
+
+COPY docker/run_zha_ziggurat.py /opt/zha-harness/run_zha_ziggurat.py
+
+ENTRYPOINT ["python3", "/opt/zha-harness/run_zha_ziggurat.py"]

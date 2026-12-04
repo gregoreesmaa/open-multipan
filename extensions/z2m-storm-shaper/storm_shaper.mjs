@@ -1,0 +1,650 @@
+/**
+ * Zigbee2MQTT External Extension: StormShaper
+ *
+ * Coalesces bursts of per-light MQTT ON/OFF commands into a single Z2M Groupcast
+ * (`disableDefaultResponse: true`), followed by a staggered post-Groupcast
+ * `genOnOff.onOff` verification sweep with bounded corrective unicasts and
+ * instant supersede/cancellation on newer user commands.
+ *
+ * Zero external dependencies. Compatible with Node.js >= 20 and Zigbee2MQTT 2.x.
+ */
+
+export const DEFAULT_CONFIG = Object.freeze({
+    coalesceWindowMs: 100,
+    minCoalesceCount: 2,
+    verifyDelayMs: 200,
+    staggerMs: 25,
+    retryDelayMs: 150,
+    maxRetries: 2,
+    requireFullGroupMatch: false,
+});
+
+const NOOP_LOGGER = Object.freeze({
+    debug() {},
+    info() {},
+    warn() {},
+    error() {},
+});
+
+/**
+ * Normalize an ON/OFF state value to `'ON' | 'OFF' | null`.
+ * @param {unknown} value
+ * @returns {'ON' | 'OFF' | null}
+ */
+export function normalizeState(value) {
+    if (typeof value === 'boolean') return value ? 'ON' : 'OFF';
+    if (typeof value === 'number') return value === 0 ? 'OFF' : 'ON';
+    if (typeof value === 'string') {
+        const upper = value.trim().toUpperCase();
+        if (upper === 'ON' || upper === '1' || upper === 'TRUE') return 'ON';
+        if (upper === 'OFF' || upper === '0' || upper === 'FALSE') return 'OFF';
+    }
+    return null;
+}
+
+/**
+ * Pure, deterministic StormShaper policy engine.
+ *
+ * Designed for direct unit testing with fake timers and clean separation from
+ * Zigbee2MQTT runtime objects.
+ */
+export class StormShaperCore {
+    /**
+     * @param {object} transport
+     * @param {(groupId: string, targetState: 'ON' | 'OFF') => Promise<void>} transport.sendGroupcast
+     * @param {(deviceId: string, targetState: 'ON' | 'OFF') => Promise<void>} transport.sendUnicast
+     * @param {(deviceId: string) => Promise<'ON' | 'OFF' | null>} transport.readState
+     * @param {(groupId: string) => string[] | undefined} [transport.getGroupMembers]
+     * @param {Partial<typeof DEFAULT_CONFIG>} [config]
+     * @param {{ setTimeout: typeof setTimeout, clearTimeout: typeof clearTimeout }} [timers]
+     * @param {{ debug?: Function, info?: Function, warn?: Function, error?: Function }} [logger]
+     */
+    constructor(transport, config = {}, timers = globalThis, logger = NOOP_LOGGER) {
+        if (!transport || typeof transport.sendGroupcast !== 'function' ||
+            typeof transport.sendUnicast !== 'function' ||
+            typeof transport.readState !== 'function') {
+            throw new TypeError('StormShaperCore requires transport.{sendGroupcast, sendUnicast, readState}');
+        }
+
+        this.transport = transport;
+        this.config = Object.freeze({ ...DEFAULT_CONFIG, ...config });
+        this.timers = {
+            setTimeout: timers.setTimeout.bind(timers),
+            clearTimeout: timers.clearTimeout.bind(timers),
+        };
+        this.logger = { ...NOOP_LOGGER, ...logger };
+
+        /** @type {Map<string, number>} */
+        this._epochs = new Map();
+        /** @type {Map<string, { deviceId: string, targetState: 'ON' | 'OFF', groupIds: string[], epoch: number }>} */
+        this._pendingBatch = new Map();
+        /** @type {ReturnType<typeof setTimeout> | null} */
+        this._coalesceTimer = null;
+        /** @type {Map<string, ReturnType<typeof setTimeout>>} */
+        this._deviceTimers = new Map();
+        this._stopped = false;
+
+        this._stats = {
+            enqueued: 0,
+            groupcastsSent: 0,
+            unicastsSent: 0,
+            correctiveUnicastsSent: 0,
+            verificationsScheduled: 0,
+            verificationsRun: 0,
+            verificationsCancelled: 0,
+            healed: 0,
+            exhausted: 0,
+            superseded: 0,
+        };
+    }
+
+    /**
+     * Enqueue a binary ON/OFF light command into the coalesce window.
+     * Any pending verification or retry for this device is immediately cancelled.
+     *
+     * @param {string} deviceId
+     * @param {'ON' | 'OFF' | boolean | number | string} rawState
+     * @param {string[]} [groupIds]
+     * @returns {boolean} true if enqueued, false if ignored (stopped or invalid state)
+     */
+    enqueue(deviceId, rawState, groupIds = []) {
+        if (this._stopped) return false;
+        const targetState = normalizeState(rawState);
+        if (!targetState) return false;
+
+        const hadActivity = this._pendingBatch.has(deviceId) || this._deviceTimers.has(deviceId);
+        const epoch = this._bumpEpoch(deviceId);
+        this._cancelDeviceTimer(deviceId, true);
+        if (hadActivity) {
+            this._stats.superseded += 1;
+        }
+
+        const uniqueGroups = Array.isArray(groupIds) ? [...new Set(groupIds.filter(Boolean))] : [];
+        this._pendingBatch.set(deviceId, {
+            deviceId,
+            targetState,
+            groupIds: uniqueGroups,
+            epoch,
+        });
+        this._stats.enqueued += 1;
+
+        if (this._coalesceTimer === null) {
+            this._coalesceTimer = this.timers.setTimeout(() => {
+                this._coalesceTimer = null;
+                void this._flushBatch();
+            }, this.config.coalesceWindowMs);
+        }
+
+        return true;
+    }
+
+    /**
+     * Supersede any pending coalesce entry, verification sweep, or retry for a device
+     * (e.g., when a user drags a brightness slider or sends a non-binary command).
+     *
+     * @param {string} deviceId
+     */
+    supersede(deviceId) {
+        const hadPending = this._pendingBatch.delete(deviceId);
+        const hadTimer = this._cancelDeviceTimer(deviceId, true);
+        this._bumpEpoch(deviceId);
+
+        if (hadPending || hadTimer) {
+            this._stats.superseded += 1;
+        }
+
+        if (this._pendingBatch.size === 0 && this._coalesceTimer !== null) {
+            this.timers.clearTimeout(this._coalesceTimer);
+            this._coalesceTimer = null;
+        }
+    }
+
+    /**
+     * Stop the engine and cancel all pending timers cleanly.
+     */
+    stop() {
+        this._stopped = true;
+        if (this._coalesceTimer !== null) {
+            this.timers.clearTimeout(this._coalesceTimer);
+            this._coalesceTimer = null;
+        }
+        this._pendingBatch.clear();
+        for (const [, timer] of this._deviceTimers) {
+            this.timers.clearTimeout(timer);
+        }
+        this._deviceTimers.clear();
+    }
+
+    /**
+     * Snapshot of runtime telemetry counters.
+     */
+    getStats() {
+        return { ...this._stats };
+    }
+
+    /**
+     * Number of devices with active verification or retry timers.
+     */
+    getPendingVerificationCount() {
+        return this._deviceTimers.size;
+    }
+
+    _getEpoch(deviceId) {
+        return this._epochs.get(deviceId) ?? 0;
+    }
+
+    _bumpEpoch(deviceId) {
+        const next = this._getEpoch(deviceId) + 1;
+        this._epochs.set(deviceId, next);
+        return next;
+    }
+
+    _cancelDeviceTimer(deviceId, countAsCancelled) {
+        const timer = this._deviceTimers.get(deviceId);
+        if (timer !== undefined) {
+            this.timers.clearTimeout(timer);
+            this._deviceTimers.delete(deviceId);
+            if (countAsCancelled) {
+                this._stats.verificationsCancelled += 1;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    async _flushBatch() {
+        if (this._stopped || this._pendingBatch.size === 0) return;
+
+        const snapshot = [...this._pendingBatch.values()];
+        this._pendingBatch.clear();
+
+        /** @type {Record<'ON' | 'OFF', typeof snapshot>} */
+        const byPolarity = { ON: [], OFF: [] };
+        for (const entry of snapshot) {
+            if (this._getEpoch(entry.deviceId) === entry.epoch) {
+                byPolarity[entry.targetState].push(entry);
+            }
+        }
+
+        for (const targetState of /** @type {const} */ (['ON', 'OFF'])) {
+            const entries = byPolarity[targetState];
+            if (entries.length === 0) continue;
+
+            const { selectedGroups, uncovered } = this._planGroupcasts(entries);
+
+            for (const { groupId, members } of selectedGroups) {
+                await this._dispatchGroupcast(groupId, targetState, members);
+            }
+
+            for (const entry of uncovered) {
+                if (this._stopped || this._getEpoch(entry.deviceId) !== entry.epoch) continue;
+                await this._dispatchDirectUnicast(entry);
+            }
+        }
+    }
+
+    /**
+     * Greedily cover burst entries with qualifying Z2M groups.
+     *
+     * @param {Array<{ deviceId: string, targetState: 'ON' | 'OFF', groupIds: string[], epoch: number }>} entries
+     */
+    _planGroupcasts(entries) {
+        /** @type {Map<string, typeof entries>} */
+        const candidates = new Map();
+        for (const entry of entries) {
+            for (const groupId of entry.groupIds) {
+                let list = candidates.get(groupId);
+                if (!list) {
+                    list = [];
+                    candidates.set(groupId, list);
+                }
+                list.push(entry);
+            }
+        }
+
+        const uncoveredSet = new Set(entries.map((e) => e.deviceId));
+        /** @type {Array<{ groupId: string, members: typeof entries }>} */
+        const selectedGroups = [];
+
+        while (true) {
+            let bestGroupId = null;
+            let bestMembers = [];
+            let bestTotalSize = Infinity;
+
+            for (const [groupId, allMatching] of candidates) {
+                const eligible = allMatching.filter((e) => uncoveredSet.has(e.deviceId));
+                if (eligible.length < this.config.minCoalesceCount) continue;
+
+                const knownMembers = typeof this.transport.getGroupMembers === 'function'
+                    ? this.transport.getGroupMembers(groupId)
+                    : undefined;
+
+                if (this.config.requireFullGroupMatch && Array.isArray(knownMembers)) {
+                    const eligibleIds = new Set(eligible.map((e) => e.deviceId));
+                    const allPresent = knownMembers.every((id) => eligibleIds.has(id));
+                    if (!allPresent) continue;
+                }
+
+                const totalSize = Array.isArray(knownMembers) ? knownMembers.length : eligible.length;
+                const isBetter =
+                    eligible.length > bestMembers.length ||
+                    (eligible.length === bestMembers.length && totalSize < bestTotalSize) ||
+                    (eligible.length === bestMembers.length && totalSize === bestTotalSize &&
+                        bestGroupId !== null && groupId < bestGroupId);
+
+                if (isBetter) {
+                    bestGroupId = groupId;
+                    bestMembers = eligible;
+                    bestTotalSize = totalSize;
+                }
+            }
+
+            if (bestGroupId === null) break;
+
+            selectedGroups.push({ groupId: bestGroupId, members: bestMembers });
+            for (const member of bestMembers) {
+                uncoveredSet.delete(member.deviceId);
+            }
+            candidates.delete(bestGroupId);
+        }
+
+        const uncovered = entries.filter((e) => uncoveredSet.has(e.deviceId));
+        return { selectedGroups, uncovered };
+    }
+
+    /**
+     * Send a single Groupcast and schedule the staggered verification sweep.
+     */
+    async _dispatchGroupcast(groupId, targetState, members) {
+        try {
+            await this.transport.sendGroupcast(groupId, targetState);
+            this._stats.groupcastsSent += 1;
+            this.logger.debug(
+                `StormShaper: groupcast ${targetState} -> group "${groupId}" (${members.length} devices)`,
+            );
+        } catch (err) {
+            this.logger.warn(
+                `StormShaper: groupcast ${targetState} -> group "${groupId}" failed (${err?.message ?? err}); falling back to verification/unicast recovery`,
+            );
+        }
+
+        if (this._stopped) return;
+
+        members.forEach((entry, index) => {
+            if (this._getEpoch(entry.deviceId) !== entry.epoch) return;
+            const delayMs = this.config.verifyDelayMs + index * this.config.staggerMs;
+            this._scheduleVerification(entry.deviceId, targetState, entry.epoch, 0, delayMs);
+        });
+    }
+
+    async _dispatchDirectUnicast(entry) {
+        try {
+            await this.transport.sendUnicast(entry.deviceId, entry.targetState);
+            this._stats.unicastsSent += 1;
+        } catch (err) {
+            this.logger.warn(
+                `StormShaper: direct unicast ${entry.targetState} -> "${entry.deviceId}" failed: ${err?.message ?? err}`,
+            );
+        }
+    }
+
+    _scheduleVerification(deviceId, targetState, epoch, attempt, delayMs) {
+        if (this._stopped || this._getEpoch(deviceId) !== epoch) return;
+
+        this._cancelDeviceTimer(deviceId, false);
+        this._stats.verificationsScheduled += 1;
+
+        const timer = this.timers.setTimeout(() => {
+            this._deviceTimers.delete(deviceId);
+            void this._runVerification(deviceId, targetState, epoch, attempt);
+        }, delayMs);
+
+        this._deviceTimers.set(deviceId, timer);
+    }
+
+    async _runVerification(deviceId, targetState, epoch, attempt) {
+        if (this._stopped || this._getEpoch(deviceId) !== epoch) return;
+
+        this._stats.verificationsRun += 1;
+
+        let actualState = null;
+        try {
+            const raw = await this.transport.readState(deviceId);
+            actualState = normalizeState(raw);
+        } catch (err) {
+            this.logger.warn(
+                `StormShaper: verify read failed for "${deviceId}" (attempt ${attempt}): ${err?.message ?? err}`,
+            );
+        }
+
+        // Re-check epoch after async read: a newer command may have arrived mid-flight.
+        if (this._stopped || this._getEpoch(deviceId) !== epoch) return;
+
+        if (actualState === targetState) {
+            if (attempt > 0) {
+                this._stats.healed += 1;
+                this.logger.info(
+                    `StormShaper: healed "${deviceId}" -> ${targetState} after ${attempt} corrective unicast(s)`,
+                );
+            }
+            return;
+        }
+
+        if (attempt >= this.config.maxRetries) {
+            this._stats.exhausted += 1;
+            this.logger.warn(
+                `StormShaper: "${deviceId}" still ${actualState ?? 'UNKNOWN'} (wanted ${targetState}) after ${this.config.maxRetries} retries`,
+            );
+            return;
+        }
+
+        const nextAttempt = attempt + 1;
+        try {
+            await this.transport.sendUnicast(deviceId, targetState);
+            this._stats.correctiveUnicastsSent += 1;
+            this.logger.debug(
+                `StormShaper: corrective unicast #${nextAttempt} ${targetState} -> "${deviceId}" (reported ${actualState ?? 'UNKNOWN'})`,
+            );
+        } catch (err) {
+            this.logger.warn(
+                `StormShaper: corrective unicast #${nextAttempt} ${targetState} -> "${deviceId}" failed: ${err?.message ?? err}`,
+            );
+        }
+
+        // Re-check epoch after async unicast before scheduling follow-up verification.
+        if (this._stopped || this._getEpoch(deviceId) !== epoch) return;
+
+        this._scheduleVerification(deviceId, targetState, epoch, nextAttempt, this.config.retryDelayMs);
+    }
+}
+
+/**
+ * Zigbee2MQTT External Extension wrapper around StormShaperCore.
+ *
+ * Install into Zigbee2MQTT `<data>/external_extensions/storm_shaper.mjs`.
+ */
+export class StormShaperExtension {
+    constructor(zigbee, mqtt, state, publishEntityState, eventBus, settings, logger) {
+        this.zigbee = zigbee;
+        this.mqtt = mqtt;
+        this.state = state;
+        this.publishEntityState = publishEntityState;
+        this.eventBus = eventBus;
+        this.settings = settings;
+        this.logger = logger ?? console;
+
+        const userConfig =
+            settings?.get?.()?.storm_shaper ??
+            settings?.storm_shaper ??
+            {};
+
+        this.core = new StormShaperCore(
+            {
+                sendGroupcast: (groupId, targetState) => this._sendGroupcast(groupId, targetState),
+                sendUnicast: (deviceId, targetState) => this._sendUnicast(deviceId, targetState),
+                readState: (deviceId) => this._readState(deviceId),
+                getGroupMembers: (groupId) => this._getGroupMembers(groupId),
+            },
+            userConfig,
+            globalThis,
+            this.logger,
+        );
+
+        this._boundOnMQTTMessage = (data) => this._onMQTTMessage(data);
+    }
+
+    async start() {
+        this.logger.info?.(
+            `StormShaper extension started (coalesce=${this.core.config.coalesceWindowMs}ms, ` +
+            `verifyDelay=${this.core.config.verifyDelayMs}ms, stagger=${this.core.config.staggerMs}ms, ` +
+            `maxRetries=${this.core.config.maxRetries})`,
+        );
+
+        if (typeof this.eventBus?.onMQTTMessage === 'function') {
+            this.eventBus.onMQTTMessage(this, this._boundOnMQTTMessage);
+        } else if (typeof this.eventBus?.on === 'function') {
+            this.eventBus.on('mqttMessage', this._boundOnMQTTMessage);
+        }
+    }
+
+    async stop() {
+        this.core.stop();
+        if (typeof this.eventBus?.removeListeners === 'function') {
+            this.eventBus.removeListeners(this);
+        } else if (typeof this.eventBus?.off === 'function') {
+            this.eventBus.off('mqttMessage', this._boundOnMQTTMessage);
+        }
+        this.logger.info?.('StormShaper extension stopped');
+    }
+
+    _getBaseTopic() {
+        return this.settings?.get?.()?.mqtt?.base_topic ?? 'zigbee2mqtt';
+    }
+
+    _onMQTTMessage(data) {
+        if (!data || typeof data.topic !== 'string') return;
+        const baseTopic = this._getBaseTopic();
+        const prefix = `${baseTopic}/`;
+        if (!data.topic.startsWith(prefix)) return;
+
+        const relative = data.topic.slice(prefix.length);
+        if (relative.startsWith('bridge/')) return;
+
+        let entityName = null;
+        let payload = null;
+
+        if (relative.endsWith('/set')) {
+            entityName = relative.slice(0, -'/set'.length);
+            payload = this._parsePayload(data.message);
+        } else if (relative.endsWith('/set/state')) {
+            entityName = relative.slice(0, -'/set/state'.length);
+            payload = { state: String(data.message ?? '').trim() };
+        } else {
+            return;
+        }
+
+        if (!entityName || !payload || typeof payload !== 'object') return;
+
+        const entity = this.zigbee?.resolveEntity?.(entityName);
+        if (!entity) return;
+
+        // If a direct group command arrives, supersede any pending per-member verifications.
+        if (this._isGroupEntity(entity)) {
+            const members = this._getGroupMembers(entityName) ?? [];
+            for (const memberId of members) {
+                this.core.supersede(memberId);
+            }
+            return;
+        }
+
+        const deviceId = entity.name ?? entityName;
+        const keys = Object.keys(payload);
+        const isPureOnOff = keys.length === 1 && keys[0] === 'state';
+        const normalized = isPureOnOff ? normalizeState(payload.state) : null;
+
+        if (isPureOnOff && normalized !== null) {
+            const groupIds = this._getDeviceGroups(deviceId, entity);
+            if (groupIds.length > 0) {
+                this.core.enqueue(deviceId, normalized, groupIds);
+                return;
+            }
+        }
+
+        // Any non-binary command (e.g. brightness slider drag, color_temp, transition)
+        // or ungrouped device command supersedes pending verifications/retries immediately.
+        this.core.supersede(deviceId);
+    }
+
+    _parsePayload(message) {
+        if (message && typeof message === 'object') return message;
+        if (typeof message !== 'string') return null;
+        const trimmed = message.trim();
+        if (!trimmed) return null;
+        if (trimmed.startsWith('{')) {
+            try {
+                return JSON.parse(trimmed);
+            } catch {
+                return null;
+            }
+        }
+        const state = normalizeState(trimmed);
+        return state ? { state } : null;
+    }
+
+    _isGroupEntity(entity) {
+        return entity?.constructor?.name === 'Group' ||
+            (typeof entity?.isGroup === 'function' && entity.isGroup()) ||
+            Array.isArray(entity?.zh?.members) ||
+            Array.isArray(entity?.members);
+    }
+
+    _resolveGroup(groupId) {
+        const entity = this.zigbee?.resolveEntity?.(groupId);
+        if (!entity) {
+            throw new Error(`Z2M group "${groupId}" not found`);
+        }
+        return entity;
+    }
+
+    _resolveOnOffEndpoint(deviceId) {
+        const entity = this.zigbee?.resolveEntity?.(deviceId);
+        if (!entity) {
+            throw new Error(`Z2M device "${deviceId}" not found`);
+        }
+        if (typeof entity.endpoint === 'function') {
+            return entity.endpoint();
+        }
+        const zh = entity.zh ?? entity;
+        if (Array.isArray(zh.endpoints)) {
+            const ep = zh.endpoints.find((e) => e.supportsInputCluster?.('genOnOff')) ?? zh.endpoints[0];
+            if (ep) return ep;
+        }
+        if (typeof zh.getEndpoint === 'function') {
+            return zh.getEndpoint(1);
+        }
+        throw new Error(`No genOnOff endpoint found for "${deviceId}"`);
+    }
+
+    _getDeviceGroups(deviceId, entity) {
+        const ieeeAddr = entity?.ieeeAddr ?? entity?.zh?.ieeeAddr;
+        const groups = [];
+        const iter = typeof this.zigbee?.groupsIterator === 'function'
+            ? this.zigbee.groupsIterator()
+            : (this.zigbee?.groups?.() ?? []);
+
+        for (const group of iter) {
+            const members = group?.zh?.members ?? group?.members ?? [];
+            const match = members.some((m) => {
+                const memberIeee = m?.getDevice?.()?.ieeeAddr ?? m?.deviceIeeeAddress ?? m?.ieeeAddr;
+                const memberName = m?.name;
+                return (ieeeAddr && memberIeee === ieeeAddr) || memberName === deviceId;
+            });
+            if (match && group.name) {
+                groups.push(group.name);
+            }
+        }
+        return groups;
+    }
+
+    _getGroupMembers(groupId) {
+        const group = this.zigbee?.resolveEntity?.(groupId);
+        if (!group) return undefined;
+        const members = group?.zh?.members ?? group?.members;
+        if (!Array.isArray(members)) return undefined;
+
+        const names = [];
+        for (const m of members) {
+            const ieee = m?.getDevice?.()?.ieeeAddr ?? m?.deviceIeeeAddress ?? m?.ieeeAddr;
+            if (ieee && typeof this.zigbee?.resolveEntity === 'function') {
+                const dev = this.zigbee.resolveEntity(ieee);
+                if (dev?.name) {
+                    names.push(dev.name);
+                    continue;
+                }
+            }
+            if (m?.name) names.push(m.name);
+        }
+        return names;
+    }
+
+    async _sendGroupcast(groupId, targetState) {
+        const group = this._resolveGroup(groupId);
+        const cmd = targetState === 'ON' ? 'on' : 'off';
+        const target = typeof group.command === 'function' ? group : group.zh;
+        await target.command('genOnOff', cmd, {}, { disableDefaultResponse: true });
+    }
+
+    async _sendUnicast(deviceId, targetState) {
+        const endpoint = this._resolveOnOffEndpoint(deviceId);
+        const cmd = targetState === 'ON' ? 'on' : 'off';
+        await endpoint.command('genOnOff', cmd, {});
+    }
+
+    async _readState(deviceId) {
+        const endpoint = this._resolveOnOffEndpoint(deviceId);
+        const result = await endpoint.read('genOnOff', ['onOff']);
+        return normalizeState(result?.onOff);
+    }
+}
+
+export default StormShaperExtension;

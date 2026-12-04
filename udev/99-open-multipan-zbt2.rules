@@ -1,0 +1,56 @@
+# Open-MultiPAN udev rules for Nabu Casa Connect ZBT-2 / ESP32-S3 Dual-CDC Bridge
+#
+# Install on Linux / Home Assistant OS host:
+#   sudo cp udev/99-open-multipan-zbt2.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+#
+# Verify symlinks:
+#   ls -l /dev/open-multipan-thread /dev/open-multipan-zigbee
+#
+# USB Composite Interface Map (embassy-usb / TinyUSB dual CDC-ACM):
+#   Interface 00 (Ctrl) + 01 (Data) -> HostPort::Thread (Spinel IID 0) -> /dev/open-multipan-thread
+#   Interface 02 (Ctrl) + 03 (Data) -> HostPort::Zigbee (Spinel IID 1) -> /dev/open-multipan-zigbee
+#
+# Note: For multi-dongle setups (e.g., production + spare canary ZBT-2), append
+#   ATTRS{serial}=="<USB_SERIAL>"
+# to the matching rule lines below.
+
+# ------------------------------------------------------------------------------
+# 1. Block ModemManager AT probing on the entire composite USB device
+#    (ModemManager sends "AT\r" on newly attached ttyACM devices, corrupting
+#    Spinel/HDLC framing and triggering spurious resets.)
+# ------------------------------------------------------------------------------
+# Nabu Casa Connect ZBT-2 (Espressif ESP32-S3 VID 303a, ZBT-2 PID 831a)
+SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="831a", ENV{ID_MM_DEVICE_IGNORE}="1"
+# Generic Espressif ESP32-S3 Open-MultiPAN development composite PID (303a:4001)
+SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="4001", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# ------------------------------------------------------------------------------
+# 2. Stable symlinks & permissions for Nabu Casa Connect ZBT-2 (303a:831a)
+# ------------------------------------------------------------------------------
+# CDC-ACM 0 (Interface 00): Thread / otbr-agent (Spinel IID 0)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="831a", ENV{ID_USB_INTERFACE_NUM}=="00", \
+    ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", \
+    MODE="0660", GROUP="dialout", TAG+="uaccess", \
+    SYMLINK+="open-multipan-thread"
+
+# CDC-ACM 1 (Interface 02): Zigbee / zigbee-herdsman zoh or ZHA (Spinel IID 1)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="831a", ENV{ID_USB_INTERFACE_NUM}=="02", \
+    ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", \
+    MODE="0660", GROUP="dialout", TAG+="uaccess", \
+    SYMLINK+="open-multipan-zigbee"
+
+# ------------------------------------------------------------------------------
+# 3. Stable symlinks & permissions for ESP32-S3 Open-MultiPAN Devkit (303a:4001)
+# ------------------------------------------------------------------------------
+# CDC-ACM 0 (Interface 00): Thread / otbr-agent (Spinel IID 0)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="4001", ENV{ID_USB_INTERFACE_NUM}=="00", \
+    ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", \
+    MODE="0660", GROUP="dialout", TAG+="uaccess", \
+    SYMLINK+="open-multipan-thread"
+
+# CDC-ACM 1 (Interface 02): Zigbee / zigbee-herdsman zoh or ZHA (Spinel IID 1)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="4001", ENV{ID_USB_INTERFACE_NUM}=="02", \
+    ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", \
+    MODE="0660", GROUP="dialout", TAG+="uaccess", \
+    SYMLINK+="open-multipan-zigbee"

@@ -194,6 +194,9 @@ pub enum SpinelProp {
     MacPromiscuousMode,
     /// `SPINEL_PROP_MAC_RX_ON_WHEN_IDLE` (`59` / `0x3B`).
     MacRxOnWhenIdle,
+    /// `SPINEL_PROP_MAC_RX_AT` (`61` / `0x3D`, `SPINEL_PROP_MAC__BEGIN + 13`):
+    /// upstream `RadioSpinel::ReceiveAt` (`XLC`: `when_us: u64 LE`, `duration_us: u32 LE`, `channel: u8`).
+    MacRxAt,
     MacSrcMatchEnabled,
     MacSrcMatchShortEntries,
     MacSrcMatchExtEntries,
@@ -216,6 +219,15 @@ pub enum SpinelProp {
     RcpMinHostApiVersion,
     /// `SPINEL_PROP_THREAD_CHILD_COUNT_MAX` (`0x1508`).
     MaxChildren,
+    /// `SPINEL_PROP_THREAD_CSL_PERIOD` (`0x1529`, `SPINEL_PROP_THREAD_EXT__BEGIN + 41`):
+    /// CSL period in microseconds (`L`: `u32 LE`, multiple of 160; `0` disables CSL).
+    ThreadCslPeriod,
+    /// `SPINEL_PROP_THREAD_CSL_TIMEOUT` (`0x152A`, `SPINEL_PROP_THREAD_EXT__BEGIN + 42`):
+    /// CSL timeout in seconds (`L`: `u32 LE`).
+    ThreadCslTimeout,
+    /// `SPINEL_PROP_THREAD_CSL_CHANNEL` (`0x152B`, `SPINEL_PROP_THREAD_EXT__BEGIN + 43`):
+    /// CSL receive channel (`C`: `u8`, `0` = Thread network channel or `11..=26`).
+    ThreadCslChannel,
     /// Vendor property (`0x3C10`): configure MAC security key
     /// (`[key_index: u8, key: [u8; 16], initial_fc: u32 LE]`, 21 bytes; empty clears key).
     MacSecurityKey,
@@ -228,6 +240,13 @@ pub enum SpinelProp {
     /// Vendor property (`0x3C13`): scheduled TX
     /// (`[tx_time_us: u64 LE, priority: u8 (0=Normal, 1=High), psdu_with_fcs..]`).
     StreamRawScheduled,
+    /// Vendor property (`0x3C14`): RCP `otPlatRadioEnableCsl` control
+    /// (`[csl_period: u16 LE]` in units of 10 symbols = 160 us, or
+    /// `[csl_period: u16 LE, short_addr: u16 LE, ext_addr: E (8 bytes BE)]`; `0` disables CSL).
+    RcpEnableCsl,
+    /// Vendor property (`0x3C15`): RCP `otPlatRadioUpdateCslSampleTime` control
+    /// (`[csl_sample_time_us: u32 LE]`, 4 bytes).
+    RcpUpdateCslSampleTime,
     /// Any unrecognized Spinel property ID, preserved so the RCP can reply with
     /// `SPINEL_STATUS_UNIMPLEMENTED` instead of dropping the frame.
     Unknown(u32),
@@ -256,6 +275,7 @@ impl SpinelProp {
             55 => Self::MacRawStreamEnabled,
             56 => Self::MacPromiscuousMode,
             59 => Self::MacRxOnWhenIdle,
+            61 => Self::MacRxAt,
             0x1303 => Self::MacSrcMatchEnabled,
             0x1304 => Self::MacSrcMatchShortEntries,
             0x1305 => Self::MacSrcMatchExtEntries,
@@ -269,10 +289,15 @@ impl SpinelProp {
             0x0805 => Self::RcpCslUncertainty,
             0x120B => Self::RadioCaps,
             0x1508 => Self::MaxChildren,
+            0x1529 => Self::ThreadCslPeriod,
+            0x152A => Self::ThreadCslTimeout,
+            0x152B => Self::ThreadCslChannel,
             0x3C10 => Self::MacSecurityKey,
             0x3C11 => Self::MacCslConfig,
             0x3C12 => Self::MacCslWindowReserve,
             0x3C13 => Self::StreamRawScheduled,
+            0x3C14 => Self::RcpEnableCsl,
+            0x3C15 => Self::RcpUpdateCslSampleTime,
             other => Self::Unknown(other),
         }
     }
@@ -299,6 +324,7 @@ impl SpinelProp {
             Self::MacRawStreamEnabled => 55,
             Self::MacPromiscuousMode => 56,
             Self::MacRxOnWhenIdle => 59,
+            Self::MacRxAt => 61,
             Self::MacSrcMatchEnabled => 0x1303,
             Self::MacSrcMatchShortEntries => 0x1304,
             Self::MacSrcMatchExtEntries => 0x1305,
@@ -312,10 +338,15 @@ impl SpinelProp {
             Self::RcpApiVersion => 176,
             Self::RcpMinHostApiVersion => 177,
             Self::MaxChildren => 0x1508,
+            Self::ThreadCslPeriod => 0x1529,
+            Self::ThreadCslTimeout => 0x152A,
+            Self::ThreadCslChannel => 0x152B,
             Self::MacSecurityKey => 0x3C10,
             Self::MacCslConfig => 0x3C11,
             Self::MacCslWindowReserve => 0x3C12,
             Self::StreamRawScheduled => 0x3C13,
+            Self::RcpEnableCsl => 0x3C14,
+            Self::RcpUpdateCslSampleTime => 0x3C15,
             Self::Unknown(v) => v,
         }
     }
@@ -1132,6 +1163,8 @@ mod tests {
             SpinelProp::MacCslConfig,
             SpinelProp::MacCslWindowReserve,
             SpinelProp::StreamRawScheduled,
+            SpinelProp::RcpEnableCsl,
+            SpinelProp::RcpUpdateCslSampleTime,
         ];
         for prop in props {
             let frame = SpinelFrame {
@@ -1224,6 +1257,7 @@ mod tests {
             (SpinelProp::MacRawStreamEnabled, 55),
             (SpinelProp::MacPromiscuousMode, 56),
             (SpinelProp::MacRxOnWhenIdle, 59),
+            (SpinelProp::MacRxAt, 61),
             (SpinelProp::RcpApiVersion, 176),
             (SpinelProp::RcpMinHostApiVersion, 177),
             (SpinelProp::RcpMacKey, 0x0800),
@@ -1235,6 +1269,11 @@ mod tests {
             (SpinelProp::MacSrcMatchEnabled, 0x1303),
             (SpinelProp::MacSrcMatchShortEntries, 0x1304),
             (SpinelProp::MacSrcMatchExtEntries, 0x1305),
+            (SpinelProp::ThreadCslPeriod, 0x1529),
+            (SpinelProp::ThreadCslTimeout, 0x152A),
+            (SpinelProp::ThreadCslChannel, 0x152B),
+            (SpinelProp::RcpEnableCsl, 0x3C14),
+            (SpinelProp::RcpUpdateCslSampleTime, 0x3C15),
             (SpinelProp::Unknown(0x3F01), 0x3F01),
             (SpinelProp::Unknown(0x001F_1234), 0x001F_1234),
         ];
