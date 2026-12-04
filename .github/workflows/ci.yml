@@ -59,6 +59,7 @@ jobs:
         run: cargo run --release -p virtual-rf-sim -- --bench
 
       - name: Package manifest check
+        shell: bash
         run: |
           cargo package --list --allow-dirty -p ieee802154-core
           cargo package --list --allow-dirty -p esp32s3-bridge
