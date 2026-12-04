@@ -1218,4 +1218,169 @@ mod tests {
             ArbiterDecision::Transmit(r) if r.iid == Iid::Thread && r.tid == 1
         ));
     }
+
+    #[test]
+    fn sustained_1000_step_saturation_fairness() {
+        let mut arb: TxArbiter<16> = TxArbiter::new();
+        let mut thread_tx = 0usize;
+        let mut zigbee_tx = 0usize;
+        let mut run_thread = 0usize;
+        let mut max_run_thread = 0usize;
+        let mut t = 1_000u64;
+
+        for step in 0..1_000usize {
+            // Keep both Thread and Zigbee queues continuously non-empty (saturated).
+            if arb.pending_count(Iid::Thread) < 4 {
+                let prio = if step % 3 == 0 {
+                    TxPriority::High
+                } else {
+                    TxPriority::Normal
+                };
+                arb.enqueue_raw(Iid::Thread, prio, &[0x41; 20], None, (step & 0x0F) as u8)
+                    .unwrap();
+            }
+            if arb.pending_count(Iid::Zigbee) < 4 {
+                arb.enqueue_raw(
+                    Iid::Zigbee,
+                    TxPriority::Normal,
+                    &[0x41; 20],
+                    None,
+                    (step & 0x0F) as u8,
+                )
+                .unwrap();
+            }
+
+            match arb.poll_next(t) {
+                ArbiterDecision::Transmit(req) => {
+                    if req.iid == Iid::Thread {
+                        thread_tx += 1;
+                        run_thread += 1;
+                        if run_thread > max_run_thread {
+                            max_run_thread = run_thread;
+                        }
+                    } else {
+                        assert_eq!(req.iid, Iid::Zigbee);
+                        zigbee_tx += 1;
+                        run_thread = 0;
+                    }
+                    t += 5_000;
+                }
+                other => panic!("step {step}: expected Transmit under saturation, got {other:?}"),
+            }
+        }
+
+        assert_eq!(thread_tx + zigbee_tx, 1_000);
+        // Default anti-starvation cap = 4 -> exact 4:1 ratio (800 Thread, 200 Zigbee).
+        assert_eq!(thread_tx, 800);
+        assert_eq!(zigbee_tx, 200);
+        assert_eq!(max_run_thread, DEFAULT_MAX_CONSECUTIVE_THREAD_TX as usize);
+    }
+
+    #[test]
+    fn max_csl_windows_overflow_overlapping_and_reclaim() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+
+        // Invalid windows (end <= start) rejected.
+        assert_eq!(
+            arb.reserve_csl_window(10_000, 10_000),
+            Err(ArbiterError::InvalidOrFullCslWindow)
+        );
+        assert_eq!(
+            arb.reserve_csl_window(10_000, 9_999),
+            Err(ArbiterError::InvalidOrFullCslWindow)
+        );
+
+        // Fill all MAX_CSL_WINDOWS (8) slots, including overlapping windows around [10_000, 20_000).
+        let windows = [
+            (10_000u64, 15_000u64),
+            (12_000, 18_000),
+            (14_000, 20_000), // latest overlapping end for a frame overlapping [10_000..15_000]
+            (30_000, 32_000),
+            (40_000, 42_000),
+            (50_000, 52_000),
+            (60_000, 62_000),
+            (70_000, 72_000),
+        ];
+        assert_eq!(windows.len(), MAX_CSL_WINDOWS);
+        for &(s, e) in &windows {
+            assert_eq!(arb.reserve_csl_window(s, e), Ok(()));
+        }
+
+        // 9th reservation overflows MAX_CSL_WINDOWS.
+        assert_eq!(
+            arb.reserve_csl_window(80_000, 82_000),
+            Err(ArbiterError::InvalidOrFullCslWindow)
+        );
+
+        // Enqueue a 100-byte Zigbee frame (airtime 192 + 3200 = 3392 us without ACK req).
+        // At t = 11_000, tx_end = 14_392 overlaps [10_000,15_000), [12_000,18_000), and [14_000,20_000)
+        // -> must report the LATEST overlapping end_us = 20_000!
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &[0x41; 100], None, 5)
+            .unwrap();
+        assert_eq!(
+            arb.poll_next(11_000),
+            ArbiterDecision::DeferredLocal {
+                iid: Iid::Zigbee,
+                retry_after_us: 20_000,
+            }
+        );
+
+        // At t = 20_000, the first 3 windows have expired and are reclaimed -> Zigbee transmits,
+        // and new CSL reservations succeed!
+        assert!(matches!(
+            arb.poll_next(20_000),
+            ArbiterDecision::Transmit(r) if r.iid == Iid::Zigbee && r.tid == 5
+        ));
+        assert_eq!(arb.reserve_csl_window(80_000, 82_000), Ok(()));
+        assert_eq!(arb.reserve_csl_window(90_000, 92_000), Ok(()));
+        assert_eq!(arb.reserve_csl_window(100_000, 102_000), Ok(()));
+        assert_eq!(
+            arb.reserve_csl_window(110_000, 112_000),
+            Err(ArbiterError::InvalidOrFullCslWindow)
+        );
+    }
+
+    #[test]
+    fn csma_backoff_exhaustion_returns_retries_exhausted() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        arb.enqueue_raw_with_csma(
+            Iid::Thread,
+            TxPriority::Normal,
+            &[0x41; 20],
+            None,
+            9,
+            true,
+            3,
+        )
+        .unwrap();
+
+        let mut t = 5_000u64;
+        for expected_retry in 1..=3u8 {
+            let req = match arb.poll_next(t) {
+                ArbiterDecision::Transmit(r) => r,
+                other => panic!("retry {expected_retry}: expected Transmit, got {other:?}"),
+            };
+            assert_eq!(
+                arb.on_cca_failure_at(req, t),
+                CcaFailureOutcome::RetryQueued {
+                    retries: expected_retry,
+                }
+            );
+            t = arb.backoff_until_us();
+        }
+
+        // 4th CCA failure exceeds max_csma_retries (3) -> RetriesExhausted.
+        let req = match arb.poll_next(t) {
+            ArbiterDecision::Transmit(r) => r,
+            other => panic!("final attempt: expected Transmit, got {other:?}"),
+        };
+        assert_eq!(
+            arb.on_cca_failure_at(req, t),
+            CcaFailureOutcome::RetriesExhausted {
+                iid: Iid::Thread,
+                tid: 9,
+            }
+        );
+        assert_eq!(arb.poll_next(t + 10_000), ArbiterDecision::Idle);
+    }
 }

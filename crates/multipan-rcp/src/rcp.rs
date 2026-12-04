@@ -1484,6 +1484,14 @@ impl<H: RadioHal> MultipanRcp<H> {
                 }
                 let ch = payload[0];
                 if self.channel != ch {
+                    let sibling_active = match iid {
+                        Iid::Thread => self.pans[1].enabled && self.pans[1].phy_enabled,
+                        Iid::Zigbee => self.pans[0].enabled && self.pans[0].phy_enabled,
+                        _ => false,
+                    };
+                    if sibling_active {
+                        return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                    }
                     self.channel = ch;
                     self.hal.set_channel(ch);
                     self.clear_pending_ack();
@@ -3108,5 +3116,212 @@ mod tests {
         b.security_key = Some([0x11; 16]);
         b.pan_id = 0x1234;
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn phy_chan_set_rejects_retune_when_sibling_iid_active() {
+        struct ChanTrackHal {
+            channel: u8,
+            set_chan_calls: u32,
+        }
+        impl RadioHal for ChanTrackHal {
+            fn now_us(&self) -> u64 {
+                1_000
+            }
+            fn set_channel(&mut self, channel: u8) {
+                self.channel = channel;
+                self.set_chan_calls += 1;
+            }
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+        }
+
+        let send = |rcp: &mut MultipanRcp<ChanTrackHal>,
+                    iid: Iid,
+                    tid: u8,
+                    prop: SpinelProp,
+                    payload: &[u8]|
+         -> SpinelPacket {
+            let mut raw = [0u8; 64];
+            let n = encode_spinel_frame(
+                &SpinelFrame {
+                    header: SpinelHeader::new(iid, tid),
+                    cmd: SpinelCmd::PropValueSet,
+                    prop: Some(prop),
+                    payload,
+                },
+                &mut raw,
+            )
+            .unwrap();
+            rcp.handle_spinel_frame(&raw[..n]).unwrap()
+        };
+
+        let mut rcp = MultipanRcp::new(ChanTrackHal {
+            channel: 15,
+            set_chan_calls: 0,
+        });
+
+        // Enable Thread (IID 0) on Ch 15 via Mac154PanId.
+        send(
+            &mut rcp,
+            Iid::Thread,
+            1,
+            SpinelProp::Mac154PanId,
+            &0xB18Fu16.to_le_bytes(),
+        );
+        assert!(rcp.pan_config(Iid::Thread).unwrap().enabled);
+        assert_eq!(rcp.channel(), 15);
+
+        // Zigbee (IID 1) trying to retune to Ch 20 while Thread is active MUST be rejected!
+        let p = send(&mut rcp, Iid::Zigbee, 2, SpinelProp::PhyChan, &[20]);
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.header.iid, Iid::Zigbee);
+        assert_eq!(f.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(f.payload, &[SPINEL_STATUS_INVALID_ARGUMENT]);
+        assert_eq!(rcp.channel(), 15);
+        assert_eq!(rcp.hal().channel, 15);
+        assert_eq!(rcp.hal().set_chan_calls, 0);
+
+        // Zigbee setting PhyChan(15) (matching active channel) MUST succeed!
+        let p = send(&mut rcp, Iid::Zigbee, 3, SpinelProp::PhyChan, &[15]);
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::PhyChan));
+        assert_eq!(f.payload, &[15]);
+        assert_eq!(rcp.channel(), 15);
+
+        // Once Thread disables its PAN (0xFFFF), Zigbee CAN retune to Ch 20.
+        send(
+            &mut rcp,
+            Iid::Thread,
+            4,
+            SpinelProp::Mac154PanId,
+            &0xFFFFu16.to_le_bytes(),
+        );
+        assert!(!rcp.pan_config(Iid::Thread).unwrap().enabled);
+
+        let p = send(&mut rcp, Iid::Zigbee, 5, SpinelProp::PhyChan, &[20]);
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::PhyChan));
+        assert_eq!(f.payload, &[20]);
+        assert_eq!(rcp.channel(), 20);
+        assert_eq!(rcp.hal().channel, 20);
+        assert_eq!(rcp.hal().set_chan_calls, 1);
+
+        // Symmetric check: enable Zigbee on Ch 20 -> Thread trying Ch 11 is rejected;
+        // once Zigbee disables PHY (`PhyEnabled = 0`), Thread CAN retune to Ch 11.
+        send(
+            &mut rcp,
+            Iid::Zigbee,
+            6,
+            SpinelProp::Mac154PanId,
+            &0x1234u16.to_le_bytes(),
+        );
+        let p = send(&mut rcp, Iid::Thread, 7, SpinelProp::PhyChan, &[11]);
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(f.payload, &[SPINEL_STATUS_INVALID_ARGUMENT]);
+        assert_eq!(rcp.channel(), 20);
+
+        send(&mut rcp, Iid::Zigbee, 8, SpinelProp::PhyEnabled, &[0]);
+        let p = send(&mut rcp, Iid::Thread, 9, SpinelProp::PhyChan, &[11]);
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::PhyChan));
+        assert_eq!(f.payload, &[11]);
+        assert_eq!(rcp.channel(), 11);
+        assert_eq!(rcp.hal().channel, 11);
+        assert_eq!(rcp.hal().set_chan_calls, 2);
+    }
+
+    #[test]
+    fn compute_csl_phase_past_ref_u32_fallback_period_extremes_and_u64_max() {
+        let mut pan = PanConfig::new();
+
+        // 1. Past reference (ack_mhr_tx_us > ref_us): period = 100 (16_000 us).
+        pan.csl_period = 100;
+        pan.csl_phase_ref_us = 10_000;
+        // elapsed = 3_200 -> remaining = 12_800 -> phase = 80.
+        assert_eq!(compute_csl_phase(&pan, 13_200), 80);
+        // Exact period multiple -> elapsed == 0 -> phase == 0.
+        assert_eq!(compute_csl_phase(&pan, 10_000 + 3 * 16_000), 0);
+
+        // 2. elapsed > u32::MAX (64-bit modulo fallback) in BOTH directions.
+        let period_us: u64 = 100 * 160; // 16_000 us
+        let big_delta: u64 = (u32::MAX as u64) + 1_000_000;
+        // 2a. ref_us > ack_mhr_tx_us by > u32::MAX
+        pan.csl_phase_ref_us = 50_000 + big_delta;
+        let expected_fwd = ((big_delta % period_us) / 160) as u16;
+        assert_eq!(compute_csl_phase(&pan, 50_000), expected_fwd);
+
+        // 2b. ack_mhr_tx_us > ref_us by > u32::MAX
+        pan.csl_phase_ref_us = 50_000;
+        let elapsed_rem = big_delta % period_us;
+        let expected_past = if elapsed_rem == 0 {
+            0
+        } else {
+            ((period_us - elapsed_rem) / 160) as u16
+        };
+        assert_eq!(compute_csl_phase(&pan, 50_000 + big_delta), expected_past);
+
+        // 3. csl_period = 1 (minimum non-zero: 160 us -> phase is always 0).
+        pan.csl_period = 1;
+        pan.csl_phase_ref_us = 1_000;
+        assert_eq!(compute_csl_phase(&pan, 950), 0);
+        assert_eq!(compute_csl_phase(&pan, 1_050), 0);
+        assert_eq!(compute_csl_phase(&pan, u64::MAX - 10), 0);
+
+        // 4. csl_period = u16::MAX (65_535 -> period_us = 10_485_600 us).
+        pan.csl_period = u16::MAX;
+        let max_period_us = (u16::MAX as u64) * 160;
+        pan.csl_phase_ref_us = max_period_us * 2;
+        assert_eq!(compute_csl_phase(&pan, max_period_us * 2), 0);
+        assert_eq!(compute_csl_phase(&pan, max_period_us + 160), u16::MAX - 1);
+        assert_eq!(
+            compute_csl_phase(&pan, max_period_us * 2 + 160),
+            u16::MAX - 1
+        );
+
+        // 5. ack_mhr_tx_us near u64::MAX (no overflow or panic).
+        pan.csl_period = 3125; // 500_000 us
+        pan.csl_phase_ref_us = 0;
+        let near_max = u64::MAX - 500;
+        let rem = near_max % 500_000;
+        let expected_near_max = if rem == 0 {
+            0
+        } else {
+            ((500_000 - rem) / 160) as u16
+        };
+        assert_eq!(compute_csl_phase(&pan, near_max), expected_near_max);
+
+        pan.csl_phase_ref_us = u64::MAX;
+        assert_eq!(compute_csl_phase(&pan, u64::MAX - 480), 3);
+    }
+
+    #[test]
+    fn resolve_tx_delay_time_us_exact_wrap_and_negative_clamp() {
+        // Explicit 32-bit wraparound: 0xFFFF_F000 + 0x3000 -> 0x1_0000_2000.
+        assert_eq!(
+            resolve_tx_delay_time_us(0xFFFF_F000, 0xFFFF_F000, 0x3000),
+            0x1_0000_2000
+        );
+        // Same target when now_us has already crossed 2^32.
+        assert_eq!(
+            resolve_tx_delay_time_us(0x1_0000_0100, 0xFFFF_F000, 0x3000),
+            0x1_0000_2000
+        );
+        // Negative clamp: now_us = 100, base_time_u32 = 0xFFFF_FF00 -> signed delta = -356,
+        // base_64 = -256, + delay 50 = -206 < 0 -> clamped to 0.
+        assert_eq!(resolve_tx_delay_time_us(100, 0xFFFF_FF00, 50), 0);
+        // Edge case: base_64 = -256, + delay 256 = 0 -> exact 0.
+        assert_eq!(resolve_tx_delay_time_us(100, 0xFFFF_FF00, 256), 0);
+        // Edge case: base_64 = -256, + delay 257 = 1.
+        assert_eq!(resolve_tx_delay_time_us(100, 0xFFFF_FF00, 257), 1);
     }
 }

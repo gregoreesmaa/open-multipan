@@ -82,10 +82,15 @@ pub const CLUSTER_LEVEL_CONTROL: u16 = 0x0008;
 
 /// ZCL Global Command: Read Attributes (`0x00`).
 pub const ZCL_CMD_READ_ATTRIBUTES: u8 = 0x00;
+/// ZCL Global Command: Read Attributes Response (`0x01`).
+pub const ZCL_CMD_READ_ATTRIBUTES_RESPONSE: u8 = 0x01;
 /// ZCL Global Command: Configure Reporting (`0x06`).
 pub const ZCL_CMD_CONFIGURE_REPORTING: u8 = 0x06;
 /// ZCL Global Command: Report Attributes (`0x0A`).
 pub const ZCL_CMD_REPORT_ATTRIBUTES: u8 = 0x0A;
+
+/// ZCL Status: Success (`0x00`).
+pub const ZCL_STATUS_SUCCESS: u8 = 0x00;
 
 /// ZCL On/Off (`0x0006`) Cluster Attribute ID: `OnOff` (`0x0000`, Boolean).
 pub const ZCL_ATTR_ON_OFF: u16 = 0x0000;
@@ -2396,6 +2401,287 @@ pub fn build_zcl_report_attributes(tsn: u8, reports: &[AttributeReport]) -> Vec<
     out
 }
 
+/// Single attribute status record in a ZCL `ReadAttributesResponse` (`0x01`) frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadAttributeStatusRecord {
+    pub attr_id: u16,
+    pub status: u8,
+    /// Present when `status == ZCL_STATUS_SUCCESS` (`0x00`).
+    pub value: Option<ZclValue>,
+}
+
+/// Build a ZCL `ReadAttributesResponse` (`0x01`) frame (Server-to-Client, `disable_default_response = true`).
+pub fn build_zcl_read_attributes_response(
+    tsn: u8,
+    records: &[ReadAttributeStatusRecord],
+) -> Vec<u8> {
+    let hdr = ZclHeader {
+        frame_type: ZclFrameType::Global,
+        manufacturer_code: None,
+        direction: ZclDirection::ServerToClient,
+        disable_default_response: true,
+        tsn,
+        cmd_id: ZCL_CMD_READ_ATTRIBUTES_RESPONSE,
+    };
+    let mut hdr_buf = [0u8; 5];
+    let hdr_len = hdr.encode_into(&mut hdr_buf);
+    let payload_len: usize = records
+        .iter()
+        .map(|r| {
+            3 + if r.status == ZCL_STATUS_SUCCESS {
+                r.value.as_ref().map_or(0, |v| 1 + v.encoded_len())
+            } else {
+                0
+            }
+        })
+        .sum();
+    let mut out = Vec::with_capacity(hdr_len + payload_len);
+    out.extend_from_slice(&hdr_buf[..hdr_len]);
+    for r in records {
+        out.extend_from_slice(&r.attr_id.to_le_bytes());
+        out.push(r.status);
+        if r.status == ZCL_STATUS_SUCCESS {
+            if let Some(ref val) = r.value {
+                out.push(val.data_type());
+                val.encode(&mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Parse a ZCL `ReadAttributesResponse` (`0x01`) frame into `(ZclHeader, Vec<ReadAttributeStatusRecord>)`.
+pub fn parse_zcl_read_attributes_response(
+    bytes: &[u8],
+) -> Result<(ZclHeader, Vec<ReadAttributeStatusRecord>), ApsZclError> {
+    let (hdr, mut pos) = ZclHeader::parse(bytes)?;
+    if hdr.frame_type != ZclFrameType::Global {
+        return Err(ApsZclError::InvalidFrameControl);
+    }
+    if hdr.cmd_id != ZCL_CMD_READ_ATTRIBUTES_RESPONSE {
+        return Err(ApsZclError::InvalidCommand(hdr.cmd_id));
+    }
+    let mut records = Vec::new();
+    while pos < bytes.len() {
+        if bytes.len() < pos + 3 {
+            return Err(ApsZclError::TooShort);
+        }
+        let attr_id = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+        let status = bytes[pos + 2];
+        pos += 3;
+        let value = if status == ZCL_STATUS_SUCCESS {
+            if bytes.len() < pos + 1 {
+                return Err(ApsZclError::TooShort);
+            }
+            let data_type = bytes[pos];
+            pos += 1;
+            Some(parse_zcl_value(data_type, bytes, &mut pos)?)
+        } else {
+            None
+        };
+        records.push(ReadAttributeStatusRecord {
+            attr_id,
+            status,
+            value,
+        });
+    }
+    Ok((hdr, records))
+}
+
+fn parse_zcl_value(data_type: u8, bytes: &[u8], pos: &mut usize) -> Result<ZclValue, ApsZclError> {
+    let value = match data_type {
+        ZCL_TYPE_DATA8 | ZCL_TYPE_BITMAP8 | ZCL_TYPE_UINT8 | ZCL_TYPE_ENUM8 => {
+            if bytes.len() < *pos + 1 {
+                return Err(ApsZclError::TooShort);
+            }
+            let v = bytes[*pos];
+            *pos += 1;
+            match data_type {
+                ZCL_TYPE_DATA8 => ZclValue::Data8(v),
+                ZCL_TYPE_BITMAP8 => ZclValue::Bitmap8(v),
+                ZCL_TYPE_ENUM8 => ZclValue::Enum8(v),
+                _ => ZclValue::Uint8(v),
+            }
+        }
+        ZCL_TYPE_DATA16 | ZCL_TYPE_BITMAP16 | ZCL_TYPE_UINT16 | ZCL_TYPE_ENUM16 => {
+            if bytes.len() < *pos + 2 {
+                return Err(ApsZclError::TooShort);
+            }
+            let v = u16::from_le_bytes([bytes[*pos], bytes[*pos + 1]]);
+            *pos += 2;
+            match data_type {
+                ZCL_TYPE_DATA16 => ZclValue::Data16(v),
+                ZCL_TYPE_BITMAP16 => ZclValue::Bitmap16(v),
+                ZCL_TYPE_ENUM16 => ZclValue::Enum16(v),
+                _ => ZclValue::Uint16(v),
+            }
+        }
+        ZCL_TYPE_DATA32 | ZCL_TYPE_BITMAP32 | ZCL_TYPE_UINT32 => {
+            if bytes.len() < *pos + 4 {
+                return Err(ApsZclError::TooShort);
+            }
+            let v = u32::from_le_bytes([
+                bytes[*pos],
+                bytes[*pos + 1],
+                bytes[*pos + 2],
+                bytes[*pos + 3],
+            ]);
+            *pos += 4;
+            match data_type {
+                ZCL_TYPE_DATA32 => ZclValue::Data32(v),
+                ZCL_TYPE_BITMAP32 => ZclValue::Bitmap32(v),
+                _ => ZclValue::Uint32(v),
+            }
+        }
+        ZCL_TYPE_BOOL => {
+            if bytes.len() < *pos + 1 {
+                return Err(ApsZclError::TooShort);
+            }
+            let v = bytes[*pos] != 0;
+            *pos += 1;
+            ZclValue::Bool(v)
+        }
+        ZCL_TYPE_UINT24 => {
+            if bytes.len() < *pos + 3 {
+                return Err(ApsZclError::TooShort);
+            }
+            let v = u32::from_le_bytes([bytes[*pos], bytes[*pos + 1], bytes[*pos + 2], 0]);
+            *pos += 3;
+            ZclValue::Uint24(v)
+        }
+        ZCL_TYPE_UINT40 => {
+            if bytes.len() < *pos + 5 {
+                return Err(ApsZclError::TooShort);
+            }
+            let mut raw = [0u8; 8];
+            raw[..5].copy_from_slice(&bytes[*pos..*pos + 5]);
+            *pos += 5;
+            ZclValue::Uint40(u64::from_le_bytes(raw))
+        }
+        ZCL_TYPE_UINT48 => {
+            if bytes.len() < *pos + 6 {
+                return Err(ApsZclError::TooShort);
+            }
+            let mut raw = [0u8; 8];
+            raw[..6].copy_from_slice(&bytes[*pos..*pos + 6]);
+            *pos += 6;
+            ZclValue::Uint48(u64::from_le_bytes(raw))
+        }
+        ZCL_TYPE_UINT56 => {
+            if bytes.len() < *pos + 7 {
+                return Err(ApsZclError::TooShort);
+            }
+            let mut raw = [0u8; 8];
+            raw[..7].copy_from_slice(&bytes[*pos..*pos + 7]);
+            *pos += 7;
+            ZclValue::Uint56(u64::from_le_bytes(raw))
+        }
+        ZCL_TYPE_UINT64 | ZCL_TYPE_IEEE_ADDR => {
+            if bytes.len() < *pos + 8 {
+                return Err(ApsZclError::TooShort);
+            }
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&bytes[*pos..*pos + 8]);
+            *pos += 8;
+            let v = u64::from_le_bytes(raw);
+            if data_type == ZCL_TYPE_IEEE_ADDR {
+                ZclValue::IeeeAddr(v)
+            } else {
+                ZclValue::Uint64(v)
+            }
+        }
+        ZCL_TYPE_INT8 => {
+            if bytes.len() < *pos + 1 {
+                return Err(ApsZclError::TooShort);
+            }
+            let v = bytes[*pos] as i8;
+            *pos += 1;
+            ZclValue::Int8(v)
+        }
+        ZCL_TYPE_INT16 => {
+            if bytes.len() < *pos + 2 {
+                return Err(ApsZclError::TooShort);
+            }
+            let v = i16::from_le_bytes([bytes[*pos], bytes[*pos + 1]]);
+            *pos += 2;
+            ZclValue::Int16(v)
+        }
+        ZCL_TYPE_INT24 => {
+            if bytes.len() < *pos + 3 {
+                return Err(ApsZclError::TooShort);
+            }
+            let sign = if (bytes[*pos + 2] & 0x80) != 0 {
+                0xFF
+            } else {
+                0x00
+            };
+            let v = i32::from_le_bytes([bytes[*pos], bytes[*pos + 1], bytes[*pos + 2], sign]);
+            *pos += 3;
+            ZclValue::Int24(v)
+        }
+        ZCL_TYPE_INT32 => {
+            if bytes.len() < *pos + 4 {
+                return Err(ApsZclError::TooShort);
+            }
+            let v = i32::from_le_bytes([
+                bytes[*pos],
+                bytes[*pos + 1],
+                bytes[*pos + 2],
+                bytes[*pos + 3],
+            ]);
+            *pos += 4;
+            ZclValue::Int32(v)
+        }
+        ZCL_TYPE_INT64 => {
+            if bytes.len() < *pos + 8 {
+                return Err(ApsZclError::TooShort);
+            }
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&bytes[*pos..*pos + 8]);
+            *pos += 8;
+            ZclValue::Int64(i64::from_le_bytes(raw))
+        }
+        ZCL_TYPE_SINGLE_FLOAT => {
+            if bytes.len() < *pos + 4 {
+                return Err(ApsZclError::TooShort);
+            }
+            let v = f32::from_le_bytes([
+                bytes[*pos],
+                bytes[*pos + 1],
+                bytes[*pos + 2],
+                bytes[*pos + 3],
+            ]);
+            *pos += 4;
+            ZclValue::SingleFloat(v)
+        }
+        ZCL_TYPE_OCTET_STRING | ZCL_TYPE_CHAR_STRING => {
+            if bytes.len() < *pos + 1 {
+                return Err(ApsZclError::TooShort);
+            }
+            let len_byte = bytes[*pos];
+            *pos += 1;
+            let data = if len_byte == 0xFF {
+                Vec::new()
+            } else {
+                let len = len_byte as usize;
+                if bytes.len() < *pos + len {
+                    return Err(ApsZclError::TooShort);
+                }
+                let slice = bytes[*pos..*pos + len].to_vec();
+                *pos += len;
+                slice
+            };
+            if data_type == ZCL_TYPE_OCTET_STRING {
+                ZclValue::OctetString(data)
+            } else {
+                ZclValue::CharString(data)
+            }
+        }
+        other => return Err(ApsZclError::UnsupportedDataType(other)),
+    };
+    Ok(value)
+}
+
 /// Parse a ZCL `ReportAttributes` (`0x0A`) frame into `(ZclHeader, Vec<AttributeReport>)`.
 pub fn parse_zcl_report_attributes(
     bytes: &[u8],
@@ -2415,196 +2701,7 @@ pub fn parse_zcl_report_attributes(
         let attr_id = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
         let data_type = bytes[pos + 2];
         pos += 3;
-        let value = match data_type {
-            ZCL_TYPE_DATA8 | ZCL_TYPE_BITMAP8 | ZCL_TYPE_UINT8 | ZCL_TYPE_ENUM8 => {
-                if bytes.len() < pos + 1 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let v = bytes[pos];
-                pos += 1;
-                match data_type {
-                    ZCL_TYPE_DATA8 => ZclValue::Data8(v),
-                    ZCL_TYPE_BITMAP8 => ZclValue::Bitmap8(v),
-                    ZCL_TYPE_ENUM8 => ZclValue::Enum8(v),
-                    _ => ZclValue::Uint8(v),
-                }
-            }
-            ZCL_TYPE_DATA16 | ZCL_TYPE_BITMAP16 | ZCL_TYPE_UINT16 | ZCL_TYPE_ENUM16 => {
-                if bytes.len() < pos + 2 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let v = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
-                pos += 2;
-                match data_type {
-                    ZCL_TYPE_DATA16 => ZclValue::Data16(v),
-                    ZCL_TYPE_BITMAP16 => ZclValue::Bitmap16(v),
-                    ZCL_TYPE_ENUM16 => ZclValue::Enum16(v),
-                    _ => ZclValue::Uint16(v),
-                }
-            }
-            ZCL_TYPE_DATA32 | ZCL_TYPE_BITMAP32 | ZCL_TYPE_UINT32 => {
-                if bytes.len() < pos + 4 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let v = u32::from_le_bytes([
-                    bytes[pos],
-                    bytes[pos + 1],
-                    bytes[pos + 2],
-                    bytes[pos + 3],
-                ]);
-                pos += 4;
-                match data_type {
-                    ZCL_TYPE_DATA32 => ZclValue::Data32(v),
-                    ZCL_TYPE_BITMAP32 => ZclValue::Bitmap32(v),
-                    _ => ZclValue::Uint32(v),
-                }
-            }
-            ZCL_TYPE_BOOL => {
-                if bytes.len() < pos + 1 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let v = bytes[pos] != 0;
-                pos += 1;
-                ZclValue::Bool(v)
-            }
-            ZCL_TYPE_UINT24 => {
-                if bytes.len() < pos + 3 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let v = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], 0]);
-                pos += 3;
-                ZclValue::Uint24(v)
-            }
-            ZCL_TYPE_UINT40 => {
-                if bytes.len() < pos + 5 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let mut raw = [0u8; 8];
-                raw[..5].copy_from_slice(&bytes[pos..pos + 5]);
-                pos += 5;
-                ZclValue::Uint40(u64::from_le_bytes(raw))
-            }
-            ZCL_TYPE_UINT48 => {
-                if bytes.len() < pos + 6 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let mut raw = [0u8; 8];
-                raw[..6].copy_from_slice(&bytes[pos..pos + 6]);
-                pos += 6;
-                ZclValue::Uint48(u64::from_le_bytes(raw))
-            }
-            ZCL_TYPE_UINT56 => {
-                if bytes.len() < pos + 7 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let mut raw = [0u8; 8];
-                raw[..7].copy_from_slice(&bytes[pos..pos + 7]);
-                pos += 7;
-                ZclValue::Uint56(u64::from_le_bytes(raw))
-            }
-            ZCL_TYPE_UINT64 | ZCL_TYPE_IEEE_ADDR => {
-                if bytes.len() < pos + 8 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let mut raw = [0u8; 8];
-                raw.copy_from_slice(&bytes[pos..pos + 8]);
-                pos += 8;
-                let v = u64::from_le_bytes(raw);
-                if data_type == ZCL_TYPE_IEEE_ADDR {
-                    ZclValue::IeeeAddr(v)
-                } else {
-                    ZclValue::Uint64(v)
-                }
-            }
-            ZCL_TYPE_INT8 => {
-                if bytes.len() < pos + 1 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let v = bytes[pos] as i8;
-                pos += 1;
-                ZclValue::Int8(v)
-            }
-            ZCL_TYPE_INT16 => {
-                if bytes.len() < pos + 2 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let v = i16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
-                pos += 2;
-                ZclValue::Int16(v)
-            }
-            ZCL_TYPE_INT24 => {
-                if bytes.len() < pos + 3 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let sign = if (bytes[pos + 2] & 0x80) != 0 {
-                    0xFF
-                } else {
-                    0x00
-                };
-                let v = i32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], sign]);
-                pos += 3;
-                ZclValue::Int24(v)
-            }
-            ZCL_TYPE_INT32 => {
-                if bytes.len() < pos + 4 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let v = i32::from_le_bytes([
-                    bytes[pos],
-                    bytes[pos + 1],
-                    bytes[pos + 2],
-                    bytes[pos + 3],
-                ]);
-                pos += 4;
-                ZclValue::Int32(v)
-            }
-            ZCL_TYPE_INT64 => {
-                if bytes.len() < pos + 8 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let mut raw = [0u8; 8];
-                raw.copy_from_slice(&bytes[pos..pos + 8]);
-                pos += 8;
-                ZclValue::Int64(i64::from_le_bytes(raw))
-            }
-            ZCL_TYPE_SINGLE_FLOAT => {
-                if bytes.len() < pos + 4 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let v = f32::from_le_bytes([
-                    bytes[pos],
-                    bytes[pos + 1],
-                    bytes[pos + 2],
-                    bytes[pos + 3],
-                ]);
-                pos += 4;
-                ZclValue::SingleFloat(v)
-            }
-            ZCL_TYPE_OCTET_STRING | ZCL_TYPE_CHAR_STRING => {
-                if bytes.len() < pos + 1 {
-                    return Err(ApsZclError::TooShort);
-                }
-                let len_byte = bytes[pos];
-                pos += 1;
-                let data = if len_byte == 0xFF {
-                    Vec::new()
-                } else {
-                    let len = len_byte as usize;
-                    if bytes.len() < pos + len {
-                        return Err(ApsZclError::TooShort);
-                    }
-                    let slice = bytes[pos..pos + len].to_vec();
-                    pos += len;
-                    slice
-                };
-                if data_type == ZCL_TYPE_OCTET_STRING {
-                    ZclValue::OctetString(data)
-                } else {
-                    ZclValue::CharString(data)
-                }
-            }
-            other => return Err(ApsZclError::UnsupportedDataType(other)),
-        };
+        let value = parse_zcl_value(data_type, bytes, &mut pos)?;
         reports.push(AttributeReport { attr_id, value });
     }
     Ok((hdr, reports))

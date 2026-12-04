@@ -17,19 +17,22 @@ pub mod storm_shaper;
 
 pub use aps_zcl::{
     build_aps_ack_into, build_aps_tunnel_data, build_node_desc_req, build_transport_link_key_aps,
-    build_zcl_read_attributes, build_zdo_mgmt_permit_joining_req, derive_install_code_link_key,
-    derive_key_verify_hash, parse_aps_tunnel_data, parse_node_desc_req,
-    parse_transport_link_key_aps, parse_zcl_read_attributes, parse_zdo_mgmt_permit_joining_req,
-    zigbee_alliance_09_key_transport_key, zigbee_install_code_crc16, ActiveEpRsp, ApsDeliveryMode,
-    ApsFrameType, ApsHeader, ApsTunnelData, ApsZclError, AttributeReport, ConfirmKeyCommand,
-    DeviceAnnce, MatchDescReq, MatchDescRsp, MoveToLevelWithOnOff, NodeDescRsp, NodeDescriptor,
-    OnOffCmd, ReportingConfig, RequestKeyCommand, TransportKeyCommand, TransportLinkKeyCommand,
-    UpdateDeviceCommand, UpdateDeviceStatus, VerifyKeyCommand, ZclDirection, ZclFrameType,
-    ZclHeader, ZclValue, APS_CMD_CONFIRM_KEY, APS_CMD_REQUEST_KEY, APS_CMD_TUNNEL_DATA,
-    APS_CMD_UPDATE_DEVICE, APS_CMD_VERIFY_KEY, APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS,
-    CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO,
-    REPORTING_DISABLED_INTERVAL, REQUEST_KEY_TYPE_TC_LINK_KEY, TRANSPORT_KEY_TYPE_TC_LINK_KEY,
-    ZCL_ATTR_ON_OFF, ZCL_CMD_READ_ATTRIBUTES, ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP,
+    build_zcl_read_attributes, build_zcl_read_attributes_response,
+    build_zdo_mgmt_permit_joining_req, derive_install_code_link_key, derive_key_verify_hash,
+    parse_aps_tunnel_data, parse_node_desc_req, parse_transport_link_key_aps,
+    parse_zcl_read_attributes, parse_zcl_read_attributes_response,
+    parse_zdo_mgmt_permit_joining_req, zigbee_alliance_09_key_transport_key,
+    zigbee_install_code_crc16, ActiveEpRsp, ApsDeliveryMode, ApsFrameType, ApsHeader,
+    ApsTunnelData, ApsZclError, AttributeReport, ConfirmKeyCommand, DeviceAnnce, MatchDescReq,
+    MatchDescRsp, MoveToLevelWithOnOff, NodeDescRsp, NodeDescriptor, OnOffCmd,
+    ReadAttributeStatusRecord, ReportingConfig, RequestKeyCommand, TransportKeyCommand,
+    TransportLinkKeyCommand, UpdateDeviceCommand, UpdateDeviceStatus, VerifyKeyCommand,
+    ZclDirection, ZclFrameType, ZclHeader, ZclValue, APS_CMD_CONFIRM_KEY, APS_CMD_REQUEST_KEY,
+    APS_CMD_TUNNEL_DATA, APS_CMD_UPDATE_DEVICE, APS_CMD_VERIFY_KEY, APS_STATUS_SECURITY_FAIL,
+    APS_STATUS_SUCCESS, CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, PROFILE_HA,
+    PROFILE_ZDO, REPORTING_DISABLED_INTERVAL, REQUEST_KEY_TYPE_TC_LINK_KEY,
+    TRANSPORT_KEY_TYPE_TC_LINK_KEY, ZCL_ATTR_ON_OFF, ZCL_CMD_READ_ATTRIBUTES,
+    ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_STATUS_SUCCESS, ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP,
     ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ, ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP, ZDO_NODE_DESC_REQ,
     ZDO_NODE_DESC_RSP, ZDO_STATUS_SUCCESS, ZIGBEE_ALLIANCE_09_KEY,
 };
@@ -4272,5 +4275,101 @@ mod tests {
                 "APS Data from invalid unicast src 0x{bad_src:04X} must not emit an APS ACK"
             );
         }
+    }
+
+    #[test]
+    fn verification_sweep_read_attributes_response_triggers_corrective_unicast_off() {
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        // Register a 2-bulb group and enable the post-Groupcast verification sweep.
+        host.register_group(0x0001, [0x1001, 0x1002]);
+        host.set_verification_sweep(true, 150_000, 25_000);
+
+        // Command both bulbs OFF inside the coalescing window -> collapses into 1 Groupcast.
+        assert!(host.command_light_on_off(0x1001, false, 10_000));
+        assert!(host.command_light_on_off(0x1002, false, 12_000));
+        let gc_frames = host.tick(120_000);
+        assert_eq!(gc_frames.len(), 1);
+        assert_eq!(host.shaper_stats().coalesced_groupcasts, 1);
+        assert_eq!(host.pending_verifications(), 2);
+
+        // Advance past verification_delay_us (120_000 + 150_000 = 270_000) -> ReadAttributes probe for 0x1001.
+        let probe1 = host.tick(275_000);
+        assert_eq!(probe1.len(), 1);
+        let sp = decode_spinel_frame(&probe1[0]).unwrap();
+        let mac = parse_frame(sp.payload).unwrap();
+        let nwk = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, None).unwrap();
+        let (aps, aps_len) = ApsHeader::parse(&nwk.payload).unwrap();
+        assert_eq!(aps.cluster_id, Some(CLUSTER_ON_OFF));
+        let (probe_zcl, attrs) = parse_zcl_read_attributes(&nwk.payload[aps_len..]).unwrap();
+        assert_eq!(attrs, vec![ZCL_ATTR_ON_OFF]);
+
+        // Bulb 0x1001 replies with ReadAttributesResponse(OnOff = true / still ON!).
+        let mut rsp_aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 0x20, false).encode();
+        rsp_aps.extend_from_slice(&build_zcl_read_attributes_response(
+            probe_zcl.tsn,
+            &[ReadAttributeStatusRecord {
+                attr_id: ZCL_ATTR_ON_OFF,
+                status: ZCL_STATUS_SUCCESS,
+                value: Some(ZclValue::Bool(true)),
+            }],
+        ));
+        let rsp_spinel = wrap_device_spinel_data(
+            0x1A62,
+            0x1001,
+            DEVICE_IEEE,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Data,
+            &rsp_aps,
+        );
+        let ev = host.handle_spinel_rx(&rsp_spinel, 280_000).unwrap();
+        assert!(matches!(
+            ev,
+            HostEvent::ReadAttributesResponse {
+                src_addr: 0x1001,
+                cluster_id: CLUSTER_ON_OFF,
+                ..
+            }
+        ));
+        assert_eq!(host.shaper_stats().verification_retries_enqueued, 1);
+        assert_eq!(host.pending_verifications(), 1);
+
+        // Bulb 0x1002 replies with ReadAttributesResponse(OnOff = false / already OFF) -> no retry!
+        let mut rsp2_aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 0x21, false).encode();
+        rsp2_aps.extend_from_slice(&build_zcl_read_attributes_response(
+            probe_zcl.tsn.wrapping_add(1),
+            &[ReadAttributeStatusRecord {
+                attr_id: ZCL_ATTR_ON_OFF,
+                status: ZCL_STATUS_SUCCESS,
+                value: Some(ZclValue::Bool(false)),
+            }],
+        ));
+        let rsp2_spinel = wrap_device_spinel_data(
+            0x1A62,
+            0x1002,
+            DEVICE_IEEE + 1,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Data,
+            &rsp2_aps,
+        );
+        host.handle_spinel_rx(&rsp2_spinel, 285_000).unwrap();
+        assert_eq!(host.shaper_stats().verification_retries_enqueued, 1);
+        assert_eq!(host.pending_verifications(), 0);
+
+        // Next paced tick (>= 20 ms after 275_000) emits the corrective unicast Off to 0x1001!
+        let corrective = host.tick(300_000);
+        assert_eq!(corrective.len(), 1);
+        let c_sp = decode_spinel_frame(&corrective[0]).unwrap();
+        let c_mac = parse_frame(c_sp.payload).unwrap();
+        assert_eq!(c_mac.prefix.dst_addr, Addr::Short(0x1001));
+        let c_nwk = decrypt_nwk_frame(c_mac.payload, &TEST_NWK_KEY, None).unwrap();
+        let (c_aps, c_aps_len) = ApsHeader::parse(&c_nwk.payload).unwrap();
+        assert_eq!(c_aps.delivery_mode, ApsDeliveryMode::Unicast);
+        assert_eq!(c_aps.cluster_id, Some(CLUSTER_ON_OFF));
+        let (_, on_off_cmd) = parse_zcl_on_off(&c_nwk.payload[c_aps_len..]).unwrap();
+        assert_eq!(on_off_cmd, OnOffCmd::Off);
     }
 }

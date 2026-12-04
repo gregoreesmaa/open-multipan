@@ -76,7 +76,10 @@ use ieee802154_core::spinel::{
     decode_spinel_frame, encode_spinel_frame, Iid, SpinelCmd, SpinelError, SpinelFrame,
     SpinelHeader, SpinelProp,
 };
-use zigbee_host::aps_zcl::{build_aps_ack, parse_zcl_on_off};
+use zigbee_host::aps_zcl::{
+    build_aps_ack, build_zcl_read_attributes_response, parse_zcl_on_off, parse_zcl_read_attributes,
+    ReadAttributeStatusRecord, ZclValue, ZCL_ATTR_ON_OFF, ZCL_STATUS_SUCCESS,
+};
 use zigbee_host::{
     decrypt_nwk_frame_with_cipher, encrypt_nwk_frame_with_cipher, ApsDeliveryMode, ApsHeader,
     NwkAuxSecHeader, NwkFrameControl, NwkHeader, OnOffCmd, CLUSTER_ON_OFF,
@@ -238,9 +241,16 @@ pub struct SimZigbeeBulb {
     nwk_key: [u8; 16],
     aes: Aes128,
     pub on: bool,
+    /// Fault injection: when `true`, the bulb is physically powered off (wall switch off)
+    /// and ignores all frames, sending neither MAC Imm-Ack nor APS ACK.
+    pub powered_off: bool,
+    /// Fault injection: when `true`, the bulb silently drops the next incoming APS Groupcast
+    /// addressed to its group (then clears the flag), simulating a missed unacknowledged broadcast.
+    pub drop_next_groupcast: bool,
     mac_seq: u8,
     nwk_seq: u8,
     nwk_fc: u32,
+    aps_counter: u8,
     last_rx_fc: FxHashMap<u64, u32>,
     pub rx_frames: u64,
     pub groupcast_rx: u64,
@@ -263,9 +273,12 @@ impl SimZigbeeBulb {
             nwk_key,
             aes: Aes128::new(&nwk_key),
             on: true,
+            powered_off: false,
+            drop_next_groupcast: false,
             mac_seq: 1,
             nwk_seq: 1,
             nwk_fc: 1,
+            aps_counter: 1,
             last_rx_fc: FxHashMap::default(),
             rx_frames: 0,
             groupcast_rx: 0,
@@ -312,6 +325,9 @@ impl SimZigbeeBulb {
         parsed: &ParsedFrame<'_>,
     ) -> Vec<ScheduledAirTx> {
         let mut replies = Vec::new();
+        if self.powered_off {
+            return replies;
+        }
         if parsed.prefix.fcf.frame_type != FrameType::Data {
             return replies;
         }
@@ -418,6 +434,11 @@ impl SimZigbeeBulb {
             return replies;
         }
 
+        if aps.delivery_mode == ApsDeliveryMode::Group && self.drop_next_groupcast {
+            self.drop_next_groupcast = false;
+            return replies;
+        }
+
         self.rx_frames += 1;
         if aps.delivery_mode == ApsDeliveryMode::Group {
             self.groupcast_rx += 1;
@@ -425,13 +446,27 @@ impl SimZigbeeBulb {
             self.unicast_rx += 1;
         }
 
-        // Execute ZCL OnOff cluster state machine.
+        // Execute ZCL OnOff cluster state machine (On/Off/Toggle + ReadAttributes).
+        let mut read_attr_rsp_zcl: Option<Vec<u8>> = None;
         if aps.cluster_id == Some(CLUSTER_ON_OFF) {
             if let Ok((_zcl_hdr, cmd)) = parse_zcl_on_off(&nwk.payload[aps_len..]) {
                 match cmd {
                     OnOffCmd::Off => self.on = false,
                     OnOffCmd::On => self.on = true,
                     OnOffCmd::Toggle => self.on = !self.on,
+                }
+            } else if let Ok((zcl_hdr, attr_ids)) =
+                parse_zcl_read_attributes(&nwk.payload[aps_len..])
+            {
+                if attr_ids.contains(&ZCL_ATTR_ON_OFF) {
+                    read_attr_rsp_zcl = Some(build_zcl_read_attributes_response(
+                        zcl_hdr.tsn,
+                        &[ReadAttributeStatusRecord {
+                            attr_id: ZCL_ATTR_ON_OFF,
+                            status: ZCL_STATUS_SUCCESS,
+                            value: Some(ZclValue::Bool(self.on)),
+                        }],
+                    ));
                 }
             }
         }
@@ -488,6 +523,72 @@ impl SimZigbeeBulb {
                     // Schedule APS ACK after MAC Imm-Ack clears the medium.
                     replies.push((frame.tx_end_us.saturating_add(2_000), psdu[..n].to_vec()));
                     self.aps_acks_sent += 1;
+                }
+            }
+        }
+
+        // If a ZCL ReadAttributes(OnOff) arrived, emit encrypted ReadAttributesResponse.
+        if let Some(zcl_rsp) = read_attr_rsp_zcl {
+            let aps_cnt = self.aps_counter;
+            self.aps_counter = self.aps_counter.wrapping_add(1);
+            let mut aps_bytes = ApsHeader::unicast_ha(
+                aps.src_endpoint.unwrap_or(1),
+                aps.dst_endpoint.unwrap_or(1),
+                CLUSTER_ON_OFF,
+                aps_cnt,
+                false,
+            )
+            .encode();
+            aps_bytes.extend_from_slice(&zcl_rsp);
+
+            let nwk_hdr = NwkHeader {
+                frame_ctrl: NwkFrameControl::data_secured(),
+                dst_addr: 0x0000,
+                src_addr: self.short_addr,
+                radius: 10,
+                seq_num: self.nwk_seq,
+                dst_ieee: None,
+                src_ieee: None,
+                multicast_ctrl: None,
+                source_route: None,
+            };
+            self.nwk_seq = self.nwk_seq.wrapping_add(1);
+            let aux = NwkAuxSecHeader::network_key(self.nwk_fc, self.ext_addr, 0);
+            self.nwk_fc = self
+                .nwk_fc
+                .checked_add(1)
+                .expect("frame counter exhausted; rekey required");
+
+            if let Ok(enc_nwk) =
+                encrypt_nwk_frame_with_cipher(&nwk_hdr, &aux, &aps_bytes, &self.aes)
+            {
+                let mac_fb = FrameBuilder {
+                    fcf: FrameControl {
+                        frame_type: FrameType::Data,
+                        security_enabled: false,
+                        frame_pending: false,
+                        ack_request: true,
+                        pan_id_compression: true,
+                        seq_num_suppression: false,
+                        ie_present: false,
+                        dst_addr_mode: AddrMode::Short,
+                        frame_version: FrameVersion::Ieee2003,
+                        src_addr_mode: AddrMode::Short,
+                    },
+                    seq_num: Some(self.mac_seq),
+                    dst_pan_id: Some(self.pan_id),
+                    dst_addr: Addr::Short(0x0000),
+                    src_pan_id: None,
+                    src_addr: Addr::Short(self.short_addr),
+                    aux_security: None,
+                    header_ies: &[],
+                    payload: &enc_nwk,
+                };
+                self.mac_seq = self.mac_seq.wrapping_add(1);
+                let mut psdu = [0u8; MAX_PSDU_LEN];
+                if let Ok(n) = build_frame(&mac_fb, &mut psdu) {
+                    // Schedule after MAC Imm-Ack (+192 us) and APS ACK (+2000 us) clear the air.
+                    replies.push((frame.tx_end_us.saturating_add(5_500), psdu[..n].to_vec()));
                 }
             }
         }

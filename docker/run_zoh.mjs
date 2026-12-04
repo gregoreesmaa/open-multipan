@@ -1,10 +1,12 @@
 import { Controller } from 'zigbee-herdsman';
 
+const channel = Number(process.env.ZOH_CHANNEL || '15');
+
 const controller = new Controller({
     network: {
         panID: 0x1a62,
         extendedPanID: [0xdd, 0xdd, 0xdd, 0xdd, 0xdd, 0xdd, 0xdd, 0xdd],
-        channelList: [15],
+        channelList: [channel],
         networkKey: [1, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 10, 12, 13],
     },
     transport: {

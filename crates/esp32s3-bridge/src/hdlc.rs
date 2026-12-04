@@ -981,4 +981,430 @@ mod tests {
             }
         }
     }
+
+    struct TestRng(u64);
+
+    impl TestRng {
+        const fn new(seed: u64) -> Self {
+            Self(if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            })
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn next_u8(&mut self) -> u8 {
+            (self.next_u64() >> 56) as u8
+        }
+
+        fn next_usize(&mut self, bound: usize) -> usize {
+            (self.next_u64() as usize) % bound
+        }
+    }
+
+    fn run_hdlc_differential_fuzz<const MAX_FRAME: usize>(
+        seed: u64,
+        min_wire_bytes: usize,
+    ) -> usize {
+        const SPECIALS: [u8; 5] = [HDLC_FLAG, HDLC_ESCAPE, HDLC_XON, HDLC_XOFF, HDLC_SPECIAL];
+        let mut rng = TestRng::new(seed);
+        let mut stream = Vec::with_capacity(min_wire_bytes + 512);
+        let mut enc_buf = [0u8; 320];
+
+        // Seed deterministic adversarial edge-case vectors first:
+        // 1) Empty valid frame
+        let n = HdlcEncoder::encode(&[], &mut enc_buf).unwrap();
+        stream.extend_from_slice(&enc_buf[..n]);
+
+        // 2) Exact MAX_FRAME all-special bytes
+        let all_special: Vec<u8> = (0..MAX_FRAME)
+            .map(|i| SPECIALS[i % SPECIALS.len()])
+            .collect();
+        let n = HdlcEncoder::encode(&all_special, &mut enc_buf).unwrap();
+        stream.extend_from_slice(&enc_buf[..n]);
+
+        // 3) MAX_FRAME + 1 overlong frame
+        let over1: Vec<u8> = (0..MAX_FRAME + 1)
+            .map(|i| (i as u8).wrapping_mul(31))
+            .collect();
+        let n = HdlcEncoder::encode(&over1, &mut enc_buf).unwrap();
+        stream.extend_from_slice(&enc_buf[..n]);
+
+        // 4) Explicit 0x7D at FCS boundary (payload length MAX_FRAME with crafted bytes
+        //    and explicit escape sequences right before closing flag)
+        if MAX_FRAME > 0 {
+            for b in 0..=255u8 {
+                let mut p = vec![b; MAX_FRAME];
+                p[0] = b.wrapping_add(1);
+                let n = HdlcEncoder::encode(&p, &mut enc_buf).unwrap();
+                // Look for a frame where the last 4 bytes before closing 0x7E contain 0x7D (escaped FCS).
+                if enc_buf[n.saturating_sub(5)..n - 1].contains(&HDLC_ESCAPE) {
+                    stream.extend_from_slice(&enc_buf[..n]);
+                    break;
+                }
+            }
+        }
+
+        // 5) Explicit FrameTooShort (1 byte) and Aborted (0x7D 0x7E)
+        stream.extend_from_slice(&[HDLC_FLAG, 0x42, HDLC_FLAG]);
+        stream.extend_from_slice(&[HDLC_FLAG, 0x80, HDLC_ESCAPE, HDLC_FLAG]);
+
+        // 6) Generate adversarial randomized corpus until >= min_wire_bytes.
+        let mut payload = Vec::with_capacity(MAX_FRAME + 16);
+        while stream.len() < min_wire_bytes {
+            match rng.next_usize(10) {
+                0 => {
+                    // Empty frame
+                    let n = HdlcEncoder::encode(&[], &mut enc_buf).unwrap();
+                    stream.extend_from_slice(&enc_buf[..n]);
+                }
+                1 | 2 => {
+                    // Valid frame (including exact MAX_FRAME) with mixed specials
+                    let len = if MAX_FRAME == 0 {
+                        0
+                    } else {
+                        rng.next_usize(MAX_FRAME + 1)
+                    };
+                    payload.clear();
+                    for _ in 0..len {
+                        if rng.next_usize(3) == 0 {
+                            payload.push(SPECIALS[rng.next_usize(SPECIALS.len())]);
+                        } else {
+                            payload.push(rng.next_u8());
+                        }
+                    }
+                    let n = HdlcEncoder::encode(&payload, &mut enc_buf).unwrap();
+                    stream.extend_from_slice(&enc_buf[..n]);
+                }
+                3 => {
+                    // All-special payload up to MAX_FRAME + 2
+                    let len = rng.next_usize(MAX_FRAME + 3);
+                    payload.clear();
+                    for _ in 0..len {
+                        payload.push(SPECIALS[rng.next_usize(SPECIALS.len())]);
+                    }
+                    let n = HdlcEncoder::encode(&payload, &mut enc_buf).unwrap();
+                    stream.extend_from_slice(&enc_buf[..n]);
+                }
+                4 => {
+                    // Single or multi bit-flip corrupted valid frame
+                    let len = if MAX_FRAME == 0 {
+                        0
+                    } else {
+                        rng.next_usize(MAX_FRAME + 1)
+                    };
+                    payload.clear();
+                    for _ in 0..len {
+                        payload.push(rng.next_u8());
+                    }
+                    let n = HdlcEncoder::encode(&payload, &mut enc_buf).unwrap();
+                    if n > 2 {
+                        let idx = 1 + rng.next_usize(n - 2);
+                        enc_buf[idx] ^= 1u8 << rng.next_usize(8);
+                    }
+                    stream.extend_from_slice(&enc_buf[..n]);
+                }
+                5 => {
+                    // Overlong frame (MAX_FRAME + 1 ..= MAX_FRAME + 12)
+                    let len = MAX_FRAME + 1 + rng.next_usize(12);
+                    payload.clear();
+                    for _ in 0..len {
+                        payload.push(rng.next_u8());
+                    }
+                    let n = HdlcEncoder::encode(&payload, &mut enc_buf).unwrap();
+                    stream.extend_from_slice(&enc_buf[..n]);
+                }
+                6 => {
+                    // Truncated frame (no closing flag) or 1-byte FrameTooShort
+                    if rng.next_usize(2) == 0 {
+                        stream.extend_from_slice(&[HDLC_FLAG, rng.next_u8() & 0x7C, HDLC_FLAG]);
+                    } else {
+                        let len = 1 + rng.next_usize(MAX_FRAME.max(4));
+                        stream.push(HDLC_FLAG);
+                        for _ in 0..len {
+                            let b = rng.next_u8();
+                            if b != HDLC_FLAG {
+                                stream.push(b);
+                            }
+                        }
+                    }
+                }
+                7 => {
+                    // Escape abort: 0x7D followed immediately by 0x7E
+                    let prefix_len = rng.next_usize(MAX_FRAME + 3);
+                    stream.push(HDLC_FLAG);
+                    for _ in 0..prefix_len {
+                        let b = rng.next_u8();
+                        if b != HDLC_FLAG && b != HDLC_ESCAPE {
+                            stream.push(b);
+                        }
+                    }
+                    stream.push(HDLC_ESCAPE);
+                    stream.push(HDLC_FLAG);
+                }
+                8 => {
+                    // Consecutive flags + raw garbage
+                    let count = 1 + rng.next_usize(6);
+                    stream.resize(stream.len() + count, HDLC_FLAG);
+                }
+                _ => {
+                    // Pure random wire noise (including 0x7D and 0x7E)
+                    let count = 1 + rng.next_usize(16);
+                    for _ in 0..count {
+                        stream.push(rng.next_u8());
+                    }
+                }
+            }
+        }
+        // End with a closing flag so any trailing partial frame terminates deterministically.
+        stream.push(HDLC_FLAG);
+
+        // Reference 1: byte-by-byte feed_byte_mut.
+        let mut ref_dec: HdlcDecoder<MAX_FRAME> = HdlcDecoder::new();
+        let mut ref_events: Vec<Result<Vec<u8>, HdlcDecodeError>> = Vec::new();
+        for &b in &stream {
+            match ref_dec.feed_byte_mut(b) {
+                Ok(Some(frame)) => {
+                    if let Some(first) = frame.first_mut() {
+                        *first ^= 0x5A;
+                    }
+                    ref_events.push(Ok(frame.to_vec()));
+                }
+                Ok(None) => {}
+                Err(e) => ref_events.push(Err(e)),
+            }
+        }
+
+        // Implementation 2: single-shot feed_slice_mut.
+        let mut full_dec: HdlcDecoder<MAX_FRAME> = HdlcDecoder::new();
+        let mut full_events: Vec<Result<Vec<u8>, HdlcDecodeError>> = Vec::new();
+        full_dec.feed_slice_mut(&stream, |res| match res {
+            Ok(frame) => {
+                if let Some(first) = frame.first_mut() {
+                    *first ^= 0x5A;
+                }
+                full_events.push(Ok(frame.to_vec()));
+            }
+            Err(e) => full_events.push(Err(e)),
+        });
+        assert_eq!(
+            full_events, ref_events,
+            "single-shot feed_slice_mut diverged from feed_byte_mut for MAX_FRAME={MAX_FRAME}"
+        );
+
+        // Implementation 3: randomly chunked feed_slice_mut (including 0-byte chunks and
+        // deliberate splits right after 0x7D escape bytes).
+        let mut chunk_dec: HdlcDecoder<MAX_FRAME> = HdlcDecoder::new();
+        let mut chunk_events: Vec<Result<Vec<u8>, HdlcDecodeError>> = Vec::new();
+        let mut pos = 0usize;
+        while pos < stream.len() {
+            let mut chunk_len = if rng.next_usize(16) == 0 {
+                0
+            } else if rng.next_usize(4) == 0 {
+                // Force split right after next 0x7D if one appears within 12 bytes.
+                if let Some(rel) = stream[pos..(pos + 12).min(stream.len())]
+                    .iter()
+                    .position(|&b| b == HDLC_ESCAPE)
+                {
+                    rel + 1
+                } else {
+                    1 + rng.next_usize(19)
+                }
+            } else {
+                1 + rng.next_usize(37)
+            };
+            chunk_len = chunk_len.min(stream.len() - pos);
+            chunk_dec.feed_slice_mut(&stream[pos..pos + chunk_len], |res| match res {
+                Ok(frame) => {
+                    if let Some(first) = frame.first_mut() {
+                        *first ^= 0x5A;
+                    }
+                    chunk_events.push(Ok(frame.to_vec()));
+                }
+                Err(e) => chunk_events.push(Err(e)),
+            });
+            pos += chunk_len;
+        }
+        assert_eq!(
+            chunk_events, ref_events,
+            "randomly chunked feed_slice_mut diverged from feed_byte_mut for MAX_FRAME={MAX_FRAME}"
+        );
+
+        // Ensure all event categories were actually exercised.
+        assert!(ref_events.iter().any(|e| e.is_ok()));
+        assert!(ref_events.contains(&Err(HdlcDecodeError::FrameOverflow)));
+        assert!(ref_events.contains(&Err(HdlcDecodeError::Aborted)));
+        assert!(ref_events.contains(&Err(HdlcDecodeError::FrameTooShort)));
+        assert!(ref_events.contains(&Err(HdlcDecodeError::CrcMismatch)));
+
+        stream.len()
+    }
+
+    #[test]
+    fn adversarial_hdlc_byte_stream_differential_fuzzer() {
+        let mut total_wire_bytes = 0usize;
+        total_wire_bytes += run_hdlc_differential_fuzz::<0>(0x1001, 8_000);
+        total_wire_bytes += run_hdlc_differential_fuzz::<1>(0x1002, 8_000);
+        total_wire_bytes += run_hdlc_differential_fuzz::<2>(0x1003, 8_000);
+        total_wire_bytes += run_hdlc_differential_fuzz::<7>(0x1004, 8_000);
+        total_wire_bytes += run_hdlc_differential_fuzz::<8>(0x1005, 8_000);
+        total_wire_bytes += run_hdlc_differential_fuzz::<16>(0x1006, 8_000);
+        total_wire_bytes += run_hdlc_differential_fuzz::<64>(0x1007, 8_000);
+        assert!(
+            total_wire_bytes >= 50_000,
+            "expected >= 50k wire bytes fuzzed, got {total_wire_bytes}"
+        );
+    }
+
+    #[test]
+    fn encode_slices_unaligned_swar_vs_tight_fallback_fuzzer() {
+        const SPECIALS: [u8; 5] = [HDLC_FLAG, HDLC_ESCAPE, HDLC_XON, HDLC_XOFF, HDLC_SPECIAL];
+        const CANARY: u8 = 0xA5;
+        let mut rng = TestRng::new(0x5EED_CAFE_BEEF_1234);
+        let mut payloads_tested = 0usize;
+
+        for len in 0..=129usize {
+            // 4 distinct patterns per length -> 130 * 4 = 520 payloads.
+            for variant in 0..4usize {
+                let src_align = rng.next_usize(8);
+                let dst_align = rng.next_usize(8);
+                let mut backing = vec![0x33u8; src_align + len + 16];
+                let payload = &mut backing[src_align..src_align + len];
+
+                match variant {
+                    0 => {
+                        // Pure unescaped bytes (exercises 8-byte SWAR fast-copy path maximally).
+                        for (i, b) in payload.iter_mut().enumerate() {
+                            *b = 0x20 + ((i as u8) % 0x50);
+                        }
+                    }
+                    1 => {
+                        // All-special bytes (every byte escaped).
+                        for (i, b) in payload.iter_mut().enumerate() {
+                            *b = SPECIALS[(i + len) % SPECIALS.len()];
+                        }
+                    }
+                    2 => {
+                        // Unescaped run with a single special byte at a varying offset.
+                        for b in payload.iter_mut() {
+                            *b = 0x41;
+                        }
+                        if len > 0 {
+                            let pos = rng.next_usize(len);
+                            payload[pos] = SPECIALS[rng.next_usize(SPECIALS.len())];
+                        }
+                    }
+                    _ => {
+                        // Random bytes with ~1/8 specials.
+                        for b in payload.iter_mut() {
+                            *b = if rng.next_usize(8) == 0 {
+                                SPECIALS[rng.next_usize(SPECIALS.len())]
+                            } else {
+                                rng.next_u8()
+                            };
+                        }
+                    }
+                }
+
+                let split_at = if len == 0 { 0 } else { rng.next_usize(len + 1) };
+                let (first, second) = payload.split_at(split_at);
+                let worst_case = 2 * len + 6;
+
+                // 1. SWAR fast path: exact worst_case buffer + unaligned offset + trailing canaries.
+                let mut fast_backing = vec![CANARY; dst_align + worst_case + 16];
+                let fast_len = HdlcEncoder::encode_slices(
+                    first,
+                    second,
+                    &mut fast_backing[dst_align..dst_align + worst_case],
+                )
+                .unwrap();
+                assert!(fast_len <= worst_case);
+                assert!(
+                    fast_backing[..dst_align].iter().all(|&b| b == CANARY),
+                    "leading canary corrupted on fast path (len={len}, variant={variant})"
+                );
+                assert!(
+                    fast_backing[dst_align + fast_len..]
+                        .iter()
+                        .all(|&b| b == CANARY),
+                    "trailing canary corrupted on fast path (len={len}, variant={variant})"
+                );
+
+                // 2. Tight-buffer fallback: exact encoded length + unaligned offset + canaries.
+                let mut tight_backing = vec![CANARY; dst_align + fast_len + 16];
+                let tight_len = HdlcEncoder::encode_slices(
+                    first,
+                    second,
+                    &mut tight_backing[dst_align..dst_align + fast_len],
+                )
+                .unwrap();
+                assert_eq!(tight_len, fast_len);
+                assert_eq!(
+                    &fast_backing[dst_align..dst_align + fast_len],
+                    &tight_backing[dst_align..dst_align + tight_len],
+                    "fast path vs tight fallback mismatch (len={len}, split_at={split_at})"
+                );
+                assert!(tight_backing[..dst_align].iter().all(|&b| b == CANARY));
+                assert!(tight_backing[dst_align + tight_len..]
+                    .iter()
+                    .all(|&b| b == CANARY));
+
+                // 3. Also test worst_case - 1 whenever fast_len < worst_case.
+                if fast_len < worst_case {
+                    let mut mid_backing = vec![CANARY; dst_align + worst_case + 8];
+                    let mid_len = HdlcEncoder::encode_slices(
+                        first,
+                        second,
+                        &mut mid_backing[dst_align..dst_align + worst_case - 1],
+                    )
+                    .unwrap();
+                    assert_eq!(mid_len, fast_len);
+                    assert_eq!(
+                        &mid_backing[dst_align..dst_align + mid_len],
+                        &fast_backing[dst_align..dst_align + fast_len]
+                    );
+                    assert!(mid_backing[dst_align + mid_len..]
+                        .iter()
+                        .all(|&b| b == CANARY));
+                }
+
+                // 4. Buffer 1 byte smaller than exact encoded length must fail without touching canaries.
+                let mut small_backing = vec![CANARY; dst_align + fast_len + 8];
+                assert_eq!(
+                    HdlcEncoder::encode_slices(
+                        first,
+                        second,
+                        &mut small_backing[dst_align..dst_align + fast_len - 1],
+                    ),
+                    Err(HdlcEncodeError::BufferTooSmall)
+                );
+                assert!(small_backing[..dst_align].iter().all(|&b| b == CANARY));
+                assert!(small_backing[dst_align + fast_len - 1..]
+                    .iter()
+                    .all(|&b| b == CANARY));
+
+                // 5. Round-trip decode verification.
+                let mut dec: HdlcDecoder<129> = HdlcDecoder::new();
+                let mut decoded = None;
+                dec.feed_slice(&fast_backing[dst_align..dst_align + fast_len], |res| {
+                    let f = res.expect("encoded frame must decode cleanly");
+                    assert!(decoded.is_none());
+                    decoded = Some(f.to_vec());
+                });
+                assert_eq!(decoded.as_deref(), Some(&*payload));
+
+                payloads_tested += 1;
+            }
+        }
+        assert!(payloads_tested >= 500);
+    }
 }

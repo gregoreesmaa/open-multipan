@@ -1515,4 +1515,496 @@ mod tests {
         cons.flush_to(usize::MAX);
         assert!(cons.is_empty());
     }
+
+    fn run_boundary_capacity_torture<const N: usize>() {
+        let mut ring: SpscRing<N> = SpscRing::new();
+        assert_eq!(ring.capacity(), N);
+        assert!(ring.is_empty());
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.free(), N);
+
+        if N == 0 {
+            assert!(ring.is_full());
+            assert_eq!(ring.fill_percent(), 100);
+            assert_eq!(ring.backpressure(), BackpressureState::Full);
+            assert_eq!(ring.push_byte(0x42), Err(RingError::Full));
+            assert_eq!(ring.push_slice(&[0x42]), Err(RingError::Full));
+            assert_eq!(ring.push_slice(&[]), Ok(()));
+            assert_eq!(ring.push_frame(&[]), Err(RingError::Full));
+            assert_eq!(ring.pop_byte(), None);
+            let mut out = [0u8; 4];
+            assert_eq!(ring.pop_slice(&mut out), 0);
+            assert_eq!(ring.pop_frame(&mut out), Err(RingError::Empty));
+            assert_eq!(ring.peek_frame_len(), None);
+            assert_eq!(
+                ring.try_pop_frame_with(|_, _| Ok::<(), ()>(())).unwrap(),
+                None
+            );
+            ring.flush_consumer();
+            ring.flush_consumer_to(0);
+            return;
+        }
+
+        // Sweep every possible starting cursor offset in 0..(2*N).
+        for offset in 0..(2 * N) {
+            ring.reset();
+            for step in 0..offset {
+                ring.push_byte((step as u8).wrapping_add(1)).unwrap();
+                assert_eq!(ring.pop_byte(), Some((step as u8).wrapping_add(1)));
+            }
+            assert_eq!(ring.head.0.load(Ordering::Relaxed), offset);
+            assert_eq!(ring.producer.0.tail.load(Ordering::Relaxed), offset);
+            assert!(ring.is_empty());
+
+            // 1. Byte fill to exact capacity N and drain.
+            let payload: Vec<u8> = (0..N)
+                .map(|i| (offset as u8).wrapping_mul(13).wrapping_add(i as u8))
+                .collect();
+            for &b in &payload {
+                ring.push_byte(b).unwrap();
+            }
+            assert_eq!(ring.len(), N);
+            assert_eq!(ring.free(), 0);
+            assert!(ring.is_full());
+            assert_eq!(ring.fill_percent(), 100);
+            assert_eq!(ring.backpressure(), BackpressureState::Full);
+            assert_eq!(ring.push_byte(0xFF), Err(RingError::Full));
+
+            let mut popped = Vec::with_capacity(N);
+            while let Some(b) = ring.pop_byte() {
+                popped.push(b);
+            }
+            assert_eq!(popped, payload);
+            assert!(ring.is_empty());
+
+            // 2. Slice push/pop wraparound from this exact cursor offset.
+            ring.reset();
+            for step in 0..offset {
+                ring.push_byte(step as u8).unwrap();
+                let _ = ring.pop_byte().unwrap();
+            }
+            ring.push_slice(&payload).unwrap();
+            assert!(ring.is_full());
+            let mut slice_out = vec![0u8; N];
+            assert_eq!(ring.pop_slice(&mut slice_out), N);
+            assert_eq!(slice_out, payload);
+            assert!(ring.is_empty());
+
+            // 3. Frame push/pop/try_pop_frame_with across every valid payload length 0..=(N-2).
+            if N >= 2 {
+                for frame_len in 0..=(N - 2) {
+                    ring.reset();
+                    for step in 0..offset {
+                        ring.push_byte(step as u8).unwrap();
+                        let _ = ring.pop_byte().unwrap();
+                    }
+                    let frame: Vec<u8> = (0..frame_len)
+                        .map(|i| (offset as u8).wrapping_add((i as u8).wrapping_mul(7)))
+                        .collect();
+                    ring.push_frame(&frame).unwrap();
+                    assert_eq!(ring.len(), 2 + frame_len);
+                    assert_eq!(ring.peek_frame_len(), Some(frame_len));
+
+                    // Err in try_pop_frame_with must leave frame intact.
+                    let err_res: Result<Option<()>, usize> = ring.try_pop_frame_with(|a, b| {
+                        assert_eq!(a.len() + b.len(), frame_len);
+                        Err(frame_len)
+                    });
+                    assert_eq!(err_res, Err(frame_len));
+                    assert_eq!(ring.len(), 2 + frame_len);
+
+                    // Retry succeeds and matches exact payload bytes.
+                    let got = ring
+                        .try_pop_frame_with(|a, b| -> Result<Vec<u8>, ()> {
+                            let mut v = Vec::with_capacity(a.len() + b.len());
+                            v.extend_from_slice(a);
+                            v.extend_from_slice(b);
+                            Ok(v)
+                        })
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(got, frame);
+                    assert!(ring.is_empty());
+                }
+
+                // Frame of length N-1 requires N+1 bytes -> must fail with Full.
+                let too_big = vec![0xEE; N - 1];
+                assert_eq!(ring.push_frame(&too_big), Err(RingError::Full));
+            } else {
+                // N == 1: even a 0-byte frame needs 2 header bytes -> Full.
+                assert_eq!(ring.push_frame(&[]), Err(RingError::Full));
+            }
+        }
+    }
+
+    #[test]
+    fn spsc_ring_boundary_capacity_torture() {
+        run_boundary_capacity_torture::<0>();
+        run_boundary_capacity_torture::<1>();
+        run_boundary_capacity_torture::<2>();
+        run_boundary_capacity_torture::<3>();
+        run_boundary_capacity_torture::<7>();
+        run_boundary_capacity_torture::<15>();
+        run_boundary_capacity_torture::<16>();
+        run_boundary_capacity_torture::<17>();
+    }
+
+    fn run_exhaustive_flush_matrix<const N: usize>() {
+        let mut ring: SpscRing<N> = SpscRing::new();
+        let mut split_ring: SpscRing<N> = SpscRing::new();
+        let mut bytes = [0u8; 32];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_add(0x30);
+        }
+
+        let extra_targets = [2 * N, 2 * N + 1, usize::MAX];
+
+        for head in 0..(2 * N) {
+            for used in 0..=N {
+                let data = &bytes[..used];
+
+                for target in (0..(2 * N)).chain(extra_targets.iter().copied()) {
+                    let in_range = target < 2 * N && SpscRing::<N>::distance(head, target) <= used;
+                    let expected_discard = if in_range {
+                        SpscRing::<N>::distance(head, target)
+                    } else {
+                        0
+                    };
+                    let expected_rem = &data[expected_discard..];
+
+                    // 1. Direct SpscRing::flush_consumer_to
+                    ring.reset();
+                    ring.head.0.store(head, Ordering::Relaxed);
+                    ring.producer.0.tail.store(head, Ordering::Relaxed);
+                    ring.push_slice(data).unwrap();
+                    ring.flush_consumer_to(target);
+
+                    let mut out = [0u8; 32];
+                    let got_n = ring.pop_slice(&mut out[..N]);
+                    assert_eq!(
+                        &out[..got_n],
+                        expected_rem,
+                        "flush_consumer_to mismatch: N={N} head={head} used={used} target={target}"
+                    );
+                    assert!(ring.is_empty());
+
+                    // 2. Split SpscConsumer::flush_to
+                    split_ring.reset();
+                    split_ring.head.0.store(head, Ordering::Relaxed);
+                    split_ring.producer.0.tail.store(head, Ordering::Relaxed);
+                    {
+                        let (mut prod, mut cons) = split_ring.split();
+                        prod.push_slice(data).unwrap();
+                        cons.flush_to(target);
+
+                        let got_n = cons.pop_slice(&mut out[..N]);
+                        assert_eq!(
+                            &out[..got_n],
+                            expected_rem,
+                            "SpscConsumer::flush_to mismatch: N={N} head={head} used={used} target={target}"
+                        );
+                        assert!(cons.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exhaustive_flush_to_and_flush_consumer_to_wraparound_matrix() {
+        run_exhaustive_flush_matrix::<7>();
+        run_exhaustive_flush_matrix::<15>();
+        run_exhaustive_flush_matrix::<16>();
+        run_exhaustive_flush_matrix::<17>();
+    }
+
+    fn verify_poisoned_spsc_init_in_place<const N: usize>() {
+        use core::mem::{align_of, size_of, MaybeUninit};
+
+        assert!(
+            align_of::<SpscRing<N>>() >= 64,
+            "SpscRing<{N}> must be >= 64-byte aligned"
+        );
+
+        let mut slot: MaybeUninit<SpscRing<N>> = MaybeUninit::uninit();
+        // SAFETY: `slot` is valid for writes of `size_of::<SpscRing<N>>()` bytes.
+        unsafe {
+            core::ptr::write_bytes(
+                slot.as_mut_ptr().cast::<u8>(),
+                0xA5,
+                size_of::<SpscRing<N>>(),
+            );
+            SpscRing::init_in_place(slot.as_mut_ptr());
+        }
+        // SAFETY: `init_in_place` initialized all fields.
+        let ring = unsafe { slot.assume_init() };
+
+        let fresh: SpscRing<N> = SpscRing::new();
+        assert_eq!(ring.capacity(), N);
+        assert_eq!(ring.high_water_threshold(), fresh.high_water_threshold());
+        assert!(ring.is_empty());
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.peak_used(), 0);
+
+        let head_addr = (&ring.head.0 as *const AtomicUsize) as usize;
+        let tail_addr = (&ring.producer.0.tail as *const AtomicUsize) as usize;
+        assert!(
+            head_addr.abs_diff(tail_addr) >= 64,
+            "SpscRing<{N}> head ({head_addr:#x}) and tail ({tail_addr:#x}) share cache line"
+        );
+
+        if N >= 4 {
+            ring.push_frame(&[0x12, 0x34]).unwrap();
+            let mut out = [0u8; 4];
+            assert_eq!(ring.pop_frame(&mut out).unwrap(), 2);
+            assert_eq!(&out[..2], &[0x12, 0x34]);
+        } else if N > 0 {
+            ring.push_byte(0x7F).unwrap();
+            assert_eq!(ring.pop_byte(), Some(0x7F));
+        }
+
+        // Also test init_in_place_with_high_water on 0xA5-poisoned memory.
+        let mut slot2: MaybeUninit<SpscRing<N>> = MaybeUninit::uninit();
+        let requested_hw = N / 2;
+        // SAFETY: `slot2` is valid for writes of `size_of::<SpscRing<N>>()` bytes.
+        unsafe {
+            core::ptr::write_bytes(
+                slot2.as_mut_ptr().cast::<u8>(),
+                0xA5,
+                size_of::<SpscRing<N>>(),
+            );
+            SpscRing::init_in_place_with_high_water(slot2.as_mut_ptr(), requested_hw);
+        }
+        // SAFETY: `init_in_place_with_high_water` initialized all fields.
+        let ring2 = unsafe { slot2.assume_init() };
+        assert_eq!(ring2.high_water_threshold(), requested_hw);
+        assert!(ring2.is_empty());
+        assert_eq!(ring2.peak_used(), 0);
+    }
+
+    #[test]
+    fn poison_memory_init_in_place_and_alignment_checks() {
+        use crate::hdlc::{HdlcDecoder, HdlcEncoder};
+        use crate::mux::{DualCdcBridge, HostPort, SchedulerConfig};
+        use core::mem::{align_of, size_of, MaybeUninit};
+
+        // 1. SpscRing across boundary and production capacities.
+        verify_poisoned_spsc_init_in_place::<0>();
+        verify_poisoned_spsc_init_in_place::<1>();
+        verify_poisoned_spsc_init_in_place::<7>();
+        verify_poisoned_spsc_init_in_place::<16>();
+        verify_poisoned_spsc_init_in_place::<17>();
+        verify_poisoned_spsc_init_in_place::<2048>();
+
+        // 2. HdlcDecoder on 0xA5-poisoned memory.
+        let mut dec_slot: MaybeUninit<HdlcDecoder<64>> = MaybeUninit::uninit();
+        // SAFETY: `dec_slot` is valid for writes of `size_of::<HdlcDecoder<64>>()` bytes.
+        unsafe {
+            core::ptr::write_bytes(
+                dec_slot.as_mut_ptr().cast::<u8>(),
+                0xA5,
+                size_of::<HdlcDecoder<64>>(),
+            );
+            HdlcDecoder::init_in_place(dec_slot.as_mut_ptr());
+        }
+        // SAFETY: `init_in_place` initialized all fields.
+        let mut dec = unsafe { dec_slot.assume_init() };
+        let payload = [0x81, 0x02, 0x7E, 0x7D, 0xF8];
+        let mut wire = [0u8; 32];
+        let n = HdlcEncoder::encode(&payload, &mut wire).unwrap();
+        let mut decoded = None;
+        dec.feed_slice(&wire[..n], |res| {
+            decoded = Some(res.unwrap().to_vec());
+        });
+        assert_eq!(decoded.as_deref(), Some(payload.as_slice()));
+
+        // 3. DualCdcBridge on 0xA5-poisoned memory + 64-byte alignment check.
+        assert!(align_of::<DualCdcBridge<256, 256, 64>>() >= 64);
+        let mut br_slot: MaybeUninit<DualCdcBridge<256, 256, 64>> = MaybeUninit::uninit();
+        // SAFETY: `br_slot` is valid for writes of `size_of::<DualCdcBridge<256, 256, 64>>()` bytes.
+        unsafe {
+            core::ptr::write_bytes(
+                br_slot.as_mut_ptr().cast::<u8>(),
+                0xA5,
+                size_of::<DualCdcBridge<256, 256, 64>>(),
+            );
+            DualCdcBridge::init_in_place_with_config(
+                br_slot.as_mut_ptr(),
+                SchedulerConfig {
+                    max_consecutive_thread: 3,
+                },
+            );
+        }
+        // SAFETY: `init_in_place_with_config` initialized all fields.
+        let mut bridge = unsafe { br_slot.assume_init() };
+        assert_eq!(bridge.config().max_consecutive_thread, 3);
+        assert!(!bridge.is_host_connected(HostPort::Thread));
+        assert!(!bridge.is_host_connected(HostPort::Zigbee));
+        assert_eq!(bridge.feed_host_bytes(HostPort::Thread, &wire[..n]), 1);
+        let mut out = [0u8; 64];
+        let (port, len) = bridge.poll_radio_tx_frame(&mut out).unwrap().unwrap();
+        assert_eq!(port, HostPort::Thread);
+        assert_eq!(&out[..len], &payload);
+    }
+
+    fn run_multithreaded_spsc_flush_and_retry_torture<const N: usize>(total_frames: u32) {
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let mut ring: SpscRing<N> = SpscRing::new();
+        let (mut prod, mut cons) = ring.split();
+
+        let done = AtomicBool::new(false);
+        let flush_target = AtomicUsize::new(0);
+        let flush_epoch = AtomicUsize::new(0);
+
+        let max_payload = (N - 2).min(12);
+        assert!(max_payload >= 5);
+
+        let (popped_count, retry_count, flush_count, last_seq) = thread::scope(|s| {
+            s.spawn(|| {
+                let mut frame = [0u8; 12];
+                for seq in 0..total_frames {
+                    let len = 5 + ((seq as usize).wrapping_mul(7) % (max_payload - 4));
+                    frame[0..4].copy_from_slice(&seq.to_le_bytes());
+                    let mut checksum = 0x5Au8;
+                    for (i, slot) in frame[4..len].iter_mut().enumerate() {
+                        let v = (seq as u8).wrapping_mul(19).wrapping_add(i as u8);
+                        *slot = v;
+                        checksum ^= v;
+                    }
+                    // Store checksum in last byte of payload.
+                    frame[len - 1] ^= checksum;
+
+                    while prod.push_frame(&frame[..len]).is_err() {
+                        thread::yield_now();
+                    }
+
+                    // Periodically publish a tail snapshot for concurrent flush_to, leaving
+                    // the final 32 frames un-flushed so consumer observes the tail end too.
+                    if seq > 0 && seq % 250 == 0 && seq + 32 < total_frames {
+                        let snap = prod.tail_snapshot();
+                        flush_target.store(snap, Ordering::Release);
+                        flush_epoch.fetch_add(1, Ordering::Release);
+                    }
+                }
+                done.store(true, Ordering::Release);
+            });
+
+            let mut popped = 0u64;
+            let mut retries = 0u64;
+            let mut flushes = 0u64;
+            let mut seen_epoch = 0usize;
+            let mut last_seq: Option<u32> = None;
+            let mut pending_retry_seq: Option<u32> = None;
+            let mut attempt = 0u64;
+            let mut idle_spins = 0u32;
+
+            loop {
+                // Check for a newly published flush_to target from the producer.
+                let cur_epoch = flush_epoch.load(Ordering::Acquire);
+                if cur_epoch != seen_epoch {
+                    let snap = flush_target.load(Ordering::Acquire);
+                    cons.flush_to(snap);
+                    seen_epoch = cur_epoch;
+                    flushes += 1;
+                    pending_retry_seq = None;
+                }
+
+                attempt = attempt.wrapping_add(1);
+                let force_err = (attempt & 3) == 0; // 25% Err retries
+
+                let res: Result<Option<(u32, usize)>, u32> = cons.try_pop_frame_with(|a, b| {
+                    let total_len = a.len() + b.len();
+                    assert!(
+                        (5..=max_payload).contains(&total_len),
+                        "corrupted frame length {total_len} for N={N}"
+                    );
+                    let mut buf = [0u8; 12];
+                    buf[..a.len()].copy_from_slice(a);
+                    buf[a.len()..total_len].copy_from_slice(b);
+
+                    let seq = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    let expected_len = 5 + ((seq as usize).wrapping_mul(7) % (max_payload - 4));
+                    assert_eq!(total_len, expected_len, "length mismatch for seq={seq}");
+
+                    // Verify payload integrity.
+                    let mut checksum = 0x5Au8;
+                    for i in 0..(total_len - 4) {
+                        let expected_v = (seq as u8).wrapping_mul(19).wrapping_add(i as u8);
+                        if i + 1 < total_len - 4 {
+                            assert_eq!(buf[4 + i], expected_v, "payload corruption at seq={seq}");
+                            checksum ^= expected_v;
+                        } else {
+                            assert_eq!(buf[4 + i], checksum, "checksum mismatch at seq={seq}");
+                        }
+                    }
+
+                    if force_err {
+                        Err(seq)
+                    } else {
+                        Ok((seq, total_len))
+                    }
+                });
+
+                match res {
+                    Ok(Some((seq, _))) => {
+                        idle_spins = 0;
+                        if let Some(prev_retry) = pending_retry_seq.take() {
+                            assert_eq!(
+                                seq, prev_retry,
+                                "Err retry in try_pop_frame_with must preserve exact same frame"
+                            );
+                        }
+                        if let Some(prev) = last_seq {
+                            assert!(
+                                seq > prev,
+                                "non-monotonic sequence: got {seq} after {prev} (N={N})"
+                            );
+                        }
+                        last_seq = Some(seq);
+                        popped += 1;
+                    }
+                    Ok(None) => {
+                        if done.load(Ordering::Acquire) {
+                            idle_spins += 1;
+                            if idle_spins > 64 {
+                                break;
+                            }
+                        }
+                        thread::yield_now();
+                    }
+                    Err(seq) => {
+                        idle_spins = 0;
+                        if let Some(prev_retry) = pending_retry_seq {
+                            assert_eq!(seq, prev_retry);
+                        } else {
+                            pending_retry_seq = Some(seq);
+                        }
+                        retries += 1;
+                    }
+                }
+            }
+
+            (popped, retries, flushes, last_seq)
+        });
+
+        assert!(ring.is_empty());
+        assert!(popped_count > 0);
+        assert!(retry_count > 0);
+        assert!(flush_count > 0);
+        assert_eq!(
+            last_seq,
+            Some(total_frames - 1),
+            "consumer must receive final un-flushed frame for N={N}"
+        );
+    }
+
+    #[test]
+    fn multithreaded_spsc_try_pop_frame_with_retries_and_concurrent_flush_to_torture() {
+        // 8,000 * 3 = 24,000 frames total across N = 17, 63, 64.
+        run_multithreaded_spsc_flush_and_retry_torture::<17>(8_000);
+        run_multithreaded_spsc_flush_and_retry_torture::<63>(8_000);
+        run_multithreaded_spsc_flush_and_retry_torture::<64>(8_000);
+    }
 }

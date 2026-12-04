@@ -286,6 +286,9 @@ pub struct VirtualRfMedium {
     /// Optional bidirectional RF link-block table for multi-hop and hidden-node topologies.
     /// Empty by default (zero overhead for star-topology scenarios).
     blocked_links: Vec<(NodeId, NodeId)>,
+    /// Optional directional `(sender, receiver)` RF link-block table for asymmetric TX-power
+    /// topologies (`sender` cannot be heard by `receiver`, while `receiver -> sender` may still work).
+    blocked_oneway_links: Vec<(NodeId, NodeId)>,
     /// Sparse per-frame interferer records sorted by `frame_id`, populated ONLY when
     /// `!blocked_links.is_empty()` and a same-channel collision occurs.
     collision_records: Vec<CollisionRecord>,
@@ -316,6 +319,7 @@ impl VirtualRfMedium {
             active_window: Vec::new(),
             window_floor_us: 0,
             blocked_links: Vec::new(),
+            blocked_oneway_links: Vec::new(),
             collision_records: Vec::new(),
             channel_max_end_us: [0; CH_COUNT],
             sender_max_end_us: [0; 32],
@@ -336,6 +340,7 @@ impl VirtualRfMedium {
             active_window: Vec::with_capacity(window_cap),
             window_floor_us: 0,
             blocked_links: Vec::new(),
+            blocked_oneway_links: Vec::new(),
             collision_records: Vec::new(),
             channel_max_end_us: [0; CH_COUNT],
             sender_max_end_us: [0; 32],
@@ -355,7 +360,7 @@ impl VirtualRfMedium {
             .iter()
             .any(|&(x, y)| (x == a && y == b) || (x == b && y == a));
         if !already {
-            let was_empty = self.blocked_links.is_empty();
+            let was_empty = !self.has_blocked_links();
             self.blocked_links.push((a, b));
             if was_empty && self.collision_events > 0 {
                 self.backfill_collision_records();
@@ -363,23 +368,51 @@ impl VirtualRfMedium {
         }
     }
 
-    /// Returns `true` if any RF link has been blocked via [`Self::block_link`].
+    /// Blocks direct RF propagation directionally from `sender` to `receiver` only.
+    ///
+    /// `receiver` will not receive frames or sense CCA energy from `sender`, while
+    /// `sender` can still hear `receiver` unless the reverse direction is also blocked.
+    /// Models asymmetric TX-power links (e.g., high-power RCP reaching a weak end-node
+    /// whose replies cannot reach back directly).
+    pub fn block_link_oneway(&mut self, sender: NodeId, receiver: NodeId) {
+        if sender == receiver {
+            return;
+        }
+        let already = self
+            .blocked_oneway_links
+            .iter()
+            .any(|&(s, r)| s == sender && r == receiver);
+        if !already {
+            let was_empty = !self.has_blocked_links();
+            self.blocked_oneway_links.push((sender, receiver));
+            if was_empty && self.collision_events > 0 {
+                self.backfill_collision_records();
+            }
+        }
+    }
+
+    /// Returns `true` if any RF link has been blocked via [`Self::block_link`] or
+    /// [`Self::block_link_oneway`].
     #[inline]
     pub fn has_blocked_links(&self) -> bool {
-        !self.blocked_links.is_empty()
+        !self.blocked_links.is_empty() || !self.blocked_oneway_links.is_empty()
     }
 
     /// Returns `true` if `receiver` is within direct RF range of `sender` (i.e. their link
-    /// has not been blocked via [`Self::block_link`]).
+    /// has not been blocked via [`Self::block_link`] or [`Self::block_link_oneway`]).
     #[inline]
     pub fn can_hear(&self, sender: NodeId, receiver: NodeId) -> bool {
-        if self.blocked_links.is_empty() {
+        if !self.has_blocked_links() {
             return true;
         }
         !self
             .blocked_links
             .iter()
             .any(|&(a, b)| (a == sender && b == receiver) || (a == receiver && b == sender))
+            && !self
+                .blocked_oneway_links
+                .iter()
+                .any(|&(s, r)| s == sender && r == receiver)
     }
 
     /// Returns the current simulation clock in microseconds.
@@ -540,7 +573,7 @@ impl VirtualRfMedium {
         };
 
         if may_collide {
-            if self.blocked_links.is_empty() {
+            if !self.has_blocked_links() {
                 if tx_start_us >= self.window_floor_us {
                     for entry in &self.active_window {
                         if tx_start_us < entry.tx_end_us
@@ -725,7 +758,7 @@ impl VirtualRfMedium {
     /// `node`'s CCA, reproducing real IEEE 802.15.4 hidden-node collisions at a mutual receiver.
     #[inline]
     pub fn is_channel_clear_for(&self, node: NodeId, channel: u8, now_us: u64) -> bool {
-        if self.blocked_links.is_empty() {
+        if !self.has_blocked_links() {
             return self.is_channel_clear(channel, now_us);
         }
         if let Some(slot) = channel_slot(channel) {
@@ -796,7 +829,7 @@ impl VirtualRfMedium {
         if !frame.collided {
             return false;
         }
-        if self.blocked_links.is_empty() {
+        if !self.has_blocked_links() {
             return true;
         }
         self.has_audible_collision_blocked(receiver, frame.id)
@@ -1307,5 +1340,31 @@ mod tests {
         assert_eq!(m.colliding_senders(frame_a_after.id), &[node_b, node_e]);
         assert!(m.has_audible_collision(node_c, &frame_a_after));
         assert!(!m.can_node_receive(node_c, 15, &frame_a_after));
+    }
+
+    #[test]
+    fn block_link_oneway_enforces_directional_asymmetry() {
+        let mut m = VirtualRfMedium::new();
+        let high_power = NodeId::Rcp;
+        let weak_node = NodeId::ZigbeeBulb(0x1001);
+
+        // Block weak_node -> high_power only (deduplicated).
+        m.block_link_oneway(weak_node, high_power);
+        m.block_link_oneway(weak_node, high_power);
+        assert_eq!(m.blocked_oneway_links.len(), 1);
+        assert!(m.has_blocked_links());
+
+        assert!(m.can_hear(high_power, weak_node));
+        assert!(!m.can_hear(weak_node, high_power));
+
+        // High-power RCP TX is audible to weak_node and trips weak_node's CCA.
+        let f_down = m.transmit(high_power, 15, 1_000, &[0xAA; 10]);
+        assert!(m.can_node_receive(weak_node, 15, &f_down));
+        assert!(!m.is_channel_clear_for(weak_node, 15, 1_200));
+
+        // Weak-node TX is NOT audible to high_power RCP and does NOT trip RCP's CCA.
+        let f_up = m.transmit(weak_node, 15, 3_000, &[0xBB; 10]);
+        assert!(!m.can_node_receive(high_power, 15, &f_up));
+        assert!(m.is_channel_clear_for(high_power, 15, 3_200));
     }
 }

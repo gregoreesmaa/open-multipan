@@ -25,15 +25,17 @@ use crate::aps_zcl::{
     build_aps_ack_into, build_aps_tunnel_data, build_transport_key_aps,
     build_transport_link_key_aps, build_zdo_mgmt_permit_joining_req, decrypt_aps_command_payload,
     derive_install_code_link_key, derive_key_verify_hash, parse_active_ep_req, parse_node_desc_req,
-    parse_zcl_report_attributes, ActiveEpRsp, ApsDeliveryMode, ApsFrameType, ApsHeader,
-    ApsZclError, AttributeReport, ConfirmKeyCommand, DeviceAnnce, MatchDescReq, MatchDescRsp,
-    NodeDescRsp, OnOffCmd, RequestKeyCommand, TransportKeyCommand, TransportLinkKeyCommand,
-    UpdateDeviceCommand, UpdateDeviceStatus, VerifyKeyCommand, ZclFrameType, ZclHeader, ZclValue,
-    APS_CMD_REQUEST_KEY, APS_CMD_UPDATE_DEVICE, APS_CMD_VERIFY_KEY, APS_STATUS_SECURITY_FAIL,
-    APS_STATUS_SUCCESS, CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO, REQUEST_KEY_TYPE_TC_LINK_KEY,
-    ZCL_ATTR_ON_OFF, ZCL_CMD_REPORT_ATTRIBUTES, ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP,
-    ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ, ZDO_DEVICE_ANNCE, ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP,
-    ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP, ZDO_STATUS_SUCCESS, ZIGBEE_ALLIANCE_09_KEY,
+    parse_zcl_read_attributes_response, parse_zcl_report_attributes, ActiveEpRsp, ApsDeliveryMode,
+    ApsFrameType, ApsHeader, ApsZclError, AttributeReport, ConfirmKeyCommand, DeviceAnnce,
+    MatchDescReq, MatchDescRsp, NodeDescRsp, OnOffCmd, ReadAttributeStatusRecord,
+    RequestKeyCommand, TransportKeyCommand, TransportLinkKeyCommand, UpdateDeviceCommand,
+    UpdateDeviceStatus, VerifyKeyCommand, ZclFrameType, ZclHeader, ZclValue, APS_CMD_REQUEST_KEY,
+    APS_CMD_UPDATE_DEVICE, APS_CMD_VERIFY_KEY, APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS,
+    CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO, REQUEST_KEY_TYPE_TC_LINK_KEY, ZCL_ATTR_ON_OFF,
+    ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_CMD_REPORT_ATTRIBUTES, ZCL_STATUS_SUCCESS,
+    ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP, ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ, ZDO_DEVICE_ANNCE,
+    ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP, ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP,
+    ZDO_STATUS_SUCCESS, ZIGBEE_ALLIANCE_09_KEY,
 };
 use crate::fxhash::FxHashMap;
 use crate::nwk::{
@@ -257,6 +259,13 @@ pub enum HostEvent {
         src_ep: u8,
         cluster_id: u16,
         reports: Vec<AttributeReport>,
+    },
+    /// Received ZCL `ReadAttributesResponse` (`0x01`) from a device.
+    ReadAttributesResponse {
+        src_addr: u16,
+        src_ep: u8,
+        cluster_id: u16,
+        records: Vec<ReadAttributeStatusRecord>,
     },
     /// Received an NWK command (e.g., `Route Record` `0x05`).
     NwkCommand { src_addr: u16, cmd_id: u8 },
@@ -1389,25 +1398,46 @@ impl ZigbeeHost {
 
                 if aps.profile_id == Some(PROFILE_HA) {
                     if let Ok((zcl_hdr, _)) = ZclHeader::parse(aps_payload) {
-                        if zcl_hdr.frame_type == ZclFrameType::Global
-                            && zcl_hdr.cmd_id == ZCL_CMD_REPORT_ATTRIBUTES
-                        {
-                            let (_, reports) = parse_zcl_report_attributes(aps_payload)?;
-                            if cluster_id == CLUSTER_ON_OFF {
-                                for r in &reports {
-                                    if r.attr_id == ZCL_ATTR_ON_OFF {
-                                        if let ZclValue::Bool(on) = r.value {
-                                            self.shaper.confirm_light_state(src_addr, on, now_us);
+                        if zcl_hdr.frame_type == ZclFrameType::Global {
+                            if zcl_hdr.cmd_id == ZCL_CMD_REPORT_ATTRIBUTES {
+                                let (_, reports) = parse_zcl_report_attributes(aps_payload)?;
+                                if cluster_id == CLUSTER_ON_OFF {
+                                    for r in &reports {
+                                        if r.attr_id == ZCL_ATTR_ON_OFF {
+                                            if let ZclValue::Bool(on) = r.value {
+                                                self.shaper
+                                                    .confirm_light_state(src_addr, on, now_us);
+                                            }
                                         }
                                     }
                                 }
+                                return Ok(HostEvent::AttributeReports {
+                                    src_addr,
+                                    src_ep,
+                                    cluster_id,
+                                    reports,
+                                });
+                            } else if zcl_hdr.cmd_id == ZCL_CMD_READ_ATTRIBUTES_RESPONSE {
+                                let (_, records) = parse_zcl_read_attributes_response(aps_payload)?;
+                                if cluster_id == CLUSTER_ON_OFF {
+                                    for rec in &records {
+                                        if rec.attr_id == ZCL_ATTR_ON_OFF
+                                            && rec.status == ZCL_STATUS_SUCCESS
+                                        {
+                                            if let Some(ZclValue::Bool(is_on)) = rec.value {
+                                                self.shaper
+                                                    .confirm_light_state(src_addr, is_on, now_us);
+                                            }
+                                        }
+                                    }
+                                }
+                                return Ok(HostEvent::ReadAttributesResponse {
+                                    src_addr,
+                                    src_ep,
+                                    cluster_id,
+                                    records,
+                                });
                             }
-                            return Ok(HostEvent::AttributeReports {
-                                src_addr,
-                                src_ep,
-                                cluster_id,
-                                reports,
-                            });
                         }
                     }
                 }

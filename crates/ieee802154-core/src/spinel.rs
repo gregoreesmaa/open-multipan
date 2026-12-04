@@ -1442,4 +1442,225 @@ mod tests {
         let n = encode_spinel_frame(&reset, &mut out).unwrap();
         assert_eq!(decode_spinel_frame(&out[..n]).unwrap(), reset);
     }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn fill_bytes(&mut self, dst: &mut [u8]) {
+            for chunk in dst.chunks_mut(8) {
+                let v = self.next_u64().to_le_bytes();
+                chunk.copy_from_slice(&v[..chunk.len()]);
+            }
+        }
+    }
+
+    #[test]
+    fn spinel_and_hdlc_malformed_inputs_and_edge_cases() {
+        // 1. Malformed varints
+        assert_eq!(decode_uint21(&[]), Err(SpinelError::TooShort));
+        assert_eq!(decode_uint21(&[0x80]), Err(SpinelError::TooShort));
+        assert_eq!(decode_uint21(&[0x80, 0x80]), Err(SpinelError::TooShort));
+        assert_eq!(
+            decode_uint21(&[0x80, 0x80, 0x80]),
+            Err(SpinelError::InvalidUint21)
+        );
+
+        // 2. Bad header flags (top 2 bits != 0b10)
+        for bad_hdr in [0x00u8, 0x3F, 0x40, 0x7F, 0xC0, 0xFF] {
+            assert_eq!(
+                SpinelHeader::from_byte(bad_hdr),
+                Err(SpinelError::InvalidHeader)
+            );
+            assert_eq!(
+                decode_spinel_frame(&[bad_hdr, 0x01]),
+                Err(SpinelError::InvalidHeader)
+            );
+        }
+
+        // 3. Unknown cmd ID
+        assert_eq!(
+            decode_spinel_frame(&[0x80, 0x00]),
+            Err(SpinelError::UnknownCmd(0))
+        );
+        assert_eq!(
+            decode_spinel_frame(&[0x81, 0x07]),
+            Err(SpinelError::UnknownCmd(7))
+        );
+        assert_eq!(
+            decode_spinel_frame(&[0x82, 0x81, 0x78]),
+            Err(SpinelError::UnknownCmd(0x3C01))
+        );
+
+        // 4. Truncated / malformed prop varint
+        assert_eq!(
+            decode_spinel_frame(&[0x81, SpinelCmd::PropValueGet as u8]),
+            Err(SpinelError::TooShort)
+        );
+        assert_eq!(
+            decode_spinel_frame(&[0x81, SpinelCmd::PropValueSet as u8, 0x80]),
+            Err(SpinelError::TooShort)
+        );
+        assert_eq!(
+            decode_spinel_frame(&[0x81, SpinelCmd::PropValueIs as u8, 0x80, 0x80]),
+            Err(SpinelError::TooShort)
+        );
+        assert_eq!(
+            decode_spinel_frame(&[0x81, SpinelCmd::PropValueIs as u8, 0x80, 0x80, 0x80]),
+            Err(SpinelError::InvalidUint21)
+        );
+
+        // 5. HdlcDecoder trailing escape (0x7D, 0x7E) & 1-byte frame (both push_byte & push_slice)
+        let trailing_escape = [HDLC_FLAG, 0x81, HDLC_ESCAPE, HDLC_FLAG];
+        let mut dec: HdlcDecoder<64> = HdlcDecoder::new();
+        let mut last = None;
+        for &b in &trailing_escape {
+            if let Some(res) = dec.push_byte(b) {
+                last = Some(res.map(|_| ()));
+            }
+        }
+        assert_eq!(last, Some(Err(SpinelError::InvalidEscape)));
+
+        dec.reset();
+        let (used, res) = dec.push_slice(&trailing_escape);
+        assert_eq!(used, trailing_escape.len());
+        assert_eq!(res, Some(Err(SpinelError::InvalidEscape)));
+
+        let one_byte_frame = [HDLC_FLAG, 0xAA, HDLC_FLAG];
+        dec.reset();
+        let mut last = None;
+        for &b in &one_byte_frame {
+            if let Some(res) = dec.push_byte(b) {
+                last = Some(res.map(|_| ()));
+            }
+        }
+        assert_eq!(last, Some(Err(SpinelError::TooShort)));
+
+        dec.reset();
+        let (used, res) = dec.push_slice(&one_byte_frame);
+        assert_eq!(used, one_byte_frame.len());
+        assert_eq!(res, Some(Err(SpinelError::TooShort)));
+
+        // Recovery after malformed frames on a subsequent valid frame
+        let valid_payload = [0x81, 0x02, 0x00];
+        let mut wire = [0u8; 32];
+        let n = encode_hdlc(&valid_payload, &mut wire).unwrap();
+        let (used2, res2) = dec.push_slice(&wire[..n]);
+        assert_eq!(used2, n);
+        assert_eq!(res2, Some(Ok(valid_payload.as_slice())));
+    }
+
+    #[test]
+    fn spinel_property_roundtrip_and_fuzz_no_panics() {
+        let mut rng = SplitMix64(0x5B1B_E100_2026_1504);
+        let iids = [Iid::Thread, Iid::Zigbee, Iid::Control, Iid::Reserved];
+        let cmds = [
+            SpinelCmd::Reset,
+            SpinelCmd::PropValueGet,
+            SpinelCmd::PropValueSet,
+            SpinelCmd::PropValueInsert,
+            SpinelCmd::PropValueRemove,
+            SpinelCmd::PropValueIs,
+            SpinelCmd::SoftResetIid,
+        ];
+        let known_props = [
+            SpinelProp::LastStatus,
+            SpinelProp::ProtocolVersion,
+            SpinelProp::NcpVersion,
+            SpinelProp::HwAddr,
+            SpinelProp::PhyChan,
+            SpinelProp::Mac154PanId,
+            SpinelProp::StreamRaw,
+            SpinelProp::RcpMacKey,
+            SpinelProp::RadioCaps,
+            SpinelProp::MaxChildren,
+            SpinelProp::MacSecurityKey,
+            SpinelProp::StreamRawScheduled,
+        ];
+
+        // 1. 2,000 random (Iid, tid, cmd, prop, payload) Spinel + HDLC roundtrips.
+        let mut payload_buf = [0u8; 96];
+        let mut raw_buf = [0u8; 128];
+        let mut hdlc_buf = [0u8; 300];
+        let mut dec_byte: HdlcDecoder<256> = HdlcDecoder::new();
+        let mut dec_slice: HdlcDecoder<256> = HdlcDecoder::new();
+
+        for _ in 0..2_000 {
+            let iid = iids[(rng.next_u64() as usize) % iids.len()];
+            let tid = (rng.next_u64() & 0x0F) as u8;
+            let cmd = cmds[(rng.next_u64() as usize) % cmds.len()];
+            let prop = if cmd.has_prop() {
+                if (rng.next_u64() & 1) == 0 {
+                    Some(known_props[(rng.next_u64() as usize) % known_props.len()])
+                } else {
+                    Some(SpinelProp::from_u32((rng.next_u64() as u32) & MAX_UINT21))
+                }
+            } else {
+                None
+            };
+            let plen = (rng.next_u64() as usize) % (payload_buf.len() + 1);
+            rng.fill_bytes(&mut payload_buf[..plen]);
+
+            let frame = SpinelFrame {
+                header: SpinelHeader::new(iid, tid),
+                cmd,
+                prop,
+                payload: &payload_buf[..plen],
+            };
+            let raw_len = encode_spinel_frame(&frame, &mut raw_buf).unwrap();
+            let decoded = decode_spinel_frame(&raw_buf[..raw_len]).unwrap();
+            assert_eq!(decoded, frame);
+
+            // Roundtrip through HDLC-Lite push_byte and push_slice as well.
+            let hdlc_len = encode_hdlc(&raw_buf[..raw_len], &mut hdlc_buf).unwrap();
+
+            dec_byte.reset();
+            let mut got_byte = false;
+            for &b in &hdlc_buf[..hdlc_len] {
+                if let Some(res) = dec_byte.push_byte(b) {
+                    let pl = res.unwrap();
+                    assert_eq!(decode_spinel_frame(pl).unwrap(), frame);
+                    got_byte = true;
+                }
+            }
+            assert!(got_byte);
+
+            dec_slice.reset();
+            let (used, res) = dec_slice.push_slice(&hdlc_buf[..hdlc_len]);
+            assert_eq!(used, hdlc_len);
+            assert_eq!(decode_spinel_frame(res.unwrap().unwrap()).unwrap(), frame);
+        }
+
+        // 2. 5,000 arbitrary byte slices asserting no panics.
+        let mut fuzz_buf = [0u8; 160];
+        let mut fuzz_dec: HdlcDecoder<64> = HdlcDecoder::new();
+        for _ in 0..5_000 {
+            let n = (rng.next_u64() as usize) % (fuzz_buf.len() + 1);
+            rng.fill_bytes(&mut fuzz_buf[..n]);
+            let slice = &fuzz_buf[..n];
+            let _ = decode_uint21(slice);
+            let _ = decode_spinel_frame(slice);
+            let _ = decode_stream_raw_rx(slice);
+            let _ = decode_stream_raw_tx(slice);
+
+            fuzz_dec.reset();
+            for &b in slice {
+                let _ = fuzz_dec.push_byte(b);
+            }
+            fuzz_dec.reset();
+            let mut rem = slice;
+            while !rem.is_empty() {
+                let (used, _) = fuzz_dec.push_slice(rem);
+                assert!(used > 0);
+                rem = &rem[used..];
+            }
+        }
+    }
 }

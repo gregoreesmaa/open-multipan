@@ -1553,6 +1553,852 @@ pub fn scenario_multihop_router_relay_and_hidden_node() -> ScenarioMetrics {
     }
 }
 
+/// Scenario 6: Apartment-Door 26-Bulb / 280 ms Apple Home Burst + Stubborn Bulb +
+/// Powered-Off Bulb + Verification Sweep.
+///
+/// - 26 IKEA Zigbee bulbs across 3 room groups (`10 + 8 + 8`), all initially ON.
+/// - Apple Home bursts all 26 `Off` commands across 280 ms alongside 10 simultaneous Thread
+///   `Off` commands.
+/// - Bulb `0x1006` has `drop_next_groupcast = true` (misses its room's Groupcast, stays ON).
+/// - Bulb `0x101A` has `powered_off = true` (wall switch OFF; never ACKs or responds).
+/// - Post-Groupcast verification sweep probes all 26 bulbs via ZCL `ReadAttributes(OnOff)`:
+///   - Stubborn bulb `0x1006` replies `ReadAttributesResponse(On)` -> `ZigbeeHost` feeds it into
+///     `confirm_light_state` -> corrective unicast `Off` rescues it -> 25/26 bulbs OFF!
+///   - Powered-off bulb `0x101A` exhausts its 3 APS retries cleanly (`aps_tx_failures >= 1`).
+///   - 10/10 Thread devices turn OFF with 10/10 Enh-Acks (0 Thread loss) and 0 RF collisions!
+pub fn scenario_apartment_door_26_bulb_burst_and_verification_sweep() -> ScenarioMetrics {
+    let mut h = SimHarness::new();
+
+    // Expand to 26 IKEA Zigbee bulbs across 3 room groups:
+    // Group 0x0001: 0x1001..=0x100A (10 bulbs)
+    // Group 0x0002: 0x100B..=0x1012 (8 bulbs)
+    // Group 0x0003: 0x1013..=0x101A (8 bulbs)
+    h.bulbs = (0x1001u16..=0x101Au16)
+        .map(|addr| {
+            let gid = if addr <= 0x100A {
+                0x0001
+            } else if addr <= 0x1012 {
+                0x0002
+            } else {
+                0x0003
+            };
+            SimZigbeeBulb::new(addr, ZIGBEE_PAN_ID, gid, ZIGBEE_NWK_KEY)
+        })
+        .collect();
+    h.zigbee_host.register_group(0x0001, 0x1001u16..=0x100Au16);
+    h.zigbee_host.register_group(0x0002, 0x100Bu16..=0x1012u16);
+    h.zigbee_host.register_group(0x0003, 0x1013u16..=0x101Au16);
+
+    // Enable post-Groupcast staggered unicast verification sweep.
+    h.zigbee_host.set_verification_sweep(true, 150_000, 30_000);
+
+    // Fault injection:
+    // - Bulb 0x1006 (index 5) drops its Groupcast (stubborn bulb).
+    // - Bulb 0x101A (index 25) is physically powered off at the wall switch.
+    h.bulbs[5].drop_next_groupcast = true;
+    h.bulbs[25].powered_off = true;
+
+    h.step_to(10_000);
+
+    // Apple Home / Matter-Hub 280 ms apartment-door burst:
+    // Room 1 (10 bulbs): t = 10..82 ms   (flushes at 110 ms -> Groupcast #1)
+    // Room 2 (8 bulbs):  t = 120..176 ms (flushes at 220 ms -> Groupcast #2)
+    // Room 3 (8 bulbs):  t = 230..286 ms (flushes at 330 ms -> Groupcast #3)
+    let mut cmd_schedule: Vec<(u64, u16)> = Vec::with_capacity(26);
+    for (i, addr) in (0x1001u16..=0x100Au16).enumerate() {
+        cmd_schedule.push((10_000 + (i as u64) * 8_000, addr));
+    }
+    for (i, addr) in (0x100Bu16..=0x1012u16).enumerate() {
+        cmd_schedule.push((120_000 + (i as u64) * 8_000, addr));
+    }
+    for (i, addr) in (0x1013u16..=0x101Au16).enumerate() {
+        cmd_schedule.push((230_000 + (i as u64) * 8_000, addr));
+    }
+    cmd_schedule.sort_by_key(|&(t, _)| t);
+
+    // Simultaneously fire 10 encrypted IEEE 802.15.4-2015 Thread light-off commands!
+    let thread_exts: Vec<u64> = h.thread_nodes.iter().map(|n| n.ext_addr).collect();
+    for ext in thread_exts {
+        let sp = h.thread_host.build_light_command_spinel(ext, false);
+        h.send_host_spinel(HostPort::Thread, &sp);
+    }
+
+    // Drive simulation in 10 ms ticks up to 8.5 seconds so:
+    // 1. All 3 room Groupcasts fire during the 280 ms burst.
+    // 2. Verification sweep probes all 26 bulbs (staggered 30 ms apart).
+    // 3. Stubborn bulb 0x1006 responds ReadAttributesResponse(On) -> corrective unicast Off.
+    // 4. Powered-off bulb 0x101A exhausts its 3 APS retries cleanly (3 * 1.5s = 4.5s).
+    let mut next_cmd = 0usize;
+    let mut t = 10_000u64;
+    while t <= 8_500_000 {
+        while next_cmd < cmd_schedule.len() && cmd_schedule[next_cmd].0 <= t {
+            let (cmd_t, addr) = cmd_schedule[next_cmd];
+            assert!(h.zigbee_host.command_light_on_off(addr, false, cmd_t));
+            next_cmd += 1;
+        }
+        h.step_to(t);
+        let tx_frames = h.zigbee_host.tick(t);
+        for f in &tx_frames {
+            h.send_host_spinel(HostPort::Zigbee, f);
+        }
+        t += 10_000;
+    }
+    h.step_to(8_600_000);
+
+    let bulbs_off = h.bulbs.iter().filter(|b| !b.on).count();
+    let thread_off = h.thread_nodes.iter().filter(|n| !n.on).count();
+    let thread_acks = h.thread_host.rx_enh_ack_count;
+    let collisions = h.medium.borrow().collision_count();
+    let stats = h.zigbee_host.shaper_stats();
+
+    assert_eq!(
+        bulbs_off, 25,
+        "25/26 Zigbee bulbs must be OFF (including rescued stubborn bulb 0x1006)"
+    );
+    assert!(
+        !h.bulbs[5].on,
+        "stubborn bulb 0x1006 must be rescued by verification sweep"
+    );
+    assert!(h.bulbs[25].on, "powered-off bulb 0x101A stays unreachable");
+    assert_eq!(
+        stats.coalesced_groupcasts, 3,
+        "26 bulbs must collapse into 3 room Groupcasts"
+    );
+    assert!(
+        stats.verification_probes_sent >= 26,
+        "verification sweep must probe all 26 bulbs (got {})",
+        stats.verification_probes_sent
+    );
+    assert!(
+        stats.verification_retries_enqueued >= 1,
+        "stubborn bulb ReadAttributesResponse(On) must trigger corrective unicast Off"
+    );
+    assert!(
+        stats.aps_tx_failures >= 1,
+        "powered-off bulb must cleanly exhaust APS retries"
+    );
+    assert_eq!(
+        h.zigbee_host.in_flight_count(),
+        0,
+        "no stale in-flight APS tx"
+    );
+    assert_eq!(thread_off, 10, "10/10 Thread devices must turn OFF");
+    assert_eq!(
+        thread_acks, 10,
+        "0 dropped Thread Enh-Acks (10/10 received)"
+    );
+    assert_eq!(collisions, 0, "0 RF collisions");
+
+    let total_air_frames = h.medium.borrow().total_frames();
+    ScenarioMetrics {
+        name: "6. 26-Bulb 280ms Burst & Sweep",
+        passed: true,
+        total_air_frames,
+        rf_collisions: collisions,
+        thread_enh_acks: thread_acks,
+        imm_acks: h.rcp.telemetry().imm_acks_sent,
+        csl_deferrals: h.rcp.telemetry().csl_deferrals,
+        soft_resets: h.rcp.telemetry().soft_resets,
+        detail: format!(
+            "25/26 OFF (3 Groupcasts, stubborn rescued, dead failed={} retries), 10/10 Thread",
+            stats.aps_tx_failures
+        ),
+    }
+}
+
+/// Scenario 7: Coordinator Reboot & NV Frame-Counter Persistence.
+///
+/// Captures live encrypted incoming NWK+APS frames and outgoing coordinator frames,
+/// crashes/restarts `ZigbeeHost` via USB CDC `SoftResetIid`, restores exported incoming &
+/// outgoing NWK/APS frame counters, replays all captured frames (100% rejected as replays!),
+/// sends fresh frames (100% accepted!), with 0 Thread loss across the reboot.
+pub fn scenario_coordinator_reboot_nv_frame_counter_persistence() -> ScenarioMetrics {
+    use ieee802154_core::aes_ccm::{ccm_star_encrypt, SecurityLevel};
+    use ieee802154_core::frame::{build_frame, AddrMode, FrameBuilder, FrameControl};
+    use zigbee_host::aps_zcl::{
+        build_zcl_on_off, build_zcl_report_attributes, ApsHeader, AttributeReport,
+        UpdateDeviceCommand, UpdateDeviceStatus, ZclValue, ZIGBEE_ALLIANCE_09_KEY,
+    };
+    use zigbee_host::{
+        build_zigbee_nonce, encrypt_nwk_frame, HostError, HostEvent, NwkAuxSecHeader, NwkError,
+        NwkFrameControl, NwkHeader, OnOffCmd, ZigbeeKeyType, CLUSTER_ON_OFF,
+    };
+
+    let mut h = SimHarness::new();
+    h.step_to(10_000);
+
+    let wrap_spinel_rx = |mac: &[u8]| -> Vec<u8> {
+        let mut buf = [0u8; 256];
+        let len = encode_spinel_frame(
+            &SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: mac,
+            },
+            &mut buf,
+        )
+        .unwrap();
+        buf[..len].to_vec()
+    };
+
+    let build_bulb_nwk_spinel =
+        |bulb_short: u16, bulb_ext: u64, nwk_fc: u32, seq: u8, aps_payload: &[u8]| -> Vec<u8> {
+            let nwk_hdr = NwkHeader {
+                frame_ctrl: NwkFrameControl::data_secured(),
+                dst_addr: 0x0000,
+                src_addr: bulb_short,
+                radius: 10,
+                seq_num: seq,
+                dst_ieee: None,
+                src_ieee: Some(bulb_ext),
+                multicast_ctrl: None,
+                source_route: None,
+            };
+            let aux = NwkAuxSecHeader::network_key(nwk_fc, bulb_ext, 0);
+            let enc_nwk = encrypt_nwk_frame(&nwk_hdr, &aux, aps_payload, &ZIGBEE_NWK_KEY).unwrap();
+            let mac_fb = FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::Data,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: false,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2003,
+                    src_addr_mode: AddrMode::Short,
+                },
+                seq_num: Some(seq),
+                dst_pan_id: Some(ZIGBEE_PAN_ID),
+                dst_addr: Addr::Short(0x0000),
+                src_pan_id: None,
+                src_addr: Addr::Short(bulb_short),
+                aux_security: None,
+                header_ies: &[],
+                payload: &enc_nwk,
+            };
+            let mut psdu = [0u8; MAX_PSDU_LEN];
+            let n = build_frame(&mac_fb, &mut psdu).unwrap();
+            wrap_spinel_rx(&psdu[..n])
+        };
+
+    let build_aps_secured_update_device =
+        |aps_counter: u8, aps_fc: u32, src_ieee: u64| -> Vec<u8> {
+            let upd = UpdateDeviceCommand {
+                device_ieee: 0x0015_8D00_0000_9999,
+                device_short: 0x4321,
+                status: UpdateDeviceStatus::StandardUnsecuredJoin,
+            };
+            let aps_hdr = ApsHeader::command(aps_counter, true, false).encode();
+            let aux = NwkAuxSecHeader {
+                key_type: ZigbeeKeyType::DataKey,
+                extended_nonce: true,
+                frame_counter: aps_fc,
+                source_ieee: Some(src_ieee),
+                key_seq_num: None,
+            };
+            let mut aad = Vec::with_capacity(aps_hdr.len() + aux.encoded_len());
+            aad.extend_from_slice(&aps_hdr);
+            aad.extend_from_slice(&aux.encode_crypto());
+            let mut ct = upd.encode().to_vec();
+            let nonce = build_zigbee_nonce(src_ieee, aps_fc, aux.sec_ctrl_crypto());
+            let mut mic = [0u8; 4];
+            ccm_star_encrypt(
+                &ZIGBEE_ALLIANCE_09_KEY,
+                &nonce,
+                &aad,
+                &mut ct,
+                SecurityLevel::EncMic32,
+                &mut mic,
+            )
+            .unwrap();
+            let mut out = aps_hdr;
+            out.extend_from_slice(&aux.encode_wire());
+            out.extend_from_slice(&ct);
+            out.extend_from_slice(&mic);
+            out
+        };
+
+    // 1. Live pre-crash traffic: coordinator sends unicast to bulb 0x1001, plus bulbs send
+    //    encrypted NWK+APS frames (ReportAttributes + APS-encrypted Update-Device).
+    h.zigbee_host.command_unicast_zcl(
+        0x1001,
+        1,
+        CLUSTER_ON_OFF,
+        build_zcl_on_off(1, OnOffCmd::Off),
+    );
+    let pre_tx = h.zigbee_host.tick(10_000);
+    assert_eq!(pre_tx.len(), 1);
+    h.send_host_spinel(HostPort::Zigbee, &pre_tx[0]);
+    h.step_to(25_000);
+    assert!(!h.bulbs[0].on);
+
+    // Capture the live on-air coordinator->bulb frame for post-reboot replay test against bulb.
+    let captured_coord_air = h
+        .medium
+        .borrow()
+        .transmissions()
+        .iter()
+        .find(|f| {
+            f.sender == NodeId::Rcp
+                && parse_frame(&f.bytes).is_ok_and(|p| p.prefix.dst_addr == Addr::Short(0x1001))
+        })
+        .copied()
+        .expect("must capture live coordinator unicast frame");
+
+    // Capture 2 live incoming encrypted NWK+APS frames from bulb 0x1002 (NWK FC=10, and APS FC=5).
+    let bulb2_short = h.bulbs[1].short_addr;
+    let bulb2_ext = h.bulbs[1].ext_addr;
+    let mut rep_aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 1, false).encode();
+    rep_aps.extend_from_slice(&build_zcl_report_attributes(
+        1,
+        &[AttributeReport {
+            attr_id: 0x0000,
+            value: ZclValue::Bool(true),
+        }],
+    ));
+    let captured_in_nwk = build_bulb_nwk_spinel(bulb2_short, bulb2_ext, 10, 1, &rep_aps);
+    assert!(matches!(
+        h.zigbee_host.handle_spinel_rx(&captured_in_nwk, 26_000),
+        Ok(HostEvent::AttributeReports { src_addr, .. }) if src_addr == bulb2_short
+    ));
+
+    let aps_sec_cmd = build_aps_secured_update_device(2, 5, bulb2_ext);
+    let captured_in_aps = build_bulb_nwk_spinel(bulb2_short, bulb2_ext, 11, 2, &aps_sec_cmd);
+    assert!(matches!(
+        h.zigbee_host.handle_spinel_rx(&captured_in_aps, 27_000),
+        Ok(HostEvent::UpdateDevice(_))
+    ));
+
+    // Export NV persistence state before crash!
+    let saved_out_nwk_fc = h.zigbee_host.nwk_frame_counter().saturating_add(1_000);
+    let saved_out_aps_fc = h.zigbee_host.aps_frame_counter().saturating_add(1_000);
+    let saved_in_nwk_fcs = h.zigbee_host.export_incoming_frame_counters();
+    let saved_in_aps_fcs = h.zigbee_host.export_incoming_aps_frame_counters();
+    assert!(!saved_in_nwk_fcs.is_empty());
+    assert!(!saved_in_aps_fcs.is_empty());
+
+    // 2. Concurrent Thread traffic + ZigbeeHost crash via USB CDC DTR/RTS drop -> SoftResetIid!
+    for i in 0..4 {
+        let sp = h
+            .thread_host
+            .build_light_command_spinel(h.thread_nodes[i].ext_addr, false);
+        h.send_host_spinel(HostPort::Thread, &sp);
+    }
+    h.bridge
+        .on_control_line_state(HostPort::Zigbee, false, false);
+    for i in 4..8 {
+        let sp = h
+            .thread_host
+            .build_light_command_spinel(h.thread_nodes[i].ext_addr, false);
+        h.send_host_spinel(HostPort::Thread, &sp);
+    }
+    h.step_to(110_000);
+    assert_eq!(h.rcp.telemetry().soft_resets, 1);
+    assert_eq!(
+        h.thread_host.rx_enh_ack_count, 8,
+        "0 Thread loss across crash"
+    );
+
+    // 3. Restart ZigbeeHost with restored NV outgoing + incoming NWK & APS frame counters!
+    h.bridge.on_control_line_state(HostPort::Zigbee, true, true);
+    let mut restart_cfg = ZigbeeHostConfig::new(
+        ZIGBEE_PAN_ID,
+        ZIGBEE_COORD_EXT,
+        ZIGBEE_NWK_KEY,
+        SHARED_CHANNEL,
+    );
+    restart_cfg.initial_nwk_frame_counter = saved_out_nwk_fc;
+    restart_cfg.initial_aps_frame_counter = saved_out_aps_fc;
+    h.zigbee_host = ZigbeeHost::new(restart_cfg);
+    h.zigbee_host
+        .restore_incoming_frame_counters(&saved_in_nwk_fcs);
+    h.zigbee_host
+        .restore_incoming_aps_frame_counters(&saved_in_aps_fcs);
+    for f in &h.zigbee_host.init_spinel_frames() {
+        h.send_host_spinel(HostPort::Zigbee, f);
+    }
+    h.pump_bridge_to_rcp();
+    h.pump_bridge_to_hosts();
+
+    // 4. Replay ALL captured pre-crash frames -> 100% REJECTED!
+    assert_eq!(
+        h.zigbee_host.handle_spinel_rx(&captured_in_nwk, 120_000),
+        Err(HostError::Nwk(NwkError::ReplayDetected)),
+        "replayed pre-crash NWK frame must be rejected after NV restore"
+    );
+    assert_eq!(
+        h.zigbee_host.handle_spinel_rx(&captured_in_aps, 121_000),
+        Err(HostError::Nwk(NwkError::ReplayDetected)),
+        "replayed pre-crash NWK+APS frame must be rejected after NV restore"
+    );
+    // Even with a fresh NWK FC=12, replaying the old APS FC=5 must be rejected at APS layer!
+    let replayed_aps_fresh_nwk = build_bulb_nwk_spinel(bulb2_short, bulb2_ext, 12, 3, &aps_sec_cmd);
+    assert_eq!(
+        h.zigbee_host
+            .handle_spinel_rx(&replayed_aps_fresh_nwk, 122_000),
+        Err(HostError::ApsZcl(zigbee_host::ApsZclError::ReplayDetected)),
+        "replayed pre-crash APS frame counter must be rejected even under fresh NWK FC"
+    );
+    // Replay captured coordinator->bulb frame -> bulb drops it as replay!
+    let replay_drops_before = h.bulbs[0].replay_drops;
+    let _ = h.bulbs[0].on_air_rx(&captured_coord_air);
+    assert_eq!(
+        h.bulbs[0].replay_drops,
+        replay_drops_before + 1,
+        "bulb must reject replayed pre-crash coordinator frame"
+    );
+
+    // 5. Fresh frames with strictly higher counters -> 100% ACCEPTED!
+    let fresh_in_nwk = build_bulb_nwk_spinel(bulb2_short, bulb2_ext, 13, 4, &rep_aps);
+    assert!(matches!(
+        h.zigbee_host.handle_spinel_rx(&fresh_in_nwk, 125_000),
+        Ok(HostEvent::AttributeReports { src_addr, .. }) if src_addr == bulb2_short
+    ));
+    let fresh_aps_cmd = build_aps_secured_update_device(3, 6, bulb2_ext);
+    let fresh_in_aps = build_bulb_nwk_spinel(bulb2_short, bulb2_ext, 14, 5, &fresh_aps_cmd);
+    assert!(matches!(
+        h.zigbee_host.handle_spinel_rx(&fresh_in_aps, 126_000),
+        Ok(HostEvent::UpdateDevice(_))
+    ));
+
+    // Fresh outgoing coordinator unicast to bulb 0x1001 (Turn ON) -> accepted by bulb!
+    h.zigbee_host
+        .command_unicast_zcl(0x1001, 1, CLUSTER_ON_OFF, build_zcl_on_off(2, OnOffCmd::On));
+    let post_tx = h.zigbee_host.tick(130_000);
+    assert_eq!(post_tx.len(), 1);
+    h.send_host_spinel(HostPort::Zigbee, &post_tx[0]);
+    h.step_to(160_000);
+    assert!(
+        h.bulbs[0].on,
+        "fresh post-reboot coordinator command must be accepted by bulb"
+    );
+    assert_eq!(h.zigbee_host.in_flight_count(), 0);
+    assert_eq!(h.medium.borrow().collision_count(), 0);
+
+    let total_air_frames = h.medium.borrow().total_frames();
+    let rf_collisions = h.medium.borrow().collision_count();
+    ScenarioMetrics {
+        name: "7. Reboot & NV Frame-Counter",
+        passed: true,
+        total_air_frames,
+        rf_collisions,
+        thread_enh_acks: h.thread_host.rx_enh_ack_count,
+        imm_acks: h.rcp.telemetry().imm_acks_sent,
+        csl_deferrals: h.rcp.telemetry().csl_deferrals,
+        soft_resets: h.rcp.telemetry().soft_resets,
+        detail: "NV FC restored: 4/4 replays rejected, 3/3 fresh accepted, 0/8 Thread loss"
+            .to_string(),
+    }
+}
+
+/// Scenario 8: Asymmetric RF Matrix & Cross-Protocol Hidden-Node Collisions.
+///
+/// - **Part A (TX-Power Asymmetry via `block_link_oneway`):** High-power RCP reaches weak bulb
+///   `0x1001` (`can_hear(Rcp, bulb) == true`), while weak bulb cannot reach RCP directly
+///   (`can_hear(bulb, Rcp) == false`). Proves bulb receives command & turns OFF while its
+///   direct MAC/APS ACKs never reach RCP, whereas a nearby router `0x1002` still hears `0x1001`.
+/// - **Part B (Cross-Protocol Zigbee-vs-Thread Hidden-Node Collision & Recovery):** Blocks RF
+///   between Zigbee bulb `0x1003` and Thread node `0x2001` while both hear `NodeId::Rcp`;
+///   both see CCA clear and transmit simultaneously -> cross-protocol collision at RCP ->
+///   both retransmit cleanly after backoff and recover 100%!
+pub fn scenario_asymmetric_rf_and_cross_protocol_hidden_node() -> ScenarioMetrics {
+    use ieee802154_core::frame::{build_frame, AddrMode, FrameBuilder, FrameControl};
+    use zigbee_host::aps_zcl::{
+        build_zcl_on_off, build_zcl_report_attributes, ApsHeader, AttributeReport, ZclValue,
+    };
+    use zigbee_host::{
+        encrypt_nwk_frame, NwkAuxSecHeader, NwkFrameControl, NwkHeader, OnOffCmd, CLUSTER_ON_OFF,
+    };
+
+    let mut h = SimHarness::new();
+    h.step_to(10_000);
+
+    // ---- Part A: Directional TX-Power Asymmetry ----
+    let weak_bulb = h.bulbs[0].node_id(); // 0x1001
+    let nearby_router = h.bulbs[1].node_id(); // 0x1002
+    h.medium
+        .borrow_mut()
+        .block_link_oneway(weak_bulb, NodeId::Rcp);
+    {
+        let m = h.medium.borrow();
+        assert!(
+            m.can_hear(NodeId::Rcp, weak_bulb),
+            "RCP -> weak bulb must be audible"
+        );
+        assert!(
+            !m.can_hear(weak_bulb, NodeId::Rcp),
+            "weak bulb -> RCP must be blocked"
+        );
+        assert!(
+            m.can_hear(weak_bulb, nearby_router),
+            "weak bulb -> nearby router stays audible"
+        );
+    }
+
+    let rcp_rx_before = h.rcp.telemetry().rx_frames;
+    h.zigbee_host.command_unicast_zcl(
+        0x1001,
+        1,
+        CLUSTER_ON_OFF,
+        build_zcl_on_off(1, OnOffCmd::Off),
+    );
+    let tx = h.zigbee_host.tick(10_000);
+    assert_eq!(tx.len(), 1);
+    h.send_host_spinel(HostPort::Zigbee, &tx[0]);
+    h.step_to(30_000);
+
+    // Weak bulb received the high-power RCP command and turned OFF, sent Imm-Ack + APS ACK,
+    // but RCP could not hear either reply due to one-way link asymmetry!
+    assert!(
+        !h.bulbs[0].on,
+        "weak bulb must receive RCP downlink and turn OFF"
+    );
+    assert_eq!(h.bulbs[0].imm_acks_sent, 1);
+    assert_eq!(h.bulbs[0].aps_acks_sent, 1);
+    assert_eq!(
+        h.rcp.telemetry().rx_frames,
+        rcp_rx_before,
+        "RCP must not hear weak bulb's blocked uplink replies"
+    );
+
+    // ---- Part B: Cross-Protocol Zigbee-vs-Thread Hidden-Node Collision & Recovery ----
+    let zb_hidden = h.bulbs[2].node_id(); // 0x1003
+    let zb_short = h.bulbs[2].short_addr;
+    let zb_ext = h.bulbs[2].ext_addr;
+    let th_hidden = h.thread_nodes[0].node_id(); // 0x2001
+
+    h.medium.borrow_mut().block_link(zb_hidden, th_hidden);
+    {
+        let m = h.medium.borrow();
+        assert!(!m.can_hear(zb_hidden, th_hidden));
+        assert!(!m.can_hear(th_hidden, zb_hidden));
+        assert!(m.can_hear(zb_hidden, NodeId::Rcp));
+        assert!(m.can_hear(th_hidden, NodeId::Rcp));
+    }
+
+    let build_zb_report_mac = |nwk_fc: u32, mac_seq: u8| -> Vec<u8> {
+        let mut aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, mac_seq, false).encode();
+        aps.extend_from_slice(&build_zcl_report_attributes(
+            mac_seq,
+            &[AttributeReport {
+                attr_id: 0x0000,
+                value: ZclValue::Bool(false),
+            }],
+        ));
+        let nwk_hdr = NwkHeader {
+            frame_ctrl: NwkFrameControl::data_secured(),
+            dst_addr: 0x0000,
+            src_addr: zb_short,
+            radius: 10,
+            seq_num: mac_seq,
+            dst_ieee: None,
+            src_ieee: None,
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        let aux = NwkAuxSecHeader::network_key(nwk_fc, zb_ext, 0);
+        let enc_nwk = encrypt_nwk_frame(&nwk_hdr, &aux, &aps, &ZIGBEE_NWK_KEY).unwrap();
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(mac_seq),
+            dst_pan_id: Some(ZIGBEE_PAN_ID),
+            dst_addr: Addr::Short(0x0000),
+            src_pan_id: None,
+            src_addr: Addr::Short(zb_short),
+            aux_security: None,
+            header_ies: &[],
+            payload: &enc_nwk,
+        };
+        let mut psdu = [0u8; MAX_PSDU_LEN];
+        let n = build_frame(&fb, &mut psdu).unwrap();
+        psdu[..n].to_vec()
+    };
+
+    let t_coll = 50_000u64;
+    h.step_to(t_coll);
+    let zb_frame1 = build_zb_report_mac(1, 1);
+    let (th_seq1, th_frame1) = h.thread_nodes[0].build_uplink_frame(b"cross-proto-thread-1");
+
+    // Zigbee starts transmitting at t_coll; 100 us later Thread sees CCA CLEAR (hidden!) and collides!
+    assert!(h
+        .medium
+        .borrow()
+        .is_channel_clear_for(zb_hidden, SHARED_CHANNEL, t_coll));
+    let f_zb = h
+        .medium
+        .borrow_mut()
+        .transmit(zb_hidden, SHARED_CHANNEL, t_coll, &zb_frame1);
+    assert!(!f_zb.collided);
+
+    let t_th = t_coll + 100;
+    assert!(
+        h.medium
+            .borrow()
+            .is_channel_clear_for(th_hidden, SHARED_CHANNEL, t_th),
+        "hidden Thread node must see CCA clear while hidden Zigbee bulb transmits"
+    );
+    let f_th = h
+        .medium
+        .borrow_mut()
+        .transmit(th_hidden, SHARED_CHANNEL, t_th, &th_frame1);
+    assert!(
+        f_th.collided,
+        "cross-protocol hidden-node TX must collide at RCP"
+    );
+    let _ = th_seq1;
+
+    h.step_to(70_000);
+    assert_eq!(
+        h.zigbee_attr_reports.len(),
+        0,
+        "collided Zigbee frame dropped"
+    );
+    assert_eq!(
+        h.thread_nodes[0].enh_acks_verified, 0,
+        "collided Thread frame unacked"
+    );
+    assert_eq!(h.medium.borrow().collision_count(), 1);
+
+    // Recovery: both nodes retransmit sequentially after CSMA backoff!
+    let zb_frame2 = build_zb_report_mac(2, 2);
+    h.schedule_device_tx(80_000, zb_hidden, zb_frame2, None);
+    let (th_seq2, th_frame2) = h.thread_nodes[0].build_uplink_frame(b"cross-proto-thread-recover");
+    h.schedule_device_tx(95_000, th_hidden, th_frame2, Some(th_seq2));
+
+    h.step_to(120_000);
+    assert_eq!(
+        h.zigbee_attr_reports.len(),
+        1,
+        "recovered Zigbee report must reach ZigbeeHost"
+    );
+    assert_eq!(h.zigbee_attr_reports[0].0, zb_short);
+    assert_eq!(
+        h.thread_nodes[0].enh_acks_verified, 1,
+        "recovered Thread uplink must receive verified 192 us Enh-Ack"
+    );
+    assert_eq!(
+        h.medium.borrow().collision_count(),
+        1,
+        "no further collisions on recovery"
+    );
+
+    let total_air_frames = h.medium.borrow().total_frames();
+    let rf_collisions = h.medium.borrow().collision_count();
+    ScenarioMetrics {
+        name: "8. Asymmetric RF & Cross-Proto",
+        passed: true,
+        total_air_frames,
+        rf_collisions,
+        thread_enh_acks: h.rcp.telemetry().enh_acks_sent,
+        imm_acks: h.rcp.telemetry().imm_acks_sent + h.bulbs[0].imm_acks_sent,
+        csl_deferrals: h.rcp.telemetry().csl_deferrals,
+        soft_resets: h.rcp.telemetry().soft_resets,
+        detail: "1-way link asymmetry verified; Zigbee+Thread hidden-node collision recovered 100%"
+            .to_string(),
+    }
+}
+
+/// Exports a deterministic Wireshark `tshark` oracle `.pcap` (`LINKTYPE_IEEE802_15_4_WITHFCS = 195`)
+/// exercising every IEEE 802.15.4 / Thread / Zigbee PRO wire format produced by Open-MultiPAN:
+/// 1. 802.15.4-2006 Data (encrypted Zigbee PRO NWK + APS + ZCL Unicast `OnOff::Off`)
+/// 2. 802.15.4-2006 Imm-Ack (`fpb = 0`)
+/// 3. 802.15.4-2006 Imm-Ack (`fpb = 1`)
+/// 4. 802.15.4-2015 Data (Thread AES-128-CCM* `EncMic32`)
+/// 5. 802.15.4-2015 Enh-Ack with CSL IE + CCM* (`EncMic32`)
+/// 6. Encrypted Zigbee PRO NWK + APS + ZCL Groupcast (`OnOff::Off`)
+/// 7. Encrypted Zigbee PRO NWK `LinkStatus` (`0x08`)
+/// 8. Encrypted Zigbee PRO NWK `MTORR` (Route Request `0x01`)
+/// 9. IEEE 802.15.4 Zigbee Beacon (`end_device_capacity = false`)
+/// 10. APS-encrypted `Transport-Key` (under `ZigBeeAlliance09`)
+pub fn export_oracle_pcap(pcap_path: &Path) -> std::io::Result<usize> {
+    use ieee802154_core::aes_ccm::SecurityLevel;
+    use ieee802154_core::frame::{
+        build_enh_ack, build_frame, build_imm_ack, AddrMode, AuxSecurityHeader, CslIe,
+        EnhAckParams, EnhAckSecurity, FrameBuilder, FrameControl, KeyIdentifier,
+    };
+    use ieee802154_core::spinel::decode_spinel_frame;
+    use zigbee_host::aps_zcl::{build_zcl_on_off, ZIGBEE_ALLIANCE_09_KEY};
+    use zigbee_host::{OnOffCmd, CLUSTER_ON_OFF};
+
+    use crate::devices::build_encrypted_thread_frame;
+    use crate::pcap::PcapWriter;
+
+    let mut pcap = PcapWriter::new();
+    let mut ts_us = 10_000u64;
+
+    let cfg = ZigbeeHostConfig::new(
+        ZIGBEE_PAN_ID,
+        ZIGBEE_COORD_EXT,
+        ZIGBEE_NWK_KEY,
+        SHARED_CHANNEL,
+    );
+    let mut host = ZigbeeHost::new(cfg);
+    host.register_group(ZIGBEE_GROUP_ID, [0x1001, 0x1002]);
+
+    let extract_psdu = |spinel_raw: &[u8]| -> Vec<u8> {
+        let sp = decode_spinel_frame(spinel_raw).expect("valid Spinel StreamRaw");
+        sp.payload.to_vec()
+    };
+
+    // 1. 802.15.4-2006 Data: encrypted Zigbee PRO NWK + APS + ZCL Unicast (OnOff::Off)
+    host.command_unicast_zcl(
+        0x1001,
+        1,
+        CLUSTER_ON_OFF,
+        build_zcl_on_off(1, OnOffCmd::Off),
+    );
+    let unicast_tx = host.tick(ts_us);
+    let unicast_psdu = extract_psdu(&unicast_tx[0]);
+    let unicast_seq = parse_frame(&unicast_psdu)
+        .expect("valid unicast MAC")
+        .prefix
+        .seq_num
+        .unwrap_or(1);
+    pcap.record_frame(ts_us, &unicast_psdu);
+    ts_us += 2_000;
+
+    // 2. 802.15.4-2006 Imm-Ack (fpb = 0)
+    let imm_ack_0 = build_imm_ack(unicast_seq, false);
+    pcap.record_frame(ts_us, &imm_ack_0);
+    ts_us += 2_000;
+
+    // 3. 802.15.4-2006 Imm-Ack (fpb = 1)
+    let imm_ack_1 = build_imm_ack(unicast_seq.wrapping_add(1), true);
+    pcap.record_frame(ts_us, &imm_ack_1);
+    ts_us += 5_000;
+
+    // 4. 802.15.4-2015 Data (Thread AES-128-CCM* EncMic32)
+    let thread_peer_ext = 0x1122_3344_5566_0001u64;
+    let thread_data = build_encrypted_thread_frame(
+        7,
+        THREAD_COORD_EXT,
+        thread_peer_ext,
+        &THREAD_KEY,
+        THREAD_KEY_INDEX,
+        100,
+        true,
+        b"open-multipan-thread-2015-oracle",
+    );
+    pcap.record_frame(ts_us, &thread_data);
+    ts_us += 2_000;
+
+    // 5. 802.15.4-2015 Enh-Ack with CSL IE + CCM* (EncMic32)
+    let enh_ack_params = EnhAckParams {
+        seq_num: 7,
+        frame_pending: false,
+        dst_pan_id: Some(THREAD_PAN_ID),
+        dst_addr: Addr::Extended(thread_peer_ext),
+        csl_ie: Some(CslIe {
+            csl_phase: 1234,
+            csl_period: THREAD_CSL_PERIOD,
+        }),
+        security: Some(EnhAckSecurity {
+            key: THREAD_KEY,
+            source_ext_addr: THREAD_COORD_EXT,
+            aux_security: AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(THREAD_KEY_INDEX),
+                frame_counter: Some(256),
+                asn_in_nonce: false,
+            },
+        }),
+        payload: &[],
+    };
+    let mut enh_buf = [0u8; MAX_PSDU_LEN];
+    let enh_len = build_enh_ack(&enh_ack_params, &mut enh_buf).expect("valid Enh-Ack");
+    pcap.record_frame(ts_us, &enh_buf[..enh_len]);
+    ts_us += 5_000;
+
+    // 6. Encrypted Zigbee PRO NWK + APS + ZCL Groupcast (OnOff::Off)
+    assert!(host.command_light_on_off(0x1001, false, ts_us));
+    assert!(host.command_light_on_off(0x1002, false, ts_us + 2_000));
+    ts_us += 120_000;
+    let gc_tx = host.tick(ts_us);
+    assert_eq!(gc_tx.len(), 1);
+    pcap.record_frame(ts_us, &extract_psdu(&gc_tx[0]));
+    ts_us += 5_000;
+
+    // 7. Encrypted Zigbee PRO NWK LinkStatus (0x08)
+    assert!(host.enqueue_link_status());
+    let ls_tx = host.tick(ts_us);
+    assert_eq!(ls_tx.len(), 1);
+    pcap.record_frame(ts_us, &extract_psdu(&ls_tx[0]));
+    ts_us += 5_000;
+
+    // 8. Encrypted Zigbee PRO NWK MTORR (Route Request 0x01)
+    assert!(host.enqueue_mtorr(true));
+    let mtorr_tx = host.tick(ts_us);
+    assert_eq!(mtorr_tx.len(), 1);
+    pcap.record_frame(ts_us, &extract_psdu(&mtorr_tx[0]));
+    ts_us += 5_000;
+
+    // 9. IEEE 802.15.4 Zigbee Beacon (via MAC Beacon Request -> ZigbeeHost)
+    let req_fb = FrameBuilder {
+        fcf: FrameControl {
+            frame_type: FrameType::MacCommand,
+            security_enabled: false,
+            frame_pending: false,
+            ack_request: false,
+            pan_id_compression: false,
+            seq_num_suppression: false,
+            ie_present: false,
+            dst_addr_mode: AddrMode::Short,
+            frame_version: FrameVersion::Ieee2003,
+            src_addr_mode: AddrMode::None,
+        },
+        seq_num: Some(1),
+        dst_pan_id: Some(0xFFFF),
+        dst_addr: Addr::Short(0xFFFF),
+        src_pan_id: None,
+        src_addr: Addr::None,
+        aux_security: None,
+        header_ies: &[],
+        payload: &[0x07], // MAC_CMD_BEACON_REQUEST
+    };
+    let mut req_psdu = [0u8; MAX_PSDU_LEN];
+    let req_len = build_frame(&req_fb, &mut req_psdu).expect("valid beacon req");
+    let mut req_sp_buf = [0u8; 64];
+    let req_sp_len = encode_spinel_frame(
+        &SpinelFrame {
+            header: SpinelHeader::new(Iid::Zigbee, 0),
+            cmd: SpinelCmd::PropValueIs,
+            prop: Some(SpinelProp::StreamRaw),
+            payload: &req_psdu[..req_len],
+        },
+        &mut req_sp_buf,
+    )
+    .expect("encode beacon req spinel");
+    host.handle_spinel_rx(&req_sp_buf[..req_sp_len], ts_us)
+        .expect("handle beacon req");
+    let beacon_tx = host.tick(ts_us);
+    assert_eq!(beacon_tx.len(), 1);
+    pcap.record_frame(ts_us, &extract_psdu(&beacon_tx[0]));
+    ts_us += 5_000;
+
+    // 10. APS-encrypted Transport-Key (Standard Network Key under ZigBeeAlliance09)
+    let tk_spinel = host
+        .build_transport_key_spinel(0x1001, 0x0015_8D00_0234_5678, 1, &ZIGBEE_ALLIANCE_09_KEY)
+        .expect("valid Transport-Key");
+    pcap.record_frame(ts_us, &extract_psdu(&tk_spinel));
+
+    pcap.write_to_file(pcap_path)?;
+    Ok(pcap.packet_count())
+}
+
 /// Validates a `.pcap` byte buffer: global header (`0xa1b2c3d4`, v2.4, `LINKTYPE = 195`)
 /// and every packet record's length and trailing IEEE 802.15.4 FCS.
 pub fn verify_pcap_bytes(raw: &[u8], expected_packets: usize) {
@@ -1657,6 +2503,169 @@ mod tests {
         assert!(m.passed);
         assert_eq!(m.rf_collisions, 1);
         assert_eq!(m.imm_acks, 2);
+    }
+
+    #[test]
+    fn test_scenario_apartment_door_26_bulb_burst_and_verification_sweep() {
+        let m = scenario_apartment_door_26_bulb_burst_and_verification_sweep();
+        assert!(m.passed);
+        assert_eq!(m.rf_collisions, 0);
+        assert_eq!(m.thread_enh_acks, 10);
+    }
+
+    #[test]
+    fn test_scenario_coordinator_reboot_nv_frame_counter_persistence() {
+        let m = scenario_coordinator_reboot_nv_frame_counter_persistence();
+        assert!(m.passed);
+        assert_eq!(m.rf_collisions, 0);
+        assert_eq!(m.soft_resets, 1);
+        assert_eq!(m.thread_enh_acks, 8);
+    }
+
+    #[test]
+    fn test_scenario_asymmetric_rf_and_cross_protocol_hidden_node() {
+        let m = scenario_asymmetric_rf_and_cross_protocol_hidden_node();
+        assert!(m.passed);
+        assert_eq!(m.rf_collisions, 1);
+    }
+
+    #[test]
+    fn test_export_oracle_pcap_valid_fcs_and_packet_count() {
+        let path = std::env::temp_dir().join("open_multipan_oracle_test.pcap");
+        let count = export_oracle_pcap(&path).expect("export oracle pcap");
+        assert_eq!(count, 10);
+        let raw = std::fs::read(&path).expect("read oracle pcap");
+        verify_pcap_bytes(&raw, count);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn differential_hdlc_lite_and_crc16_oracle_core_vs_bridge() {
+        use esp32s3_bridge::{
+            fcs16_update as bridge_fcs_update, HdlcDecoder as BridgeHdlcDecoder,
+            HdlcEncoder as BridgeHdlcEncoder, HDLC_FCS_INIT as BRIDGE_FCS_INIT,
+        };
+        use ieee802154_core::crc::hdlc_fcs as core_hdlc_fcs;
+        use ieee802154_core::spinel::{
+            encode_hdlc as core_encode_hdlc, HdlcDecoder as CoreHdlcDecoder,
+        };
+
+        // Deterministic xorshift64 PRNG across 1,024 varied payloads (0..256 bytes,
+        // including escape-heavy edge cases).
+        let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || -> u64 {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            rng_state
+        };
+
+        let mut core_wire = [0u8; 600];
+        let mut bridge_wire = [0u8; 600];
+
+        let edge_cases: [&[u8]; 4] = [
+            &[],
+            &[0x7E, 0x7D, 0x11, 0x13, 0xF8],
+            &[0x7E; 32],
+            &[0x00, 0xFF, 0x7D, 0x7E, 0x11, 0x13, 0xF8, 0x20],
+        ];
+
+        for iter in 0..1_024usize {
+            let payload: Vec<u8> = if iter < edge_cases.len() {
+                edge_cases[iter].to_vec()
+            } else {
+                let len = (next_u64() as usize) % 257;
+                (0..len).map(|_| (next_u64() & 0xFF) as u8).collect()
+            };
+
+            // 1. Differential CRC-16 PPP FCS check.
+            let core_fcs = core_hdlc_fcs(&payload);
+            let mut bridge_running = BRIDGE_FCS_INIT;
+            for &b in &payload {
+                bridge_running = bridge_fcs_update(bridge_running, b);
+            }
+            let bridge_fcs = !bridge_running;
+            assert_eq!(
+                core_fcs,
+                bridge_fcs,
+                "CRC-16 mismatch on iter {iter} (len={})",
+                payload.len()
+            );
+
+            // 2. Encode with both crates and assert byte-for-byte wire identity.
+            let core_len = core_encode_hdlc(&payload, &mut core_wire).expect("core encode_hdlc");
+            let bridge_len =
+                BridgeHdlcEncoder::encode(&payload, &mut bridge_wire).expect("bridge encode");
+            assert_eq!(
+                &core_wire[..core_len],
+                &bridge_wire[..bridge_len],
+                "HDLC-Lite wire mismatch on iter {iter}"
+            );
+
+            // 3. Cross-decode: bridge decodes core's wire, core decodes bridge's wire.
+            let mut b_dec: BridgeHdlcDecoder<512> = BridgeHdlcDecoder::new();
+            let mut b_out: Option<Vec<u8>> = None;
+            for &byte in &core_wire[..core_len] {
+                if let Ok(Some(frame)) = b_dec.feed_byte(byte) {
+                    b_out = Some(frame.to_vec());
+                }
+            }
+            assert_eq!(
+                b_out.as_deref(),
+                Some(payload.as_slice()),
+                "bridge failed to decode core wire on iter {iter}"
+            );
+
+            let mut c_dec: CoreHdlcDecoder<512> = CoreHdlcDecoder::new();
+            let mut c_out: Option<Vec<u8>> = None;
+            for &byte in &bridge_wire[..bridge_len] {
+                if let Some(res) = c_dec.push_byte(byte) {
+                    c_out = Some(res.expect("core decode bridge wire").to_vec());
+                }
+            }
+            assert_eq!(
+                c_out.as_deref(),
+                Some(payload.as_slice()),
+                "core failed to decode bridge wire on iter {iter}"
+            );
+
+            // 4. Bit-flip corruption between opening and closing flags -> BOTH decoders reject!
+            if core_len > 4 {
+                let mut corrupted = core_wire[..core_len].to_vec();
+                let flip_idx = 1 + ((next_u64() as usize) % (core_len - 2));
+                // Avoid turning a byte into 0x7E flag (which splits the frame instead of corrupting it).
+                let mask = if (corrupted[flip_idx] ^ 0x01) == 0x7E {
+                    0x02
+                } else {
+                    0x01
+                };
+                corrupted[flip_idx] ^= mask;
+
+                let mut b_dec_bad: BridgeHdlcDecoder<512> = BridgeHdlcDecoder::new();
+                let mut b_accepted = false;
+                for &byte in &corrupted {
+                    if let Ok(Some(_)) = b_dec_bad.feed_byte(byte) {
+                        b_accepted = true;
+                    }
+                }
+                assert!(
+                    !b_accepted,
+                    "bridge accepted corrupted HDLC frame on iter {iter}"
+                );
+
+                let mut c_dec_bad: CoreHdlcDecoder<512> = CoreHdlcDecoder::new();
+                let mut c_accepted = false;
+                for &byte in &corrupted {
+                    if let Some(Ok(_)) = c_dec_bad.push_byte(byte) {
+                        c_accepted = true;
+                    }
+                }
+                assert!(
+                    !c_accepted,
+                    "core accepted corrupted HDLC frame on iter {iter}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -608,7 +608,9 @@ pub fn ccm_star_decrypt(
 
 #[cfg(test)]
 mod tests {
+    extern crate alloc;
     use super::*;
+    use alloc::vec::Vec;
 
     #[test]
     fn fips_197_appendix_c1_aes128() {
@@ -1123,6 +1125,337 @@ mod tests {
                     assert_eq!(&buf[..payload_len], &full_plain[..payload_len]);
                 }
             }
+        }
+    }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn fill_bytes(&mut self, dst: &mut [u8]) {
+            for chunk in dst.chunks_mut(8) {
+                let v = self.next_u64().to_le_bytes();
+                chunk.copy_from_slice(&v[..chunk.len()]);
+            }
+        }
+    }
+
+    /// Textbook, unoptimized RFC 3610 / IEEE 802.15.4 Annex B.4 CCM* reference (`L = 2`).
+    fn ref_ccm_star(
+        key: &[u8; 16],
+        nonce: &[u8; 13],
+        aad: &[u8],
+        plaintext: &[u8],
+        sec_level: SecurityLevel,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let aes = Aes128::new(key);
+        let mic_len = sec_level.mic_len();
+        let is_enc = sec_level.is_encrypted();
+
+        if sec_level == SecurityLevel::None {
+            return (plaintext.to_vec(), Vec::new());
+        }
+
+        let mut a = Vec::new();
+        a.extend_from_slice(aad);
+        let m: &[u8] = if is_enc {
+            plaintext
+        } else {
+            a.extend_from_slice(plaintext);
+            &[]
+        };
+
+        let mic = if mic_len > 0 {
+            let mut auth = Vec::new();
+            let mut b0 = [0u8; 16];
+            b0[0] =
+                (if !a.is_empty() { 0x40 } else { 0 }) | ((((mic_len - 2) / 2) as u8) << 3) | 0x01;
+            b0[1..14].copy_from_slice(nonce);
+            b0[14..16].copy_from_slice(&(m.len() as u16).to_be_bytes());
+            auth.extend_from_slice(&b0);
+
+            if !a.is_empty() {
+                auth.extend_from_slice(&(a.len() as u16).to_be_bytes());
+                auth.extend_from_slice(&a);
+                while auth.len() % 16 != 0 {
+                    auth.push(0);
+                }
+            }
+            if !m.is_empty() {
+                auth.extend_from_slice(m);
+                while auth.len() % 16 != 0 {
+                    auth.push(0);
+                }
+            }
+
+            let mut x = [0u8; 16];
+            for block in auth.as_chunks::<16>().0 {
+                for i in 0..16 {
+                    x[i] ^= block[i];
+                }
+                aes.encrypt_block(&mut x);
+            }
+
+            let mut s0 = [0u8; 16];
+            s0[0] = 0x01;
+            s0[1..14].copy_from_slice(nonce);
+            aes.encrypt_block(&mut s0);
+            (0..mic_len).map(|i| x[i] ^ s0[i]).collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut ct = plaintext.to_vec();
+        if is_enc {
+            for (idx, chunk) in ct.chunks_mut(16).enumerate() {
+                let mut a_i = [0u8; 16];
+                a_i[0] = 0x01;
+                a_i[1..14].copy_from_slice(nonce);
+                a_i[14..16].copy_from_slice(&((idx + 1) as u16).to_be_bytes());
+                aes.encrypt_block(&mut a_i);
+                for (dst, &k) in chunk.iter_mut().zip(&a_i) {
+                    *dst ^= k;
+                }
+            }
+        }
+        (ct, mic)
+    }
+
+    #[test]
+    fn rfc_3610_appendix_c_vectors_1_to_3() {
+        // RFC 3610 Section 8 Packet Vectors #1-#3 (L = 2, M = 8 => SecurityLevel::EncMic64).
+        let key: [u8; 16] = [
+            0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCD,
+            0xCE, 0xCF,
+        ];
+        let aad: [u8; 8] = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+
+        struct Vector<'a> {
+            nonce: [u8; 13],
+            pt: &'a [u8],
+            ct: &'a [u8],
+            mic: [u8; 8],
+        }
+
+        let vectors = [
+            // Packet Vector #1 (23B payload)
+            Vector {
+                nonce: [
+                    0x00, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+                ],
+                pt: &[
+                    0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14,
+                    0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E,
+                ],
+                ct: &[
+                    0x58, 0x8C, 0x97, 0x9A, 0x61, 0xC6, 0x63, 0xD2, 0xF0, 0x66, 0xD0, 0xC2, 0xC0,
+                    0xF9, 0x89, 0x80, 0x6D, 0x5F, 0x6B, 0x61, 0xDA, 0xC3, 0x84,
+                ],
+                mic: [0x17, 0xE8, 0xD1, 0x2C, 0xFD, 0xF9, 0x26, 0xE0],
+            },
+            // Packet Vector #2 (24B payload)
+            Vector {
+                nonce: [
+                    0x00, 0x00, 0x00, 0x04, 0x03, 0x02, 0x01, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+                ],
+                pt: &[
+                    0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14,
+                    0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
+                ],
+                ct: &[
+                    0x72, 0xC9, 0x1A, 0x36, 0xE1, 0x35, 0xF8, 0xCF, 0x29, 0x1C, 0xA8, 0x94, 0x08,
+                    0x5C, 0x87, 0xE3, 0xCC, 0x15, 0xC4, 0x39, 0xC9, 0xE4, 0x3A, 0x3B,
+                ],
+                mic: [0xA0, 0x91, 0xD5, 0x6E, 0x10, 0x40, 0x09, 0x16],
+            },
+            // Packet Vector #3 (25B payload)
+            Vector {
+                nonce: [
+                    0x00, 0x00, 0x00, 0x05, 0x04, 0x03, 0x02, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+                ],
+                pt: &[
+                    0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14,
+                    0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20,
+                ],
+                ct: &[
+                    0x51, 0xB1, 0xE5, 0xF4, 0x4A, 0x19, 0x7D, 0x1D, 0xA4, 0x6B, 0x0F, 0x8E, 0x2D,
+                    0x28, 0x2A, 0xE8, 0x71, 0xE8, 0x38, 0xBB, 0x64, 0xDA, 0x85, 0x96, 0x57,
+                ],
+                mic: [0x4A, 0xDA, 0xA7, 0x6F, 0xBD, 0x9F, 0xB0, 0xC5],
+            },
+        ];
+
+        for v in &vectors {
+            let mut buf = [0u8; 32];
+            buf[..v.pt.len()].copy_from_slice(v.pt);
+            let mut mic = [0u8; 8];
+            let mic_len = ccm_star_encrypt(
+                &key,
+                &v.nonce,
+                &aad,
+                &mut buf[..v.pt.len()],
+                SecurityLevel::EncMic64,
+                &mut mic,
+            )
+            .unwrap();
+            assert_eq!(mic_len, 8);
+            assert_eq!(&buf[..v.pt.len()], v.ct);
+            assert_eq!(mic, v.mic);
+
+            // Cross-check against textbook reference as well.
+            let (ref_ct, ref_mic) =
+                ref_ccm_star(&key, &v.nonce, &aad, v.pt, SecurityLevel::EncMic64);
+            assert_eq!(ref_ct.as_slice(), v.ct);
+            assert_eq!(ref_mic.as_slice(), &v.mic);
+
+            ccm_star_decrypt(
+                &key,
+                &v.nonce,
+                &aad,
+                &mut buf[..v.pt.len()],
+                &mic,
+                SecurityLevel::EncMic64,
+            )
+            .unwrap();
+            assert_eq!(&buf[..v.pt.len()], v.pt);
+        }
+    }
+
+    #[test]
+    fn ccm_star_differential_fuzzer_against_textbook_reference() {
+        extern crate alloc;
+        use alloc::vec;
+
+        let mut rng = SplitMix64(0xCC57_A400_2026_1504);
+
+        let verify_case = |key: &[u8; 16],
+                           nonce: &[u8; 13],
+                           aad: &[u8],
+                           pt: &[u8],
+                           level: SecurityLevel,
+                           rng: &mut SplitMix64| {
+            let (ref_ct, ref_mic) = ref_ccm_star(key, nonce, aad, pt, level);
+            let mic_len = level.mic_len();
+
+            let mut ct = pt.to_vec();
+            let mut mic = [0u8; 16];
+            let written = ccm_star_encrypt(key, nonce, aad, &mut ct, level, &mut mic).unwrap();
+            assert_eq!(written, mic_len);
+            assert_eq!(ct, ref_ct, "ciphertext mismatch for level={level:?}");
+            assert_eq!(
+                &mic[..mic_len],
+                ref_mic.as_slice(),
+                "MIC mismatch for level={level:?}"
+            );
+
+            // Valid decrypt roundtrip
+            let mut dec = ct.clone();
+            ccm_star_decrypt(key, nonce, aad, &mut dec, &mic[..mic_len], level).unwrap();
+            assert_eq!(dec.as_slice(), pt);
+
+            // Single-bit tamper rejection + plaintext zeroization on AuthFailed
+            if mic_len > 0 {
+                // Flip 1 bit in MIC
+                let mut bad_mic = mic;
+                let mic_bit_pos = (rng.next_u64() as usize) % (mic_len * 8);
+                bad_mic[mic_bit_pos / 8] ^= 1 << (mic_bit_pos % 8);
+                let mut tamper = ct.clone();
+                assert_eq!(
+                    ccm_star_decrypt(key, nonce, aad, &mut tamper, &bad_mic[..mic_len], level),
+                    Err(CcmError::AuthFailed)
+                );
+                if level.is_encrypted() {
+                    assert!(tamper.iter().all(|&b| b == 0));
+                }
+
+                // Flip 1 bit in ciphertext/payload
+                if !ct.is_empty() {
+                    let mut tamper_ct = ct.clone();
+                    let bit_pos = (rng.next_u64() as usize) % (tamper_ct.len() * 8);
+                    tamper_ct[bit_pos / 8] ^= 1 << (bit_pos % 8);
+                    assert_eq!(
+                        ccm_star_decrypt(key, nonce, aad, &mut tamper_ct, &mic[..mic_len], level),
+                        Err(CcmError::AuthFailed)
+                    );
+                    if level.is_encrypted() {
+                        assert!(tamper_ct.iter().all(|&b| b == 0));
+                    }
+                }
+
+                // Flip 1 bit in AAD
+                if !aad.is_empty() {
+                    let mut bad_aad = aad.to_vec();
+                    let bit_pos = (rng.next_u64() as usize) % (bad_aad.len() * 8);
+                    bad_aad[bit_pos / 8] ^= 1 << (bit_pos % 8);
+                    let mut tamper_aad = ct;
+                    assert_eq!(
+                        ccm_star_decrypt(
+                            key,
+                            nonce,
+                            &bad_aad,
+                            &mut tamper_aad,
+                            &mic[..mic_len],
+                            level,
+                        ),
+                        Err(CcmError::AuthFailed)
+                    );
+                    if level.is_encrypted() {
+                        assert!(tamper_aad.iter().all(|&b| b == 0));
+                    }
+                }
+            }
+        };
+
+        // 1. Exhaustive edge-length matrix across all 8 SecurityLevels.
+        const EDGE_LENS: &[usize] = &[
+            0, 1, 13, 14, 15, 16, 17, 30, 31, 32, 33, 47, 48, 64, 100, 127, 128, 129,
+        ];
+        let mut key = [0u8; 16];
+        let mut nonce = [0u8; 13];
+        let mut full_aad = [0u8; 129];
+        let mut full_pt = [0u8; 129];
+        rng.fill_bytes(&mut key);
+        rng.fill_bytes(&mut nonce);
+        rng.fill_bytes(&mut full_aad);
+        rng.fill_bytes(&mut full_pt);
+
+        for level_raw in 0u8..=7 {
+            let level = SecurityLevel::from_u8(level_raw).unwrap();
+            for &aad_len in EDGE_LENS {
+                for &pt_len in EDGE_LENS {
+                    verify_case(
+                        &key,
+                        &nonce,
+                        &full_aad[..aad_len],
+                        &full_pt[..pt_len],
+                        level,
+                        &mut rng,
+                    );
+                }
+            }
+        }
+
+        // 2. 1,000 randomized tuples across all levels, keys, nonces, and lengths.
+        for _ in 0..1_000 {
+            let mut k = [0u8; 16];
+            let mut n = [0u8; 13];
+            rng.fill_bytes(&mut k);
+            rng.fill_bytes(&mut n);
+            let level = SecurityLevel::from_u8((rng.next_u64() & 7) as u8).unwrap();
+            let aad_len = (rng.next_u64() as usize) % 161;
+            let pt_len = (rng.next_u64() as usize) % 161;
+            let mut aad = vec![0u8; aad_len];
+            let mut pt = vec![0u8; pt_len];
+            rng.fill_bytes(&mut aad);
+            rng.fill_bytes(&mut pt);
+            verify_case(&k, &n, &aad, &pt, level, &mut rng);
         }
     }
 }

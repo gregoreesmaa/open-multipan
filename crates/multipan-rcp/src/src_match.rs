@@ -713,4 +713,251 @@ mod tests {
             assert!(tbl512.contains(Iid::Zigbee, 0x1234, MatchAddr::Short(i)));
         }
     }
+
+    /// Helper to find `count` distinct short addresses that all hash to `target_home` in `CAP`.
+    fn craft_keys_for_home<const CAP: usize>(
+        iid: Iid,
+        pan_id: u16,
+        target_home: usize,
+        count: usize,
+    ) -> std::vec::Vec<MatchAddr> {
+        let mut out = std::vec::Vec::with_capacity(count);
+        for candidate in 0u64.. {
+            let addr = if candidate <= u16::MAX as u64 {
+                MatchAddr::Short(candidate as u16)
+            } else {
+                MatchAddr::Ext(candidate)
+            };
+            let slot = PackedSlot::from_key(MatchKey { iid, pan_id, addr });
+            if SourceMatchTable::<CAP>::home_index(slot) == target_home {
+                out.push(addr);
+                if out.len() == count {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn crafted_hash_collision_wraparound_cluster_delete() {
+        let mut tbl: SourceMatchTable<32> = SourceMatchTable::new();
+        // Craft keys hashing to 30, 31, and 0 so the linear-probe cluster wraps 30 -> 31 -> 0 -> 1 -> 2 -> 3.
+        let k30 = craft_keys_for_home::<32>(Iid::Thread, 0xB18F, 30, 3);
+        let k31 = craft_keys_for_home::<32>(Iid::Thread, 0xB18F, 31, 3);
+        let k0 = craft_keys_for_home::<32>(Iid::Thread, 0xB18F, 0, 2);
+
+        for &a in k30.iter().chain(k31.iter()).chain(k0.iter()) {
+            assert_eq!(tbl.insert(Iid::Thread, 0xB18F, a), Ok(true));
+        }
+        assert_eq!(tbl.len(), 8);
+        assert_robin_hood_invariant(&tbl);
+
+        // Delete head of cluster at home 30, then middle at home 31 across the wrap boundary.
+        assert!(tbl.remove(Iid::Thread, 0xB18F, k30[0]));
+        assert_robin_hood_invariant(&tbl);
+        assert!(tbl.remove(Iid::Thread, 0xB18F, k31[0]));
+        assert_robin_hood_invariant(&tbl);
+        assert!(tbl.remove(Iid::Thread, 0xB18F, k30[1]));
+        assert_robin_hood_invariant(&tbl);
+
+        // All remaining wrapped keys must still be found and cleanly removable.
+        let remaining = [k30[2], k31[1], k31[2], k0[0], k0[1]];
+        for &a in &remaining {
+            assert!(tbl.contains(Iid::Thread, 0xB18F, a));
+        }
+        for &a in &remaining {
+            assert!(tbl.remove(Iid::Thread, 0xB18F, a));
+            assert!(!tbl.contains(Iid::Thread, 0xB18F, a));
+            assert_robin_hood_invariant(&tbl);
+        }
+        assert!(tbl.is_empty());
+    }
+
+    #[test]
+    fn cap_512_saturated_probe_distance_ge_255_lookup_and_delete() {
+        let mut tbl: SourceMatchTable<512> = SourceMatchTable::new();
+        // Craft 261 keys all hashing to home = 400 (wraps past 511 -> 0 and exceeds probe dist 254!).
+        let colliding = craft_keys_for_home::<512>(Iid::Thread, 0xB18F, 400, 261);
+        let present = &colliding[..260];
+        let absent = colliding[260];
+
+        for &a in present {
+            assert_eq!(tbl.insert(Iid::Thread, 0xB18F, a), Ok(true));
+        }
+        assert_eq!(tbl.len(), 260);
+        // Worst-case 1-indexed probe length MUST be 260 (> 255 saturated threshold).
+        assert_eq!(tbl.max_probe_len(), 260);
+        assert_robin_hood_invariant(&tbl);
+
+        // Verify lookup succeeds for all 260 keys (including dist >= 255) and returns false for absent.
+        for &a in present {
+            assert!(tbl.contains(Iid::Thread, 0xB18F, a));
+        }
+        assert!(!tbl.contains(Iid::Thread, 0xB18F, absent));
+
+        // Remove keys before, at, and beyond the 255 probe-distance saturation boundary.
+        for idx in [0usize, 128, 253, 254, 255, 258, 259] {
+            assert!(tbl.remove(Iid::Thread, 0xB18F, present[idx]));
+            assert!(!tbl.contains(Iid::Thread, 0xB18F, present[idx]));
+            assert_robin_hood_invariant(&tbl);
+        }
+
+        // All remaining 253 keys must still be present.
+        for (i, &a) in present.iter().enumerate() {
+            if ![0usize, 128, 253, 254, 255, 258, 259].contains(&i) {
+                assert!(tbl.contains(Iid::Thread, 0xB18F, a));
+            }
+        }
+    }
+
+    #[test]
+    fn non_pow2_cap_200_and_degenerate_cap_0_1() {
+        // Degenerate CAP = 0
+        let mut tbl0: SourceMatchTable<0> = SourceMatchTable::new();
+        assert_eq!(tbl0.capacity(), 0);
+        assert!(tbl0.is_empty());
+        assert_eq!(tbl0.max_probe_len(), 0);
+        assert_eq!(
+            tbl0.insert(Iid::Thread, 0xB18F, MatchAddr::Short(1)),
+            Err(SrcMatchError::TableFull)
+        );
+        assert!(!tbl0.contains(Iid::Thread, 0xB18F, MatchAddr::Short(1)));
+        assert!(!tbl0.remove(Iid::Thread, 0xB18F, MatchAddr::Short(1)));
+        tbl0.clear_iid(Iid::Thread);
+        tbl0.clear_all();
+
+        // Degenerate CAP = 1
+        let mut tbl1: SourceMatchTable<1> = SourceMatchTable::new();
+        assert_eq!(
+            tbl1.insert(Iid::Thread, 0xB18F, MatchAddr::Short(1)),
+            Ok(true)
+        );
+        assert_eq!(
+            tbl1.insert(Iid::Thread, 0xB18F, MatchAddr::Short(1)),
+            Ok(false)
+        );
+        assert_eq!(
+            tbl1.insert(Iid::Thread, 0xB18F, MatchAddr::Short(2)),
+            Err(SrcMatchError::TableFull)
+        );
+        assert!(tbl1.contains(Iid::Thread, 0xB18F, MatchAddr::Short(1)));
+        assert!(!tbl1.contains(Iid::Thread, 0xB18F, MatchAddr::Short(2)));
+        assert_eq!(tbl1.max_probe_len(), 1);
+        assert_robin_hood_invariant(&tbl1);
+        assert!(tbl1.remove(Iid::Thread, 0xB18F, MatchAddr::Short(1)));
+        assert!(tbl1.is_empty());
+        assert_eq!(
+            tbl1.insert(Iid::Zigbee, 0x1234, MatchAddr::Ext(0x42)),
+            Ok(true)
+        );
+        assert_robin_hood_invariant(&tbl1);
+
+        // Non-power-of-2 CAP = 200 (exercises fmix32 + modulo path)
+        let mut tbl200: SourceMatchTable<200> = SourceMatchTable::new();
+        for i in 0..200u16 {
+            let iid = if i % 2 == 0 { Iid::Thread } else { Iid::Zigbee };
+            let addr = if i % 3 == 0 {
+                MatchAddr::Ext(0xABCD_0000_0000 + i as u64)
+            } else {
+                MatchAddr::Short(i)
+            };
+            assert_eq!(tbl200.insert(iid, 0x1234, addr), Ok(true));
+        }
+        assert_eq!(tbl200.len(), 200);
+        assert_robin_hood_invariant(&tbl200);
+        assert_eq!(
+            tbl200.insert(Iid::Thread, 0x1234, MatchAddr::Short(0x9999)),
+            Err(SrcMatchError::TableFull)
+        );
+        for i in 0..100u16 {
+            let iid = if i % 2 == 0 { Iid::Thread } else { Iid::Zigbee };
+            let addr = if i % 3 == 0 {
+                MatchAddr::Ext(0xABCD_0000_0000 + i as u64)
+            } else {
+                MatchAddr::Short(i)
+            };
+            assert!(tbl200.remove(iid, 0x1234, addr));
+        }
+        assert_eq!(tbl200.len(), 100);
+        assert_robin_hood_invariant(&tbl200);
+        tbl200.clear_iid(Iid::Thread);
+        assert_eq!(tbl200.count_iid(Iid::Thread), 0);
+        assert_eq!(tbl200.count_iid(Iid::Zigbee), 50);
+        assert_robin_hood_invariant(&tbl200);
+    }
+
+    #[test]
+    fn ten_thousand_cycle_mixed_churn_at_90_to_100_percent_load() {
+        let mut tbl: SourceMatchTable<128> = SourceMatchTable::new();
+        let mut live: std::vec::Vec<(Iid, u16, MatchAddr)> = std::vec::Vec::with_capacity(128);
+        let mut rng: u32 = 0x1234_5678;
+        let mut next_rand = || -> u32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+
+        let mut next_id: u64 = 1;
+        // Pre-fill to 95% load (122 / 128).
+        while live.len() < 122 {
+            let r = next_rand();
+            let iid = if (r & 1) == 0 {
+                Iid::Thread
+            } else {
+                Iid::Zigbee
+            };
+            let pan_id = if iid == Iid::Thread { 0xB18F } else { 0x1234 };
+            let addr = if (r & 2) == 0 {
+                MatchAddr::Short(next_id as u16)
+            } else {
+                MatchAddr::Ext(0x0011_2233_0000_0000 + next_id)
+            };
+            next_id += 1;
+            assert_eq!(tbl.insert(iid, pan_id, addr), Ok(true));
+            live.push((iid, pan_id, addr));
+        }
+        assert_robin_hood_invariant(&tbl);
+
+        // 10,000 mixed insert/remove/duplicate/lookup cycles keeping load in [115..=128] (90%-100%).
+        for cycle in 0..10_000u32 {
+            let r = next_rand();
+            let should_remove = live.len() >= 128 || (live.len() > 116 && (r & 1) == 0);
+            if should_remove {
+                let idx = (r as usize) % live.len();
+                let (iid, pan_id, addr) = live.swap_remove(idx);
+                assert!(tbl.remove(iid, pan_id, addr));
+                assert!(!tbl.contains(iid, pan_id, addr));
+            } else {
+                let iid = if (r & 2) == 0 {
+                    Iid::Thread
+                } else {
+                    Iid::Zigbee
+                };
+                let pan_id = if iid == Iid::Thread { 0xB18F } else { 0x1234 };
+                let addr = if (r & 4) == 0 {
+                    MatchAddr::Short(next_id as u16)
+                } else {
+                    MatchAddr::Ext(0x0011_2233_0000_0000 + next_id)
+                };
+                next_id += 1;
+                if tbl.contains(iid, pan_id, addr) {
+                    assert_eq!(tbl.insert(iid, pan_id, addr), Ok(false));
+                } else {
+                    assert_eq!(tbl.insert(iid, pan_id, addr), Ok(true));
+                    live.push((iid, pan_id, addr));
+                }
+            }
+            assert_eq!(tbl.len(), live.len());
+            if cycle % 500 == 0 {
+                assert_robin_hood_invariant(&tbl);
+            }
+        }
+
+        assert_robin_hood_invariant(&tbl);
+        for &(iid, pan_id, addr) in &live {
+            assert!(tbl.contains(iid, pan_id, addr));
+        }
+    }
 }

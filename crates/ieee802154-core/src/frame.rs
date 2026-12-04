@@ -1674,4 +1674,447 @@ mod tests {
             Err(FrameError::BufferTooSmall)
         );
     }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn next_bool(&mut self) -> bool {
+            (self.next_u64() & 1) != 0
+        }
+
+        fn fill_bytes(&mut self, dst: &mut [u8]) {
+            for chunk in dst.chunks_mut(8) {
+                let v = self.next_u64().to_le_bytes();
+                chunk.copy_from_slice(&v[..chunk.len()]);
+            }
+        }
+    }
+
+    #[test]
+    fn parse_header_prefix_byte_by_byte_truncation_all_addr_modes() {
+        let modes = [AddrMode::None, AddrMode::Short, AddrMode::Extended];
+        let versions = [FrameVersion::Ieee2006, FrameVersion::Ieee2015];
+
+        for version in versions {
+            for dst_mode in modes {
+                for src_mode in modes {
+                    for comp in [false, true] {
+                        let fcf = FrameControl {
+                            frame_type: FrameType::Data,
+                            security_enabled: false,
+                            frame_pending: false,
+                            ack_request: false,
+                            pan_id_compression: comp,
+                            seq_num_suppression: false,
+                            ie_present: false,
+                            dst_addr_mode: dst_mode,
+                            frame_version: version,
+                            src_addr_mode: src_mode,
+                        };
+                        let (dst_pan_present, src_pan_present) = pan_id_presence(&fcf);
+                        let dst_addr = match dst_mode {
+                            AddrMode::None => Addr::None,
+                            AddrMode::Short => Addr::Short(0x1234),
+                            AddrMode::Extended => Addr::Extended(0x0102_0304_0506_0708),
+                        };
+                        let src_addr = match src_mode {
+                            AddrMode::None => Addr::None,
+                            AddrMode::Short => Addr::Short(0x5678),
+                            AddrMode::Extended => Addr::Extended(0x1112_1314_1516_1718),
+                        };
+                        let fb = FrameBuilder {
+                            fcf,
+                            seq_num: Some(0x55),
+                            dst_pan_id: dst_pan_present.then_some(0xBEEF),
+                            dst_addr,
+                            src_pan_id: src_pan_present.then_some(0xCAFE),
+                            src_addr,
+                            aux_security: None,
+                            header_ies: &[],
+                            payload: b"payload",
+                        };
+                        let mut buf = [0u8; 64];
+                        let len = build_frame(&fb, &mut buf).unwrap();
+                        let full = parse_header_prefix(&buf[..len]).unwrap();
+                        assert_eq!(full.dst_addr, dst_addr);
+                        assert_eq!(full.src_addr, src_addr);
+                        assert_eq!(full.dst_pan_id, fb.dst_pan_id);
+                        assert_eq!(full.src_pan_id, fb.src_pan_id);
+
+                        // Every strict prefix 0..header_len must return TooShort.
+                        for trunc in 0..full.header_len {
+                            assert_eq!(
+                                parse_header_prefix(&buf[..trunc]),
+                                Err(FrameError::TooShort),
+                                "version={version:?} dst={dst_mode:?} src={src_mode:?} comp={comp} trunc={trunc}"
+                            );
+                        }
+                        // Exact header_len slice must succeed and match full parse.
+                        assert_eq!(parse_header_prefix(&buf[..full.header_len]), Ok(full));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aux_security_header_all_key_id_modes_flags_roundtrip_and_truncation() {
+        let key_ids = [
+            KeyIdentifier::Implicit,
+            KeyIdentifier::KeyIndex(0x07),
+            KeyIdentifier::KeySource4Index {
+                key_source: [0x11, 0x22, 0x33, 0x44],
+                key_index: 0x09,
+            },
+            KeyIdentifier::KeySource8Index {
+                key_source: [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08],
+                key_index: 0xFE,
+            },
+        ];
+
+        for key_id in key_ids {
+            for frame_counter in [None, Some(0xDEAD_BEEF)] {
+                for asn_in_nonce in [false, true] {
+                    for sec_level_raw in 0u8..=7 {
+                        let sec_level = SecurityLevel::from_u8(sec_level_raw).unwrap();
+                        let aux = AuxSecurityHeader {
+                            sec_level,
+                            key_id,
+                            frame_counter,
+                            asn_in_nonce,
+                        };
+                        let mut buf = [0u8; 32];
+                        let n = aux.encode(&mut buf).unwrap();
+                        let (parsed, consumed) = AuxSecurityHeader::parse(&buf[..n]).unwrap();
+                        assert_eq!(parsed, aux);
+                        assert_eq!(consumed, n);
+
+                        // Truncation on both encode and parse for every 0..n
+                        for trunc in 0..n {
+                            assert_eq!(
+                                aux.encode(&mut buf[..trunc]),
+                                Err(FrameError::BufferTooSmall)
+                            );
+                            assert_eq!(
+                                AuxSecurityHeader::parse(&buf[..trunc]),
+                                Err(FrameError::TooShort)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parse_frame_adversarial_edge_cases_and_encrypted_enh_ack_payload() {
+        let with_fcs = |body: &[u8]| -> ([u8; 64], usize) {
+            let mut out = [0u8; 64];
+            out[..body.len()].copy_from_slice(body);
+            let fcs = ieee802154_fcs(body);
+            out[body.len()..body.len() + 2].copy_from_slice(&fcs.to_le_bytes());
+            (out, body.len() + 2)
+        };
+
+        // 1. Reserved FrameType 4..=7
+        for ft in 4u16..=7 {
+            let body = [ft.to_le_bytes()[0], ft.to_le_bytes()[1], 0x01];
+            let (frame, len) = with_fcs(&body);
+            assert_eq!(
+                parse_frame(&frame[..len]),
+                Err(FrameError::InvalidFrameType)
+            );
+        }
+
+        // 2. Reserved FrameVersion 3 (FCF bits 12..14 = 0b11)
+        let fcf_bad_ver: u16 = (FrameType::Data as u16) | (3u16 << 12);
+        let body = [
+            fcf_bad_ver.to_le_bytes()[0],
+            fcf_bad_ver.to_le_bytes()[1],
+            0x01,
+        ];
+        let (frame, len) = with_fcs(&body);
+        assert_eq!(
+            parse_frame(&frame[..len]),
+            Err(FrameError::InvalidFrameVersion)
+        );
+
+        // 3. Reserved AddrMode 1 (both dst_addr_mode and src_addr_mode)
+        for shift in [10u16, 14u16] {
+            let fcf_bad_addr: u16 = (FrameType::Data as u16) | (1u16 << shift);
+            let body = [
+                fcf_bad_addr.to_le_bytes()[0],
+                fcf_bad_addr.to_le_bytes()[1],
+                0x01,
+            ];
+            let (frame, len) = with_fcs(&body);
+            assert_eq!(parse_frame(&frame[..len]), Err(FrameError::InvalidAddrMode));
+        }
+
+        // Helper for 2015 IE-present header (FCF=2, Seq=1, DstPAN=2, DstShort=2, SrcShort=2 -> 9B)
+        let ie_fcf = FrameControl {
+            frame_type: FrameType::Data,
+            security_enabled: false,
+            frame_pending: false,
+            ack_request: false,
+            pan_id_compression: true,
+            seq_num_suppression: false,
+            ie_present: true,
+            dst_addr_mode: AddrMode::Short,
+            frame_version: FrameVersion::Ieee2015,
+            src_addr_mode: AddrMode::Short,
+        };
+        let mut base = [0u8; 32];
+        base[0..2].copy_from_slice(&ie_fcf.to_u16().to_le_bytes());
+        base[2] = 0x10;
+        base[3..5].copy_from_slice(&0x1234u16.to_le_bytes());
+        base[5..7].copy_from_slice(&0x0001u16.to_le_bytes());
+        base[7..9].copy_from_slice(&0x0002u16.to_le_bytes());
+
+        // 4. Payload IE bit (bit 15 = 1) in Header IE list
+        let mut pie_body = base;
+        let pie_desc: u16 = 0x8000 | ((IE_ID_CSL as u16) << 7) | 4;
+        pie_body[9..11].copy_from_slice(&pie_desc.to_le_bytes());
+        pie_body[11..15].copy_from_slice(&[1, 2, 3, 4]);
+        let (frame, len) = with_fcs(&pie_body[..15]);
+        assert_eq!(parse_frame(&frame[..len]), Err(FrameError::InvalidIe));
+
+        // 5. Truncated CSL IE: (a) length field < 4, (b) length field = 4 but only 2 bytes present,
+        //    (c) 1-byte truncated IE descriptor
+        let mut csl_short_len = base;
+        let desc_len2: u16 = 2 | ((IE_ID_CSL as u16) << 7);
+        csl_short_len[9..11].copy_from_slice(&desc_len2.to_le_bytes());
+        csl_short_len[11..13].copy_from_slice(&[0x11, 0x22]);
+        let (frame, len) = with_fcs(&csl_short_len[..13]);
+        assert_eq!(parse_frame(&frame[..len]), Err(FrameError::InvalidIe));
+
+        let mut csl_trunc_body = base;
+        let desc_len4: u16 = 4 | ((IE_ID_CSL as u16) << 7);
+        csl_trunc_body[9..11].copy_from_slice(&desc_len4.to_le_bytes());
+        csl_trunc_body[11..13].copy_from_slice(&[0x11, 0x22]);
+        let (frame, len) = with_fcs(&csl_trunc_body[..13]);
+        assert_eq!(parse_frame(&frame[..len]), Err(FrameError::InvalidIe));
+
+        let mut ie_1byte_desc = base;
+        ie_1byte_desc[9] = 0x04;
+        let (frame, len) = with_fcs(&ie_1byte_desc[..10]);
+        assert_eq!(parse_frame(&frame[..len]), Err(FrameError::InvalidIe));
+
+        // 6. build_enh_ack with non-empty encrypted payload + CSL IE
+        let key = [0x3Cu8; 16];
+        let src_ext = 0x0102_0304_0506_0708u64;
+        let aux = AuxSecurityHeader {
+            sec_level: SecurityLevel::EncMic32,
+            key_id: KeyIdentifier::KeyIndex(2),
+            frame_counter: Some(0x0000_0123),
+            asn_in_nonce: false,
+        };
+        let csl = CslIe {
+            csl_phase: 0x0456,
+            csl_period: 0x0800,
+        };
+        let orig_payload = b"enh-ack-encrypted-payload";
+        let params: EnhAckParams<'_> = EnhAckParams {
+            seq_num: Some(0xAB),
+            frame_pending: true,
+            dst_pan_id: Some(0xFACE),
+            dst_addr: Addr::Short(0x4321),
+            csl_ie: Some(csl),
+            security: Some(EnhAckSecurity {
+                key,
+                source_ext_addr: src_ext,
+                aux_security: aux,
+            }),
+            payload: orig_payload,
+        };
+        let mut ack_buf = [0u8; 127];
+        let ack_len = build_enh_ack(&params, &mut ack_buf).unwrap();
+        let parsed = parse_frame(&ack_buf[..ack_len]).unwrap();
+        assert_eq!(parsed.csl_ie, Some(csl));
+        assert_eq!(parsed.aux_security, Some(aux));
+        assert_eq!(parsed.payload.len(), orig_payload.len());
+        assert_ne!(parsed.payload, orig_payload);
+        assert_eq!(parsed.mic.len(), 4);
+
+        let mut decrypted = [0u8; 64];
+        decrypted[..parsed.payload.len()].copy_from_slice(parsed.payload);
+        let nonce = build_nonce(src_ext, 0x0123, SecurityLevel::EncMic32);
+        ccm_star_decrypt(
+            &key,
+            &nonce,
+            &ack_buf[..parsed.mhr_len],
+            &mut decrypted[..parsed.payload.len()],
+            parsed.mic,
+            SecurityLevel::EncMic32,
+        )
+        .unwrap();
+        assert_eq!(&decrypted[..orig_payload.len()], orig_payload);
+    }
+
+    #[test]
+    fn frame_property_roundtrip_and_fuzz_no_panics() {
+        let mut rng = SplitMix64(0x1504_F4A3_E000_2026);
+        let versions = [
+            FrameVersion::Ieee2003,
+            FrameVersion::Ieee2006,
+            FrameVersion::Ieee2015,
+        ];
+        let types = [
+            FrameType::Beacon,
+            FrameType::Data,
+            FrameType::Ack,
+            FrameType::MacCommand,
+        ];
+        let modes = [AddrMode::None, AddrMode::Short, AddrMode::Extended];
+
+        // 1. 2,000 random valid frames: build_frame -> parse_frame + parse_header_prefix parity.
+        for _ in 0..2_000 {
+            let version = versions[(rng.next_u64() as usize) % versions.len()];
+            let frame_type = types[(rng.next_u64() as usize) % types.len()];
+            let dst_mode = modes[(rng.next_u64() as usize) % modes.len()];
+            let src_mode = modes[(rng.next_u64() as usize) % modes.len()];
+            let pan_id_compression = rng.next_bool();
+            let seq_num_suppression = version == FrameVersion::Ieee2015 && rng.next_bool();
+            let security_enabled = rng.next_bool();
+            let ie_present = version == FrameVersion::Ieee2015 && rng.next_bool();
+
+            let fcf = FrameControl {
+                frame_type,
+                security_enabled,
+                frame_pending: rng.next_bool(),
+                ack_request: rng.next_bool(),
+                pan_id_compression,
+                seq_num_suppression,
+                ie_present,
+                dst_addr_mode: dst_mode,
+                frame_version: version,
+                src_addr_mode: src_mode,
+            };
+            let (dst_pan_present, src_pan_present) = pan_id_presence(&fcf);
+
+            let dst_addr = match dst_mode {
+                AddrMode::None => Addr::None,
+                AddrMode::Short => Addr::Short(rng.next_u64() as u16),
+                AddrMode::Extended => Addr::Extended(rng.next_u64()),
+            };
+            let src_addr = match src_mode {
+                AddrMode::None => Addr::None,
+                AddrMode::Short => Addr::Short(rng.next_u64() as u16),
+                AddrMode::Extended => Addr::Extended(rng.next_u64()),
+            };
+
+            let aux_security = if security_enabled {
+                let sec_level = SecurityLevel::from_u8((rng.next_u64() & 7) as u8).unwrap();
+                let key_id = match rng.next_u64() & 3 {
+                    0 => KeyIdentifier::Implicit,
+                    1 => KeyIdentifier::KeyIndex(rng.next_u64() as u8),
+                    2 => KeyIdentifier::KeySource4Index {
+                        key_source: (rng.next_u64() as u32).to_le_bytes(),
+                        key_index: (rng.next_u64() >> 32) as u8,
+                    },
+                    _ => KeyIdentifier::KeySource8Index {
+                        key_source: rng.next_u64().to_le_bytes(),
+                        key_index: rng.next_u64() as u8,
+                    },
+                };
+                let frame_counter = if rng.next_bool() {
+                    Some(rng.next_u64() as u32)
+                } else {
+                    None
+                };
+                Some(AuxSecurityHeader {
+                    sec_level,
+                    key_id,
+                    frame_counter,
+                    asn_in_nonce: rng.next_bool(),
+                })
+            } else {
+                None
+            };
+
+            let mic_len = aux_security.map_or(0, |a| a.sec_level.mic_len());
+            let plain_len = (rng.next_u64() as usize) % 32;
+            let mut body_payload = [0u8; 48];
+            rng.fill_bytes(&mut body_payload[..plain_len + mic_len]);
+
+            let mut ie_storage = [HeaderIe::HeaderTermination2; 3];
+            let mut ie_count = 0usize;
+            let mut expected_csl = None;
+            let mut expected_has_pie = false;
+            if ie_present {
+                if rng.next_bool() {
+                    let csl = CslIe {
+                        csl_phase: rng.next_u64() as u16,
+                        csl_period: rng.next_u64() as u16,
+                    };
+                    ie_storage[ie_count] = HeaderIe::Csl(csl);
+                    ie_count += 1;
+                    expected_csl = Some(csl);
+                }
+                if plain_len > 0 || rng.next_bool() {
+                    if rng.next_bool() {
+                        ie_storage[ie_count] = HeaderIe::HeaderTermination1;
+                        expected_has_pie = true;
+                    } else {
+                        ie_storage[ie_count] = HeaderIe::HeaderTermination2;
+                    }
+                    ie_count += 1;
+                }
+            }
+
+            let seq_num = if seq_num_suppression {
+                None
+            } else {
+                Some(rng.next_u64() as u8)
+            };
+            let fb = FrameBuilder {
+                fcf,
+                seq_num,
+                dst_pan_id: dst_pan_present.then_some(rng.next_u64() as u16),
+                dst_addr,
+                src_pan_id: src_pan_present.then_some(rng.next_u64() as u16),
+                src_addr,
+                aux_security,
+                header_ies: &ie_storage[..ie_count],
+                payload: &body_payload[..plain_len + mic_len],
+            };
+
+            let mut wire = [0u8; 160];
+            let len = build_frame(&fb, &mut wire).unwrap();
+            let parsed = parse_frame(&wire[..len]).unwrap();
+
+            assert_eq!(parsed.prefix.fcf, fcf);
+            assert_eq!(parsed.prefix.seq_num, seq_num);
+            assert_eq!(parsed.prefix.dst_pan_id, fb.dst_pan_id);
+            assert_eq!(parsed.prefix.dst_addr, dst_addr);
+            assert_eq!(parsed.prefix.src_pan_id, fb.src_pan_id);
+            assert_eq!(parsed.prefix.src_addr, src_addr);
+            assert_eq!(parsed.aux_security, aux_security);
+            assert_eq!(parsed.csl_ie, expected_csl);
+            assert_eq!(parsed.has_payload_ies, expected_has_pie);
+            assert_eq!(parsed.payload, &body_payload[..plain_len]);
+            assert_eq!(parsed.mic, &body_payload[plain_len..plain_len + mic_len]);
+
+            // parse_header_prefix parity on exact prefix slice
+            let prefix_only = parse_header_prefix(&wire[..parsed.prefix.header_len]).unwrap();
+            assert_eq!(prefix_only, parsed.prefix);
+        }
+
+        // 2. 5,000 arbitrary byte slices asserting no panics.
+        let mut fuzz_buf = [0u8; 140];
+        for _ in 0..5_000 {
+            let n = (rng.next_u64() as usize) % (fuzz_buf.len() + 1);
+            rng.fill_bytes(&mut fuzz_buf[..n]);
+            let _ = parse_header_prefix(&fuzz_buf[..n]);
+            let _ = parse_frame(&fuzz_buf[..n]);
+        }
+    }
 }
