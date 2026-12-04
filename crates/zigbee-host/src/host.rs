@@ -317,6 +317,7 @@ pub struct ZigbeeHost {
     nwk_frame_counter: u32,
     aps_frame_counter: u32,
     route_req_id: u8,
+    last_tick_us: u64,
     immediate_tx: VecDeque<Vec<u8>>,
     scheduled_scratch: Vec<HostScheduledTx>,
 }
@@ -363,6 +364,7 @@ impl ZigbeeHost {
             nwk_frame_counter: initial_fc,
             aps_frame_counter: initial_aps_fc,
             route_req_id: 1,
+            last_tick_us: 0,
             immediate_tx: VecDeque::new(),
             scheduled_scratch: Vec::new(),
         }
@@ -414,9 +416,11 @@ impl ZigbeeHost {
     }
 
     /// Enqueue an IEEE 802.15.4 PSDU for indirect transmission to `dst_ieee` when it polls
-    /// via MAC `Data Request` (`0x04`) with an enqueue timestamp of `0`.
+    /// via MAC `Data Request` (`0x04`), stamped with the host's latest observed timestamp
+    /// (`last_tick_us`).
     pub fn enqueue_indirect_tx(&mut self, dst_ieee: u64, psdu: Vec<u8>) {
-        self.enqueue_indirect_tx_at(dst_ieee, psdu, 0);
+        let now_us = self.last_tick_us;
+        self.enqueue_indirect_tx_at(dst_ieee, psdu, now_us);
     }
 
     /// Purge any indirect TX entries whose age at `now_us` has reached or exceeded
@@ -926,6 +930,7 @@ impl ZigbeeHost {
     /// Advance the host state machine to `now_us` and return all Spinel `IID 1` frames
     /// ready to transmit to the RCP / bridge.
     pub fn tick(&mut self, now_us: u64) -> Vec<Vec<u8>> {
+        self.last_tick_us = self.last_tick_us.max(now_us);
         let mut scheduled = std::mem::take(&mut self.scheduled_scratch);
         scheduled.clear();
         self.shaper.tick_host_into(now_us, &mut scheduled);
@@ -971,6 +976,7 @@ impl ZigbeeHost {
         raw_spinel: &[u8],
         now_us: u64,
     ) -> Result<HostEvent, HostError> {
+        self.last_tick_us = self.last_tick_us.max(now_us);
         let sp = decode_spinel_frame(raw_spinel)?;
         if sp.header.iid != Iid::Zigbee {
             return Err(HostError::WrongIid(sp.header.iid));
@@ -1035,7 +1041,7 @@ impl ZigbeeHost {
                         Addr::None => None,
                     };
                     if let Some(device_ieee) = polling_ieee {
-                        let mut emptied_by_expiry = false;
+                        let mut queue_emptied = false;
                         let next_psdu = match self.indirect_tx_queue.get_mut(&device_ieee) {
                             Some(queue) => {
                                 let mut popped = None;
@@ -1043,7 +1049,6 @@ impl ZigbeeHost {
                                     if now_us.saturating_sub(entry.enqueued_at_us)
                                         >= MAC_TRANSACTION_PERSISTENCE_TIME_US
                                     {
-                                        emptied_by_expiry = true;
                                         continue;
                                     }
                                     popped = Some(entry.psdu);
@@ -1051,8 +1056,7 @@ impl ZigbeeHost {
                                 }
                                 if queue.is_empty() {
                                     self.indirect_tx_queue.remove(&device_ieee);
-                                } else {
-                                    emptied_by_expiry = false;
+                                    queue_emptied = true;
                                 }
                                 popped
                             }
@@ -1063,13 +1067,13 @@ impl ZigbeeHost {
                             self.immediate_tx.push_back(spinel);
                             true
                         } else {
-                            if emptied_by_expiry {
-                                for frame in self.build_src_match_remove_frames(device_ieee) {
-                                    self.immediate_tx.push_back(frame);
-                                }
-                            }
                             false
                         };
+                        if queue_emptied {
+                            for frame in self.build_src_match_remove_frames(device_ieee) {
+                                self.immediate_tx.push_back(frame);
+                            }
+                        }
                         return Ok(HostEvent::IndirectPoll {
                             device_ieee,
                             frame_sent,
@@ -1559,6 +1563,11 @@ impl ZigbeeHost {
     }
 
     fn purge_device_state(&mut self, short_addr: u16, device_ieee: u64) {
+        if self.indirect_tx_queue.remove(&device_ieee).is_some() {
+            for frame in self.build_src_match_remove_frames(device_ieee) {
+                self.immediate_tx.push_back(frame);
+            }
+        }
         self.short_to_ieee
             .retain(|&s, &mut i| s != short_addr && i != device_ieee);
         if let Some(k) = self.device_link_keys.get_mut(&device_ieee) {
@@ -1572,7 +1581,6 @@ impl ZigbeeHost {
         self.source_routes.remove(short_addr);
         self.incoming_frame_counters.remove(&device_ieee);
         self.incoming_aps_frame_counters.remove(&device_ieee);
-        self.indirect_tx_queue.remove(&device_ieee);
         self.neighbors.remove(short_addr);
         self.neighbor_link_costs.remove(&short_addr);
     }

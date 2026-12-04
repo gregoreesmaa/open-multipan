@@ -127,8 +127,12 @@ for i in 1 2 3 4 5; do
     sleep 0.4
 done
 sleep 1
-FTD_COAP_REQ="$(docker exec "$FTD_CONT" grep -c 'coap request from' /tmp/otbr.log 2>/dev/null || echo 0)"
-LEADER_COAP_RSP="$(docker exec "$LEADER_CONT" grep -c 'coap response from' /tmp/otbr.log 2>/dev/null || echo 0)"
+FTD_COAP_REQ="$(docker exec "$FTD_CONT" grep -c 'coap request from' /tmp/otbr.log 2>/dev/null || true)"
+FTD_COAP_REQ="${FTD_COAP_REQ//[$'\r\n ']/}"
+FTD_COAP_REQ="${FTD_COAP_REQ:-0}"
+LEADER_COAP_RSP="$(docker exec "$LEADER_CONT" grep -c 'coap response from' /tmp/otbr.log 2>/dev/null || true)"
+LEADER_COAP_RSP="${LEADER_COAP_RSP//[$'\r\n ']/}"
+LEADER_COAP_RSP="${LEADER_COAP_RSP:-0}"
 mpan_log "CoAP CON 150B results: FTD requests=${FTD_COAP_REQ}, Leader responses=${LEADER_COAP_RSP}"
 if [[ "$FTD_COAP_REQ" -lt 5 || "$LEADER_COAP_RSP" -lt 5 ]]; then
     mpan_die "Expected >= 5 CoAP CON 150B requests/responses, got req=${FTD_COAP_REQ} rsp=${LEADER_COAP_RSP}"
@@ -154,7 +158,8 @@ start_zoh
 mpan_ping_assert "$LEADER_CONT" "$SED_IP" 3 16 0.5
 
 # Test G: Live PCAP audit via tshark oracle.
-mpan_log "Test G: Auditing ${PCAP_HOST_PATH} via run_tshark_oracle.sh --live-pcap..."
+mpan_log "Test G: Stopping containers to flush ${PCAP_HOST_PATH}, then auditing via run_tshark_oracle.sh --live-pcap..."
+docker stop -t 2 "$ZOH_CONT" "$SED_CONT" "$FTD_CONT" "$LEADER_CONT" >/dev/null 2>&1 || true
 bash "${SCRIPT_DIR}/run_tshark_oracle.sh" --live-pcap "$PCAP_HOST_PATH"
 
 FAILED=0

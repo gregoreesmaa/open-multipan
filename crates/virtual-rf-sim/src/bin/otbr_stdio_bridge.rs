@@ -43,7 +43,7 @@ use ieee802154_core::spinel::{
     SpinelHeader, SpinelProp, StreamRawRxMeta,
 };
 use multipan_rcp::{
-    MultipanRcp, RxOutcome, TxPollOutcome, MAX_SPINEL_PACKET_LEN, SPINEL_STATUS_NO_ACK,
+    MultipanRcp, RadioHal, RxOutcome, TxPollOutcome, MAX_SPINEL_PACKET_LEN, SPINEL_STATUS_NO_ACK,
     SPINEL_STATUS_OK,
 };
 use virtual_rf_sim::medium::{frame_airtime_us, SimRadioHal, VirtualRfMedium};
@@ -242,6 +242,8 @@ impl RfPeer {
 struct RfHubServer {
     listener: TcpListener,
     peers: Vec<RfPeer>,
+    alive_scratch: Vec<bool>,
+    forward_scratch: Vec<(usize, RfPacket)>,
 }
 
 impl RfHubServer {
@@ -251,6 +253,8 @@ impl RfHubServer {
         Ok(Self {
             listener,
             peers: Vec::new(),
+            alive_scratch: Vec::new(),
+            forward_scratch: Vec::new(),
         })
     }
 
@@ -281,36 +285,38 @@ impl RfHubServer {
 
     fn poll_rx(&mut self, out: &mut Vec<RfPacket>) {
         self.poll_accept();
-        let mut alive = vec![true; self.peers.len()];
-        let mut per_peer_frames: Vec<(usize, RfPacket)> = Vec::new();
+        self.alive_scratch.clear();
+        self.alive_scratch.resize(self.peers.len(), true);
+        self.forward_scratch.clear();
 
         for (i, peer) in self.peers.iter_mut().enumerate() {
             if !peer.flush_tx() {
-                alive[i] = false;
+                self.alive_scratch[i] = false;
                 continue;
             }
             let before = out.len();
             if !peer.read_frames(out) {
-                alive[i] = false;
+                self.alive_scratch[i] = false;
             }
             for pkt in &out[before..] {
-                per_peer_frames.push((i, *pkt));
+                self.forward_scratch.push((i, *pkt));
             }
         }
 
         // Forward every frame received from peer `src` to all other connected peers.
-        for (src, pkt) in per_peer_frames {
+        for &(src, ref pkt) in &self.forward_scratch {
             for (dst, peer) in self.peers.iter_mut().enumerate() {
                 if dst != src
-                    && alive[dst]
+                    && self.alive_scratch[dst]
                     && !peer.queue_frame(pkt.channel, pkt.rssi, pkt.as_slice())
                 {
-                    alive[dst] = false;
+                    self.alive_scratch[dst] = false;
                 }
             }
         }
 
         let mut idx = 0;
+        let alive = &self.alive_scratch;
         self.peers.retain(|_| {
             let keep = alive[idx];
             idx += 1;
@@ -723,6 +729,11 @@ impl StdioBridgeState {
                 .find(|slot| slot.as_ref().is_some_and(|p| psdu[2] == p.dsn))
             {
                 if let Some(pending) = slot.take() {
+                    if self.rcp.arbiter().active_tx_iid_at(self.rcp.hal().now_us())
+                        == Some(pending.iid)
+                    {
+                        self.rcp.arbiter_mut().mark_tx_complete();
+                    }
                     self.emit_tx_done_with_ack(pending, pkt.channel, pkt.rssi, psdu, now_us);
                 }
                 return;
@@ -2172,6 +2183,162 @@ mod tests {
                 .map(|p| (p.iid, p.tid, p.dsn)),
             Some((Iid::Thread, 6, seq_a)),
             "Zigbee disconnect must not clear Thread pending_ack_wait"
+        );
+    }
+
+    #[test]
+    fn rf_hub_server_poll_rx_reuses_scratch_buffers_without_reallocating() {
+        let mut server = RfHubServer::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        let mut client1 = RfHubClient::new(addr.clone());
+        let mut client2 = RfHubClient::new(addr);
+
+        let mut rx_buf = Vec::new();
+        for _ in 0..20 {
+            rx_buf.clear();
+            server.poll_rx(&mut rx_buf);
+            if server.peers.len() == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(server.peers.len(), 2);
+
+        // Warm up forward_scratch with one packet from client1.
+        let sample_psdu = [0x02u8, 0x00, 0x11, 0x22, 0x33];
+        client1.send_local_tx(SHARED_CHANNEL, RF_DEFAULT_RSSI, &sample_psdu);
+        for _ in 0..20 {
+            rx_buf.clear();
+            server.poll_rx(&mut rx_buf);
+            if !rx_buf.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(rx_buf.len(), 1);
+
+        // Drain forwarded frame on client2.
+        let mut c2_rx = Vec::new();
+        for _ in 0..20 {
+            client2.poll_rx(&mut c2_rx);
+            if !c2_rx.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(c2_rx.len(), 1);
+
+        // Capture steady-state scratch capacities & heap pointers.
+        let alive_cap = server.alive_scratch.capacity();
+        let alive_ptr = server.alive_scratch.as_ptr();
+        let fwd_cap = server.forward_scratch.capacity();
+        let fwd_ptr = server.forward_scratch.as_ptr();
+        assert!(alive_cap >= 2);
+        assert!(fwd_cap >= 1);
+
+        // Repeated steady-state ticks (both idle and with single-frame traffic) must not reallocate.
+        for seq in 0..10u8 {
+            rx_buf.clear();
+            server.poll_rx(&mut rx_buf);
+            assert_eq!(server.alive_scratch.capacity(), alive_cap);
+            assert_eq!(server.alive_scratch.as_ptr(), alive_ptr);
+            assert_eq!(server.forward_scratch.capacity(), fwd_cap);
+            assert_eq!(server.forward_scratch.as_ptr(), fwd_ptr);
+
+            let pkt = [0x02u8, 0x00, seq, 0x22, 0x33];
+            client1.send_local_tx(SHARED_CHANNEL, RF_DEFAULT_RSSI, &pkt);
+            for _ in 0..20 {
+                rx_buf.clear();
+                server.poll_rx(&mut rx_buf);
+                if !rx_buf.is_empty() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(server.alive_scratch.capacity(), alive_cap);
+            assert_eq!(server.alive_scratch.as_ptr(), alive_ptr);
+            assert_eq!(server.forward_scratch.capacity(), fwd_cap);
+            assert_eq!(server.forward_scratch.as_ptr(), fwd_ptr);
+            c2_rx.clear();
+            client2.poll_rx(&mut c2_rx);
+        }
+    }
+
+    #[test]
+    fn handle_rf_rx_releases_tx_arbiter_immediately_on_matching_ack() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        let mut state = StdioBridgeState::with_node_id(false, 1);
+        let server = RfHubServer::bind("127.0.0.1:0").unwrap();
+        let mut hub = RfHub::Server(server);
+
+        // Configure Thread IID 0 on SHARED_CHANNEL.
+        for (tid, prop, payload) in [
+            (1u8, SpinelProp::PhyEnabled, &[1u8][..]),
+            (2, SpinelProp::PhyChan, &[SHARED_CHANNEL][..]),
+            (3, SpinelProp::Mac154PanId, &0xB18Fu16.to_le_bytes()[..]),
+            (4, SpinelProp::MacRawStreamEnabled, &[1u8][..]),
+        ] {
+            state.feed_thread_bytes(&encode_host_hdlc(
+                Iid::Thread,
+                tid,
+                SpinelCmd::PropValueSet,
+                Some(prop),
+                payload,
+            ));
+        }
+        state.pump_bridge_to_rcp();
+
+        let dsn = 0x5Au8;
+        let psdu = [
+            0x61u8, 0x88, dsn, 0x8F, 0xB1, 0x02, 0x00, 0x01, 0x00, 0xCA, 0xFE, 0x00, 0x00,
+        ];
+        let tx_meta = StreamRawTxMeta {
+            channel: SHARED_CHANNEL,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut tx_buf = [0u8; 64];
+        let tx_len = encode_stream_raw_tx(&psdu, &tx_meta, &mut tx_buf).unwrap();
+
+        let now_us = 10_000u64;
+        state.advance_clock_with_hub(now_us, Some(&mut hub));
+        state.feed_thread_bytes(&encode_host_hdlc(
+            Iid::Thread,
+            5,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &tx_buf[..tx_len],
+        ));
+        state.pump_bridge_to_rcp();
+        state.poll_rcp_tx_with_hub(true);
+
+        // Right after TX, arbiter is Busy for the airtime + ACK window.
+        assert!(
+            state.rcp.arbiter().is_busy(now_us + 200),
+            "arbiter should be busy during TX/ACK window before ACK arrives"
+        );
+
+        // Deliver matching ACK at now_us + 200 (well before the ~1.8 ms ACK window expires).
+        let mut ack = [0x02u8, 0x00, dsn, 0x00, 0x00];
+        let fcs = ieee802154_fcs(&ack[..3]).to_le_bytes();
+        ack[3] = fcs[0];
+        ack[4] = fcs[1];
+        let ack_pkt = RfPacket::from_parts(SHARED_CHANNEL, RF_DEFAULT_RSSI, &ack).unwrap();
+
+        state.advance_clock_with_hub(now_us + 200, Some(&mut hub));
+        state.handle_rf_rx(&ack_pkt, now_us + 200, &mut hub);
+
+        // Arbiter must be released immediately on matching ACK.
+        assert!(
+            !state.rcp.arbiter().is_busy(now_us + 200),
+            "arbiter should be released immediately once matching ACK is received"
         );
     }
 }

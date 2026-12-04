@@ -21,7 +21,7 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
 use crate::arbiter::{
-    ArbiterDecision, ArbiterError, CcaFailureOutcome, TxArbiter, TxPriority,
+    ArbiterDecision, ArbiterError, CcaFailureOutcome, TxArbiter, TxPriority, TxRequest,
     DEFAULT_MAX_CSMA_RETRIES, DEFAULT_QUEUE_CAP,
 };
 use crate::hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US};
@@ -1331,6 +1331,27 @@ impl<H: RadioHal> MultipanRcp<H> {
     }
 
     #[inline]
+    fn record_tx_header_metadata(&mut self, req: &TxRequest) {
+        self.last_tx_header_updated = req.header_updated;
+        if req.header_updated {
+            if let Ok(parsed) = parse_frame(req.frame_bytes()) {
+                if let Some(aux) = parsed.aux_security {
+                    self.last_tx_frame_counter = aux.frame_counter.unwrap_or(0);
+                    self.last_tx_key_id = match aux.key_id {
+                        KeyIdentifier::KeyIndex(k) => k,
+                        KeyIdentifier::KeySource4Index { key_index, .. }
+                        | KeyIdentifier::KeySource8Index { key_index, .. } => key_index,
+                        KeyIdentifier::Implicit => 0,
+                    };
+                    return;
+                }
+            }
+        }
+        self.last_tx_key_id = 0;
+        self.last_tx_frame_counter = 0;
+    }
+
+    #[inline]
     fn poll_tx_inner(&mut self) -> TxPollOutcome {
         let now = self.hal.now_us();
         match self.arbiter.poll_next(now) {
@@ -1371,31 +1392,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                         );
                         self.arbiter.mark_tx_started(req.iid, until);
                         self.telemetry.tx_frames += 1;
-                        self.last_tx_header_updated = req.header_updated;
-                        if req.header_updated {
-                            if let Ok(parsed) = parse_frame(req.frame_bytes()) {
-                                if let Some(aux) = parsed.aux_security {
-                                    self.last_tx_frame_counter = aux.frame_counter.unwrap_or(0);
-                                    self.last_tx_key_id = match aux.key_id {
-                                        KeyIdentifier::KeyIndex(k) => k,
-                                        KeyIdentifier::KeySource4Index { key_index, .. }
-                                        | KeyIdentifier::KeySource8Index { key_index, .. } => {
-                                            key_index
-                                        }
-                                        KeyIdentifier::Implicit => 0,
-                                    };
-                                } else {
-                                    self.last_tx_key_id = 0;
-                                    self.last_tx_frame_counter = 0;
-                                }
-                            } else {
-                                self.last_tx_key_id = 0;
-                                self.last_tx_frame_counter = 0;
-                            }
-                        } else {
-                            self.last_tx_key_id = 0;
-                            self.last_tx_frame_counter = 0;
-                        }
+                        self.record_tx_header_metadata(&req);
                         TxPollOutcome::Transmitted {
                             iid: req.iid,
                             tid: req.tid,
@@ -1409,7 +1406,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                             }
                         }
                         CcaFailureOutcome::RetriesExhausted { iid, tid } => {
-                            self.last_tx_header_updated = req.header_updated;
+                            self.record_tx_header_metadata(&req);
                             TxPollOutcome::ChannelAccessFailure { iid, tid }
                         }
                     },
@@ -1419,7 +1416,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                         if matches!(err, HalError::RadioBusy) {
                             let _ = self.arbiter.requeue_front(req);
                         } else {
-                            self.last_tx_header_updated = req.header_updated;
+                            self.record_tx_header_metadata(&req);
                         }
                         TxPollOutcome::HalError { iid, tid, err }
                     }
@@ -2197,9 +2194,14 @@ impl<H: RadioHal> MultipanRcp<H> {
                 } else {
                     (payload, None, true, DEFAULT_MAX_CSMA_RETRIES)
                 };
+                let priority = if iid == Iid::Thread && tx_time_us.is_some() {
+                    TxPriority::High
+                } else {
+                    TxPriority::Normal
+                };
                 match self.arbiter.enqueue_raw_with_meta(
                     iid,
-                    TxPriority::Normal,
+                    priority,
                     psdu,
                     tx_time_us,
                     tid,

@@ -763,12 +763,24 @@ impl StormShaper {
         )
     }
 
+    fn cancel_on_off_unicasts(&mut self, short_addr: u16) {
+        if !self.in_flight.is_empty() {
+            self.in_flight
+                .retain(|_, tx| !(tx.dst_addr == short_addr && tx.cluster_id == CLUSTER_ON_OFF));
+        }
+        if !self.unicast_queue.is_empty() {
+            self.unicast_queue
+                .retain(|tx| !(tx.dst_addr == short_addr && tx.cluster_id == CLUSTER_ON_OFF));
+        }
+    }
+
     /// Enqueue a light `OnOff` command into the coalescing window.
     ///
     /// Returns `false` if deduplicated because the light is freshly known (within `state_ttl_us`)
     /// to be in state `on`.
     #[inline]
     pub fn enqueue_light_on_off(&mut self, short_addr: u16, on: bool, now_us: u64) -> bool {
+        self.cancel_on_off_unicasts(short_addr);
         if self.is_fresh_state_match(short_addr, on, now_us) {
             self.pending_on_off.remove(short_addr);
             if self.pending_on_off.is_empty() {
@@ -805,6 +817,14 @@ impl StormShaper {
         profile_id: u16,
         payload: Vec<u8>,
     ) {
+        // Supersede any un-ACKed in-flight transaction to the same endpoint & cluster so stale
+        // retries cannot rubber-band sliders or reverse newer commands.
+        if !self.in_flight.is_empty() {
+            self.in_flight.retain(|_, tx| {
+                !(tx.dst_addr == dst_addr && tx.dst_ep == dst_ep && tx.cluster_id == cluster_id)
+            });
+        }
+
         // Deduplicate against queued (untransmitted) unicast to the same endpoint & cluster.
         if let Some(existing) = self
             .unicast_queue
@@ -1113,6 +1133,20 @@ impl StormShaper {
                     self.stats.coalesced_commands_saved += (matched.saturating_sub(1)) as u64;
                     out.push_groupcast(gid, target_on);
                     self.schedule_group_verifications(gid, target_on, now_us);
+                    if let Some(members) = self.groups.get(&gid) {
+                        if !self.in_flight.is_empty() {
+                            self.in_flight.retain(|_, tx| {
+                                !(tx.cluster_id == CLUSTER_ON_OFF
+                                    && members.binary_search(&tx.dst_addr).is_ok())
+                            });
+                        }
+                        if !self.unicast_queue.is_empty() {
+                            self.unicast_queue.retain(|tx| {
+                                !(tx.cluster_id == CLUSTER_ON_OFF
+                                    && members.binary_search(&tx.dst_addr).is_ok())
+                            });
+                        }
+                    }
                     if matched == targets.len() {
                         targets.clear();
                         break;

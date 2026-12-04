@@ -3760,11 +3760,15 @@ mod tests {
             }
         );
         let tx2 = host.tick(2_100);
-        assert_eq!(tx2.len(), 1);
+        assert_eq!(tx2.len(), 2);
         assert_eq!(
             decode_spinel_frame(&tx2[0]).unwrap().payload,
             psdu2.as_slice()
         );
+        let rm_ext = decode_spinel_frame(&tx2[1]).unwrap();
+        assert_eq!(rm_ext.cmd, SpinelCmd::PropValueRemove);
+        assert_eq!(rm_ext.prop, Some(SpinelProp::MacSrcMatchExtEntries));
+        assert_eq!(rm_ext.payload, &child_ieee.to_be_bytes());
 
         // Queue now empty -> frame_sent = false, no TX emitted.
         let poll3 = build_data_req(child_ieee, 3);
@@ -4464,11 +4468,19 @@ mod tests {
             }
         );
         let delivered = host.tick(t0 + MAC_TRANSACTION_PERSISTENCE_TIME_US - 1);
-        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered.len(), 3);
         let del_sp = decode_spinel_frame(&delivered[0]).unwrap();
         assert_eq!(del_sp.cmd, SpinelCmd::PropValueSet);
         assert_eq!(del_sp.prop, Some(SpinelProp::StreamRaw));
         assert_eq!(del_sp.payload, fresh_psdu.as_slice());
+        let del_rm_short = decode_spinel_frame(&delivered[1]).unwrap();
+        assert_eq!(del_rm_short.cmd, SpinelCmd::PropValueRemove);
+        assert_eq!(del_rm_short.prop, Some(SpinelProp::MacSrcMatchShortEntries));
+        assert_eq!(del_rm_short.payload, &child_short.to_le_bytes());
+        let del_rm_ext = decode_spinel_frame(&delivered[2]).unwrap();
+        assert_eq!(del_rm_ext.cmd, SpinelCmd::PropValueRemove);
+        assert_eq!(del_rm_ext.prop, Some(SpinelProp::MacSrcMatchExtEntries));
+        assert_eq!(del_rm_ext.payload, &child_ieee.to_be_bytes());
 
         // 2. Entry unpolled past 7_680_000 us is purged by tick(now_us), emits
         //    PropValueRemove(MacSrcMatchShortEntries, child_short) (+ ext entry),
@@ -4528,5 +4540,295 @@ mod tests {
         assert_eq!(late_short.cmd, SpinelCmd::PropValueRemove);
         assert_eq!(late_short.prop, Some(SpinelProp::MacSrcMatchShortEntries));
         assert_eq!(late_short.payload, &child_short.to_le_bytes());
+    }
+
+    #[test]
+    fn in_flight_slider_and_on_off_superseded_by_newer_command() {
+        let mut shaper = StormShaper::new(StormShaperConfig::default());
+
+        // 1. Brightness slider (CLUSTER_LEVEL_CONTROL): newer 90% command cancels un-ACKed 10%
+        //    in-flight transaction so it cannot rubber-band at aps_ack_timeout_us (1,500 ms).
+        let lvl_10 = build_zcl_move_to_level_with_on_off(1, 25, 0);
+        let lvl_90 = build_zcl_move_to_level_with_on_off(2, 230, 0);
+        shaper.enqueue_unicast(
+            0x5001,
+            1,
+            1,
+            CLUSTER_LEVEL_CONTROL,
+            PROFILE_HA,
+            lvl_10.clone(),
+        );
+        let tx_initial = shaper.tick(0);
+        assert_eq!(tx_initial.len(), 1);
+        assert_eq!(shaper.in_flight_count(), 1);
+
+        // User drags slider to 90% at 500 ms while 10% is still un-ACKed in-flight.
+        shaper.enqueue_unicast(
+            0x5001,
+            1,
+            1,
+            CLUSTER_LEVEL_CONTROL,
+            PROFILE_HA,
+            lvl_90.clone(),
+        );
+        assert_eq!(shaper.in_flight_count(), 0);
+
+        let tx_90 = shaper.tick(500_000);
+        assert_eq!(tx_90.len(), 1);
+        match &tx_90[0] {
+            ScheduledTx::Unicast(u) => assert_eq!(u.payload, lvl_90),
+            other => panic!("expected 90% unicast, got {other:?}"),
+        }
+        assert_eq!(shaper.in_flight_count(), 1);
+
+        // At 1,500 ms (when old 10% would have retried), NOTHING is emitted!
+        assert!(shaper.tick(1_500_000).is_empty());
+        assert_eq!(shaper.stats().aps_retries_sent, 0);
+
+        // At 2,000 ms (500 ms + 1,500 ms), only the 90% command retries.
+        let retry_90 = shaper.tick(2_000_000);
+        assert_eq!(retry_90.len(), 1);
+        match &retry_90[0] {
+            ScheduledTx::Unicast(u) => assert_eq!(u.payload, lvl_90),
+            other => panic!("expected 90% retry, got {other:?}"),
+        }
+        assert_eq!(shaper.stats().aps_retries_sent, 1);
+
+        // 2. On/Off unicast superseded by newer enqueue_light_on_off(Off).
+        let mut shaper2 = StormShaper::new(StormShaperConfig::default());
+        assert!(shaper2.enqueue_light_on_off(0x5002, true, 0));
+        let tx_on = shaper2.tick(100_000);
+        assert_eq!(tx_on.len(), 1);
+        assert_eq!(shaper2.in_flight_count(), 1);
+
+        // Newer Off arrives at 200 ms -> immediately cancels in-flight On!
+        assert!(shaper2.enqueue_light_on_off(0x5002, false, 200_000));
+        assert_eq!(shaper2.in_flight_count(), 0);
+
+        // Coalescer flushes Off at 300 ms.
+        let tx_off = shaper2.tick(300_000);
+        assert_eq!(tx_off.len(), 1);
+        match &tx_off[0] {
+            ScheduledTx::Unicast(u) => {
+                let (_, cmd) = parse_zcl_on_off(&u.payload).unwrap();
+                assert_eq!(cmd, OnOffCmd::Off);
+            }
+            other => panic!("expected Off unicast, got {other:?}"),
+        }
+        // At 1,600 ms (100 ms + 1,500 ms), old On must NOT retransmit!
+        assert!(shaper2.tick(1_600_000).is_empty());
+
+        // 3. GroupcastOnOff cancels stale in-flight and queued CLUSTER_ON_OFF unicasts for
+        //    group members (even members not directly passed to enqueue_light_on_off because
+        //    they were freshly known to be in the target state) without touching other clusters.
+        let mut shaper3 = StormShaper::new(StormShaperConfig::default());
+        shaper3.register_group(0x1010, [0x6001, 0x6002, 0x6003]);
+        // Member 0x6001 has a stale in-flight OnOff unicast AND an unrelated LevelControl unicast.
+        shaper3.enqueue_unicast(
+            0x6001,
+            1,
+            1,
+            CLUSTER_ON_OFF,
+            PROFILE_HA,
+            build_zcl_on_off(1, OnOffCmd::On),
+        );
+        shaper3.enqueue_unicast(
+            0x6001,
+            1,
+            1,
+            CLUSTER_LEVEL_CONTROL,
+            PROFILE_HA,
+            lvl_90.clone(),
+        );
+        assert_eq!(shaper3.tick(0).len(), 1); // 0x6001 OnOff now in-flight
+        assert_eq!(shaper3.tick(20_000).len(), 1); // 0x6001 LevelControl now in-flight
+        assert_eq!(shaper3.in_flight_count(), 2);
+
+        // Mark 0x6001 as freshly known Off (so 0x6002 + 0x6003 coalesce safely into Group 0x1010 Off
+        // without enqueue_light_on_off ever being called for 0x6001).
+        shaper3.update_light_state_at(0x6001, false, 50_000);
+        assert!(shaper3.enqueue_light_on_off(0x6002, false, 50_000));
+        assert!(shaper3.enqueue_light_on_off(0x6003, false, 52_000));
+
+        let gc = shaper3.tick(160_000);
+        assert_eq!(
+            gc,
+            vec![ScheduledTx::GroupcastOnOff {
+                group_id: 0x1010,
+                on: false,
+            }]
+        );
+        // 0x6001's stale CLUSTER_ON_OFF in-flight was cancelled by the Groupcast, while its
+        // CLUSTER_LEVEL_CONTROL transaction remains intact!
+        assert_eq!(shaper3.in_flight_count(), 1);
+        // At 1,500 ms (when 0x6001's OnOff would have retried), nothing retries.
+        assert!(shaper3.tick(1_500_000).is_empty());
+        // At 1,520 ms (20 ms + 1,500 ms), only LevelControl retries.
+        let lvl_retry = shaper3.tick(1_520_000);
+        assert_eq!(lvl_retry.len(), 1);
+        match &lvl_retry[0] {
+            ScheduledTx::Unicast(u) => assert_eq!(u.cluster_id, CLUSTER_LEVEL_CONTROL),
+            other => panic!("expected LevelControl retry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn indirect_tx_delivery_of_last_frame_clears_fpb_and_uses_last_tick_us() {
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        // Advance uptime past 7.68 s to 10_000_000 us.
+        let uptime: u64 = 10_000_000;
+        assert!(host.tick(uptime).is_empty());
+
+        let child_short: u16 = 0x4343;
+        let child_ieee: u64 = DEVICE_IEEE + 7;
+
+        // Register child short <-> IEEE mapping via ZDO Device_annce.
+        let annce = DeviceAnnce {
+            tsn: 1,
+            nwk_addr: child_short,
+            ieee_addr: child_ieee,
+            capability: 0b0000_0000,
+        };
+        let mut zdo_aps =
+            ApsHeader::zdo(ApsDeliveryMode::Broadcast, ZDO_DEVICE_ANNCE, 1, false).encode();
+        zdo_aps.extend_from_slice(&annce.encode());
+        let annce_rx = wrap_device_spinel_data(
+            0x1A62,
+            child_short,
+            child_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Data,
+            &zdo_aps,
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&annce_rx, uptime).unwrap(),
+            HostEvent::DeviceAnnounced(annce)
+        );
+
+        // Enqueue via enqueue_indirect_tx (no explicit timestamp) -> must stamp last_tick_us (10_000_000).
+        let psdu = vec![0x41, 0x88, 0x55, 0xCA, 0xFE];
+        host.enqueue_indirect_tx(child_ieee, psdu.clone());
+
+        // Must survive up to 10_000_000 + 7_680_000 - 1 us without premature expiry!
+        let just_before_expiry = uptime + MAC_TRANSACTION_PERSISTENCE_TIME_US - 1;
+        assert!(host.tick(just_before_expiry).is_empty());
+
+        // Delivering the last indirect TX frame via MAC Data Request must emit StreamRaw +
+        // PropValueRemove for both MacSrcMatchShortEntries and MacSrcMatchExtEntries to clear FPB.
+        let poll_builder = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::MacCommand,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(1),
+            dst_pan_id: Some(0x1A62),
+            dst_addr: Addr::Short(COORDINATOR_SHORT_ADDR),
+            src_pan_id: None,
+            src_addr: Addr::Short(child_short),
+            aux_security: None,
+            header_ies: &[],
+            payload: &[MAC_CMD_DATA_REQUEST],
+        };
+        let mut poll_psdu = [0u8; MAX_PSDU_LEN];
+        let poll_len = build_frame(&poll_builder, &mut poll_psdu).unwrap();
+        let poll_sp = SpinelFrame {
+            header: SpinelHeader::new(Iid::Zigbee, 0),
+            cmd: SpinelCmd::PropValueIs,
+            prop: Some(SpinelProp::StreamRaw),
+            payload: &poll_psdu[..poll_len],
+        };
+        let mut poll_raw = vec![0u8; poll_len + 16];
+        let poll_sp_len = encode_spinel_frame(&poll_sp, &mut poll_raw).unwrap();
+        poll_raw.truncate(poll_sp_len);
+
+        assert_eq!(
+            host.handle_spinel_rx(&poll_raw, just_before_expiry)
+                .unwrap(),
+            HostEvent::IndirectPoll {
+                device_ieee: child_ieee,
+                frame_sent: true,
+            }
+        );
+        let delivered = host.tick(just_before_expiry);
+        assert_eq!(delivered.len(), 3);
+        let d0 = decode_spinel_frame(&delivered[0]).unwrap();
+        assert_eq!(d0.cmd, SpinelCmd::PropValueSet);
+        assert_eq!(d0.prop, Some(SpinelProp::StreamRaw));
+        assert_eq!(d0.payload, psdu.as_slice());
+
+        let d1 = decode_spinel_frame(&delivered[1]).unwrap();
+        assert_eq!(d1.cmd, SpinelCmd::PropValueRemove);
+        assert_eq!(d1.prop, Some(SpinelProp::MacSrcMatchShortEntries));
+        assert_eq!(d1.payload, &child_short.to_le_bytes());
+
+        let d2 = decode_spinel_frame(&delivered[2]).unwrap();
+        assert_eq!(d2.cmd, SpinelCmd::PropValueRemove);
+        assert_eq!(d2.prop, Some(SpinelProp::MacSrcMatchExtEntries));
+        assert_eq!(d2.payload, &child_ieee.to_be_bytes());
+
+        // Verify enqueue_indirect_tx expires exactly at last_tick_us + MAC_TRANSACTION_PERSISTENCE_TIME_US.
+        let t2 = 20_000_000u64;
+        assert!(host.tick(t2).is_empty());
+        host.enqueue_indirect_tx(child_ieee, vec![0x41, 0x88, 0x66, 0xDE, 0xAD]);
+        assert!(host
+            .tick(t2 + MAC_TRANSACTION_PERSISTENCE_TIME_US - 1)
+            .is_empty());
+        let expired = host.tick(t2 + MAC_TRANSACTION_PERSISTENCE_TIME_US);
+        assert_eq!(expired.len(), 2);
+        assert_eq!(
+            decode_spinel_frame(&expired[0]).unwrap().prop,
+            Some(SpinelProp::MacSrcMatchShortEntries)
+        );
+        assert_eq!(
+            decode_spinel_frame(&expired[1]).unwrap().prop,
+            Some(SpinelProp::MacSrcMatchExtEntries)
+        );
+
+        // Verify purge_device_state (NWK Leave with rejoin=false) also clears FPB when indirect TX was queued.
+        let t3 = 30_000_000u64;
+        assert!(host.tick(t3).is_empty());
+        host.enqueue_indirect_tx(child_ieee, vec![0x41, 0x88, 0x77, 0xBE, 0xEF]);
+        let leave_wire = build_leave_cmd(&LeaveCmd {
+            remove_children: false,
+            request: false,
+            rejoin: false,
+        });
+        let leave_rx = wrap_device_spinel_data(
+            0x1A62,
+            child_short,
+            child_ieee,
+            &TEST_NWK_KEY,
+            2,
+            NwkFrameType::Command,
+            &leave_wire,
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&leave_rx, t3 + 1_000).unwrap(),
+            HostEvent::DeviceLeft {
+                short_addr: child_short,
+                ieee: child_ieee,
+            }
+        );
+        let leave_tx = host.tick(t3 + 1_000);
+        assert_eq!(leave_tx.len(), 2);
+        let l0 = decode_spinel_frame(&leave_tx[0]).unwrap();
+        assert_eq!(l0.cmd, SpinelCmd::PropValueRemove);
+        assert_eq!(l0.prop, Some(SpinelProp::MacSrcMatchShortEntries));
+        assert_eq!(l0.payload, &child_short.to_le_bytes());
+        let l1 = decode_spinel_frame(&leave_tx[1]).unwrap();
+        assert_eq!(l1.cmd, SpinelCmd::PropValueRemove);
+        assert_eq!(l1.prop, Some(SpinelProp::MacSrcMatchExtEntries));
+        assert_eq!(l1.payload, &child_ieee.to_be_bytes());
     }
 }
