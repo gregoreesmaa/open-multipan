@@ -52,6 +52,7 @@ run_suite "Wireshark tshark Oracle" "run_tshark_oracle.sh" || true
 run_suite "Dual-Host Torture (OTBR + ZoH)" "run_dual_host_torture.sh" || true
 run_suite "4-Container Mesh + SED + PCAP" "run_mesh_sed_e2e.sh" || true
 run_suite "Thread Leader Failover + SED" "run_leader_failover_e2e.sh" || true
+run_suite "5-Container Real-World Chaos" "run_realworld_chaos_e2e.sh" || true
 
 echo ""
 echo "================================================================"

@@ -29,6 +29,8 @@ pub const IE_ID_HEADER_TERM_2: u8 = 0x7F;
 pub enum FrameError {
     /// Input slice is too short for the expected header/body/FCS.
     TooShort,
+    /// Frame length exceeds [`MAX_PSDU_LEN`] (127 bytes, including 2-byte FCS).
+    TooLong,
     /// Trailing 2-byte IEEE 802.15.4 FCS mismatch.
     InvalidFcs,
     /// Unsupported or reserved frame type bits.
@@ -59,6 +61,7 @@ impl core::fmt::Display for FrameError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::TooShort => f.write_str("IEEE 802.15.4 frame too short"),
+            Self::TooLong => f.write_str("IEEE 802.15.4 frame exceeds maximum PSDU length"),
             Self::InvalidFcs => f.write_str("IEEE 802.15.4 FCS mismatch"),
             Self::InvalidFrameType => f.write_str("invalid IEEE 802.15.4 frame type"),
             Self::InvalidFrameVersion => f.write_str("invalid IEEE 802.15.4 frame version"),
@@ -682,6 +685,9 @@ pub fn parse_frame(bytes: &[u8]) -> Result<ParsedFrame<'_>, FrameError> {
     if bytes.len() < 4 {
         return Err(FrameError::TooShort);
     }
+    if bytes.len() > MAX_PSDU_LEN {
+        return Err(FrameError::TooLong);
+    }
     if !verify_ieee802154_fcs(bytes) {
         return Err(FrameError::InvalidFcs);
     }
@@ -894,7 +900,10 @@ pub fn build_frame(frame: &FrameBuilder<'_>, out: &mut [u8]) -> Result<usize, Fr
     let total = pos
         .checked_add(frame.payload.len())
         .and_then(|n| n.checked_add(2))
-        .ok_or(FrameError::BufferTooSmall)?;
+        .ok_or(FrameError::TooLong)?;
+    if total > MAX_PSDU_LEN {
+        return Err(FrameError::TooLong);
+    }
     if out.len() < total {
         return Err(FrameError::BufferTooSmall);
     }
@@ -1057,7 +1066,10 @@ pub fn build_enh_ack_with_cipher<S: Copy + Into<Option<u8>>>(
     let total_len = mhr_len
         .checked_add(params.payload.len())
         .and_then(|n| n.checked_add(mic_len + 2))
-        .ok_or(FrameError::BufferTooSmall)?;
+        .ok_or(FrameError::TooLong)?;
+    if total_len > MAX_PSDU_LEN {
+        return Err(FrameError::TooLong);
+    }
 
     if out.len() < total_len {
         return Err(FrameError::BufferTooSmall);
@@ -2116,5 +2128,34 @@ mod tests {
             let _ = parse_header_prefix(&fuzz_buf[..n]);
             let _ = parse_frame(&fuzz_buf[..n]);
         }
+    }
+
+    #[test]
+    fn enh_ack_enforces_max_psdu_len() {
+        // MHR = 2(FCF) + 1(Seq) + 2(DstPAN) + 2(DstShort) = 7B; FCS = 2B => max payload = 118B
+        let payload_118 = [0x3Cu8; 118];
+        let params_127 = EnhAckParams {
+            seq_num: Some(0x55),
+            frame_pending: false,
+            dst_pan_id: Some(0x1234),
+            dst_addr: Addr::Short(0x0001),
+            csl_ie: None,
+            security: None,
+            payload: &payload_118,
+        };
+        let mut out = [0u8; 256];
+        let n = build_enh_ack_with_cipher(&params_127, None, &mut out).unwrap();
+        assert_eq!(n, MAX_PSDU_LEN);
+        assert!(parse_frame(&out[..n]).is_ok());
+
+        let payload_119 = [0x3Cu8; 119]; // 7 + 119 + 2 = 128 > MAX_PSDU_LEN
+        let params_128 = EnhAckParams {
+            payload: &payload_119,
+            ..params_127
+        };
+        assert_eq!(
+            build_enh_ack_with_cipher(&params_128, None, &mut out),
+            Err(FrameError::TooLong)
+        );
     }
 }

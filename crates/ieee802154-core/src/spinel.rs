@@ -635,6 +635,9 @@ pub fn decode_uint21(data: &[u8]) -> Result<(u32, usize), SpinelError> {
             return Err(SpinelError::TooShort);
         }
         let b = data[i];
+        if i > 0 && b == 0 {
+            return Err(SpinelError::InvalidUint21);
+        }
         val |= ((b & 0x7F) as u32) << (7 * i);
         if (b & 0x80) == 0 {
             return Ok((val, i + 1));
