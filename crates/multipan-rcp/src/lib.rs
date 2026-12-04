@@ -32,9 +32,9 @@ pub use rcp::{
     PHY_CHANNELS_24GHZ, RCP_API_VERSION, RCP_MIN_HOST_API_VERSION, RCP_RADIO_CAPS,
     SPINEL_CAP_802_15_4_2450MHZ_OQPSK, SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW,
     SPINEL_INTERFACE_TYPE_802_15_4, SPINEL_RCP_API_VERSION, SPINEL_RESET_STACK,
-    SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_INVALID_ARGUMENT, SPINEL_STATUS_NOMEM,
-    SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK, SPINEL_STATUS_RESET_SOFTWARE,
-    SPINEL_STATUS_UNIMPLEMENTED,
+    SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_FAILURE, SPINEL_STATUS_INVALID_ARGUMENT,
+    SPINEL_STATUS_INVALID_STATE, SPINEL_STATUS_NOMEM, SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK,
+    SPINEL_STATUS_RESET_SOFTWARE, SPINEL_STATUS_UNIMPLEMENTED,
 };
 pub use src_match::{MatchAddr, MatchKey, SourceMatchTable, SrcMatchError};
 
@@ -2487,22 +2487,22 @@ mod tests {
         );
         assert_eq!(decode_eui64_be(hw_dec.payload), Ok(hw_eui));
 
-        // 2. SET/GET SPINEL_PROP_MAC_15_4_LADDR (52) uses little-endian wire order
-        //    to match MacSrcMatchExtEntries and OTA frame.rs extended addresses.
+        // 2. SET/GET SPINEL_PROP_MAC_15_4_LADDR (52) uses Spinel EUI-64 big-endian byte order
+        //    (SPINEL_DATATYPE_EUI64_S, matching OpenThread otbr-agent).
         let set_resp = rcp
             .handle_spinel_frame(&spinel_cmd(
                 Iid::Thread,
                 2,
                 SpinelCmd::PropValueSet,
                 Some(SpinelProp::Mac154Laddr),
-                &laddr_eui.to_le_bytes(),
+                &laddr_eui.to_be_bytes(),
             ))
             .unwrap();
         let set_dec = decode_spinel_frame(set_resp.as_bytes()).unwrap();
         assert_eq!(set_dec.prop, Some(SpinelProp::Mac154Laddr));
         assert_eq!(
             set_dec.payload,
-            &[0x44, 0xDD, 0x33, 0xCC, 0x22, 0xBB, 0x11, 0xAA]
+            &[0xAA, 0x11, 0xBB, 0x22, 0xCC, 0x33, 0xDD, 0x44]
         );
         assert_eq!(rcp.pan_config(Iid::Thread).unwrap().ext_addr, laddr_eui);
 
@@ -2516,7 +2516,7 @@ mod tests {
             ))
             .unwrap();
         let get_dec = decode_spinel_frame(get_resp.as_bytes()).unwrap();
-        assert_eq!(get_dec.payload, &laddr_eui.to_le_bytes());
+        assert_eq!(get_dec.payload, &laddr_eui.to_be_bytes());
 
         // 3. GET SPINEL_PROP_CAPS (5) advertises 2.4GHz O-QPSK (18), CONFIG_RADIO (34), MAC_RAW (513).
         assert_eq!(SPINEL_CAP_CONFIG_RADIO, 34);
@@ -3526,5 +3526,310 @@ mod tests {
         assert_eq!(decoded.prop, Some(SpinelProp::LastStatus));
         assert_eq!(decoded.payload, &[SPINEL_STATUS_CCA_FAILURE, 0, 0]);
         assert_eq!(rcp.arbiter().pending_count(Iid::Zigbee), 0);
+    }
+
+    #[test]
+    fn stream_raw_tx_ot_meta_encrypts_stamps_fc_mic_fcs_and_sets_header_updated() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        let key: [u8; 16] = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
+            0xEE, 0xFF,
+        ];
+        let src_ext: u64 = 0xDEAD_BEEF_CAFE_0042;
+        let dst_ext: u64 = 0x1122_3344_5566_7788;
+        let initial_fc: u32 = 0x0000_0042;
+
+        // Configure Thread PAN via Spinel (including RcpMacKey, RcpMacFrameCounter, Mac154Laddr, MacRawStreamEnabled).
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &0xB18Fu16.to_le_bytes(),
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154Laddr),
+            &src_ext.to_be_bytes(),
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacRawStreamEnabled),
+            &[1],
+        ))
+        .unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            4,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::RcpMacFrameCounter),
+            &initial_fc.to_le_bytes(),
+        ))
+        .unwrap();
+
+        let mut key_payload = [0u8; 2 + (2 + 16) * 3];
+        key_payload[0] = 1; // key_id_mode = KeyIndex
+        key_payload[1] = 3; // key_id = 3
+        key_payload[2..4].copy_from_slice(&16u16.to_le_bytes());
+        key_payload[4..20].copy_from_slice(&[0xAA; 16]); // prev
+        key_payload[20..22].copy_from_slice(&16u16.to_le_bytes());
+        key_payload[22..38].copy_from_slice(&key); // curr
+        key_payload[38..40].copy_from_slice(&16u16.to_le_bytes());
+        key_payload[40..56].copy_from_slice(&[0xBB; 16]); // next
+        let key_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                5,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::RcpMacKey),
+                &key_payload,
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(key_resp.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_OK]
+        );
+
+        // Build plaintext IEEE 802.15.4-2015 secured frame with placeholder FC=0, 4-byte reserved MIC,
+        // and garbage placeholder FCS (matching how otbr-agent sends unencrypted TX frames).
+        let plaintext = b"thread-otbr-tx-sec-payload";
+        let mut payload_with_mic_space = Vec::with_capacity(plaintext.len() + 4);
+        payload_with_mic_space.extend_from_slice(plaintext);
+        payload_with_mic_space.extend_from_slice(&[0u8; 4]);
+
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Extended,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(0x33),
+            dst_pan_id: None,
+            dst_addr: Addr::Extended(dst_ext),
+            src_pan_id: None,
+            src_addr: Addr::Extended(src_ext),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(3),
+                frame_counter: Some(0), // placeholder to be stamped by RCP
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: &payload_with_mic_space,
+        };
+        let mut raw_tx = [0u8; 127];
+        let raw_len = build_frame(&fb, &mut raw_tx).unwrap();
+        // Corrupt trailing 2-byte FCS to prove RCP does not require valid input FCS and stamps a fresh one.
+        raw_tx[raw_len - 2] = 0xDE;
+        raw_tx[raw_len - 1] = 0xAD;
+
+        let tx_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 3,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: false,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut spinel_payload = [0u8; 160];
+        let sp_len =
+            encode_stream_raw_tx(&raw_tx[..raw_len], &tx_meta, &mut spinel_payload).unwrap();
+        let set_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                7,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &spinel_payload[..sp_len],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(set_resp.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_OK]
+        );
+        // Frame counter must have advanced monotonically from initial_fc -> initial_fc + 1.
+        assert_eq!(
+            rcp.pan_config(Iid::Thread).unwrap().frame_counter,
+            initial_fc + 1
+        );
+
+        let mut tx_done = [0u8; 64];
+        let (outcome, written) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            outcome,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 7,
+            }
+        );
+        let n = written.expect("Transmitted must emit TX-done Spinel frame");
+        let done_dec = decode_spinel_frame(&tx_done[..n]).unwrap();
+        assert_eq!(done_dec.header.iid, Iid::Thread);
+        assert_eq!(done_dec.header.tid, 7);
+        assert_eq!(done_dec.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(done_dec.payload[..3], [SPINEL_STATUS_OK, 0, 1]);
+        assert_eq!(
+            &done_dec.payload[done_dec.payload.len() - 5..],
+            &[3, 0x42, 0, 0, 0]
+        );
+        assert_eq!(rcp.last_tx_sec_meta(), (true, 3, 0x42));
+        assert!(rcp.last_tx_header_updated());
+
+        // Inspect transmitted on-air frame: valid FCS, stamped FC, encrypted payload, valid MIC.
+        assert_eq!(rcp.hal().tx_log.len(), 1);
+        let on_air = &rcp.hal().tx_log[0].frame;
+        assert_eq!(on_air.len(), raw_len);
+
+        let parsed = parse_frame(on_air).expect("on-air frame must have valid FCS and header");
+        let aux = parsed.aux_security.expect("AuxSecurityHeader present");
+        assert_eq!(aux.sec_level, SecurityLevel::EncMic32);
+        assert_eq!(aux.frame_counter, Some(initial_fc));
+        assert_eq!(aux.key_id, KeyIdentifier::KeyIndex(3));
+        assert_eq!(parsed.payload.len(), plaintext.len());
+        assert_eq!(parsed.mic.len(), 4);
+        assert_ne!(parsed.payload, plaintext, "payload must be encrypted");
+
+        // Decrypt with peer key and verify exact plaintext + MIC authentication.
+        let nonce = build_nonce(src_ext, initial_fc, SecurityLevel::EncMic32);
+        let aad = &on_air[..parsed.mhr_len];
+        let mut decrypted = parsed.payload.to_vec();
+        ccm_star_decrypt(
+            &key,
+            &nonce,
+            aad,
+            &mut decrypted,
+            parsed.mic,
+            SecurityLevel::EncMic32,
+        )
+        .expect("CCM* decryption and MIC verification must succeed");
+        assert_eq!(decrypted.as_slice(), plaintext);
+    }
+
+    #[test]
+    fn stream_raw_tx_ot_meta_security_processed_preserves_payload_stamps_fcs_and_clears_header_updated(
+    ) {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(20_000));
+        let key = [0x77u8; 16];
+        let src_ext: u64 = 0x1020_3040_5060_7080;
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.ext_addr = src_ext;
+            pan.enabled = true;
+            pan.security_key = Some(key);
+            pan.key_index = 1;
+            pan.frame_counter = 100;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        // Pre-encrypted secured frame with arbitrary ciphertext + MIC bytes and invalid FCS placeholder.
+        let pre_encrypted_body = [0xCA, 0xFE, 0xBA, 0xBE, 0x11, 0x22, 0x33, 0x44, 0x99, 0x88];
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x12),
+            dst_pan_id: Some(0xB18F),
+            dst_addr: Addr::Short(0xFFFF),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x0400),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(1),
+                frame_counter: Some(77),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: &pre_encrypted_body,
+        };
+        let mut raw_tx = [0u8; 127];
+        let raw_len = build_frame(&fb, &mut raw_tx).unwrap();
+        let expected_fcs = [raw_tx[raw_len - 2], raw_tx[raw_len - 1]];
+        // Replace FCS with zero placeholder as otbr-agent does before sending to RCP.
+        raw_tx[raw_len - 2] = 0x00;
+        raw_tx[raw_len - 1] = 0x00;
+
+        let tx_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: true,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut spinel_payload = [0u8; 160];
+        let sp_len =
+            encode_stream_raw_tx(&raw_tx[..raw_len], &tx_meta, &mut spinel_payload).unwrap();
+        let set_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                9,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &spinel_payload[..sp_len],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(set_resp.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_OK]
+        );
+        // Frame counter must NOT be touched when is_security_processed = true.
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 100);
+
+        let mut tx_done = [0u8; 64];
+        let (outcome, written) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            outcome,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 9,
+            }
+        );
+        let n = written.expect("Transmitted must emit TX-done Spinel frame");
+        let done_dec = decode_spinel_frame(&tx_done[..n]).unwrap();
+        assert_eq!(
+            done_dec.payload,
+            &[SPINEL_STATUS_OK, 0, 0],
+            "header_updated must be 0 when security was already processed"
+        );
+        assert!(!rcp.last_tx_header_updated());
+
+        // On-air frame must preserve header & pre-encrypted payload verbatim and have valid FCS stamped.
+        let on_air = &rcp.hal().tx_log[0].frame;
+        assert_eq!(&on_air[..raw_len - 2], &raw_tx[..raw_len - 2]);
+        assert_eq!(&on_air[raw_len - 2..raw_len], &expected_fcs);
+        assert!(parse_frame(on_air).is_ok());
     }
 }

@@ -14,11 +14,16 @@
 //! (`HostPort::Zigbee`) is exposed over a non-blocking TCP socket so a live external
 //! Zigbee host such as `zigbee-herdsman` (`adapter: zoh`) can share the same RCP
 //! concurrently with `otbr-agent`.
+//!
+//! When `--rf-hub-listen <addr>` (or `OPEN_MULTIPAN_RF_HUB_LISTEN=<addr>`) or
+//! `--rf-hub-connect <addr>` (or `OPEN_MULTIPAN_RF_HUB_CONNECT=<addr>`) is enabled,
+//! multiple `otbr_stdio_bridge` instances form a virtual 802.15.4 RF medium over TCP
+//! with real over-the-air RX and OpenThread ACK correlation.
 
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -26,15 +31,20 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use esp32s3_bridge::{DualCdcBridge, HdlcEncoder, HostPort};
+use ieee802154_core::crc::{ieee802154_fcs, verify_ieee802154_fcs};
 use ieee802154_core::spinel::{
-    decode_spinel_frame, encode_spinel_frame, Iid, SpinelCmd, SpinelFrame, SpinelHeader, SpinelProp,
+    decode_spinel_frame, encode_spinel_frame, encode_stream_raw_rx, Iid, SpinelCmd, SpinelFrame,
+    SpinelHeader, SpinelProp, StreamRawRxMeta,
 };
-use multipan_rcp::{MultipanRcp, TxPollOutcome, MAX_SPINEL_PACKET_LEN, SPINEL_STATUS_OK};
-use virtual_rf_sim::medium::{SimRadioHal, VirtualRfMedium};
+use multipan_rcp::{
+    MultipanRcp, RxOutcome, TxPollOutcome, MAX_SPINEL_PACKET_LEN, SPINEL_STATUS_NO_ACK,
+    SPINEL_STATUS_OK,
+};
+use virtual_rf_sim::medium::{frame_airtime_us, SimRadioHal, VirtualRfMedium};
 use zigbee_host::{ZigbeeHost, ZigbeeHostConfig};
 
-const THREAD_HW_ADDR: u64 = 0x0012_4B00_0001_0001;
-const ZIGBEE_HW_ADDR: u64 = 0x0012_4B00_0002_0002;
+const THREAD_HW_ADDR_BASE: u64 = 0x0012_4B00_0001_0000;
+const ZIGBEE_HW_ADDR_BASE: u64 = 0x0012_4B00_0002_0000;
 const ZIGBEE_PAN_ID: u16 = 0x1A62;
 const ZIGBEE_GROUP_ID: u16 = 0x0001;
 const SHARED_CHANNEL: u8 = 15;
@@ -44,7 +54,372 @@ const ZIGBEE_NWK_KEY: [u8; 16] = [
 ];
 
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
+const POLL_INTERVAL_RF_HUB: Duration = Duration::from_millis(1);
 const ZIGBEE_CHAOS_INTERVAL: Duration = Duration::from_secs(2);
+const RF_DEFAULT_RSSI: i8 = -55;
+const RF_NOISE_FLOOR: i8 = -95;
+const PENDING_ACK_TIMEOUT: Duration = Duration::from_millis(40);
+const RF_HUB_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+const RF_HUB_MAX_PENDING_TX: usize = 64 * 1024;
+const RF_HUB_MAX_RX_BUF: usize = 4096;
+const RF_HUB_MAX_PSDU_LEN: usize = 127;
+
+const fn thread_hw_addr(node_id: u8) -> u64 {
+    THREAD_HW_ADDR_BASE | (node_id as u64)
+}
+
+const fn zigbee_hw_addr(node_id: u8) -> u64 {
+    ZIGBEE_HW_ADDR_BASE | (node_id as u64)
+}
+
+struct PendingAckWait {
+    iid: Iid,
+    tid: u8,
+    dsn: u8,
+    header_updated: u8,
+    tx_key_id: u8,
+    tx_frame_counter: u32,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct RfPacket {
+    channel: u8,
+    rssi: i8,
+    psdu: [u8; RF_HUB_MAX_PSDU_LEN],
+    len: u8,
+}
+
+impl RfPacket {
+    fn from_parts(channel: u8, rssi: i8, bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() > RF_HUB_MAX_PSDU_LEN {
+            return None;
+        }
+        let mut psdu = [0u8; RF_HUB_MAX_PSDU_LEN];
+        psdu[..bytes.len()].copy_from_slice(bytes);
+        Some(Self {
+            channel,
+            rssi,
+            psdu,
+            len: bytes.len() as u8,
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.psdu[..self.len as usize]
+    }
+}
+
+fn encode_rf_frame(channel: u8, rssi: i8, psdu: &[u8], out: &mut Vec<u8>) -> bool {
+    if psdu.is_empty() || psdu.len() > RF_HUB_MAX_PSDU_LEN {
+        return false;
+    }
+    let len_le = (psdu.len() as u16).to_le_bytes();
+    out.reserve(4 + psdu.len());
+    out.push(channel);
+    out.push(rssi as u8);
+    out.extend_from_slice(&len_le);
+    out.extend_from_slice(psdu);
+    true
+}
+
+struct RfPeer {
+    stream: TcpStream,
+    rx_buf: Vec<u8>,
+    rx_off: usize,
+    tx_buf: Vec<u8>,
+    tx_off: usize,
+}
+
+impl RfPeer {
+    fn new(stream: TcpStream) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        let _ = stream.set_nodelay(true);
+        Ok(Self {
+            stream,
+            rx_buf: Vec::with_capacity(512),
+            rx_off: 0,
+            tx_buf: Vec::with_capacity(512),
+            tx_off: 0,
+        })
+    }
+
+    fn flush_tx(&mut self) -> bool {
+        while self.tx_off < self.tx_buf.len() {
+            match self.stream.write(&self.tx_buf[self.tx_off..]) {
+                Ok(0) => return false,
+                Ok(n) => self.tx_off += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => return false,
+            }
+        }
+        if self.tx_off >= self.tx_buf.len() {
+            self.tx_buf.clear();
+            self.tx_off = 0;
+        }
+        true
+    }
+
+    fn queue_frame(&mut self, channel: u8, rssi: i8, psdu: &[u8]) -> bool {
+        if psdu.is_empty() || psdu.len() > RF_HUB_MAX_PSDU_LEN {
+            return true;
+        }
+        let queued = self.tx_buf.len().saturating_sub(self.tx_off);
+        if queued.saturating_add(4 + psdu.len()) > RF_HUB_MAX_PENDING_TX {
+            return false;
+        }
+        encode_rf_frame(channel, rssi, psdu, &mut self.tx_buf);
+        self.flush_tx()
+    }
+
+    fn read_frames(&mut self, out: &mut Vec<RfPacket>) -> bool {
+        let mut tmp = [0u8; 512];
+        for _ in 0..16 {
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    let unread = self.rx_buf.len().saturating_sub(self.rx_off);
+                    if unread.saturating_add(n) > RF_HUB_MAX_RX_BUF {
+                        return false;
+                    }
+                    self.rx_buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+
+        loop {
+            let avail = self.rx_buf.len().saturating_sub(self.rx_off);
+            if avail < 4 {
+                break;
+            }
+            let hdr = &self.rx_buf[self.rx_off..self.rx_off + 4];
+            let channel = hdr[0];
+            let rssi = hdr[1] as i8;
+            let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+            if len == 0 || len > RF_HUB_MAX_PSDU_LEN {
+                return false;
+            }
+            if avail < 4 + len {
+                break;
+            }
+            let psdu = &self.rx_buf[self.rx_off + 4..self.rx_off + 4 + len];
+            if let Some(pkt) = RfPacket::from_parts(channel, rssi, psdu) {
+                out.push(pkt);
+            }
+            self.rx_off += 4 + len;
+        }
+
+        if self.rx_off >= self.rx_buf.len() {
+            self.rx_buf.clear();
+            self.rx_off = 0;
+        } else if self.rx_off > 1024 {
+            self.rx_buf.drain(..self.rx_off);
+            self.rx_off = 0;
+        }
+        true
+    }
+}
+
+struct RfHubServer {
+    listener: TcpListener,
+    peers: Vec<RfPeer>,
+}
+
+impl RfHubServer {
+    fn bind(addr: &str) -> io::Result<Self> {
+        let listener = TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener,
+            peers: Vec::new(),
+        })
+    }
+
+    #[cfg(test)]
+    fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    fn poll_accept(&mut self) {
+        for _ in 0..16 {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    if let Ok(peer) = RfPeer::new(stream) {
+                        self.peers.push(peer);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn broadcast_local_tx(&mut self, channel: u8, rssi: i8, psdu: &[u8]) {
+        self.poll_accept();
+        self.peers
+            .retain_mut(|peer| peer.queue_frame(channel, rssi, psdu));
+    }
+
+    fn poll_rx(&mut self, out: &mut Vec<RfPacket>) {
+        self.poll_accept();
+        let mut alive = vec![true; self.peers.len()];
+        let mut per_peer_frames: Vec<(usize, RfPacket)> = Vec::new();
+
+        for (i, peer) in self.peers.iter_mut().enumerate() {
+            if !peer.flush_tx() {
+                alive[i] = false;
+                continue;
+            }
+            let before = out.len();
+            if !peer.read_frames(out) {
+                alive[i] = false;
+            }
+            for pkt in &out[before..] {
+                per_peer_frames.push((i, *pkt));
+            }
+        }
+
+        // Forward every frame received from peer `src` to all other connected peers.
+        for (src, pkt) in per_peer_frames {
+            for (dst, peer) in self.peers.iter_mut().enumerate() {
+                if dst != src
+                    && alive[dst]
+                    && !peer.queue_frame(pkt.channel, pkt.rssi, pkt.as_slice())
+                {
+                    alive[dst] = false;
+                }
+            }
+        }
+
+        let mut idx = 0;
+        self.peers.retain(|_| {
+            let keep = alive[idx];
+            idx += 1;
+            keep
+        });
+    }
+
+    fn flush_tx(&mut self) {
+        self.peers.retain_mut(RfPeer::flush_tx);
+    }
+}
+
+struct RfHubClient {
+    addr: String,
+    peer: Option<RfPeer>,
+    last_connect_attempt: Option<Instant>,
+}
+
+impl RfHubClient {
+    fn new(addr: String) -> Self {
+        let mut client = Self {
+            addr,
+            peer: None,
+            last_connect_attempt: None,
+        };
+        client.maybe_connect();
+        client
+    }
+
+    fn maybe_connect(&mut self) {
+        if self.peer.is_some() {
+            return;
+        }
+        if let Some(last) = self.last_connect_attempt {
+            if last.elapsed() < RF_HUB_CONNECT_RETRY_INTERVAL {
+                return;
+            }
+        }
+        self.last_connect_attempt = Some(Instant::now());
+
+        let Ok(mut addrs) = self.addr.to_socket_addrs() else {
+            return;
+        };
+        let Some(sock_addr) = addrs.next() else {
+            return;
+        };
+        if let Ok(stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(20)) {
+            if let Ok(peer) = RfPeer::new(stream) {
+                self.peer = Some(peer);
+            }
+        }
+    }
+
+    fn send_local_tx(&mut self, channel: u8, rssi: i8, psdu: &[u8]) {
+        self.maybe_connect();
+        if let Some(ref mut peer) = self.peer {
+            if !peer.queue_frame(channel, rssi, psdu) {
+                self.peer = None;
+            }
+        }
+    }
+
+    fn poll_rx(&mut self, out: &mut Vec<RfPacket>) {
+        self.maybe_connect();
+        if let Some(ref mut peer) = self.peer {
+            if !peer.flush_tx() || !peer.read_frames(out) {
+                self.peer = None;
+            }
+        }
+    }
+
+    fn flush_tx(&mut self) {
+        if let Some(ref mut peer) = self.peer {
+            if !peer.flush_tx() {
+                self.peer = None;
+            }
+        }
+    }
+}
+
+enum RfHub {
+    Server(RfHubServer),
+    Client(RfHubClient),
+}
+
+impl RfHub {
+    fn send_local_tx(&mut self, channel: u8, psdu: &[u8]) {
+        if psdu.is_empty() || psdu.len() > RF_HUB_MAX_PSDU_LEN {
+            return;
+        }
+        // Real 802.15.4 hardware computes and appends the 2-byte FCS on TX; OpenThread
+        // Spinel StreamRaw TX leaves placeholder FCS bytes. Stamp a valid FCS if needed so
+        // peer RCPs pass `verify_ieee802154_fcs`.
+        let mut buf = [0u8; RF_HUB_MAX_PSDU_LEN];
+        let to_send = if psdu.len() >= 4 && !verify_ieee802154_fcs(psdu) {
+            let len = psdu.len();
+            buf[..len - 2].copy_from_slice(&psdu[..len - 2]);
+            let fcs = ieee802154_fcs(&buf[..len - 2]).to_le_bytes();
+            buf[len - 2] = fcs[0];
+            buf[len - 1] = fcs[1];
+            &buf[..len]
+        } else {
+            psdu
+        };
+        match self {
+            Self::Server(s) => s.broadcast_local_tx(channel, RF_DEFAULT_RSSI, to_send),
+            Self::Client(c) => c.send_local_tx(channel, RF_DEFAULT_RSSI, to_send),
+        }
+    }
+
+    fn poll_rx(&mut self, out: &mut Vec<RfPacket>) {
+        match self {
+            Self::Server(s) => s.poll_rx(out),
+            Self::Client(c) => c.poll_rx(out),
+        }
+    }
+
+    fn flush_tx(&mut self) {
+        match self {
+            Self::Server(s) => s.flush_tx(),
+            Self::Client(c) => c.flush_tx(),
+        }
+    }
+}
 
 struct StdioBridgeState {
     medium: Rc<RefCell<VirtualRfMedium>>,
@@ -52,34 +427,38 @@ struct StdioBridgeState {
     bridge: DualCdcBridge<4096, 4096, 512>,
     zigbee_host: ZigbeeHost,
     completed_scratch: Vec<usize>,
+    pending_ack_wait: Option<PendingAckWait>,
     trace_file: Option<File>,
     chaos_cycles: u64,
     chaos_toggle_on: bool,
 }
 
 impl StdioBridgeState {
+    #[cfg(test)]
     fn new(trace: bool) -> Self {
+        Self::with_node_id(trace, 1)
+    }
+
+    fn with_node_id(trace: bool, node_id: u8) -> Self {
         let trace_file = if trace {
             File::create("/tmp/bridge-trace.log").ok()
         } else {
             None
         };
+        let t_hw_addr = thread_hw_addr(node_id);
+        let z_hw_addr = zigbee_hw_addr(node_id);
         let medium = Rc::new(RefCell::new(VirtualRfMedium::new()));
         let hal = SimRadioHal::new(Rc::clone(&medium), SHARED_CHANNEL);
         let mut rcp = MultipanRcp::new(hal);
-        rcp.set_hw_addr(Iid::Thread, THREAD_HW_ADDR);
-        rcp.set_hw_addr(Iid::Zigbee, ZIGBEE_HW_ADDR);
+        rcp.set_hw_addr(Iid::Thread, t_hw_addr);
+        rcp.set_hw_addr(Iid::Zigbee, z_hw_addr);
 
         let mut bridge: DualCdcBridge<4096, 4096, 512> = DualCdcBridge::new();
         bridge.on_control_line_state(HostPort::Thread, true, true);
         bridge.on_control_line_state(HostPort::Zigbee, true, true);
 
-        let zb_cfg = ZigbeeHostConfig::new(
-            ZIGBEE_PAN_ID,
-            ZIGBEE_HW_ADDR,
-            ZIGBEE_NWK_KEY,
-            SHARED_CHANNEL,
-        );
+        let zb_cfg =
+            ZigbeeHostConfig::new(ZIGBEE_PAN_ID, z_hw_addr, ZIGBEE_NWK_KEY, SHARED_CHANNEL);
         let mut zigbee_host = ZigbeeHost::new(zb_cfg);
         zigbee_host.register_group(ZIGBEE_GROUP_ID, 0x1001u16..=0x1014u16);
 
@@ -89,6 +468,7 @@ impl StdioBridgeState {
             bridge,
             zigbee_host,
             completed_scratch: Vec::with_capacity(16),
+            pending_ack_wait: None,
             trace_file,
             chaos_cycles: 0,
             chaos_toggle_on: false,
@@ -104,10 +484,160 @@ impl StdioBridgeState {
         }
     }
 
+    #[cfg(test)]
     fn advance_clock(&mut self, now_us: u64) {
+        self.advance_clock_with_hub(now_us, None);
+    }
+
+    fn advance_clock_with_hub(&mut self, now_us: u64, rf_hub: Option<&mut RfHub>) {
         let mut medium = self.medium.borrow_mut();
         medium.advance_to(now_us);
         medium.pop_completed_indices(now_us, &mut self.completed_scratch);
+        if let Some(hub) = rf_hub {
+            for &idx in &self.completed_scratch {
+                let frame = medium.frame(idx);
+                hub.send_local_tx(frame.channel, frame.bytes.as_slice());
+            }
+        }
+    }
+
+    fn flush_immediate_ack_to_hub(&mut self, up_to_us: u64, hub: &mut RfHub) {
+        let mut medium = self.medium.borrow_mut();
+        medium.pop_completed_indices(up_to_us, &mut self.completed_scratch);
+        for &idx in &self.completed_scratch {
+            let frame = medium.frame(idx);
+            hub.send_local_tx(frame.channel, frame.bytes.as_slice());
+        }
+    }
+
+    fn emit_tx_done_no_ack(&mut self, pending: PendingAckWait) {
+        let mut resp = [0u8; 64];
+        resp[0] = SpinelHeader::new(pending.iid, pending.tid).to_byte();
+        resp[1] = SpinelCmd::PropValueIs as u8;
+        resp[2] = SpinelProp::LastStatus.to_u32() as u8;
+        resp[3] = SPINEL_STATUS_NO_ACK;
+        resp[4] = 0;
+        resp[5] = pending.header_updated;
+        let mut len = 6;
+        if pending.header_updated != 0 {
+            let empty_ack = StreamRawRxMeta {
+                rssi: 0,
+                noise_floor: 0,
+                flags: 0,
+                channel: self.rcp.channel(),
+                lqi: 0,
+                timestamp_us: 0,
+                rx_error: 0,
+            };
+            if let Ok(meta_len) = encode_stream_raw_rx(&[], &empty_ack, &mut resp[6..]) {
+                let end = 6 + meta_len;
+                if end + 5 <= resp.len() {
+                    resp[end] = pending.tx_key_id;
+                    resp[end + 1..end + 5].copy_from_slice(&pending.tx_frame_counter.to_le_bytes());
+                    len = end + 5;
+                }
+            }
+        }
+        self.log_trace(format_args!(
+            "[rf-hub ack-timeout] iid={:?} tid={} dsn={}",
+            pending.iid, pending.tid, pending.dsn
+        ));
+        self.feed_radio_spinel(&resp[..len]);
+    }
+
+    fn emit_tx_done_with_ack(
+        &mut self,
+        pending: PendingAckWait,
+        channel: u8,
+        rssi: i8,
+        ack_psdu: &[u8],
+        now_us: u64,
+    ) {
+        let mut buf = [0u8; 256];
+        buf[0] = SpinelHeader::new(pending.iid, pending.tid).to_byte();
+        buf[1] = SpinelCmd::PropValueIs as u8;
+        buf[2] = SpinelProp::LastStatus.to_u32() as u8;
+        buf[3] = SPINEL_STATUS_OK;
+        buf[4] = u8::from((ack_psdu[0] & 0x10) != 0);
+        buf[5] = pending.header_updated;
+        let meta = StreamRawRxMeta {
+            rssi,
+            noise_floor: RF_NOISE_FLOOR,
+            flags: 0,
+            channel,
+            lqi: 255,
+            timestamp_us: now_us,
+            rx_error: 0,
+        };
+        if let Ok(meta_len) = encode_stream_raw_rx(ack_psdu, &meta, &mut buf[6..]) {
+            let mut total = 6 + meta_len;
+            if pending.header_updated != 0 && total + 5 <= buf.len() {
+                buf[total] = pending.tx_key_id;
+                buf[total + 1..total + 5].copy_from_slice(&pending.tx_frame_counter.to_le_bytes());
+                total += 5;
+            }
+            self.log_trace(format_args!(
+                "[rf-hub ack-rx] iid={:?} tid={} dsn={} ack_len={} hdr_upd={}",
+                pending.iid,
+                pending.tid,
+                pending.dsn,
+                ack_psdu.len(),
+                pending.header_updated
+            ));
+            self.feed_radio_spinel(&buf[..total]);
+        }
+    }
+
+    fn check_pending_ack_timeout(&mut self) {
+        if self
+            .pending_ack_wait
+            .as_ref()
+            .is_some_and(|p| Instant::now() >= p.deadline)
+        {
+            if let Some(pending) = self.pending_ack_wait.take() {
+                self.emit_tx_done_no_ack(pending);
+            }
+        }
+    }
+
+    fn handle_rf_rx(&mut self, pkt: &RfPacket, now_us: u64, rf_hub: &mut RfHub) {
+        if pkt.channel != self.rcp.channel() {
+            return;
+        }
+        let psdu = pkt.as_slice();
+        if psdu.len() >= 5
+            && (psdu[0] & 0x07) == 0x02
+            && self
+                .pending_ack_wait
+                .as_ref()
+                .is_some_and(|p| psdu[2] == p.dsn)
+        {
+            if let Some(pending) = self.pending_ack_wait.take() {
+                self.emit_tx_done_with_ack(pending, pkt.channel, pkt.rssi, psdu, now_us);
+            }
+            return;
+        }
+
+        let rx_now_us = now_us
+            .max(self.medium.borrow().now_us())
+            .max(self.rcp.hal().last_tx_end_us());
+        let rx_start_us = rx_now_us.saturating_sub(frame_airtime_us(psdu.len()));
+        self.rcp
+            .on_header_prefix(&psdu[..psdu.len().min(32)], rx_start_us, Some(psdu.len()));
+        if let RxOutcome::Received {
+            packets,
+            count,
+            ack_sent,
+            ..
+        } = self.rcp.on_frame_received(psdu, rx_now_us)
+        {
+            for spinel_pkt in packets[..count].iter().flatten() {
+                self.feed_radio_spinel(spinel_pkt.as_bytes());
+            }
+            if ack_sent {
+                self.flush_immediate_ack_to_hub(rx_now_us.saturating_add(4_000), rf_hub);
+            }
+        }
     }
 
     fn emit_power_on_reset(&mut self, iid: Iid) {
@@ -208,12 +738,62 @@ impl StdioBridgeState {
     }
 
     fn poll_rcp_tx(&mut self) {
+        self.poll_rcp_tx_with_hub(false);
+    }
+
+    fn poll_rcp_tx_with_hub(&mut self, rf_hub_active: bool) {
         let mut tx_done_buf = [0u8; MAX_SPINEL_PACKET_LEN];
         for _ in 0..64 {
+            let tx_count_before = self.medium.borrow().total_frames();
             let (outcome, written) = self.rcp.poll_tx_with_spinel(&mut tx_done_buf);
             if let Some(n) = written {
-                self.log_trace(format_args!("[spinel tx-done] outcome={outcome:?} len={n}"));
-                self.feed_radio_spinel(&tx_done_buf[..n]);
+                let mut deferred_for_ack = false;
+                if rf_hub_active {
+                    if let TxPollOutcome::Transmitted { iid, tid } = outcome {
+                        let ack_req_dsn = {
+                            let medium = self.medium.borrow();
+                            let after = medium.total_frames();
+                            if after > tx_count_before {
+                                let psdu = medium.frame(after - 1).bytes.as_slice();
+                                if psdu.len() >= 3
+                                    && (psdu[0] & 0x20) != 0
+                                    && (psdu[0] & 0x07) != 0x02
+                                {
+                                    Some(psdu[2])
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(dsn) = ack_req_dsn {
+                            if let Some(old) = self.pending_ack_wait.take() {
+                                self.emit_tx_done_no_ack(old);
+                            }
+                            let (hdr_upd, tx_key_id, tx_frame_counter) =
+                                self.rcp.last_tx_sec_meta();
+                            let header_updated = u8::from(hdr_upd);
+                            self.pending_ack_wait = Some(PendingAckWait {
+                                iid,
+                                tid,
+                                dsn,
+                                header_updated,
+                                tx_key_id,
+                                tx_frame_counter,
+                                deadline: Instant::now() + PENDING_ACK_TIMEOUT,
+                            });
+                            self.log_trace(format_args!(
+                                "[rf-hub ack-wait] iid={iid:?} tid={tid} dsn={dsn}"
+                            ));
+                            deferred_for_ack = true;
+                        }
+                    }
+                }
+                if !deferred_for_ack {
+                    self.log_trace(format_args!("[spinel tx-done] outcome={outcome:?} len={n}"));
+                    self.feed_radio_spinel(&tx_done_buf[..n]);
+                }
             }
             match outcome {
                 TxPollOutcome::Idle
@@ -511,23 +1091,24 @@ fn env_flag_enabled(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-fn parse_zigbee_tcp_arg(args: &[String]) -> Option<String> {
+fn parse_opt_arg(args: &[String], flag: &str, env_var: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--zigbee-tcp" {
-            if let Some(addr) = args.get(i + 1) {
-                return Some(addr.clone());
+        if args[i] == flag {
+            if let Some(val) = args.get(i + 1) {
+                if !val.is_empty() {
+                    return Some(val.clone());
+                }
             }
-        } else if let Some(addr) = args[i].strip_prefix("--zigbee-tcp=") {
-            if !addr.is_empty() {
-                return Some(addr.to_string());
+        } else if let Some(val) = args[i].strip_prefix(&prefix) {
+            if !val.is_empty() {
+                return Some(val.to_string());
             }
         }
         i += 1;
     }
-    std::env::var("OPEN_MULTIPAN_ZIGBEE_TCP")
-        .ok()
-        .filter(|v| !v.is_empty())
+    std::env::var(env_var).ok().filter(|v| !v.is_empty())
 }
 
 fn main() -> ExitCode {
@@ -535,9 +1116,21 @@ fn main() -> ExitCode {
     let trace = args.iter().any(|a| a == "--trace") || env_flag_enabled("OPEN_MULTIPAN_TRACE");
     let zigbee_chaos = args.iter().any(|a| a == "--zigbee-chaos")
         || env_flag_enabled("OPEN_MULTIPAN_ZIGBEE_CHAOS");
-    let zigbee_tcp_addr = parse_zigbee_tcp_arg(&args);
+    let zigbee_tcp_addr = parse_opt_arg(&args, "--zigbee-tcp", "OPEN_MULTIPAN_ZIGBEE_TCP");
+    let rf_hub_listen = parse_opt_arg(&args, "--rf-hub-listen", "OPEN_MULTIPAN_RF_HUB_LISTEN");
+    let rf_hub_connect = parse_opt_arg(&args, "--rf-hub-connect", "OPEN_MULTIPAN_RF_HUB_CONNECT");
+    let node_id: u8 = match parse_opt_arg(&args, "--node-id", "OPEN_MULTIPAN_NODE_ID") {
+        Some(raw) => match raw.parse::<u8>() {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("[otbr_stdio_bridge] invalid --node-id '{raw}': {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => 1,
+    };
 
-    let mut state = StdioBridgeState::new(trace);
+    let mut state = StdioBridgeState::with_node_id(trace, node_id);
     let mut zigbee_tcp = match zigbee_tcp_addr {
         Some(ref addr) => match ZigbeeTcpServer::bind(addr) {
             Ok(server) => {
@@ -553,9 +1146,34 @@ fn main() -> ExitCode {
         None => None,
     };
 
+    let mut rf_hub = if let Some(ref addr) = rf_hub_listen {
+        match RfHubServer::bind(addr) {
+            Ok(server) => {
+                state.log_trace(format_args!("[rf-hub] listening on {addr}"));
+                Some(RfHub::Server(server))
+            }
+            Err(err) => {
+                state.log_trace(format_args!("[rf-hub] failed to bind {addr}: {err}"));
+                eprintln!("[otbr_stdio_bridge] failed to bind --rf-hub-listen {addr}: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if let Some(ref addr) = rf_hub_connect {
+        state.log_trace(format_args!("[rf-hub] connecting to {addr}"));
+        Some(RfHub::Client(RfHubClient::new(addr.clone())))
+    } else {
+        None
+    };
+
+    let poll_interval = if rf_hub.is_some() {
+        POLL_INTERVAL_RF_HUB
+    } else {
+        POLL_INTERVAL
+    };
+
     state.log_trace(format_args!(
-        "[otbr_stdio_bridge] starting trace={trace} zigbee_chaos={zigbee_chaos} zigbee_tcp={:?} ch={SHARED_CHANNEL}",
-        zigbee_tcp_addr
+        "[otbr_stdio_bridge] starting node_id={node_id} trace={trace} zigbee_chaos={zigbee_chaos} zigbee_tcp={:?} rf_hub_listen={:?} rf_hub_connect={:?} ch={SHARED_CHANNEL}",
+        zigbee_tcp_addr, rf_hub_listen, rf_hub_connect
     ));
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -578,6 +1196,7 @@ fn main() -> ExitCode {
     let start = Instant::now();
     let mut last_chaos = start;
     let mut stdout = io::stdout().lock();
+    let mut rf_rx_scratch: Vec<RfPacket> = Vec::with_capacity(16);
 
     // Flush initial unsolicited RESET_POWER_ON frame.
     if state.drain_thread_stdout(&mut stdout).is_err() {
@@ -585,7 +1204,7 @@ fn main() -> ExitCode {
     }
 
     loop {
-        match rx.recv_timeout(POLL_INTERVAL) {
+        match rx.recv_timeout(poll_interval) {
             Ok(chunk) => {
                 state.feed_thread_bytes(&chunk);
                 while let Ok(more) = rx.try_recv() {
@@ -601,9 +1220,23 @@ fn main() -> ExitCode {
         }
 
         let now_us = start.elapsed().as_micros() as u64;
-        state.advance_clock(now_us);
+        state.advance_clock_with_hub(now_us, rf_hub.as_mut());
+
+        if let Some(ref mut hub) = rf_hub {
+            rf_rx_scratch.clear();
+            hub.poll_rx(&mut rf_rx_scratch);
+            for pkt in &rf_rx_scratch {
+                state.handle_rf_rx(pkt, now_us, hub);
+            }
+            state.check_pending_ack_timeout();
+        }
+
         state.pump_bridge_to_rcp();
-        state.poll_rcp_tx();
+        state.poll_rcp_tx_with_hub(rf_hub.is_some());
+
+        if let Some(ref mut hub) = rf_hub {
+            hub.flush_tx();
+        }
 
         if zigbee_tcp.is_none() && zigbee_chaos && last_chaos.elapsed() >= ZIGBEE_CHAOS_INTERVAL {
             last_chaos = Instant::now();
@@ -726,7 +1359,7 @@ mod tests {
         );
         assert_eq!(
             decode_spinel_frame(&replies[1]).unwrap().payload,
-            &THREAD_HW_ADDR.to_be_bytes()
+            &thread_hw_addr(1).to_be_bytes()
         );
         assert_eq!(
             decode_spinel_frame(&replies[2]).unwrap().payload,
@@ -862,7 +1495,7 @@ mod tests {
         assert_eq!(replies.len(), 1);
         let hw = decode_spinel_frame(&replies[0]).unwrap();
         assert_eq!(hw.header.tid, 3);
-        assert_eq!(hw.payload, &ZIGBEE_HW_ADDR.to_be_bytes());
+        assert_eq!(hw.payload, &zigbee_hw_addr(1).to_be_bytes());
 
         // 3. Hard-drop TCP client; verify SoftResetIid(Zigbee) fires and Thread PAN survives.
         let resets_before = state.rcp.telemetry().soft_resets;
@@ -899,5 +1532,211 @@ mod tests {
             decode_spinel_frame(&boot2[0]).unwrap().payload,
             &[SPINEL_STATUS_RESET_POWER_ON]
         );
+    }
+
+    #[test]
+    fn rf_hub_unicast_data_rx_and_ack_correlation() {
+        use ieee802154_core::spinel::{
+            decode_stream_raw_rx, encode_stream_raw_tx, StreamRawTxMeta,
+        };
+
+        let mut node1 = StdioBridgeState::with_node_id(false, 1);
+        let mut node2 = StdioBridgeState::with_node_id(false, 2);
+
+        let server = RfHubServer::bind("127.0.0.1:0").unwrap();
+        let hub_addr = server.local_addr().unwrap();
+        let mut hub1 = RfHub::Server(server);
+        let mut hub2 = RfHub::Client(RfHubClient::new(hub_addr.to_string()));
+
+        // Helper to configure a Thread node on PAN 0xB18F with short/ext addr and OT metadata.
+        let configure_node = |node: &mut StdioBridgeState, saddr: u16, node_id: u8| {
+            let mut drain = Vec::new();
+            node.drain_thread_stdout(&mut drain).unwrap();
+            node.feed_thread_bytes(&encode_host_hdlc(
+                Iid::Thread,
+                1,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::PhyEnabled),
+                &[1],
+            ));
+            node.feed_thread_bytes(&encode_host_hdlc(
+                Iid::Thread,
+                2,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::PhyChan),
+                &[SHARED_CHANNEL],
+            ));
+            node.feed_thread_bytes(&encode_host_hdlc(
+                Iid::Thread,
+                3,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Mac154PanId),
+                &0xB18Fu16.to_le_bytes(),
+            ));
+            node.feed_thread_bytes(&encode_host_hdlc(
+                Iid::Thread,
+                4,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Mac154Saddr),
+                &saddr.to_le_bytes(),
+            ));
+            node.feed_thread_bytes(&encode_host_hdlc(
+                Iid::Thread,
+                5,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Mac154Laddr),
+                &thread_hw_addr(node_id).to_be_bytes(),
+            ));
+            node.feed_thread_bytes(&encode_host_hdlc(
+                Iid::Thread,
+                6,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacRxOnWhenIdle),
+                &[1],
+            ));
+            node.feed_thread_bytes(&encode_host_hdlc(
+                Iid::Thread,
+                7,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacRawStreamEnabled),
+                &[1],
+            ));
+            node.pump_bridge_to_rcp();
+            drain.clear();
+            node.drain_thread_stdout(&mut drain).unwrap();
+        };
+
+        configure_node(&mut node1, 0x0001, 1);
+        configure_node(&mut node2, 0x0002, 2);
+
+        // Distinct hardware EUI-64 addresses per node_id.
+        assert_eq!(node1.rcp.hw_addr(Iid::Thread), Some(0x0012_4B00_0001_0001));
+        assert_eq!(node2.rcp.hw_addr(Iid::Thread), Some(0x0012_4B00_0001_0002));
+        assert_eq!(node1.rcp.hw_addr(Iid::Zigbee), Some(0x0012_4B00_0002_0001));
+        assert_eq!(node2.rcp.hw_addr(Iid::Zigbee), Some(0x0012_4B00_0002_0002));
+
+        // Build an IEEE 802.15.4 unicast Data frame (ack_request = 1, pan_id_comp = 1,
+        // short dst = 0x0002, short src = 0x0001, DSN = 0x42) with placeholder FCS (auto-stamped).
+        let dsn = 0x42u8;
+        let psdu = [
+            0x61u8, 0x88,
+            dsn, // FCF: Data(1) | AckReq(0x20) | PanIdComp(0x40), Dst=Short, Src=Short
+            0x8F, 0xB1, // Dst PAN 0xB18F
+            0x02, 0x00, // Dst Short 0x0002 (Node 2)
+            0x01, 0x00, // Src Short 0x0001 (Node 1)
+            0xDE, 0xAD, 0xBE, 0xEF, // Payload
+            0x00, 0x00, // Placeholder FCS (auto-stamped by RfHub)
+        ];
+        let tx_meta = StreamRawTxMeta {
+            channel: SHARED_CHANNEL,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut tx_payload = [0u8; 64];
+        let tx_len = encode_stream_raw_tx(&psdu, &tx_meta, &mut tx_payload).unwrap();
+
+        // Node 1 initiates StreamRaw TX on TID 9.
+        let mut now_us = 10_000u64;
+        node1.advance_clock_with_hub(now_us, Some(&mut hub1));
+        node2.advance_clock_with_hub(now_us, Some(&mut hub2));
+        node1.feed_thread_bytes(&encode_host_hdlc(
+            Iid::Thread,
+            9,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &tx_payload[..tx_len],
+        ));
+        node1.pump_bridge_to_rcp();
+        node1.poll_rcp_tx_with_hub(true);
+
+        // TX-done must be held while waiting for ACK over the RF hub.
+        assert!(node1.pending_ack_wait.is_some());
+        let mut node1_out = Vec::new();
+        node1.drain_thread_stdout(&mut node1_out).unwrap();
+        assert!(
+            node1_out.is_empty(),
+            "TX-done must be held until ACK arrives"
+        );
+
+        // Step both nodes over TCP until Node 2 receives StreamRaw RX and Node 1 gets TX-done + ACK.
+        let mut node2_out = Vec::new();
+        let mut rx_buf1 = Vec::new();
+        let mut rx_buf2 = Vec::new();
+        for _ in 0..40 {
+            now_us += 2_000;
+            node1.advance_clock_with_hub(now_us, Some(&mut hub1));
+            node2.advance_clock_with_hub(now_us, Some(&mut hub2));
+
+            rx_buf2.clear();
+            hub2.poll_rx(&mut rx_buf2);
+            for pkt in &rx_buf2 {
+                node2.handle_rf_rx(pkt, now_us, &mut hub2);
+            }
+            hub2.flush_tx();
+
+            rx_buf1.clear();
+            hub1.poll_rx(&mut rx_buf1);
+            for pkt in &rx_buf1 {
+                node1.handle_rf_rx(pkt, now_us, &mut hub1);
+            }
+            hub1.flush_tx();
+
+            node1.drain_thread_stdout(&mut node1_out).unwrap();
+            node2.drain_thread_stdout(&mut node2_out).unwrap();
+            if !node1_out.is_empty() && !node2_out.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Verify Node 2 received the StreamRaw RX frame with valid payload.
+        let node2_frames = decode_all_hdlc(&node2_out);
+        assert_eq!(
+            node2_frames.len(),
+            1,
+            "Node 2 should receive 1 StreamRaw RX"
+        );
+        let rx_spinel = decode_spinel_frame(&node2_frames[0]).unwrap();
+        assert_eq!(rx_spinel.header.iid, Iid::Thread);
+        assert_eq!(rx_spinel.cmd, SpinelCmd::PropValueIs);
+        assert_eq!(rx_spinel.prop, Some(SpinelProp::StreamRaw));
+        let (rx_psdu, rx_meta) = decode_stream_raw_rx(rx_spinel.payload).unwrap();
+        assert_eq!(rx_psdu.len(), psdu.len());
+        assert_eq!(&rx_psdu[..psdu.len() - 2], &psdu[..psdu.len() - 2]);
+        assert!(verify_ieee802154_fcs(rx_psdu));
+        assert_eq!(rx_meta.channel, SHARED_CHANNEL);
+
+        // Verify Node 1 received PropValueIs(LastStatus) with SPINEL_STATUS_OK + real ACK PSDU.
+        assert!(node1.pending_ack_wait.is_none());
+        let node1_frames = decode_all_hdlc(&node1_out);
+        assert_eq!(
+            node1_frames.len(),
+            1,
+            "Node 1 should receive 1 TX-done frame with ACK"
+        );
+        let tx_done = decode_spinel_frame(&node1_frames[0]).unwrap();
+        assert_eq!(tx_done.header.iid, Iid::Thread);
+        assert_eq!(tx_done.header.tid, 9);
+        assert_eq!(tx_done.cmd, SpinelCmd::PropValueIs);
+        assert_eq!(tx_done.prop, Some(SpinelProp::LastStatus));
+        assert!(tx_done.payload.len() > 3);
+        assert_eq!(tx_done.payload[0], SPINEL_STATUS_OK);
+        assert_eq!(tx_done.payload[2], 0); // header_updated = 0
+        let (ack_psdu, ack_meta) = decode_stream_raw_rx(&tx_done.payload[3..]).unwrap();
+        assert_eq!(tx_done.payload[1], u8::from((ack_psdu[0] & 0x10) != 0));
+        assert!(ack_psdu.len() >= 5);
+        assert_eq!(ack_psdu[0] & 0x07, 0x02, "ACK frame type must be 0x02");
+        assert_eq!(ack_psdu[2], dsn, "ACK DSN must match transmitted frame");
+        assert!(verify_ieee802154_fcs(ack_psdu));
+        assert_eq!(ack_meta.channel, SHARED_CHANNEL);
+        assert_eq!(ack_meta.rssi, RF_DEFAULT_RSSI);
+        assert_eq!(ack_meta.noise_floor, RF_NOISE_FLOOR);
+        assert_eq!(ack_meta.lqi, 255);
     }
 }

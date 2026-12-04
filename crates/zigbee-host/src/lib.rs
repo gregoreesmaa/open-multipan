@@ -3660,11 +3660,11 @@ mod tests {
         let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
         let mut host = ZigbeeHost::new(cfg);
 
-        // 1. init_spinel_frames emits Mac154Laddr in little-endian byte order.
+        // 1. init_spinel_frames emits Mac154Laddr in Spinel EUI-64 big-endian byte order.
         let init = host.init_spinel_frames();
         let laddr_frame = decode_spinel_frame(&init[3]).unwrap();
         assert_eq!(laddr_frame.prop, Some(SpinelProp::Mac154Laddr));
-        assert_eq!(laddr_frame.payload, &COORD_IEEE.to_le_bytes());
+        assert_eq!(laddr_frame.payload, &COORD_IEEE.to_be_bytes());
 
         // 2. ZDO Mgmt_Permit_Joining_req (0x0036) codec & permit_join_with_broadcast.
         let pj_payload = build_zdo_mgmt_permit_joining_req(0x42, 120, true);

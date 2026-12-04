@@ -2,19 +2,20 @@
 //! `BCMATCH` pre-EOF Imm-Ack/Enh-Ack preparation, 192 us turnaround enforcement,
 //! Multi-IID Spinel command handling, and stack-isolated per-IID soft reset.
 
-use ieee802154_core::aes_ccm::{Aes128, SecurityLevel};
-use ieee802154_core::crc::verify_ieee802154_fcs;
+use ieee802154_core::aes_ccm::{build_nonce, ccm_star_encrypt_with_cipher, Aes128, SecurityLevel};
+use ieee802154_core::crc::{ieee802154_fcs, verify_ieee802154_fcs};
 use ieee802154_core::frame::{
-    build_enh_ack_with_cipher, build_imm_ack, parse_header_prefix, Addr, AuxSecurityHeader, CslIe,
-    EnhAckParams, EnhAckSecurity, FrameType, FrameVersion, HeaderPrefix, KeyIdentifier,
+    build_enh_ack_with_cipher, build_imm_ack, parse_frame, parse_header_prefix, Addr,
+    AuxSecurityHeader, CslIe, EnhAckParams, EnhAckSecurity, FrameType, FrameVersion, HeaderPrefix,
+    KeyIdentifier, MAX_PSDU_LEN,
 };
 use ieee802154_core::spinel::{
-    decode_spinel_frame, decode_stream_raw_tx, encode_eui64_be, encode_stream_raw_rx,
-    encode_uint21, Iid, SpinelCmd, SpinelError, SpinelFrame, SpinelHeader, SpinelProp,
-    StreamRawRxMeta, RADIO_CAPS_ACK_TIMEOUT, RADIO_CAPS_CSMA_BACKOFF, RADIO_CAPS_ENERGY_SCAN,
-    RADIO_CAPS_RECEIVE_TIMING, RADIO_CAPS_TRANSMIT_RETRIES, RADIO_CAPS_TRANSMIT_SEC,
-    RADIO_CAPS_TRANSMIT_TIMING, SPINEL_MD_FLAG_ACKED_FP, SPINEL_MD_FLAG_ACKED_SEC,
-    STREAM_RAW_RX_META_OVERHEAD,
+    decode_eui64_be, decode_spinel_frame, decode_stream_raw_tx, encode_eui64_be,
+    encode_stream_raw_rx, encode_uint21, Iid, SpinelCmd, SpinelError, SpinelFrame, SpinelHeader,
+    SpinelProp, StreamRawRxMeta, RADIO_CAPS_ACK_TIMEOUT, RADIO_CAPS_CSMA_BACKOFF,
+    RADIO_CAPS_ENERGY_SCAN, RADIO_CAPS_RECEIVE_TIMING, RADIO_CAPS_TRANSMIT_RETRIES,
+    RADIO_CAPS_TRANSMIT_SEC, RADIO_CAPS_TRANSMIT_TIMING, SPINEL_MD_FLAG_ACKED_FP,
+    SPINEL_MD_FLAG_ACKED_SEC, STREAM_RAW_RX_META_OVERHEAD,
 };
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
@@ -40,6 +41,8 @@ pub const SPINEL_STATUS_FAILURE: u8 = 1;
 pub const SPINEL_STATUS_UNIMPLEMENTED: u8 = 2;
 /// Spinel `SPINEL_STATUS_INVALID_ARGUMENT`.
 pub const SPINEL_STATUS_INVALID_ARGUMENT: u8 = 3;
+/// Spinel `SPINEL_STATUS_INVALID_STATE`.
+pub const SPINEL_STATUS_INVALID_STATE: u8 = 4;
 /// Spinel `SPINEL_STATUS_NOMEM`.
 pub const SPINEL_STATUS_NOMEM: u8 = 13;
 /// Spinel `SPINEL_STATUS_NO_ACK`.
@@ -493,6 +496,9 @@ pub struct MultipanRcp<H: RadioHal> {
     pending_ack: PendingAckPlan,
     pending_ack_valid: bool,
     pending_hdr_cache: PendingHeaderCache,
+    last_tx_header_updated: bool,
+    last_tx_key_id: u8,
+    last_tx_frame_counter: u32,
     telemetry: RcpTelemetry,
 }
 
@@ -513,6 +519,9 @@ impl<H: RadioHal> MultipanRcp<H> {
             pending_ack: PendingAckPlan::EMPTY,
             pending_ack_valid: false,
             pending_hdr_cache: PendingHeaderCache::EMPTY,
+            last_tx_header_updated: false,
+            last_tx_key_id: 0,
+            last_tx_frame_counter: 0,
             telemetry: RcpTelemetry {
                 rx_frames: 0,
                 tx_frames: 0,
@@ -551,6 +560,9 @@ impl<H: RadioHal> MultipanRcp<H> {
             core::ptr::addr_of_mut!((*dst).pending_ack).write(PendingAckPlan::EMPTY);
             core::ptr::addr_of_mut!((*dst).pending_ack_valid).write(false);
             core::ptr::addr_of_mut!((*dst).pending_hdr_cache).write(PendingHeaderCache::EMPTY);
+            core::ptr::addr_of_mut!((*dst).last_tx_header_updated).write(false);
+            core::ptr::addr_of_mut!((*dst).last_tx_key_id).write(0);
+            core::ptr::addr_of_mut!((*dst).last_tx_frame_counter).write(0);
             core::ptr::addr_of_mut!((*dst).telemetry).write(RcpTelemetry::default());
         }
     }
@@ -601,6 +613,13 @@ impl<H: RadioHal> MultipanRcp<H> {
     #[inline]
     pub const fn telemetry(&self) -> &RcpTelemetry {
         &self.telemetry
+    }
+
+    /// Returns whether the most recent terminal TX attempt had its MAC header updated
+    /// by the RCP (e.g., monotonic frame counter stamped during TX security processing).
+    #[inline]
+    pub const fn last_tx_header_updated(&self) -> bool {
+        self.last_tx_header_updated
     }
 
     /// Returns the [`PanConfig`] for `iid` (`Thread` or `Zigbee`).
@@ -1127,6 +1146,17 @@ impl<H: RadioHal> MultipanRcp<H> {
         self.poll_tx_inner()
     }
 
+    /// Returns `(header_updated, tx_key_id, tx_frame_counter)` from the most recent
+    /// terminal TX completion.
+    #[inline]
+    pub const fn last_tx_sec_meta(&self) -> (bool, u8, u32) {
+        (
+            self.last_tx_header_updated,
+            self.last_tx_key_id,
+            self.last_tx_frame_counter,
+        )
+    }
+
     /// Polls the cross-stack TX arbiter, executes CCA + radio TX via [`RadioHal`], and when a
     /// TX reaches a terminal completion (`Transmitted`, `ChannelAccessFailure`, or non-retryable
     /// `HalError`), encodes the `PropValueIs(LastStatus, ...)` TX-done Spinel frame into
@@ -1156,14 +1186,37 @@ impl<H: RadioHal> MultipanRcp<H> {
             _ => return (outcome, None),
         };
 
-        // Direct 6-byte PropValueIs(LastStatus, [status, frame_pending=0, header_updated=0])
+        // Direct PropValueIs(LastStatus, [status, frame_pending=0, header_updated, ...])
         // encoding (all terminal status codes above are < 128, so uint21 is 1 byte).
+        // When `header_updated == true`, OpenThread's `HandleTransmitDone` unpacks an
+        // ACK `ParseRadioFrame` (`dccSt(CCX)t(i)t(CL)`, with `psdu_len = 0` when no ACK)
+        // followed by `C L` (`tx_key_id`, `tx_frame_counter`).
         out_spinel[0] = SpinelHeader::new(iid, tid).to_byte();
         out_spinel[1] = SpinelCmd::PropValueIs as u8;
         out_spinel[2] = SpinelProp::LastStatus.to_u32() as u8;
         out_spinel[3] = status;
         out_spinel[4] = 0; // frame_pending
-        out_spinel[5] = 0; // header_updated
+        out_spinel[5] = self.last_tx_header_updated as u8;
+        if self.last_tx_header_updated {
+            let empty_ack = StreamRawRxMeta {
+                rssi: 0,
+                noise_floor: 0,
+                flags: 0,
+                channel: self.channel,
+                lqi: 0,
+                timestamp_us: 0,
+                rx_error: 0,
+            };
+            if let Ok(meta_len) = encode_stream_raw_rx(&[], &empty_ack, &mut out_spinel[6..]) {
+                let end = 6 + meta_len;
+                if end + 5 <= out_spinel.len() {
+                    out_spinel[end] = self.last_tx_key_id;
+                    out_spinel[end + 1..end + 5]
+                        .copy_from_slice(&self.last_tx_frame_counter.to_le_bytes());
+                    return (outcome, Some(end + 5));
+                }
+            }
+        }
         (outcome, Some(6))
     }
 
@@ -1208,6 +1261,31 @@ impl<H: RadioHal> MultipanRcp<H> {
                         );
                         self.arbiter.mark_tx_started(req.iid, until);
                         self.telemetry.tx_frames += 1;
+                        self.last_tx_header_updated = req.header_updated;
+                        if req.header_updated {
+                            if let Ok(parsed) = parse_frame(req.frame_bytes()) {
+                                if let Some(aux) = parsed.aux_security {
+                                    self.last_tx_frame_counter = aux.frame_counter.unwrap_or(0);
+                                    self.last_tx_key_id = match aux.key_id {
+                                        KeyIdentifier::KeyIndex(k) => k,
+                                        KeyIdentifier::KeySource4Index { key_index, .. }
+                                        | KeyIdentifier::KeySource8Index { key_index, .. } => {
+                                            key_index
+                                        }
+                                        KeyIdentifier::Implicit => 0,
+                                    };
+                                } else {
+                                    self.last_tx_key_id = 0;
+                                    self.last_tx_frame_counter = 0;
+                                }
+                            } else {
+                                self.last_tx_key_id = 0;
+                                self.last_tx_frame_counter = 0;
+                            }
+                        } else {
+                            self.last_tx_key_id = 0;
+                            self.last_tx_frame_counter = 0;
+                        }
                         TxPollOutcome::Transmitted {
                             iid: req.iid,
                             tid: req.tid,
@@ -1221,6 +1299,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                             }
                         }
                         CcaFailureOutcome::RetriesExhausted { iid, tid } => {
+                            self.last_tx_header_updated = req.header_updated;
                             TxPollOutcome::ChannelAccessFailure { iid, tid }
                         }
                     },
@@ -1229,6 +1308,8 @@ impl<H: RadioHal> MultipanRcp<H> {
                         let tid = req.tid;
                         if matches!(err, HalError::RadioBusy) {
                             let _ = self.arbiter.requeue_front(req);
+                        } else {
+                            self.last_tx_header_updated = req.header_updated;
                         }
                         TxPollOutcome::HalError { iid, tid, err }
                     }
@@ -1431,7 +1512,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                     iid,
                     tid,
                     SpinelProp::Mac154Laddr,
-                    &pan.ext_addr.to_le_bytes(),
+                    &encode_eui64_be(pan.ext_addr),
                 )
             }
             SpinelProp::MacSrcMatchEnabled => {
@@ -1628,12 +1709,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                 self.reply_prop(iid, tid, SpinelProp::Mac154Saddr, &saddr.to_le_bytes())
             }
             SpinelProp::Mac154Laddr => {
-                if payload.len() != 8 {
+                let Ok(laddr) = decode_eui64_be(payload) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
-                }
-                let mut raw = [0u8; 8];
-                raw.copy_from_slice(payload);
-                let laddr = u64::from_le_bytes(raw);
+                };
                 let Some(pan) = self.pan_config_mut(iid) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
@@ -1641,7 +1719,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 if self.pending_ack_valid && self.pending_ack.iid == iid {
                     self.clear_pending_ack();
                 }
-                self.reply_prop(iid, tid, SpinelProp::Mac154Laddr, &laddr.to_le_bytes())
+                self.reply_prop(iid, tid, SpinelProp::Mac154Laddr, &encode_eui64_be(laddr))
             }
             SpinelProp::MacSrcMatchEnabled => {
                 if payload.len() != 1 {
@@ -1820,10 +1898,109 @@ impl<H: RadioHal> MultipanRcp<H> {
                 let ot_meta = self
                     .pan_config(iid)
                     .is_some_and(|p| p.stream_raw_ot_metadata);
+                let mut tx_buf = [0u8; MAX_PSDU_LEN];
+                let mut header_updated = false;
                 let (psdu, tx_time_us, csma_ca_enabled, max_csma_backoffs) = if ot_meta {
                     let Ok((frame, meta)) = decode_stream_raw_tx(payload) else {
                         return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                     };
+                    let len = frame.len();
+                    if !(5..=MAX_PSDU_LEN).contains(&len) {
+                        return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                    }
+                    tx_buf[..len].copy_from_slice(frame);
+
+                    // Perform IEEE 802.15.4-2015 TX security when Security Enabled bit is set
+                    // in FCF and the host has not already processed security (`RADIO_CAPS_TRANSMIT_SEC`).
+                    if (tx_buf[0] & 0x08) != 0 && !meta.is_security_processed {
+                        let idx = match iid {
+                            Iid::Thread => 0,
+                            Iid::Zigbee => 1,
+                            _ => {
+                                return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
+                            }
+                        };
+                        // Stamp a temporary valid FCS so `parse_frame` can parse MHR, AuxSec, and Header IEs
+                        // regardless of placeholder FCS bytes provided by the host.
+                        let tmp_fcs = ieee802154_fcs(&tx_buf[..len - 2]);
+                        tx_buf[len - 2..len].copy_from_slice(&tmp_fcs.to_le_bytes());
+
+                        let (aux, prefix_len, mhr_len, mic_len) = {
+                            let Ok(parsed) = parse_frame(&tx_buf[..len]) else {
+                                return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                            };
+                            let Some(aux) = parsed.aux_security else {
+                                return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                            };
+                            (
+                                aux,
+                                parsed.prefix.header_len,
+                                parsed.mhr_len,
+                                aux.sec_level.mic_len(),
+                            )
+                        };
+
+                        // Verify a security key is configured BEFORE advancing the frame counter.
+                        if aux.sec_level != SecurityLevel::None
+                            && self.pans[idx].security_key.is_none()
+                        {
+                            return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_STATE);
+                        }
+
+                        // Allocate and stamp monotonic frame counter when host has not updated the header.
+                        let fc = if !meta.is_header_updated && aux.frame_counter.is_some() {
+                            let Some(allocated_fc) = self.allocate_tx_frame_counter(iid) else {
+                                return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_STATE);
+                            };
+                            tx_buf[prefix_len + 1..prefix_len + 5]
+                                .copy_from_slice(&allocated_fc.to_le_bytes());
+                            header_updated = true;
+                            allocated_fc
+                        } else {
+                            aux.frame_counter.unwrap_or(0)
+                        };
+
+                        if aux.sec_level != SecurityLevel::None {
+                            let Some(ref key) = self.pans[idx].security_key else {
+                                return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_STATE);
+                            };
+                            let nonce = build_nonce(self.pans[idx].ext_addr, fc, aux.sec_level);
+                            let payload_end = len - 2 - mic_len;
+                            let (aad, rest) = tx_buf[..len - 2].split_at_mut(mhr_len);
+                            let (payload_slice, mic_out) = rest.split_at_mut(payload_end - mhr_len);
+
+                            let enc_res = if let Some(cipher) =
+                                self.cached_aes[idx].as_ref().filter(|c| c.matches_key(key))
+                            {
+                                ccm_star_encrypt_with_cipher(
+                                    cipher,
+                                    &nonce,
+                                    aad,
+                                    payload_slice,
+                                    aux.sec_level,
+                                    mic_out,
+                                )
+                            } else {
+                                let cipher = Aes128::new(key);
+                                ccm_star_encrypt_with_cipher(
+                                    &cipher,
+                                    &nonce,
+                                    aad,
+                                    payload_slice,
+                                    aux.sec_level,
+                                    mic_out,
+                                )
+                            };
+                            if enc_res.is_err() {
+                                return self.reply_status(iid, tid, SPINEL_STATUS_FAILURE);
+                            }
+                        }
+                    }
+
+                    // Always stamp a valid trailing IEEE 802.15.4 FCS on `ot_meta == true` TX frames.
+                    let fcs = ieee802154_fcs(&tx_buf[..len - 2]);
+                    tx_buf[len - 2..len].copy_from_slice(&fcs.to_le_bytes());
+
                     let scheduled = if meta.tx_delay_us > 0 {
                         Some(resolve_tx_delay_time_us(
                             self.hal.now_us(),
@@ -1834,7 +2011,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                         None
                     };
                     (
-                        frame,
+                        &tx_buf[..len],
                         scheduled,
                         meta.csma_ca_enabled,
                         meta.max_csma_backoffs,
@@ -1842,7 +2019,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 } else {
                     (payload, None, true, DEFAULT_MAX_CSMA_RETRIES)
                 };
-                match self.arbiter.enqueue_raw_with_csma(
+                match self.arbiter.enqueue_raw_with_meta(
                     iid,
                     TxPriority::Normal,
                     psdu,
@@ -1850,6 +2027,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                     tid,
                     csma_ca_enabled,
                     max_csma_backoffs,
+                    header_updated,
                 ) {
                     Ok(()) => self.reply_status(iid, tid, SPINEL_STATUS_OK),
                     Err(ArbiterError::EmptyFrame | ArbiterError::InvalidFrameLen) => {

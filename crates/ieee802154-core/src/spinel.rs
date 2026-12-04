@@ -364,8 +364,8 @@ pub const SPINEL_MD_FLAG_ACKED_FP: u16 = 0x0010;
 /// Spinel `PROP_STREAM_RAW` RX metadata flag: secured Enh-Ack was sent.
 pub const SPINEL_MD_FLAG_ACKED_SEC: u16 = 0x0020;
 
-/// OpenThread Spinel `PROP_STREAM_RAW` RX metadata encoded as Spinel `D c c S t(C C X C)`:
-/// `u16 LE psdu_len || psdu || rssi(i8) || noise_floor(i8) || flags(u16 LE) || u16 LE struct_len(11) || channel(u8) || lqi(u8) || timestamp_us(u64 LE) || rx_error(u8)`.
+/// OpenThread Spinel `PROP_STREAM_RAW` RX metadata encoded as Spinel `d c c S t(C C X) t(i)`:
+/// `u16 LE psdu_len || psdu || rssi(i8) || noise_floor(i8) || flags(u16 LE) || u16 LE struct_len(10) || channel(u8) || lqi(u8) || timestamp_us(u64 LE) || u16 LE vendor_len(1..2) || rx_error(uint21)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamRawRxMeta {
     pub rssi: i8,
@@ -377,13 +377,14 @@ pub struct StreamRawRxMeta {
     pub rx_error: u8,
 }
 
-/// Byte length of the inner Spinel metadata struct `t(C C X C)` (`1 + 1 + 8 + 1 = 11`).
-pub const STREAM_RAW_RX_STRUCT_LEN: usize = 11;
+/// Byte length of the inner Spinel radio metadata struct `t(C C X)` (`1 + 1 + 8 = 10`).
+pub const STREAM_RAW_RX_STRUCT_LEN: usize = 10;
 
-/// Wire byte length of [`StreamRawRxMeta`] excluding the PSDU bytes (`2 + 1 + 1 + 2 + 2 + 11 = 19`).
-pub const STREAM_RAW_RX_META_OVERHEAD: usize = 2 + 1 + 1 + 2 + 2 + STREAM_RAW_RX_STRUCT_LEN;
+/// Wire byte length of [`StreamRawRxMeta`] excluding the PSDU bytes for standard `rx_error < 128`
+/// (`2 + 1 + 1 + 2 + (2 + 10) + (2 + 1) + (2 + 5) = 28`: `d c c S t(C C X) t(i) t(C L)`).
+pub const STREAM_RAW_RX_META_OVERHEAD: usize = 2 + 1 + 1 + 2 + 2 + STREAM_RAW_RX_STRUCT_LEN + 3 + 7;
 
-/// Encode an OpenThread Spinel `PROP_STREAM_RAW` RX payload (`D c c S t(C C X C)`) into `out`.
+/// Encode an OpenThread Spinel `PROP_STREAM_RAW` RX payload (`d c c S t(C C X) t(i) t(C L)`) into `out`.
 #[inline]
 pub fn encode_stream_raw_rx(
     psdu: &[u8],
@@ -393,7 +394,10 @@ pub fn encode_stream_raw_rx(
     if psdu.len() > u16::MAX as usize {
         return Err(SpinelError::FrameTooLong);
     }
-    let total = STREAM_RAW_RX_META_OVERHEAD
+    let mut err_buf = [0u8; 3];
+    let err_len = encode_uint21(u32::from(meta.rx_error), &mut err_buf)?;
+    let overhead = 2 + 1 + 1 + 2 + 2 + STREAM_RAW_RX_STRUCT_LEN + 2 + err_len + 7;
+    let total = overhead
         .checked_add(psdu.len())
         .ok_or(SpinelError::BufferTooSmall)?;
     let Some(out) = out.get_mut(..total) else {
@@ -406,7 +410,8 @@ pub fn encode_stream_raw_rx(
     let flags = meta.flags.to_le_bytes();
     let slen = (STREAM_RAW_RX_STRUCT_LEN as u16).to_le_bytes();
     let ts = meta.timestamp_us.to_le_bytes();
-    tail.copy_from_slice(&[
+    let vlen = (err_len as u16).to_le_bytes();
+    tail[..18].copy_from_slice(&[
         meta.rssi as u8,
         meta.noise_floor as u8,
         flags[0],
@@ -423,12 +428,16 @@ pub fn encode_stream_raw_rx(
         ts[5],
         ts[6],
         ts[7],
-        meta.rx_error,
+        vlen[0],
+        vlen[1],
     ]);
+    tail[18..18 + err_len].copy_from_slice(&err_buf[..err_len]);
+    // OpenThread 1.4 `t(C L)` trailing struct (ack_key_id: u8, ack_frame_counter: u32 LE).
+    tail[18 + err_len..18 + err_len + 7].copy_from_slice(&[5, 0, 0, 0, 0, 0, 0]);
     Ok(total)
 }
 
-/// Decode an OpenThread Spinel `PROP_STREAM_RAW` RX payload (`D c c S t(C C X C)`) into `(psdu, StreamRawRxMeta)`.
+/// Decode an OpenThread Spinel `PROP_STREAM_RAW` RX payload (`d c c S t(C C X) t(i)`) into `(psdu, StreamRawRxMeta)`.
 #[inline]
 pub fn decode_stream_raw_rx(data: &[u8]) -> Result<(&[u8], StreamRawRxMeta), SpinelError> {
     let Some((len_bytes, rest)) = data.split_first_chunk::<2>() else {
@@ -448,13 +457,34 @@ pub fn decode_stream_raw_rx(data: &[u8]) -> Result<(&[u8], StreamRawRxMeta), Spi
     if struct_len < STREAM_RAW_RX_STRUCT_LEN || after_m.len() < struct_len {
         return Err(SpinelError::TooShort);
     }
-    let Some((s, _)) = after_m.split_first_chunk::<11>() else {
+    let Some((s, after_s)) = after_m.split_at_checked(struct_len) else {
         return Err(SpinelError::TooShort);
     };
     let channel = s[0];
     let lqi = s[1];
     let timestamp_us = u64::from_le_bytes([s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9]]);
-    let rx_error = s[10];
+    let rx_error = if let Some((vlen_bytes, after_vlen)) = after_s.split_first_chunk::<2>() {
+        let vlen = u16::from_le_bytes(*vlen_bytes) as usize;
+        let Some((vdata, after_v)) = after_vlen.split_at_checked(vlen) else {
+            return Err(SpinelError::TooShort);
+        };
+        if let Some((ack_len_bytes, after_ack_len)) = after_v.split_first_chunk::<2>() {
+            let ack_len = u16::from_le_bytes(*ack_len_bytes) as usize;
+            if after_ack_len.len() < ack_len {
+                return Err(SpinelError::TooShort);
+            }
+        } else if !after_v.is_empty() {
+            return Err(SpinelError::TooShort);
+        }
+        if vlen == 0 {
+            0
+        } else {
+            let (err_val, _) = decode_uint21(vdata)?;
+            u8::try_from(err_val).unwrap_or(u8::MAX)
+        }
+    } else {
+        0
+    };
     Ok((
         psdu,
         StreamRawRxMeta {
@@ -1244,15 +1274,19 @@ mod tests {
             u16::from_le_bytes([rx_buf[0], rx_buf[1]]) as usize,
             psdu.len()
         );
-        // Verify Spinel `t(C C X C)` u16 LE length prefix for metadata struct.
-        let struct_len_off = 2 + psdu.len() + 4; // after D + rssi(1) + noise_floor(1) + flags(2)
+        // Verify Spinel `t(C C X)` u16 LE length prefix (10) + `t(i)` vendor struct (1, rx_error).
+        let struct_len_off = 2 + psdu.len() + 4; // after d + rssi(1) + noise_floor(1) + flags(2)
         assert_eq!(
             u16::from_le_bytes([rx_buf[struct_len_off], rx_buf[struct_len_off + 1]]) as usize,
             STREAM_RAW_RX_STRUCT_LEN
         );
         assert_eq!(rx_buf[struct_len_off + 2], rx_meta.channel);
         assert_eq!(rx_buf[struct_len_off + 3], rx_meta.lqi);
-        assert_eq!(rx_buf[struct_len_off + 12], rx_meta.rx_error);
+        assert_eq!(
+            u16::from_le_bytes([rx_buf[struct_len_off + 12], rx_buf[struct_len_off + 13]]),
+            1
+        );
+        assert_eq!(rx_buf[struct_len_off + 14], rx_meta.rx_error);
 
         let (dec_psdu, dec_rx_meta) = decode_stream_raw_rx(&rx_buf[..rx_n]).unwrap();
         assert_eq!(dec_psdu, &psdu);
@@ -1265,7 +1299,7 @@ mod tests {
         );
         assert_eq!(decode_stream_raw_rx(&[0x01]), Err(SpinelError::TooShort));
         let mut bad_struct = rx_buf;
-        bad_struct[struct_len_off..struct_len_off + 2].copy_from_slice(&10u16.to_le_bytes());
+        bad_struct[struct_len_off..struct_len_off + 2].copy_from_slice(&9u16.to_le_bytes());
         assert_eq!(
             decode_stream_raw_rx(&bad_struct[..rx_n]),
             Err(SpinelError::TooShort)

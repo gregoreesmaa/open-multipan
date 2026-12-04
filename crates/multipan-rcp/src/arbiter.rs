@@ -80,6 +80,8 @@ pub struct TxRequest {
     pub max_csma_retries: u8,
     /// Whether CSMA-CA / CCA is enabled for this transmission (`true` by default).
     pub csma_ca_enabled: bool,
+    /// Whether the RCP updated the MAC header (e.g., stamped a frame counter) during TX preparation.
+    pub header_updated: bool,
     /// Spinel Transaction ID (TID) for reporting TX status back to the host.
     pub tid: u8,
     pub frame: [u8; MAX_PSDU_LEN],
@@ -96,6 +98,7 @@ impl TxRequest {
         csma_retries: 0,
         max_csma_retries: DEFAULT_MAX_CSMA_RETRIES,
         csma_ca_enabled: true,
+        header_updated: false,
         tid: 0,
         frame: [0u8; MAX_PSDU_LEN],
     };
@@ -126,6 +129,7 @@ impl TxRequest {
             csma_retries: 0,
             max_csma_retries: DEFAULT_MAX_CSMA_RETRIES,
             csma_ca_enabled: true,
+            header_updated: false,
             tid,
             frame,
         })
@@ -188,6 +192,7 @@ impl PartialEq for TxRequest {
             && self.csma_retries == other.csma_retries
             && self.max_csma_retries == other.max_csma_retries
             && self.csma_ca_enabled == other.csma_ca_enabled
+            && self.header_updated == other.header_updated
             && self.tid == other.tid
             && self.frame_bytes() == other.frame_bytes()
     }
@@ -311,6 +316,7 @@ impl<const N: usize> BoundedTxQueue<N> {
         tid: u8,
         csma_ca_enabled: bool,
         max_csma_retries: u8,
+        header_updated: bool,
     ) -> Result<(), ArbiterError> {
         if self.len >= N {
             return Err(ArbiterError::QueueFull);
@@ -327,6 +333,7 @@ impl<const N: usize> BoundedTxQueue<N> {
         slot.csma_retries = 0;
         slot.max_csma_retries = max_csma_retries;
         slot.csma_ca_enabled = csma_ca_enabled;
+        slot.header_updated = header_updated;
         slot.tid = tid;
         slot.frame[..raw_frame.len()].copy_from_slice(raw_frame);
         if prev_len > raw_frame.len() {
@@ -586,6 +593,32 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         csma_ca_enabled: bool,
         max_csma_retries: u8,
     ) -> Result<(), ArbiterError> {
+        self.enqueue_raw_with_meta(
+            iid,
+            priority,
+            raw_frame,
+            tx_time_us,
+            tid,
+            csma_ca_enabled,
+            max_csma_retries,
+            false,
+        )
+    }
+
+    /// Enqueues a raw IEEE 802.15.4 frame directly into the target bounded queue slot
+    /// with explicit per-frame CSMA-CA settings and `header_updated` metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_raw_with_meta(
+        &mut self,
+        iid: Iid,
+        priority: TxPriority,
+        raw_frame: &[u8],
+        tx_time_us: Option<u64>,
+        tid: u8,
+        csma_ca_enabled: bool,
+        max_csma_retries: u8,
+        header_updated: bool,
+    ) -> Result<(), ArbiterError> {
         if raw_frame.is_empty() {
             return Err(ArbiterError::EmptyFrame);
         }
@@ -601,6 +634,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 tid,
                 csma_ca_enabled,
                 max_csma_retries,
+                header_updated,
             ),
             (Iid::Thread, TxPriority::Normal) => self.thread_normal.push_back_raw(
                 iid,
@@ -610,6 +644,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 tid,
                 csma_ca_enabled,
                 max_csma_retries,
+                header_updated,
             ),
             (Iid::Zigbee, _) => self.zigbee_normal.push_back_raw(
                 iid,
@@ -619,6 +654,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 tid,
                 csma_ca_enabled,
                 max_csma_retries,
+                header_updated,
             ),
             _ => Err(ArbiterError::UnsupportedIid),
         }

@@ -689,7 +689,7 @@ impl ZigbeeHost {
     pub fn init_spinel_frames(&mut self) -> Vec<Vec<u8>> {
         let pan = self.config.pan_id.to_le_bytes();
         let saddr = COORDINATOR_SHORT_ADDR.to_le_bytes();
-        let laddr = self.config.ext_addr.to_le_bytes();
+        let laddr = self.config.ext_addr.to_be_bytes();
         let chan = [self.config.channel];
         let max_children = [self.config.max_end_device_children];
 
