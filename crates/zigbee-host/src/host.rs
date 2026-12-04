@@ -485,17 +485,33 @@ impl ZigbeeHost {
         }
     }
 
+    fn device_link_key_ref(&self, device_ieee: u64) -> &[u8; 16] {
+        self.device_link_keys
+            .get(&device_ieee)
+            .or_else(|| self.install_code_keys.get(&device_ieee))
+            .unwrap_or(&ZIGBEE_ALLIANCE_09_KEY)
+    }
+
     /// Return the active Trust Center Link Key for `device_ieee` (verified TCLK,
     /// registered install-code key, or fallback [`ZIGBEE_ALLIANCE_09_KEY`]).
     ///
     /// Unverified keys staged in `pending_tclk_keys` are intentionally excluded until
     /// `Verify-Key` succeeds.
     pub fn device_link_key(&self, device_ieee: u64) -> [u8; 16] {
-        self.device_link_keys
-            .get(&device_ieee)
-            .or_else(|| self.install_code_keys.get(&device_ieee))
-            .copied()
-            .unwrap_or(ZIGBEE_ALLIANCE_09_KEY)
+        *self.device_link_key_ref(device_ieee)
+    }
+
+    fn wrap_transport_key_via_router_spinel(
+        &mut self,
+        router_short: u16,
+        dst_ieee: u64,
+        inner_aps_bytes: &[u8],
+    ) -> Result<Vec<u8>, HostError> {
+        let tunnel_payload = build_aps_tunnel_data(dst_ieee, inner_aps_bytes);
+        let outer_aps_cnt = self.shaper.alloc_aps_counter();
+        let mut outer_aps = ApsHeader::command(outer_aps_cnt, false, true).encode();
+        outer_aps.extend_from_slice(&tunnel_payload);
+        self.build_encrypted_nwk_data_spinel(router_short, true, &outer_aps)
     }
 
     /// Build a Spinel `IID 1` `StreamRaw` frame carrying an NWK-encrypted APS `Tunnel-Data`
@@ -517,12 +533,7 @@ impl ZigbeeHost {
         let inner_aps_cnt = self.shaper.alloc_aps_counter();
         let inner_aps_bytes =
             build_transport_key_aps(&cmd, inner_aps_cnt, aps_frame_counter, tc_link_key)?;
-        let tunnel_payload = build_aps_tunnel_data(dst_ieee, &inner_aps_bytes);
-
-        let outer_aps_cnt = self.shaper.alloc_aps_counter();
-        let mut outer_aps = ApsHeader::command(outer_aps_cnt, false, true).encode();
-        outer_aps.extend_from_slice(&tunnel_payload);
-        self.build_encrypted_nwk_data_spinel(router_short, true, &outer_aps)
+        self.wrap_transport_key_via_router_spinel(router_short, dst_ieee, &inner_aps_bytes)
     }
 
     /// Handle a Zigbee 3.0 TCLK `Request-Key` (`0x08`) using an explicit caller-supplied
@@ -537,7 +548,6 @@ impl ZigbeeHost {
         device_ieee: u64,
         new_tclk: [u8; 16],
     ) -> Result<Vec<u8>, HostError> {
-        let current_key = self.device_link_key(device_ieee);
         let cmd = TransportLinkKeyCommand {
             link_key: new_tclk,
             dst_ieee: device_ieee,
@@ -545,7 +555,12 @@ impl ZigbeeHost {
         };
         let aps_cnt = self.shaper.alloc_aps_counter();
         let aps_fc = self.alloc_aps_frame_counter()?;
-        let aps_bytes = build_transport_link_key_aps(&cmd, aps_cnt, aps_fc, &current_key)?;
+        let aps_bytes = build_transport_link_key_aps(
+            &cmd,
+            aps_cnt,
+            aps_fc,
+            self.device_link_key_ref(device_ieee),
+        )?;
         if let Some(mut old_key) = self.pending_tclk_keys.insert(device_ieee, new_tclk) {
             zeroize_key(&mut old_key);
         }
@@ -771,24 +786,12 @@ impl ZigbeeHost {
         })
     }
 
-    /// Build a full Spinel `IID 1` `StreamRaw` frame carrying an APS-encrypted `Transport-Key`
-    /// command (encrypted under the Trust Center Link Key, e.g., `ZIGBEE_ALLIANCE_09_KEY`).
-    pub fn build_transport_key_spinel(
+    fn wrap_transport_key_spinel(
         &mut self,
         dst_short: u16,
         dst_ieee: u64,
-        aps_frame_counter: u32,
-        tc_link_key: &[u8; 16],
+        aps_bytes: &[u8],
     ) -> Result<Vec<u8>, HostError> {
-        let cmd = TransportKeyCommand {
-            network_key: self.config.network_key,
-            key_seq_num: self.config.network_key_seq_num,
-            dst_ieee,
-            src_ieee: self.config.ext_addr,
-        };
-        let aps_cnt = self.shaper.alloc_aps_counter();
-        let aps_bytes = build_transport_key_aps(&cmd, aps_cnt, aps_frame_counter, tc_link_key)?;
-
         // Initial Transport-Key is sent with NWK security disabled (APS layer is encrypted with TC link key).
         let mut nwk_fcf = NwkFrameControl::data_secured();
         nwk_fcf.security = false;
@@ -812,12 +815,32 @@ impl ZigbeeHost {
             return Err(HostError::Frame(FrameError::BufferTooSmall));
         }
         nwk_hdr.try_encode_into(&mut nwk_buf[..hdr_len])?;
-        nwk_buf[hdr_len..total_nwk].copy_from_slice(&aps_bytes);
+        nwk_buf[hdr_len..total_nwk].copy_from_slice(aps_bytes);
 
         let mut psdu = [0u8; MAX_PSDU_LEN];
         let psdu_len =
             self.wrap_mac_data_into(dst_short, true, &nwk_buf[..total_nwk], &mut psdu)?;
         Ok(self.encode_spinel_set(SpinelProp::StreamRaw, &psdu[..psdu_len]))
+    }
+
+    /// Build a full Spinel `IID 1` `StreamRaw` frame carrying an APS-encrypted `Transport-Key`
+    /// command (encrypted under the Trust Center Link Key, e.g., `ZIGBEE_ALLIANCE_09_KEY`).
+    pub fn build_transport_key_spinel(
+        &mut self,
+        dst_short: u16,
+        dst_ieee: u64,
+        aps_frame_counter: u32,
+        tc_link_key: &[u8; 16],
+    ) -> Result<Vec<u8>, HostError> {
+        let cmd = TransportKeyCommand {
+            network_key: self.config.network_key,
+            key_seq_num: self.config.network_key_seq_num,
+            dst_ieee,
+            src_ieee: self.config.ext_addr,
+        };
+        let aps_cnt = self.shaper.alloc_aps_counter();
+        let aps_bytes = build_transport_key_aps(&cmd, aps_cnt, aps_frame_counter, tc_link_key)?;
+        self.wrap_transport_key_spinel(dst_short, dst_ieee, &aps_bytes)
     }
 
     /// Advance the host state machine to `now_us` and return all Spinel `IID 1` frames
@@ -1113,11 +1136,11 @@ impl ZigbeeHost {
 
                     let decrypted_buf;
                     let cmd_payload: &[u8] = if aps.security {
-                        let primary_key = self.device_link_key(aps_originator_ieee);
+                        let primary_key = self.device_link_key_ref(aps_originator_ieee);
                         let (aps_fc, payload) = decrypt_aps_command_payload(
                             nwk_payload,
                             aps_len,
-                            &primary_key,
+                            primary_key,
                             Some(aps_originator_ieee),
                         )
                         .or_else(|err| {
@@ -1425,27 +1448,35 @@ impl ZigbeeHost {
                     self.short_to_ieee.insert(upd.device_short, upd.device_ieee);
                     self.incoming_frame_counters.remove(&upd.device_ieee);
                     self.incoming_aps_frame_counters.remove(&upd.device_ieee);
+                    let aps_fc = self.alloc_aps_frame_counter()?;
+                    let cmd = TransportKeyCommand {
+                        network_key: self.config.network_key,
+                        key_seq_num: self.config.network_key_seq_num,
+                        dst_ieee: upd.device_ieee,
+                        src_ieee: self.config.ext_addr,
+                    };
+                    let aps_cnt = self.shaper.alloc_aps_counter();
                     let join_key = self
                         .install_code_keys
                         .get(&upd.device_ieee)
-                        .copied()
-                        .unwrap_or(ZIGBEE_ALLIANCE_09_KEY);
-                    let aps_fc = self.alloc_aps_frame_counter()?;
-                    let tk_frame = if parent_short != COORDINATOR_SHORT_ADDR {
-                        self.build_transport_key_via_router_spinel(
-                            parent_short,
-                            upd.device_ieee,
-                            aps_fc,
-                            &join_key,
-                        )
-                    } else {
-                        self.build_transport_key_spinel(
-                            upd.device_short,
-                            upd.device_ieee,
-                            aps_fc,
-                            &join_key,
-                        )
-                    };
+                        .unwrap_or(&ZIGBEE_ALLIANCE_09_KEY);
+                    let tk_frame = build_transport_key_aps(&cmd, aps_cnt, aps_fc, join_key)
+                        .map_err(HostError::from)
+                        .and_then(|aps_bytes| {
+                            if parent_short != COORDINATOR_SHORT_ADDR {
+                                self.wrap_transport_key_via_router_spinel(
+                                    parent_short,
+                                    upd.device_ieee,
+                                    &aps_bytes,
+                                )
+                            } else {
+                                self.wrap_transport_key_spinel(
+                                    upd.device_short,
+                                    upd.device_ieee,
+                                    &aps_bytes,
+                                )
+                            }
+                        });
                     if let Ok(frame) = tk_frame {
                         self.immediate_tx.push_back(frame);
                     }
@@ -1457,23 +1488,32 @@ impl ZigbeeHost {
                     || self.install_code_keys.contains_key(&upd.device_ieee);
                 if is_known || self.is_permit_join_open(now_us) {
                     self.short_to_ieee.insert(upd.device_short, upd.device_ieee);
-                    let tc_key = self.device_link_key(upd.device_ieee);
                     let aps_fc = self.alloc_aps_frame_counter()?;
-                    let tk_frame = if parent_short != COORDINATOR_SHORT_ADDR {
-                        self.build_transport_key_via_router_spinel(
-                            parent_short,
-                            upd.device_ieee,
-                            aps_fc,
-                            &tc_key,
-                        )
-                    } else {
-                        self.build_transport_key_spinel(
-                            upd.device_short,
-                            upd.device_ieee,
-                            aps_fc,
-                            &tc_key,
-                        )
+                    let cmd = TransportKeyCommand {
+                        network_key: self.config.network_key,
+                        key_seq_num: self.config.network_key_seq_num,
+                        dst_ieee: upd.device_ieee,
+                        src_ieee: self.config.ext_addr,
                     };
+                    let aps_cnt = self.shaper.alloc_aps_counter();
+                    let tc_key = self.device_link_key_ref(upd.device_ieee);
+                    let tk_frame = build_transport_key_aps(&cmd, aps_cnt, aps_fc, tc_key)
+                        .map_err(HostError::from)
+                        .and_then(|aps_bytes| {
+                            if parent_short != COORDINATOR_SHORT_ADDR {
+                                self.wrap_transport_key_via_router_spinel(
+                                    parent_short,
+                                    upd.device_ieee,
+                                    &aps_bytes,
+                                )
+                            } else {
+                                self.wrap_transport_key_spinel(
+                                    upd.device_short,
+                                    upd.device_ieee,
+                                    &aps_bytes,
+                                )
+                            }
+                        });
                     if let Ok(frame) = tk_frame {
                         self.immediate_tx.push_back(frame);
                     }

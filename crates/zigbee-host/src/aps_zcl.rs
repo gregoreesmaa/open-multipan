@@ -671,9 +671,13 @@ fn hmac_aes_mmo_byte(key: &[u8; 16], tag: u8) -> [u8; 16] {
         outer_input[i] = key[i] ^ 0x5C;
     }
     inner_input[16] = tag;
-    let inner_hash = aes_mmo_hash(&inner_input);
+    let mut inner_hash = aes_mmo_hash(&inner_input);
     outer_input[16..32].copy_from_slice(&inner_hash);
-    aes_mmo_hash(&outer_input)
+    let out = aes_mmo_hash(&outer_input);
+    zeroize_bytes(&mut inner_input);
+    zeroize_bytes(&mut outer_input);
+    zeroize_bytes(&mut inner_hash);
+    out
 }
 
 /// Derive the Zigbee Key-Transport Key from a Trust Center Link Key via

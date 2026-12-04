@@ -889,6 +889,18 @@ impl<const N: usize> SpscConsumer<'_, N> {
         self.ring.is_empty()
     }
 
+    /// Returns `true` if at least one byte is available, refreshing `cached_tail`
+    /// with `Acquire` ordering only when the locally cached range is exhausted.
+    #[inline]
+    pub fn has_data(&mut self) -> bool {
+        let head = self.ring.head.0.load(Ordering::Relaxed);
+        if head != self.cached_tail {
+            return true;
+        }
+        self.cached_tail = self.ring.producer.0.tail.load(Ordering::Acquire);
+        head != self.cached_tail
+    }
+
     /// Returns `true` if no free byte capacity remains.
     #[inline]
     pub fn is_full(&self) -> bool {

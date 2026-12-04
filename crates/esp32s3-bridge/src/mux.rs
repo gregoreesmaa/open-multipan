@@ -908,10 +908,12 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
     }
 
     #[inline]
-    fn select_next_tx_port(&self) -> Option<(HostPort, bool, bool)> {
+    fn select_next_tx_port(&mut self) -> Option<(HostPort, bool, bool)> {
+        let thread_ready = self.host_tx_consumers[HostPort::Thread.index()].has_data();
+        let zigbee_ready = self.host_tx_consumers[HostPort::Zigbee.index()].has_data();
         select_next_tx_port_impl(
-            !self.host_tx_consumers[HostPort::Thread.index()].is_empty(),
-            !self.host_tx_consumers[HostPort::Zigbee.index()].is_empty(),
+            thread_ready,
+            zigbee_ready,
             *self.consecutive_thread,
             self.config.max_consecutive_thread,
         )

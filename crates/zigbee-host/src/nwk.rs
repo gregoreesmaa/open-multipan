@@ -787,6 +787,24 @@ pub fn encrypt_nwk_frame(
     encrypt_nwk_frame_with_cipher(header, aux, plaintext, &aes)
 }
 
+#[cold]
+#[inline(never)]
+fn decrypt_nwk_frame_large_aad(
+    aes: &Aes128,
+    nonce: &[u8; 13],
+    header_and_aux: &[u8],
+    hdr_len: usize,
+    sec_ctrl_crypto: u8,
+    out_plaintext: &mut [u8],
+    mic: &[u8],
+) -> Result<(), CcmError> {
+    let mut aad_large = [0u8; MAX_PSDU_LEN];
+    let aad = &mut aad_large[..header_and_aux.len()];
+    aad.copy_from_slice(header_and_aux);
+    aad[hdr_len] = sec_ctrl_crypto;
+    ccm_star_decrypt_with_cipher(aes, nonce, aad, out_plaintext, mic, SecurityLevel::EncMic32)
+}
+
 /// Parse and decrypt a Zigbee PRO NWK frame into `out_plaintext` using a pre-expanded
 /// [`Aes128`] cipher (`SecurityLevel::EncMic32`, zero heap allocations for payload/AAD).
 ///
@@ -831,23 +849,30 @@ pub fn decrypt_nwk_frame_into(
     out_plaintext[..ct_len].copy_from_slice(&frame_bytes[body_start..mic_start]);
     let sec_ctrl_crypto = aux.sec_ctrl_crypto();
     let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, sec_ctrl_crypto);
-    let mut aad_small = [0u8; 32];
-    let mut aad_large = [0u8; MAX_PSDU_LEN];
-    let aad: &mut [u8] = if body_start <= aad_small.len() {
-        &mut aad_small[..body_start]
+    if body_start <= 32 {
+        let mut aad_small = [0u8; 32];
+        let aad = &mut aad_small[..body_start];
+        aad.copy_from_slice(&frame_bytes[..body_start]);
+        aad[hdr_len] = sec_ctrl_crypto;
+        ccm_star_decrypt_with_cipher(
+            aes,
+            &nonce,
+            aad,
+            &mut out_plaintext[..ct_len],
+            mic,
+            SecurityLevel::EncMic32,
+        )?;
     } else {
-        &mut aad_large[..body_start]
-    };
-    aad.copy_from_slice(&frame_bytes[..body_start]);
-    aad[hdr_len] = sec_ctrl_crypto;
-    ccm_star_decrypt_with_cipher(
-        aes,
-        &nonce,
-        aad,
-        &mut out_plaintext[..ct_len],
-        mic,
-        SecurityLevel::EncMic32,
-    )?;
+        decrypt_nwk_frame_large_aad(
+            aes,
+            &nonce,
+            &frame_bytes[..body_start],
+            hdr_len,
+            sec_ctrl_crypto,
+            &mut out_plaintext[..ct_len],
+            mic,
+        )?;
+    }
 
     Ok((header, Some(aux), ct_len))
 }
