@@ -2,6 +2,8 @@
 name = "ieee802154-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+readme = "../../README.md"
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

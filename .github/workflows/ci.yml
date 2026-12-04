@@ -44,6 +44,14 @@ jobs:
           -p multipan-rcp
           --no-default-features
 
+      - name: Check embedded crates with all features
+        run: >
+          cargo check
+          -p ieee802154-core
+          -p esp32s3-bridge
+          -p multipan-rcp
+          --all-features
+
       - name: Run workspace tests
         run: cargo test --workspace
 

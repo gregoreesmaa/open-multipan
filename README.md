@@ -116,7 +116,7 @@ docker run --rm --privileged open-multipan-otbr-test
 docker build -f docker/Dockerfile.zoh-client -t open-multipan-zoh-client .
 # Start otbr-agent with --zigbee-tcp in one terminal, then connect zoh-client over --network=container:
 docker run --rm --privileged --name open-multipan-otbr --entrypoint bash open-multipan-otbr-test -c \
-  'mkdir -p /run/dbus /var/run/dbus && dbus-daemon --system --fork && otbr-agent -I wpan0 -v -d 7 "spinel+hdlc+forkpty:///usr/local/bin/otbr_stdio_bridge?forkpty-arg=--trace&forkpty-arg=--zigbee-tcp=127.0.0.1:19999"'
+  'mkdir -p /run/dbus /var/run/dbus && rm -f /run/dbus/pid /var/run/dbus/pid && (dbus-daemon --system --fork || true) && otbr-agent -I wpan0 -v -d 7 "spinel+hdlc+forkpty:///usr/local/bin/otbr_stdio_bridge?forkpty-arg=--trace&forkpty-arg=--zigbee-tcp=127.0.0.1:19999"'
 docker run --rm --network=container:open-multipan-otbr open-multipan-zoh-client
 ```
 

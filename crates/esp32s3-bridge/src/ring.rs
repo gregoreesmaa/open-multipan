@@ -292,6 +292,12 @@ impl<const N: usize> SpscRing<N> {
         self.producer.0.peak_used.store(0, Ordering::Relaxed);
     }
 
+    /// Returns a snapshot of the producer's current write cursor (`tail`).
+    #[inline]
+    pub fn tail_snapshot(&self) -> usize {
+        self.producer.0.tail.load(Ordering::Relaxed)
+    }
+
     /// Consumer-side lock-free flush: drops all currently queued bytes/frames.
     ///
     /// Safe to call from the consumer context without interrupting a concurrent producer.
@@ -299,6 +305,17 @@ impl<const N: usize> SpscRing<N> {
     pub fn flush_consumer(&self) {
         let tail = self.producer.0.tail.load(Ordering::Acquire);
         self.head.0.store(tail, Ordering::Release);
+    }
+
+    /// Consumer-side lock-free partial flush: advances `head` to `target_tail`
+    /// only if `target_tail` lies within the currently occupied range `[head, tail]`.
+    #[inline]
+    pub fn flush_consumer_to(&self, target_tail: usize) {
+        let cur_head = self.head.0.load(Ordering::Relaxed);
+        let cur_tail = self.producer.0.tail.load(Ordering::Acquire);
+        if Self::distance(cur_head, target_tail) <= Self::distance(cur_head, cur_tail) {
+            self.head.0.store(target_tail, Ordering::Release);
+        }
     }
 
     /// Pushes a single byte into the ring (producer side).
@@ -764,7 +781,17 @@ impl<const N: usize> SpscProducer<'_, N> {
     /// Current backpressure state.
     #[inline]
     pub fn backpressure(&self) -> BackpressureState {
+        let tail = self.ring.producer.0.tail.load(Ordering::Relaxed);
+        if SpscRing::<N>::distance(self.cached_head, tail) < self.ring.high_water {
+            return BackpressureState::Normal;
+        }
         self.ring.backpressure()
+    }
+
+    /// Returns a snapshot of the producer's current write cursor (`tail`).
+    #[inline]
+    pub fn tail_snapshot(&self) -> usize {
+        self.ring.producer.0.tail.load(Ordering::Relaxed)
     }
 
     /// Current fill level as an integer percentage (`0..=100`).
@@ -932,6 +959,21 @@ impl<const N: usize> SpscConsumer<'_, N> {
         let tail = self.ring.producer.0.tail.load(Ordering::Acquire);
         self.cached_tail = tail;
         self.ring.head.0.store(tail, Ordering::Release);
+    }
+
+    /// Advances `head` to `target_tail` if `target_tail` lies within the
+    /// currently occupied range `[head, tail]`, discarding stale bytes up to
+    /// `target_tail` while preserving any newer bytes enqueued after it.
+    #[inline]
+    pub fn flush_to(&mut self, target_tail: usize) {
+        let cur_head = self.ring.head.0.load(Ordering::Relaxed);
+        let cur_tail = self.ring.producer.0.tail.load(Ordering::Acquire);
+        if SpscRing::<N>::distance(cur_head, target_tail)
+            <= SpscRing::<N>::distance(cur_head, cur_tail)
+        {
+            self.ring.head.0.store(target_tail, Ordering::Release);
+            self.cached_tail = cur_tail;
+        }
     }
 
     /// Pops a single byte from the ring.
@@ -1313,5 +1355,39 @@ mod tests {
             "alternating 1-byte push/pop must not inflate peak_used (got {})",
             ring.peak_used()
         );
+    }
+
+    #[test]
+    fn producer_backpressure_fast_path_and_flush_to_preserves_newer_frames() {
+        let mut ring: SpscRing<32> = SpscRing::with_high_water(16);
+        let (mut prod, mut cons) = ring.split();
+
+        assert_eq!(prod.backpressure(), BackpressureState::Normal);
+        // Push two 6-byte frames (each 8 bytes = 16 bytes total -> HighWater).
+        prod.push_frame(b"stale1").unwrap();
+        assert_eq!(prod.backpressure(), BackpressureState::Normal);
+        prod.push_frame(b"stale2").unwrap();
+        assert_eq!(prod.backpressure(), BackpressureState::HighWater);
+
+        let disconnect_tail = prod.tail_snapshot();
+
+        // Push a fresh post-reconnect frame (8 bytes -> 24 bytes total -> still HighWater).
+        prod.push_frame(b"fresh!").unwrap();
+        assert_eq!(prod.backpressure(), BackpressureState::HighWater);
+
+        // flush_to(disconnect_tail) discards stale1 + stale2 but preserves fresh!
+        cons.flush_to(disconnect_tail);
+        assert_eq!(prod.backpressure(), BackpressureState::Normal);
+
+        let mut buf = [0u8; 16];
+        let n = cons.pop_frame(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"fresh!");
+        assert_eq!(cons.pop_frame(&mut buf), Err(RingError::Empty));
+
+        // Calling flush_to with an already-passed target_tail must be a safe no-op.
+        prod.push_frame(b"after!").unwrap();
+        cons.flush_to(disconnect_tail);
+        let n = cons.pop_frame(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"after!");
     }
 }

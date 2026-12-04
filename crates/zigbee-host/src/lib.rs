@@ -4066,4 +4066,42 @@ mod tests {
         assert_eq!(host.short_to_ieee(victim_short), Some(victim_ieee));
         assert_eq!(host.short_to_ieee(COORDINATOR_SHORT_ADDR), None);
     }
+
+    #[test]
+    fn broadcast_or_reserved_src_addr_cannot_poison_short_to_ieee() {
+        let pan_id = 0x1A62;
+        let cfg = ZigbeeHostConfig::new(pan_id, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        let sender_ieee = 0x0015_8D00_0000_BEEFu64;
+        let aps = build_aps_ack(&ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 1, true));
+
+        for (idx, reserved_addr) in [0xFFF8u16, 0xFFFC, 0xFFFD, 0xFFFF].into_iter().enumerate() {
+            let fc = (idx as u32) + 1;
+            // Test both paths: mac_src == src_addr with aux.source_ieee AND nwk_header.src_ieee.
+            let mut nwk_fcf = NwkFrameControl::data_secured();
+            nwk_fcf.src_ieee = true;
+            let nwk_hdr = NwkHeader {
+                frame_ctrl: nwk_fcf,
+                dst_addr: COORDINATOR_SHORT_ADDR,
+                src_addr: reserved_addr,
+                radius: 10,
+                seq_num: fc as u8,
+                dst_ieee: None,
+                src_ieee: Some(sender_ieee),
+                multicast_ctrl: None,
+                source_route: None,
+            };
+            let aux = NwkAuxSecHeader::network_key(fc, sender_ieee, 0);
+            let enc_nwk = encrypt_nwk_frame(&nwk_hdr, &aux, &aps, &TEST_NWK_KEY).unwrap();
+            let raw = wrap_raw_nwk_spinel(pan_id, reserved_addr, &enc_nwk);
+
+            host.handle_spinel_rx(&raw, 1000).unwrap();
+            assert_eq!(
+                host.short_to_ieee(reserved_addr),
+                None,
+                "reserved/broadcast short addr 0x{reserved_addr:04X} must not be inserted into short_to_ieee"
+            );
+        }
+    }
 }

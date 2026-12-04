@@ -625,6 +625,9 @@ pub struct SpinelFrame<'a> {
 /// Encode a [`SpinelFrame`] into raw Spinel bytes (before HDLC-Lite framing).
 #[inline]
 pub fn encode_spinel_frame(frame: &SpinelFrame<'_>, out: &mut [u8]) -> Result<usize, SpinelError> {
+    if frame.prop.is_some() != frame.cmd.has_prop() {
+        return Err(SpinelError::InvalidHeader);
+    }
     if out.is_empty() {
         return Err(SpinelError::BufferTooSmall);
     }
@@ -1389,5 +1392,54 @@ mod tests {
         assert_eq!(decode_eui64_be(&wire), Ok(addr));
         assert_eq!(decode_eui64_be(&wire[..7]), Err(SpinelError::TooShort));
         assert_eq!(decode_eui64_be(&[0u8; 9]), Err(SpinelError::TooShort));
+    }
+
+    #[test]
+    fn encode_spinel_frame_rejects_cmd_prop_mismatch() {
+        let mut out = [0u8; 32];
+
+        // Commands requiring a property must fail when prop is None.
+        for cmd in [
+            SpinelCmd::PropValueGet,
+            SpinelCmd::PropValueSet,
+            SpinelCmd::PropValueInsert,
+            SpinelCmd::PropValueRemove,
+            SpinelCmd::PropValueIs,
+        ] {
+            let bad = SpinelFrame {
+                header: SpinelHeader::new(Iid::Thread, 1),
+                cmd,
+                prop: None,
+                payload: &[],
+            };
+            assert_eq!(
+                encode_spinel_frame(&bad, &mut out),
+                Err(SpinelError::InvalidHeader)
+            );
+        }
+
+        // Commands without a property must fail when prop is Some.
+        for cmd in [SpinelCmd::Reset, SpinelCmd::SoftResetIid] {
+            let bad = SpinelFrame {
+                header: SpinelHeader::new(Iid::Control, 2),
+                cmd,
+                prop: Some(SpinelProp::LastStatus),
+                payload: &[],
+            };
+            assert_eq!(
+                encode_spinel_frame(&bad, &mut out),
+                Err(SpinelError::InvalidHeader)
+            );
+        }
+
+        // Valid combinations continue to encode and decode cleanly.
+        let reset = SpinelFrame {
+            header: SpinelHeader::new(Iid::Thread, 0),
+            cmd: SpinelCmd::Reset,
+            prop: None,
+            payload: &[],
+        };
+        let n = encode_spinel_frame(&reset, &mut out).unwrap();
+        assert_eq!(decode_spinel_frame(&out[..n]).unwrap(), reset);
     }
 }

@@ -11,6 +11,7 @@ use crate::aes_ccm::{
     build_nonce, ccm_star_encrypt, ccm_star_encrypt_with_cipher, Aes128, CcmError, SecurityLevel,
 };
 use crate::crc::{ieee802154_fcs, verify_ieee802154_fcs};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
 /// Maximum IEEE 802.15.4 PHY PSDU length (127 bytes, including 2-byte FCS).
@@ -739,10 +740,16 @@ pub fn parse_frame(bytes: &[u8]) -> Result<ParsedFrame<'_>, FrameError> {
                     });
                 }
                 IE_ID_HEADER_TERM_1 => {
+                    if len != 0 {
+                        return Err(FrameError::InvalidIe);
+                    }
                     has_payload_ies = true;
                     break;
                 }
                 IE_ID_HEADER_TERM_2 => {
+                    if len != 0 {
+                        return Err(FrameError::InvalidIe);
+                    }
                     break;
                 }
                 _ => {}
@@ -787,6 +794,9 @@ pub fn build_frame(frame: &FrameBuilder<'_>, out: &mut [u8]) -> Result<usize, Fr
         || frame.src_addr.mode() != frame.fcf.src_addr_mode
     {
         return Err(FrameError::InvalidAddrMode);
+    }
+    if frame.fcf.ie_present && frame.fcf.frame_version != FrameVersion::Ieee2015 {
+        return Err(FrameError::InvalidIe);
     }
 
     let mut pos = 0;
@@ -881,7 +891,11 @@ pub fn build_frame(frame: &FrameBuilder<'_>, out: &mut [u8]) -> Result<usize, Fr
         }
     }
 
-    if out.len() < pos + frame.payload.len() + 2 {
+    let total = pos
+        .checked_add(frame.payload.len())
+        .and_then(|n| n.checked_add(2))
+        .ok_or(FrameError::BufferTooSmall)?;
+    if out.len() < total {
         return Err(FrameError::BufferTooSmall);
     }
     out[pos..pos + frame.payload.len()].copy_from_slice(frame.payload);
@@ -907,12 +921,22 @@ pub fn build_imm_ack(seq: u8, frame_pending: bool) -> [u8; 5] {
 }
 
 /// Optional security parameters for an IEEE 802.15.4-2015 Enhanced Acknowledgment.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct EnhAckSecurity {
     pub key: [u8; 16],
     pub source_ext_addr: u64,
     pub aux_security: AuxSecurityHeader,
 }
+
+impl PartialEq for EnhAckSecurity {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.key.ct_eq(&other.key))
+            && self.source_ext_addr == other.source_ext_addr
+            && self.aux_security == other.aux_security
+    }
+}
+
+impl Eq for EnhAckSecurity {}
 
 impl Drop for EnhAckSecurity {
     fn drop(&mut self) {
@@ -1491,6 +1515,163 @@ mod tests {
         assert_eq!(
             build_frame(&bad_src, &mut buf),
             Err(FrameError::InvalidAddrMode)
+        );
+    }
+
+    #[test]
+    fn build_frame_rejects_ie_present_on_non_2015() {
+        let mut buf = [0u8; 64];
+        for version in [FrameVersion::Ieee2003, FrameVersion::Ieee2006] {
+            let fcf = FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: true,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: version,
+                src_addr_mode: AddrMode::Short,
+            };
+            let fb = FrameBuilder {
+                fcf,
+                seq_num: Some(1),
+                dst_pan_id: Some(0x1234),
+                dst_addr: Addr::Short(0x0001),
+                src_pan_id: None,
+                src_addr: Addr::Short(0x0002),
+                aux_security: None,
+                header_ies: &[HeaderIe::HeaderTermination2],
+                payload: b"abc",
+            };
+            assert_eq!(build_frame(&fb, &mut buf), Err(FrameError::InvalidIe));
+        }
+    }
+
+    #[test]
+    fn parse_frame_rejects_nonzero_len_header_termination_ies() {
+        let fcf = FrameControl {
+            frame_type: FrameType::Data,
+            security_enabled: false,
+            frame_pending: false,
+            ack_request: false,
+            pan_id_compression: true,
+            seq_num_suppression: false,
+            ie_present: true,
+            dst_addr_mode: AddrMode::Short,
+            frame_version: FrameVersion::Ieee2015,
+            src_addr_mode: AddrMode::Short,
+        };
+        let mut buf = [0u8; 64];
+
+        for elem_id in [IE_ID_HEADER_TERM_1, IE_ID_HEADER_TERM_2] {
+            let mut pos = 0;
+            buf[pos..pos + 2].copy_from_slice(&fcf.to_u16().to_le_bytes());
+            pos += 2;
+            buf[pos] = 0x05; // seq
+            pos += 1;
+            buf[pos..pos + 2].copy_from_slice(&0x1234u16.to_le_bytes()); // dst PAN
+            pos += 2;
+            buf[pos..pos + 2].copy_from_slice(&0x0001u16.to_le_bytes()); // dst addr
+            pos += 2;
+            buf[pos..pos + 2].copy_from_slice(&0x0002u16.to_le_bytes()); // src addr
+            pos += 2;
+
+            // Header Termination IE with non-zero length (len = 1, 1 byte body).
+            let desc: u16 = 1 | ((elem_id as u16) << 7);
+            buf[pos..pos + 2].copy_from_slice(&desc.to_le_bytes());
+            pos += 2;
+            buf[pos] = 0xAA;
+            pos += 1;
+
+            let fcs = ieee802154_fcs(&buf[..pos]);
+            buf[pos..pos + 2].copy_from_slice(&fcs.to_le_bytes());
+            pos += 2;
+
+            assert_eq!(parse_frame(&buf[..pos]), Err(FrameError::InvalidIe));
+        }
+
+        // Valid zero-length HT1 sets has_payload_ies = true.
+        let fb_ht1 = FrameBuilder {
+            fcf,
+            seq_num: Some(0x05),
+            dst_pan_id: Some(0x1234),
+            dst_addr: Addr::Short(0x0001),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x0002),
+            aux_security: None,
+            header_ies: &[HeaderIe::HeaderTermination1],
+            payload: b"pie",
+        };
+        let len = build_frame(&fb_ht1, &mut buf).unwrap();
+        let parsed = parse_frame(&buf[..len]).unwrap();
+        assert!(parsed.has_payload_ies);
+        assert_eq!(parsed.payload, b"pie");
+    }
+
+    #[test]
+    fn enh_ack_security_constant_time_partial_eq() {
+        let aux = AuxSecurityHeader {
+            sec_level: SecurityLevel::EncMic32,
+            key_id: KeyIdentifier::KeyIndex(1),
+            frame_counter: Some(42),
+            asn_in_nonce: false,
+        };
+        let base = EnhAckSecurity {
+            key: [0x11u8; 16],
+            source_ext_addr: 0x0102_0304_0506_0708,
+            aux_security: aux,
+        };
+        let same = base.clone();
+        assert_eq!(base, same);
+
+        let mut diff_key = base.clone();
+        diff_key.key[15] ^= 0x01;
+        assert_ne!(base, diff_key);
+
+        let mut diff_addr = base.clone();
+        diff_addr.source_ext_addr ^= 1;
+        assert_ne!(base, diff_addr);
+
+        let mut diff_aux = base.clone();
+        diff_aux.aux_security.frame_counter = Some(43);
+        assert_ne!(base, diff_aux);
+    }
+
+    #[test]
+    fn build_frame_checks_exact_buffer_capacity_for_payload_and_fcs() {
+        let fcf = FrameControl {
+            frame_type: FrameType::Data,
+            security_enabled: false,
+            frame_pending: false,
+            ack_request: false,
+            pan_id_compression: true,
+            seq_num_suppression: false,
+            ie_present: false,
+            dst_addr_mode: AddrMode::Short,
+            frame_version: FrameVersion::Ieee2006,
+            src_addr_mode: AddrMode::Short,
+        };
+        let fb = FrameBuilder {
+            fcf,
+            seq_num: Some(1),
+            dst_pan_id: Some(0x1234),
+            dst_addr: Addr::Short(0x0001),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x0002),
+            aux_security: None,
+            header_ies: &[],
+            payload: b"hello",
+        };
+        // MHR = 9 bytes, payload = 5 bytes, FCS = 2 bytes => total = 16 bytes.
+        let mut exact = [0u8; 16];
+        assert_eq!(build_frame(&fb, &mut exact), Ok(16));
+
+        let mut short_by_1 = [0u8; 15];
+        assert_eq!(
+            build_frame(&fb, &mut short_by_1),
+            Err(FrameError::BufferTooSmall)
         );
     }
 }

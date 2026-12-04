@@ -1023,12 +1023,13 @@ impl ZigbeeHost {
                 {
                     if mac_src == src_addr
                         && mac_src != COORDINATOR_SHORT_ADDR
+                        && mac_src < 0xFFF8
                         && fallback_ieee != Some(aux_ieee)
                     {
                         self.short_to_ieee.insert(mac_src, aux_ieee);
                     }
                 }
-                if src_addr != COORDINATOR_SHORT_ADDR {
+                if src_addr != COORDINATOR_SHORT_ADDR && src_addr < 0xFFF8 {
                     if let Some(nwk_ieee) = nwk_header.src_ieee {
                         self.short_to_ieee.insert(src_addr, nwk_ieee);
                     }
