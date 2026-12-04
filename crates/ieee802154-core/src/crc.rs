@@ -16,12 +16,12 @@ pub const HDLC_FCS_INIT: u16 = 0xFFFF;
 /// little-endian FCS through [`hdlc_fcs_update`] starting from [`HDLC_FCS_INIT`].
 pub const HDLC_FCS_GOOD: u16 = 0xF0B8;
 
-/// Compile-time slice-by-4 lookup tables for reflected CRC-16-CCITT (poly `0x8408`, 2 KB ROM).
-const CRC16_SLICE4: [[u16; 256]; 4] = build_slice4_tables();
+/// Compile-time slice-by-8 lookup tables for reflected CRC-16-CCITT (poly `0x8408`, 4 KB ROM).
+const CRC16_SLICE8: [[u16; 256]; 8] = build_slice8_tables();
 
-/// Build the 4×256 slice-by-4 reflected CRC-16-CCITT lookup tables at compile time.
-const fn build_slice4_tables() -> [[u16; 256]; 4] {
-    let mut tables = [[0u16; 256]; 4];
+/// Build the 8×256 slice-by-8 reflected CRC-16-CCITT lookup tables at compile time.
+const fn build_slice8_tables() -> [[u16; 256]; 8] {
+    let mut tables = [[0u16; 256]; 8];
 
     let mut i = 0;
     while i < 256 {
@@ -40,7 +40,7 @@ const fn build_slice4_tables() -> [[u16; 256]; 4] {
     }
 
     let mut s = 1;
-    while s < 4 {
+    while s < 8 {
         let mut idx = 0;
         while idx < 256 {
             let prev = tables[s - 1][idx];
@@ -57,29 +57,32 @@ const fn build_slice4_tables() -> [[u16; 256]; 4] {
 /// using a 256-entry lookup table.
 #[inline]
 pub const fn crc16_ccitt_update(crc: u16, byte: u8) -> u16 {
-    (crc >> 8) ^ CRC16_SLICE4[0][((crc as u8) ^ byte) as usize]
+    (crc >> 8) ^ CRC16_SLICE8[0][((crc as u8) ^ byte) as usize]
 }
 
 /// Update a running reflected CRC-16-CCITT (poly `0x8408`) over a byte slice
-/// using slice-by-4 lookup tables (4 bytes per iteration + byte tail).
+/// using slice-by-8 lookup tables (8 bytes per iteration + 4-byte & 1-byte tails).
 #[inline]
-pub const fn crc16_ccitt_update_slice(mut crc: u16, data: &[u8]) -> u16 {
-    let mut i = 0;
-    let len = data.len();
-    while i + 4 <= len {
-        let d0 = (crc as u8) ^ data[i];
-        let d1 = ((crc >> 8) as u8) ^ data[i + 1];
-        let d2 = data[i + 2];
-        let d3 = data[i + 3];
-        crc = CRC16_SLICE4[3][d0 as usize]
-            ^ CRC16_SLICE4[2][d1 as usize]
-            ^ CRC16_SLICE4[1][d2 as usize]
-            ^ CRC16_SLICE4[0][d3 as usize];
-        i += 4;
+pub const fn crc16_ccitt_update_slice(mut crc: u16, mut data: &[u8]) -> u16 {
+    while let [b0, b1, b2, b3, b4, b5, b6, b7, rest @ ..] = data {
+        let hi = (CRC16_SLICE8[5][*b2 as usize] ^ CRC16_SLICE8[4][*b3 as usize])
+            ^ (CRC16_SLICE8[3][*b4 as usize] ^ CRC16_SLICE8[2][*b5 as usize])
+            ^ (CRC16_SLICE8[1][*b6 as usize] ^ CRC16_SLICE8[0][*b7 as usize]);
+        let d0 = (crc as u8) ^ *b0;
+        let d1 = ((crc >> 8) as u8) ^ *b1;
+        crc = hi ^ (CRC16_SLICE8[7][d0 as usize] ^ CRC16_SLICE8[6][d1 as usize]);
+        data = rest;
     }
-    while i < len {
-        crc = crc16_ccitt_update(crc, data[i]);
-        i += 1;
+    if let [b0, b1, b2, b3, rest @ ..] = data {
+        let hi = CRC16_SLICE8[1][*b2 as usize] ^ CRC16_SLICE8[0][*b3 as usize];
+        let d0 = (crc as u8) ^ *b0;
+        let d1 = ((crc >> 8) as u8) ^ *b1;
+        crc = hi ^ (CRC16_SLICE8[3][d0 as usize] ^ CRC16_SLICE8[2][d1 as usize]);
+        data = rest;
+    }
+    while let [b, rest @ ..] = data {
+        crc = crc16_ccitt_update(crc, *b);
+        data = rest;
     }
     crc
 }
@@ -212,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn slice4_matches_bit_by_bit_across_lengths_0_to_131() {
+    fn slice8_matches_bit_by_bit_across_lengths_0_to_131() {
         fn bit_by_bit_slice(mut crc: u16, data: &[u8]) -> u16 {
             for &byte in data {
                 crc ^= byte as u16;

@@ -292,6 +292,11 @@ impl NwkHeader {
         source_route: Option<(u8, &[u16])>,
         buf: &mut [u8],
     ) -> Result<usize, NwkError> {
+        if let Some((_, relays)) = source_route {
+            if relays.len() > u8::MAX as usize {
+                return Err(NwkError::BufferTooSmall);
+            }
+        }
         let needed = self.encoded_len_with_relays(source_route);
         if buf.len() < needed {
             return Err(NwkError::BufferTooSmall);
@@ -626,12 +631,13 @@ pub struct DecryptedNwkFrame {
 }
 
 /// Encrypt a Zigbee PRO NWK frame in place into `out` using a pre-expanded [`Aes128`] cipher
-/// with optional borrowed source-route relays (zero heap allocations).
-pub(crate) fn encrypt_nwk_frame_with_relays_into(
+/// with optional borrowed source-route relays and two-part plaintext `(p1, p2)` (zero heap allocations).
+pub(crate) fn encrypt_nwk_frame_with_relays_parts_into(
     header: &NwkHeader,
     source_route: Option<(u8, &[u16])>,
     aux: &NwkAuxSecHeader,
-    plaintext: &[u8],
+    plaintext_head: &[u8],
+    plaintext_tail: &[u8],
     aes: &Aes128,
     out: &mut [u8; MAX_PSDU_LEN],
 ) -> Result<usize, NwkError> {
@@ -643,14 +649,15 @@ pub(crate) fn encrypt_nwk_frame_with_relays_into(
         .or(header.src_ieee)
         .ok_or(NwkError::MissingSourceIeee)?;
 
-    let mut aux_buf = [0u8; 14];
-    let aux_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_buf)?;
-
     let hdr_len = header.encoded_len_with_relays(source_route);
-
+    let aux_len = aux.encoded_len();
     let aad_len = hdr_len + aux_len;
+    let plaintext_len = plaintext_head
+        .len()
+        .checked_add(plaintext_tail.len())
+        .ok_or(NwkError::Crypto(CcmError::BufferTooSmall))?;
     let total_len = aad_len
-        .checked_add(plaintext.len())
+        .checked_add(plaintext_len)
         .and_then(|n| n.checked_add(4))
         .ok_or(NwkError::Crypto(CcmError::BufferTooSmall))?;
     if total_len > MAX_PSDU_LEN {
@@ -659,12 +666,18 @@ pub(crate) fn encrypt_nwk_frame_with_relays_into(
 
     let written_hdr = header.try_encode_with_relays_into(source_route, &mut out[..hdr_len])?;
     debug_assert_eq!(written_hdr, hdr_len);
-    out[hdr_len..aad_len].copy_from_slice(&aux_buf[..aux_len]);
-    out[aad_len..aad_len + plaintext.len()].copy_from_slice(plaintext);
+    let sec_ctrl_crypto = aux.sec_ctrl_crypto();
+    let written_aux = aux.try_encode_into(sec_ctrl_crypto, &mut out[hdr_len..aad_len])?;
+    debug_assert_eq!(written_aux, aux_len);
+    let head_end = aad_len + plaintext_head.len();
+    out[aad_len..head_end].copy_from_slice(plaintext_head);
+    if !plaintext_tail.is_empty() {
+        out[head_end..aad_len + plaintext_len].copy_from_slice(plaintext_tail);
+    }
 
-    let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
+    let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, sec_ctrl_crypto);
     let (aad, rest) = out.split_at_mut(aad_len);
-    let (ct_buf, mic_rest) = rest.split_at_mut(plaintext.len());
+    let (ct_buf, mic_rest) = rest.split_at_mut(plaintext_len);
     ccm_star_encrypt_with_cipher(
         aes,
         &nonce,
@@ -677,6 +690,19 @@ pub(crate) fn encrypt_nwk_frame_with_relays_into(
     // Flip the security control byte from crypto (sec_level=5) to wire (sec_level=0).
     out[hdr_len] = aux.sec_ctrl_wire();
     Ok(total_len)
+}
+
+/// Encrypt a Zigbee PRO NWK frame in place into `out` using a pre-expanded [`Aes128`] cipher
+/// with optional borrowed source-route relays (zero heap allocations).
+pub(crate) fn encrypt_nwk_frame_with_relays_into(
+    header: &NwkHeader,
+    source_route: Option<(u8, &[u16])>,
+    aux: &NwkAuxSecHeader,
+    plaintext: &[u8],
+    aes: &Aes128,
+    out: &mut [u8; MAX_PSDU_LEN],
+) -> Result<usize, NwkError> {
+    encrypt_nwk_frame_with_relays_parts_into(header, source_route, aux, plaintext, &[], aes, out)
 }
 
 /// Encrypt a Zigbee PRO NWK frame in place into `out` using a pre-expanded [`Aes128`] cipher
@@ -802,16 +828,22 @@ pub fn decrypt_nwk_frame_into(
         .or(fallback_src_ieee)
         .ok_or(NwkError::MissingSourceIeee)?;
 
-    let mut aad = [0u8; MAX_PSDU_LEN];
-    aad[..body_start].copy_from_slice(&frame_bytes[..body_start]);
-    aad[hdr_len] = aux.sec_ctrl_crypto();
-
     out_plaintext[..ct_len].copy_from_slice(&frame_bytes[body_start..mic_start]);
-    let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
+    let sec_ctrl_crypto = aux.sec_ctrl_crypto();
+    let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, sec_ctrl_crypto);
+    let mut aad_small = [0u8; 32];
+    let mut aad_large = [0u8; MAX_PSDU_LEN];
+    let aad: &mut [u8] = if body_start <= aad_small.len() {
+        &mut aad_small[..body_start]
+    } else {
+        &mut aad_large[..body_start]
+    };
+    aad.copy_from_slice(&frame_bytes[..body_start]);
+    aad[hdr_len] = sec_ctrl_crypto;
     ccm_star_decrypt_with_cipher(
         aes,
         &nonce,
-        &aad[..body_start],
+        aad,
         &mut out_plaintext[..ct_len],
         mic,
         SecurityLevel::EncMic32,
@@ -1081,7 +1113,11 @@ impl SourceRouteCache {
     }
 
     /// Borrow the cached relay slice for `dst_addr` (if non-empty) without cloning.
+    #[inline]
     pub fn get_relays(&self, dst_addr: u16) -> Option<&[u16]> {
+        if self.routes.is_empty() {
+            return None;
+        }
         let entry = self.routes.get(&dst_addr)?;
         if entry.relays.is_empty() {
             None

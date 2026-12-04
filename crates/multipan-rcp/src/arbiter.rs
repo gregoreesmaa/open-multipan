@@ -152,6 +152,13 @@ impl TxRequest {
         }
     }
 
+    /// Returns `true` if this request is eligible to transmit at `now_us`
+    /// (neither waiting on a future scheduled `tx_time_us` nor in CSMA-CA backoff).
+    #[inline]
+    pub const fn is_ready_at(&self, now_us: u64) -> bool {
+        (!self.has_tx_time || now_us >= self.tx_time_us) && now_us >= self.backoff_until_us
+    }
+
     /// Returns the valid frame bytes slice.
     #[inline]
     pub fn frame_bytes(&self) -> &[u8] {
@@ -788,13 +795,15 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         }
 
         // 2. Expire past CSL windows in place via swap-remove (O(1) skip when count == 0).
-        let mut i = 0usize;
-        while i < self.csl_window_count as usize {
-            if self.csl_windows[i].end_us <= now_us {
-                self.csl_window_count -= 1;
-                self.csl_windows[i] = self.csl_windows[self.csl_window_count as usize];
-            } else {
-                i += 1;
+        if self.csl_window_count != 0 {
+            let mut i = 0usize;
+            while i < self.csl_window_count as usize {
+                if self.csl_windows[i].end_us <= now_us {
+                    self.csl_window_count -= 1;
+                    self.csl_windows[i] = self.csl_windows[self.csl_window_count as usize];
+                } else {
+                    i += 1;
+                }
             }
         }
 
@@ -802,18 +811,86 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             return ArbiterDecision::Idle;
         }
 
+        // Fast path: no active CSL windows and no Thread High frames — skip all CSL overlap,
+        // airtime, and scheduled-deadline checks.
+        if self.csl_window_count == 0 && self.thread_high.len == 0 {
+            let th_norm_ready = self
+                .thread_normal
+                .peek()
+                .is_some_and(|r| r.is_ready_at(now_us));
+            let zb_ready = self
+                .zigbee_normal
+                .peek()
+                .is_some_and(|r| r.is_ready_at(now_us));
+
+            if zb_ready && self.consecutive_thread_tx >= self.max_consecutive_thread_tx {
+                let req = self.zigbee_normal.pop_front().unwrap();
+                self.consecutive_thread_tx = 0;
+                return ArbiterDecision::Transmit(req);
+            }
+            if th_norm_ready {
+                let req = self.thread_normal.pop_front().unwrap();
+                if zb_ready {
+                    self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
+                } else {
+                    self.consecutive_thread_tx = 0;
+                }
+                return ArbiterDecision::Transmit(req);
+            }
+            if zb_ready {
+                let req = self.zigbee_normal.pop_front().unwrap();
+                self.consecutive_thread_tx = 0;
+                return ArbiterDecision::Transmit(req);
+            }
+
+            let th_wait = self
+                .thread_normal
+                .peek()
+                .and_then(|r| r.ready_time_us())
+                .filter(|&ts| now_us < ts);
+            let zb_wait = self
+                .zigbee_normal
+                .peek()
+                .and_then(|r| r.ready_time_us())
+                .filter(|&ts| now_us < ts);
+            return match (th_wait, zb_wait) {
+                (Some(t), Some(z)) => {
+                    if t <= z {
+                        ArbiterDecision::ScheduledWait {
+                            iid: Iid::Thread,
+                            tx_time_us: t,
+                        }
+                    } else {
+                        ArbiterDecision::ScheduledWait {
+                            iid: Iid::Zigbee,
+                            tx_time_us: z,
+                        }
+                    }
+                }
+                (Some(t), None) => ArbiterDecision::ScheduledWait {
+                    iid: Iid::Thread,
+                    tx_time_us: t,
+                },
+                (None, Some(z)) => ArbiterDecision::ScheduledWait {
+                    iid: Iid::Zigbee,
+                    tx_time_us: z,
+                },
+                (None, None) => ArbiterDecision::Idle,
+            };
+        }
+
         let th_high_ready = self
             .thread_high
             .peek()
-            .is_some_and(|r| r.ready_time_us().is_none_or(|ts| now_us >= ts));
+            .is_some_and(|r| r.is_ready_at(now_us));
         let th_norm_ready = self
             .thread_normal
             .peek()
-            .is_some_and(|r| r.ready_time_us().is_none_or(|ts| now_us >= ts));
+            .is_some_and(|r| r.is_ready_at(now_us));
         let zb_ready = self
             .zigbee_normal
             .peek()
-            .is_some_and(|r| r.ready_time_us().is_none_or(|ts| now_us >= ts));
+            .is_some_and(|r| r.is_ready_at(now_us));
 
         let th_high_sched: Option<u64> = self
             .thread_high
@@ -982,6 +1059,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
 
     /// Returns `Some(end_us)` if a frame of `frame_len` starting at `now_us` (including
     /// `self.csma_guard_us`) would overlap any active Thread CSL window.
+    #[inline]
     fn csl_overlap_end(
         &self,
         now_us: u64,

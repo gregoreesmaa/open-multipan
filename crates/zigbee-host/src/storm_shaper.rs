@@ -168,6 +168,90 @@ pub enum ScheduledTx {
     Broadcast(BroadcastTx),
 }
 
+/// Zero-clone internal schedule item for [`crate::ZigbeeHost::tick`].
+///
+/// Unicast payloads stay owned by `StormShaper::in_flight` and are borrowed by
+/// `(dst_addr, aps_counter)` key instead of cloning `UnicastTx::payload`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HostScheduledTx {
+    GroupcastOnOff { group_id: u16, on: bool },
+    InFlightUnicast { dst_addr: u16, aps_counter: u8 },
+    Broadcast(BroadcastTx),
+}
+
+trait ScheduledSink {
+    fn push_groupcast(&mut self, group_id: u16, on: bool);
+    fn push_broadcast(&mut self, tx: BroadcastTx);
+    fn push_unicast_retry(&mut self, tx: &UnicastTx);
+    fn insert_and_push_unicast(
+        &mut self,
+        in_flight: &mut FxHashMap<(u16, u8), UnicastTx>,
+        tx: UnicastTx,
+    );
+}
+
+impl ScheduledSink for Vec<ScheduledTx> {
+    #[inline]
+    fn push_groupcast(&mut self, group_id: u16, on: bool) {
+        self.push(ScheduledTx::GroupcastOnOff { group_id, on });
+    }
+
+    #[inline]
+    fn push_broadcast(&mut self, tx: BroadcastTx) {
+        self.push(ScheduledTx::Broadcast(tx));
+    }
+
+    #[inline]
+    fn push_unicast_retry(&mut self, tx: &UnicastTx) {
+        self.push(ScheduledTx::Unicast(tx.clone()));
+    }
+
+    #[inline]
+    fn insert_and_push_unicast(
+        &mut self,
+        in_flight: &mut FxHashMap<(u16, u8), UnicastTx>,
+        tx: UnicastTx,
+    ) {
+        in_flight.insert((tx.dst_addr, tx.aps_counter), tx.clone());
+        self.push(ScheduledTx::Unicast(tx));
+    }
+}
+
+impl ScheduledSink for Vec<HostScheduledTx> {
+    #[inline]
+    fn push_groupcast(&mut self, group_id: u16, on: bool) {
+        self.push(HostScheduledTx::GroupcastOnOff { group_id, on });
+    }
+
+    #[inline]
+    fn push_broadcast(&mut self, tx: BroadcastTx) {
+        self.push(HostScheduledTx::Broadcast(tx));
+    }
+
+    #[inline]
+    fn push_unicast_retry(&mut self, tx: &UnicastTx) {
+        self.push(HostScheduledTx::InFlightUnicast {
+            dst_addr: tx.dst_addr,
+            aps_counter: tx.aps_counter,
+        });
+    }
+
+    #[inline]
+    fn insert_and_push_unicast(
+        &mut self,
+        in_flight: &mut FxHashMap<(u16, u8), UnicastTx>,
+        tx: UnicastTx,
+    ) {
+        let dst_addr = tx.dst_addr;
+        let aps_counter = tx.aps_counter;
+        in_flight.insert((dst_addr, aps_counter), tx);
+        self.push(HostScheduledTx::InFlightUnicast {
+            dst_addr,
+            aps_counter,
+        });
+    }
+}
+
 /// Telemetry counters for [`StormShaper`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StormShaperStats {
@@ -198,12 +282,14 @@ struct QueuedBroadcast {
     throttled_counted: bool,
 }
 
-/// Compact inline list of group IDs a bulb belongs to (24 bytes, matching `Vec<u16>`).
-/// Avoids heap allocation and pointer chasing for the common case of <= 4 groups per bulb.
+/// Compact inline list of group IDs a bulb belongs to (16 bytes via boxed heap spill).
+/// Avoids heap allocation and keeps `member_to_groups` cache-compact for the common case of
+/// `<= 4` groups per bulb.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::box_collection)] // Intentional: keeps SmallGroupList at 16B instead of 24B for cache density.
 pub(crate) enum SmallGroupList {
     Inline { len: u8, buf: [u16; 4] },
-    Heap(Vec<u16>),
+    Heap(Box<Vec<u16>>),
 }
 
 impl Default for SmallGroupList {
@@ -244,7 +330,7 @@ impl SmallGroupList {
                     let mut v = Vec::with_capacity(8);
                     v.extend_from_slice(&buf[..]);
                     v.push(gid);
-                    *self = Self::Heap(v);
+                    *self = Self::Heap(Box::new(v));
                 }
             }
             Self::Heap(v) => v.push(gid),
@@ -262,6 +348,7 @@ impl SmallGroupList {
                         write += 1;
                     }
                 }
+                buf[write..count].fill(0);
                 *len = write as u8;
             }
             Self::Heap(v) => {
@@ -274,6 +361,158 @@ impl SmallGroupList {
                 }
             }
         }
+    }
+}
+
+/// Small inline open-addressed map for pending `OnOff` commands in the current coalescing window.
+///
+/// Handles up to 32 distinct lights in a 64-slot L1-resident table with O(N) drain/reset,
+/// automatically spilling to `FxHashMap` if a single window exceeds 32 lights.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingOnOffMap {
+    keys: [u16; 64],
+    /// `0` = empty, `1` = Off, `2` = On, `3` = tombstone.
+    pub(crate) states: [u8; 64],
+    occupied: [u8; 32],
+    pub(crate) occupied_len: usize,
+    pub(crate) active_len: usize,
+    pub(crate) overflow: FxHashMap<u16, bool>,
+}
+
+impl Default for PendingOnOffMap {
+    fn default() -> Self {
+        Self {
+            keys: [0; 64],
+            states: [0; 64],
+            occupied: [0; 32],
+            occupied_len: 0,
+            active_len: 0,
+            overflow: FxHashMap::default(),
+        }
+    }
+}
+
+impl PendingOnOffMap {
+    #[inline]
+    fn slot_for(addr: u16) -> usize {
+        (addr.wrapping_mul(40503) >> 10) as usize & 63
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.active_len == 0 && self.overflow.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, addr: u16, on: bool) -> bool {
+        if !self.overflow.is_empty() {
+            return self.overflow.insert(addr, on).is_some();
+        }
+        let val = if on { 2 } else { 1 };
+        let mut slot = Self::slot_for(addr);
+        let mut first_tombstone: Option<usize> = None;
+        loop {
+            let st = self.states[slot];
+            if st == 0 {
+                if let Some(ts) = first_tombstone {
+                    self.keys[ts] = addr;
+                    self.states[ts] = val;
+                    self.active_len += 1;
+                    return false;
+                }
+                if self.occupied_len == 32 {
+                    self.spill_to_overflow();
+                    return self.overflow.insert(addr, on).is_some();
+                }
+                self.keys[slot] = addr;
+                self.states[slot] = val;
+                self.occupied[self.occupied_len] = slot as u8;
+                self.occupied_len += 1;
+                self.active_len += 1;
+                return false;
+            }
+            if st == 3 {
+                if first_tombstone.is_none() {
+                    first_tombstone = Some(slot);
+                }
+            } else if self.keys[slot] == addr {
+                self.states[slot] = val;
+                return true;
+            }
+            slot = (slot + 1) & 63;
+        }
+    }
+
+    pub(crate) fn remove(&mut self, addr: u16) {
+        if !self.overflow.is_empty() {
+            self.overflow.remove(&addr);
+            return;
+        }
+        if self.active_len == 0 {
+            return;
+        }
+        let mut slot = Self::slot_for(addr);
+        loop {
+            let st = self.states[slot];
+            if st == 0 {
+                return;
+            }
+            if st != 3 && self.keys[slot] == addr {
+                self.states[slot] = 3;
+                self.active_len -= 1;
+                if self.active_len == 0 {
+                    for &occ_slot in &self.occupied[..self.occupied_len] {
+                        self.states[usize::from(occ_slot)] = 0;
+                    }
+                    self.occupied_len = 0;
+                }
+                return;
+            }
+            slot = (slot + 1) & 63;
+        }
+    }
+
+    #[cold]
+    fn spill_to_overflow(&mut self) {
+        self.overflow.reserve(self.active_len + 1);
+        for &slot in &self.occupied[..self.occupied_len] {
+            let idx = usize::from(slot);
+            let st = self.states[idx];
+            self.states[idx] = 0;
+            if st == 2 {
+                self.overflow.insert(self.keys[idx], true);
+            } else if st == 1 {
+                self.overflow.insert(self.keys[idx], false);
+            }
+        }
+        self.occupied_len = 0;
+        self.active_len = 0;
+    }
+
+    #[inline]
+    fn drain_split(&mut self, off_out: &mut Vec<u16>, on_out: &mut Vec<u16>) {
+        if !self.overflow.is_empty() {
+            for (addr, on) in self.overflow.drain() {
+                if on {
+                    on_out.push(addr);
+                } else {
+                    off_out.push(addr);
+                }
+            }
+            return;
+        }
+        for &slot in &self.occupied[..self.occupied_len] {
+            let idx = usize::from(slot);
+            let st = self.states[idx];
+            self.states[idx] = 0;
+            if st == 2 {
+                on_out.push(self.keys[idx]);
+            } else if st == 1 {
+                off_out.push(self.keys[idx]);
+            }
+        }
+        self.occupied_len = 0;
+        self.active_len = 0;
     }
 }
 
@@ -348,7 +587,7 @@ pub struct StormShaper {
     /// Timestamp of the most recent [`Self::tick_into`] call (used by [`Self::update_light_state`]).
     last_tick_us: u64,
     /// Pending `OnOff` commands collected in the current coalescing window.
-    pending_on_off: FxHashMap<u16, bool>,
+    pending_on_off: PendingOnOffMap,
     coalesce_window_start_us: Option<u64>,
     /// Paced unicast queue awaiting initial TX.
     unicast_queue: VecDeque<UnicastTx>,
@@ -381,7 +620,7 @@ impl StormShaper {
             member_to_groups: FxHashMap::default(),
             known_light_states: FxHashMap::default(),
             last_tick_us: 0,
-            pending_on_off: FxHashMap::default(),
+            pending_on_off: PendingOnOffMap::default(),
             coalesce_window_start_us: None,
             unicast_queue: VecDeque::new(),
             last_unicast_tx_us: None,
@@ -513,7 +752,7 @@ impl StormShaper {
 
     #[inline]
     fn is_fresh_state_match(&self, short_addr: u16, target_on: bool, now_us: u64) -> bool {
-        if self.config.state_ttl_us == 0 {
+        if self.config.state_ttl_us == 0 || self.known_light_states.is_empty() {
             return false;
         }
         matches!(
@@ -528,9 +767,10 @@ impl StormShaper {
     ///
     /// Returns `false` if deduplicated because the light is freshly known (within `state_ttl_us`)
     /// to be in state `on`.
+    #[inline]
     pub fn enqueue_light_on_off(&mut self, short_addr: u16, on: bool, now_us: u64) -> bool {
         if self.is_fresh_state_match(short_addr, on, now_us) {
-            self.pending_on_off.remove(&short_addr);
+            self.pending_on_off.remove(short_addr);
             if self.pending_on_off.is_empty() {
                 self.coalesce_window_start_us = None;
             }
@@ -549,7 +789,7 @@ impl StormShaper {
         if self.coalesce_window_start_us.is_none() {
             self.coalesce_window_start_us = Some(now_us);
         }
-        if self.pending_on_off.insert(short_addr, on).is_some() {
+        if self.pending_on_off.insert(short_addr, on) {
             self.stats.deduped_commands += 1;
         }
         true
@@ -616,8 +856,23 @@ impl StormShaper {
         }
     }
 
+    /// Borrow an in-flight unicast transaction by `(dst_addr, aps_counter)` without cloning.
+    #[inline]
+    pub(crate) fn get_in_flight(&self, dst_addr: u16, aps_counter: u8) -> Option<&UnicastTx> {
+        self.in_flight.get(&(dst_addr, aps_counter))
+    }
+
     /// Advance the shaper to `now_us` and append all frames ready for transmission into `out`.
     pub fn tick_into(&mut self, now_us: u64, out: &mut Vec<ScheduledTx>) {
+        self.tick_core(now_us, out);
+    }
+
+    /// Zero-clone tick path for [`crate::ZigbeeHost::tick`].
+    pub(crate) fn tick_host_into(&mut self, now_us: u64, out: &mut Vec<HostScheduledTx>) {
+        self.tick_core(now_us, out);
+    }
+
+    fn tick_core<S: ScheduledSink>(&mut self, now_us: u64, out: &mut S) {
         self.last_tick_us = now_us;
 
         // 1. Check in-flight APS unicasts for retry timeouts in a single pass.
@@ -631,7 +886,7 @@ impl StormShaper {
                         tx.retries += 1;
                         tx.last_tx_us = now_us;
                         stats.aps_retries_sent += 1;
-                        out.push(ScheduledTx::Unicast(tx.clone()));
+                        out.push_unicast_retry(tx);
                         true
                     } else {
                         stats.aps_tx_failures += 1;
@@ -655,7 +910,7 @@ impl StormShaper {
             if self.broadcast_bucket.try_acquire(now_us) {
                 if let Some(item) = self.broadcast_queue.pop_front() {
                     self.stats.broadcasts_sent += 1;
-                    out.push(ScheduledTx::Broadcast(item.tx));
+                    out.push_broadcast(item.tx);
                 }
             } else {
                 for item in &mut self.broadcast_queue {
@@ -669,54 +924,54 @@ impl StormShaper {
         }
 
         // 4. Drain paced unicast queue (or emit a due post-Groupcast verification probe).
-        let can_send_unicast = match self.last_unicast_tx_us {
-            None => true,
-            Some(last) => now_us.saturating_sub(last) >= self.config.unicast_pacing_us,
-        };
-        if can_send_unicast {
-            if let Some(mut tx) = self.unicast_queue.pop_front() {
-                tx.last_tx_us = now_us;
-                self.last_unicast_tx_us = Some(now_us);
-                self.stats.unicasts_sent += 1;
-                self.in_flight
-                    .insert((tx.dst_addr, tx.aps_counter), tx.clone());
-                out.push(ScheduledTx::Unicast(tx));
-            } else if !self.pending_verifications.is_empty() {
-                let mut best_idx: Option<usize> = None;
-                for (i, v) in self.pending_verifications.iter().enumerate() {
-                    if !v.probe_sent && now_us >= v.due_at_us {
-                        match best_idx {
-                            None => best_idx = Some(i),
-                            Some(bi) if v.due_at_us < self.pending_verifications[bi].due_at_us => {
-                                best_idx = Some(i);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if let Some(idx) = best_idx {
-                    let dst_addr = self.pending_verifications[idx].dst_addr;
-                    self.pending_verifications[idx].probe_sent = true;
-                    let tsn = self.alloc_zcl_tsn();
-                    let aps_counter = self.alloc_aps_counter();
-                    let payload = build_zcl_read_attributes(tsn, &[ZCL_ATTR_ON_OFF]);
-                    let tx = UnicastTx {
-                        dst_addr,
-                        dst_ep: 1,
-                        src_ep: 1,
-                        cluster_id: CLUSTER_ON_OFF,
-                        profile_id: PROFILE_HA,
-                        aps_counter,
-                        payload,
-                        retries: 0,
-                        last_tx_us: now_us,
-                    };
+        if !self.unicast_queue.is_empty() || !self.pending_verifications.is_empty() {
+            let can_send_unicast = match self.last_unicast_tx_us {
+                None => true,
+                Some(last) => now_us.saturating_sub(last) >= self.config.unicast_pacing_us,
+            };
+            if can_send_unicast {
+                if let Some(mut tx) = self.unicast_queue.pop_front() {
+                    tx.last_tx_us = now_us;
                     self.last_unicast_tx_us = Some(now_us);
                     self.stats.unicasts_sent += 1;
-                    self.stats.verification_probes_sent += 1;
-                    self.in_flight
-                        .insert((tx.dst_addr, tx.aps_counter), tx.clone());
-                    out.push(ScheduledTx::Unicast(tx));
+                    out.insert_and_push_unicast(&mut self.in_flight, tx);
+                } else if !self.pending_verifications.is_empty() {
+                    let mut best_idx: Option<usize> = None;
+                    for (i, v) in self.pending_verifications.iter().enumerate() {
+                        if !v.probe_sent && now_us >= v.due_at_us {
+                            match best_idx {
+                                None => best_idx = Some(i),
+                                Some(bi)
+                                    if v.due_at_us < self.pending_verifications[bi].due_at_us =>
+                                {
+                                    best_idx = Some(i);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(idx) = best_idx {
+                        let dst_addr = self.pending_verifications[idx].dst_addr;
+                        self.pending_verifications[idx].probe_sent = true;
+                        let tsn = self.alloc_zcl_tsn();
+                        let aps_counter = self.alloc_aps_counter();
+                        let payload = build_zcl_read_attributes(tsn, &[ZCL_ATTR_ON_OFF]);
+                        let tx = UnicastTx {
+                            dst_addr,
+                            dst_ep: 1,
+                            src_ep: 1,
+                            cluster_id: CLUSTER_ON_OFF,
+                            profile_id: PROFILE_HA,
+                            aps_counter,
+                            payload,
+                            retries: 0,
+                            last_tx_us: now_us,
+                        };
+                        self.last_unicast_tx_us = Some(now_us);
+                        self.stats.unicasts_sent += 1;
+                        self.stats.verification_probes_sent += 1;
+                        out.insert_and_push_unicast(&mut self.in_flight, tx);
+                    }
                 }
             }
         }
@@ -759,7 +1014,7 @@ impl StormShaper {
         }
     }
 
-    fn flush_coalescer(&mut self, now_us: u64, out: &mut Vec<ScheduledTx>) {
+    fn flush_coalescer<S: ScheduledSink>(&mut self, now_us: u64, out: &mut S) {
         self.coalesce_window_start_us = None;
         if self.pending_on_off.is_empty() {
             return;
@@ -767,13 +1022,8 @@ impl StormShaper {
 
         self.targets_off_scratch.clear();
         self.targets_on_scratch.clear();
-        for (addr, on) in self.pending_on_off.drain() {
-            if on {
-                self.targets_on_scratch.push(addr);
-            } else {
-                self.targets_off_scratch.push(addr);
-            }
-        }
+        self.pending_on_off
+            .drain_split(&mut self.targets_off_scratch, &mut self.targets_on_scratch);
 
         if !self.targets_off_scratch.is_empty() {
             let mut targets = std::mem::take(&mut self.targets_off_scratch);
@@ -789,12 +1039,12 @@ impl StormShaper {
         }
     }
 
-    fn coalesce_polarity(
+    fn coalesce_polarity<S: ScheduledSink>(
         &mut self,
         target_on: bool,
         now_us: u64,
         targets: &mut Vec<u16>,
-        out: &mut Vec<ScheduledTx>,
+        out: &mut S,
     ) {
         let mut targets_sorted = false;
 
@@ -811,6 +1061,9 @@ impl StormShaper {
                                 last.1 += 1;
                                 continue;
                             }
+                        } else {
+                            self.cand_scratch.push((gid, 1));
+                            continue;
                         }
                         match self.cand_scratch.binary_search_by_key(&gid, |&(g, _)| g) {
                             Ok(pos) => self.cand_scratch[pos].1 += 1,
@@ -858,10 +1111,7 @@ impl StormShaper {
                 Some((matched, gid)) => {
                     self.stats.coalesced_groupcasts += 1;
                     self.stats.coalesced_commands_saved += (matched.saturating_sub(1)) as u64;
-                    out.push(ScheduledTx::GroupcastOnOff {
-                        group_id: gid,
-                        on: target_on,
-                    });
+                    out.push_groupcast(gid, target_on);
                     self.schedule_group_verifications(gid, target_on, now_us);
                     if matched == targets.len() {
                         targets.clear();

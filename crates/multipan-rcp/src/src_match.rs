@@ -142,8 +142,9 @@ impl PackedSlot {
 ///
 /// Uses compact 12-byte slots with 1-indexed probe distance packed into the top byte of `meta`,
 /// Robin Hood insertion with early-exit lookup, backward-shift deletion (zero tombstones, zero
-/// re-hashing on the common path), and 32-bit Murmur3 `fmix32` hashing so mid-frame `BCMATCH`
-/// ISR lookups stay O(1) even under high load and unbounded churn.
+/// re-hashing on the common path), and single-multiply Fibonacci hashing (with `fmix32` fallback
+/// for non-power-of-2 capacities) so mid-frame `BCMATCH` ISR lookups stay O(1) even under high
+/// load and unbounded churn.
 pub struct SourceMatchTable<const CAP: usize = 256> {
     slots: [PackedSlot; CAP],
     counts: [usize; 4],
@@ -200,12 +201,26 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
     }
 
     #[inline]
+    const fn home_index(slot: PackedSlot) -> usize {
+        let key_meta = slot.meta & META_KEY_MASK;
+        let h = slot.addr_lo ^ key_meta.rotate_left(16) ^ slot.addr_hi.rotate_left(13);
+        if CAP.is_power_of_two() && CAP >= 2 {
+            // Single-multiply Fibonacci/Murmur mix into the top log2(CAP) bits:
+            // full avalanche from sequential low address bits with ~1/2 the latency of 2-mul fmix32.
+            let mixed = (h ^ (h >> 16)).wrapping_mul(0x9E37_79B9);
+            (mixed >> (32 - CAP.trailing_zeros())) as usize
+        } else {
+            Self::mask(fmix32(h) as usize)
+        }
+    }
+
+    #[inline]
     fn slot_dist(idx: usize, slot: PackedSlot) -> usize {
         let d1 = slot.dist_plus_1();
         if d1 < 255 {
             (d1 - 1) as usize
         } else {
-            let home = Self::mask(hash_slot(slot));
+            let home = Self::home_index(slot);
             Self::mask(idx + CAP - home)
         }
     }
@@ -258,7 +273,7 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
         }
 
         let target = PackedSlot::from_key(MatchKey { iid, pan_id, addr });
-        let mut idx = Self::mask(hash_slot(target));
+        let mut idx = Self::home_index(target);
         let mut cur = target;
         let mut cur_dist: usize = 0;
         let mut displaced = false;
@@ -297,7 +312,7 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
             return false;
         }
         let target = PackedSlot::from_key(MatchKey { iid, pan_id, addr });
-        let mut idx = Self::mask(hash_slot(target));
+        let mut idx = Self::home_index(target);
         let limit = if CAP < 255 { CAP } else { 255 };
         let mut probe_threshold = META_DIST_STEP;
         let mut target_meta = target.meta | META_DIST_STEP;
@@ -352,7 +367,7 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
             return false;
         }
         let target = PackedSlot::from_key(MatchKey { iid, pan_id, addr });
-        let mut idx = Self::mask(hash_slot(target));
+        let mut idx = Self::home_index(target);
         let limit = if CAP < 255 { CAP } else { 255 };
         let mut probe_threshold = META_DIST_STEP;
         let mut target_meta = target.meta | META_DIST_STEP;
@@ -449,7 +464,7 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
                     meta: next.meta - META_DIST_STEP,
                 }
             } else {
-                let home = Self::mask(hash_slot(next));
+                let home = Self::home_index(next);
                 let new_dist = Self::mask(hole + CAP - home);
                 next.with_dist_plus_1(Self::encode_dist_plus_1(new_dist))
             };
@@ -502,15 +517,6 @@ impl<const CAP: usize> Default for SourceMatchTable<CAP> {
     }
 }
 
-/// 32-bit Murmur3 `fmix32` finalizer (2 single-cycle 32-bit `MUL`s) over
-/// `(pan_id, tag, addr_lo, addr_hi)` with zero bit overlap between `pan_id`, `is_ext`, and `iid`.
-#[inline]
-const fn hash_slot(slot: PackedSlot) -> usize {
-    let key_meta = slot.meta & META_KEY_MASK;
-    let h = slot.addr_lo ^ key_meta.rotate_left(16) ^ slot.addr_hi.rotate_left(13);
-    fmix32(h) as usize
-}
-
 #[inline]
 const fn fmix32(mut h: u32) -> u32 {
     h ^= h >> 16;
@@ -532,7 +538,7 @@ mod tests {
                 continue;
             }
             occupied += 1;
-            let home = SourceMatchTable::<CAP>::mask(hash_slot(slot));
+            let home = SourceMatchTable::<CAP>::home_index(slot);
             let true_dist = SourceMatchTable::<CAP>::mask(idx + CAP - home);
             let expected_d1 = SourceMatchTable::<CAP>::encode_dist_plus_1(true_dist);
             assert_eq!(

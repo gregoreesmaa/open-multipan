@@ -697,13 +697,42 @@ fn resolve_key_transport_key(tc_link_key: &[u8; 16]) -> [u8; 16] {
     }
 }
 
+/// Volatile-zeroize a cryptographic byte slice.
+#[inline]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf {
+        // SAFETY: `byte` is a valid, aligned mutable reference to a `u8`.
+        unsafe {
+            core::ptr::write_volatile(byte, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// Payload of a Zigbee APS `Transport-Key` (`0x05`) Standard Network Key command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TransportKeyCommand {
     pub network_key: [u8; 16],
     pub key_seq_num: u8,
     pub dst_ieee: u64,
     pub src_ieee: u64,
+}
+
+impl core::fmt::Debug for TransportKeyCommand {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TransportKeyCommand")
+            .field("network_key", &"[REDACTED]")
+            .field("key_seq_num", &self.key_seq_num)
+            .field("dst_ieee", &self.dst_ieee)
+            .field("src_ieee", &self.src_ieee)
+            .finish()
+    }
+}
+
+impl Drop for TransportKeyCommand {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.network_key);
+    }
 }
 
 impl TransportKeyCommand {
@@ -773,19 +802,24 @@ pub fn build_transport_key_aps(
     aad[..aps_hdr_len].copy_from_slice(&aps_hdr_buf[..aps_hdr_len]);
     aad[aps_hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_len]);
 
-    let key_transport_key = resolve_key_transport_key(tc_link_key);
+    let mut key_transport_key = resolve_key_transport_key(tc_link_key);
     let nonce = build_zigbee_nonce(cmd.src_ieee, aps_frame_counter, aux.sec_ctrl_crypto());
 
     let mut payload = cmd.encode();
     let mut mic = [0u8; 4];
-    ccm_star_encrypt(
+    let enc_res = ccm_star_encrypt(
         &key_transport_key,
         &nonce,
         &aad[..aad_len],
         &mut payload,
         SecurityLevel::EncMic32,
         &mut mic,
-    )?;
+    );
+    zeroize_bytes(&mut key_transport_key);
+    if let Err(err) = enc_res {
+        zeroize_bytes(&mut payload);
+        return Err(err.into());
+    }
 
     let mut out = Vec::with_capacity(aad_len + payload.len() + 4);
     out.extend_from_slice(&aps_hdr_buf[..aps_hdr_len]);
@@ -793,6 +827,7 @@ pub fn build_transport_key_aps(
     out.extend_from_slice(&aux_crypto_buf[1..aux_len]);
     out.extend_from_slice(&payload);
     out.extend_from_slice(&mic);
+    zeroize_bytes(&mut payload);
     Ok(out)
 }
 
@@ -830,29 +865,52 @@ pub fn parse_transport_key_aps(
     aad[..hdr_len].copy_from_slice(&bytes[..hdr_len]);
     aad[hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_crypto_len]);
 
-    let key_transport_key = resolve_key_transport_key(tc_link_key);
+    let mut key_transport_key = resolve_key_transport_key(tc_link_key);
     let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
 
-    ccm_star_decrypt(
+    let dec_res = ccm_star_decrypt(
         &key_transport_key,
         &nonce,
         &aad[..aad_len],
         &mut plaintext,
         mic,
         SecurityLevel::EncMic32,
-    )?;
+    );
+    zeroize_bytes(&mut key_transport_key);
+    if let Err(err) = dec_res {
+        zeroize_bytes(&mut plaintext);
+        return Err(err.into());
+    }
 
-    let cmd = TransportKeyCommand::parse(&plaintext)?;
+    let parse_res = TransportKeyCommand::parse(&plaintext);
+    zeroize_bytes(&mut plaintext);
+    let cmd = parse_res?;
     Ok((aps_hdr, aux.frame_counter, cmd))
 }
 
 /// Payload of a Zigbee APS `Transport-Key` (`0x05`) Trust Center Link Key (`0x04`) command
 /// (Zigbee PRO r22 §4.4.9.1.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TransportLinkKeyCommand {
     pub link_key: [u8; 16],
     pub dst_ieee: u64,
     pub src_ieee: u64,
+}
+
+impl core::fmt::Debug for TransportLinkKeyCommand {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TransportLinkKeyCommand")
+            .field("link_key", &"[REDACTED]")
+            .field("dst_ieee", &self.dst_ieee)
+            .field("src_ieee", &self.src_ieee)
+            .finish()
+    }
+}
+
+impl Drop for TransportLinkKeyCommand {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.link_key);
+    }
 }
 
 impl TransportLinkKeyCommand {
@@ -919,19 +977,24 @@ pub fn build_transport_link_key_aps(
     aad[..aps_hdr_len].copy_from_slice(&aps_hdr_buf[..aps_hdr_len]);
     aad[aps_hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_len]);
 
-    let key_transport_key = resolve_key_transport_key(current_tc_link_key);
+    let mut key_transport_key = resolve_key_transport_key(current_tc_link_key);
     let nonce = build_zigbee_nonce(cmd.src_ieee, aps_frame_counter, aux.sec_ctrl_crypto());
 
     let mut payload = cmd.encode();
     let mut mic = [0u8; 4];
-    ccm_star_encrypt(
+    let enc_res = ccm_star_encrypt(
         &key_transport_key,
         &nonce,
         &aad[..aad_len],
         &mut payload,
         SecurityLevel::EncMic32,
         &mut mic,
-    )?;
+    );
+    zeroize_bytes(&mut key_transport_key);
+    if let Err(err) = enc_res {
+        zeroize_bytes(&mut payload);
+        return Err(err.into());
+    }
 
     let mut out = Vec::with_capacity(aad_len + payload.len() + 4);
     out.extend_from_slice(&aps_hdr_buf[..aps_hdr_len]);
@@ -939,6 +1002,7 @@ pub fn build_transport_link_key_aps(
     out.extend_from_slice(&aux_crypto_buf[1..aux_len]);
     out.extend_from_slice(&payload);
     out.extend_from_slice(&mic);
+    zeroize_bytes(&mut payload);
     Ok(out)
 }
 
@@ -976,19 +1040,26 @@ pub fn parse_transport_link_key_aps(
     aad[..hdr_len].copy_from_slice(&bytes[..hdr_len]);
     aad[hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_crypto_len]);
 
-    let key_transport_key = resolve_key_transport_key(current_tc_link_key);
+    let mut key_transport_key = resolve_key_transport_key(current_tc_link_key);
     let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
 
-    ccm_star_decrypt(
+    let dec_res = ccm_star_decrypt(
         &key_transport_key,
         &nonce,
         &aad[..aad_len],
         &mut plaintext,
         mic,
         SecurityLevel::EncMic32,
-    )?;
+    );
+    zeroize_bytes(&mut key_transport_key);
+    if let Err(err) = dec_res {
+        zeroize_bytes(&mut plaintext);
+        return Err(err.into());
+    }
 
-    let cmd = TransportLinkKeyCommand::parse(&plaintext)?;
+    let parse_res = TransportLinkKeyCommand::parse(&plaintext);
+    zeroize_bytes(&mut plaintext);
+    let cmd = parse_res?;
     Ok((aps_hdr, aux.frame_counter, cmd))
 }
 
@@ -1001,6 +1072,9 @@ pub fn decrypt_aps_command_payload(
     tc_link_key: &[u8; 16],
     fallback_src_ieee: Option<u64>,
 ) -> Result<(u32, Vec<u8>), ApsZclError> {
+    if aps_hdr_len > full_aps_frame.len() {
+        return Err(ApsZclError::TooShort);
+    }
     let (aux, aux_len) = NwkAuxSecHeader::parse(&full_aps_frame[aps_hdr_len..])?;
     let body_start = aps_hdr_len + aux_len;
     if full_aps_frame.len() < body_start + 4 {
@@ -1010,6 +1084,11 @@ pub fn decrypt_aps_command_payload(
     let mut plaintext = full_aps_frame[body_start..mic_start].to_vec();
     let mic = &full_aps_frame[mic_start..];
 
+    if let (Some(aux_ieee), Some(fb_ieee)) = (aux.source_ieee, fallback_src_ieee) {
+        if aux_ieee != fb_ieee {
+            return Err(ApsZclError::Crypto(CcmError::AuthFailed));
+        }
+    }
     let src_ieee = aux
         .source_ieee
         .or(fallback_src_ieee)
@@ -1017,25 +1096,35 @@ pub fn decrypt_aps_command_payload(
 
     let mut aux_crypto_buf = [0u8; 14];
     let aux_crypto_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf)?;
-    let aad_len = aps_hdr_len + aux_crypto_len;
+    let aad_len = aps_hdr_len
+        .checked_add(aux_crypto_len)
+        .ok_or(ApsZclError::BufferTooSmall)?;
     let mut aad = [0u8; 23];
+    if aad_len > aad.len() {
+        return Err(ApsZclError::BufferTooSmall);
+    }
     aad[..aps_hdr_len].copy_from_slice(&full_aps_frame[..aps_hdr_len]);
     aad[aps_hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_crypto_len]);
 
-    let key = match aux.key_type {
+    let mut key = match aux.key_type {
         ZigbeeKeyType::KeyTransportKey => resolve_key_transport_key(tc_link_key),
         _ => *tc_link_key,
     };
     let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
 
-    ccm_star_decrypt(
+    let dec_res = ccm_star_decrypt(
         &key,
         &nonce,
         &aad[..aad_len],
         &mut plaintext,
         mic,
         SecurityLevel::EncMic32,
-    )?;
+    );
+    zeroize_bytes(&mut key);
+    if let Err(err) = dec_res {
+        zeroize_bytes(&mut plaintext);
+        return Err(err.into());
+    }
     Ok((aux.frame_counter, plaintext))
 }
 

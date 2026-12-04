@@ -340,6 +340,7 @@ pub const STREAM_RAW_RX_STRUCT_LEN: usize = 11;
 pub const STREAM_RAW_RX_META_OVERHEAD: usize = 2 + 1 + 1 + 2 + 2 + STREAM_RAW_RX_STRUCT_LEN;
 
 /// Encode an OpenThread Spinel `PROP_STREAM_RAW` RX payload (`D c c S t(C C X C)`) into `out`.
+#[inline]
 pub fn encode_stream_raw_rx(
     psdu: &[u8],
     meta: &StreamRawRxMeta,
@@ -351,65 +352,61 @@ pub fn encode_stream_raw_rx(
     let total = STREAM_RAW_RX_META_OVERHEAD
         .checked_add(psdu.len())
         .ok_or(SpinelError::BufferTooSmall)?;
-    if out.len() < total {
+    let Some(out) = out.get_mut(..total) else {
         return Err(SpinelError::BufferTooSmall);
-    }
-    let mut pos = 0;
-    // Spinel `D`: u16 LE PSDU length prefix + PSDU bytes
-    out[pos..pos + 2].copy_from_slice(&(psdu.len() as u16).to_le_bytes());
-    pos += 2;
-    out[pos..pos + psdu.len()].copy_from_slice(psdu);
-    pos += psdu.len();
-    // Spinel `c c S`: rssi, noise_floor, flags
-    out[pos] = meta.rssi as u8;
-    pos += 1;
-    out[pos] = meta.noise_floor as u8;
-    pos += 1;
-    out[pos..pos + 2].copy_from_slice(&meta.flags.to_le_bytes());
-    pos += 2;
-    // Spinel `t(C C X C)`: u16 LE struct length prefix + channel, lqi, timestamp_us, rx_error
-    out[pos..pos + 2].copy_from_slice(&(STREAM_RAW_RX_STRUCT_LEN as u16).to_le_bytes());
-    pos += 2;
-    out[pos] = meta.channel;
-    pos += 1;
-    out[pos] = meta.lqi;
-    pos += 1;
-    out[pos..pos + 8].copy_from_slice(&meta.timestamp_us.to_le_bytes());
-    pos += 8;
-    out[pos] = meta.rx_error;
-    pos += 1;
-    Ok(pos)
+    };
+    let (hdr, rest) = out.split_at_mut(2);
+    hdr.copy_from_slice(&(psdu.len() as u16).to_le_bytes());
+    let (psdu_dst, tail) = rest.split_at_mut(psdu.len());
+    psdu_dst.copy_from_slice(psdu);
+    let flags = meta.flags.to_le_bytes();
+    let slen = (STREAM_RAW_RX_STRUCT_LEN as u16).to_le_bytes();
+    let ts = meta.timestamp_us.to_le_bytes();
+    tail.copy_from_slice(&[
+        meta.rssi as u8,
+        meta.noise_floor as u8,
+        flags[0],
+        flags[1],
+        slen[0],
+        slen[1],
+        meta.channel,
+        meta.lqi,
+        ts[0],
+        ts[1],
+        ts[2],
+        ts[3],
+        ts[4],
+        ts[5],
+        ts[6],
+        ts[7],
+        meta.rx_error,
+    ]);
+    Ok(total)
 }
 
 /// Decode an OpenThread Spinel `PROP_STREAM_RAW` RX payload (`D c c S t(C C X C)`) into `(psdu, StreamRawRxMeta)`.
+#[inline]
 pub fn decode_stream_raw_rx(data: &[u8]) -> Result<(&[u8], StreamRawRxMeta), SpinelError> {
-    if data.len() < 2 {
+    let Some((len_bytes, rest)) = data.split_first_chunk::<2>() else {
         return Err(SpinelError::TooShort);
-    }
-    let psdu_len = u16::from_le_bytes([data[0], data[1]]) as usize;
-    let header_end = 2usize
-        .checked_add(psdu_len)
-        .and_then(|v| v.checked_add(6)) // rssi(1) + noise_floor(1) + flags(2) + struct_len(2)
-        .ok_or(SpinelError::TooShort)?;
-    if data.len() < header_end {
+    };
+    let psdu_len = u16::from_le_bytes(*len_bytes) as usize;
+    let Some((psdu, after_psdu)) = rest.split_at_checked(psdu_len) else {
         return Err(SpinelError::TooShort);
-    }
-    let psdu = &data[2..2 + psdu_len];
-    let m = &data[2 + psdu_len..];
+    };
+    let Some((m, after_m)) = after_psdu.split_first_chunk::<6>() else {
+        return Err(SpinelError::TooShort);
+    };
     let rssi = m[0] as i8;
     let noise_floor = m[1] as i8;
     let flags = u16::from_le_bytes([m[2], m[3]]);
     let struct_len = u16::from_le_bytes([m[4], m[5]]) as usize;
-    if struct_len < STREAM_RAW_RX_STRUCT_LEN {
+    if struct_len < STREAM_RAW_RX_STRUCT_LEN || after_m.len() < struct_len {
         return Err(SpinelError::TooShort);
     }
-    let total = header_end
-        .checked_add(struct_len)
-        .ok_or(SpinelError::TooShort)?;
-    if data.len() < total {
+    let Some((s, _)) = after_m.split_first_chunk::<11>() else {
         return Err(SpinelError::TooShort);
-    }
-    let s = &m[6..6 + struct_len];
+    };
     let channel = s[0];
     let lqi = s[1];
     let timestamp_us = u64::from_le_bytes([s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9]]);
@@ -446,6 +443,7 @@ pub struct StreamRawTxMeta {
 pub const STREAM_RAW_TX_META_OVERHEAD: usize = 17;
 
 /// Encode an OpenThread Spinel `PROP_STREAM_RAW` TX payload with wire metadata into `out`.
+#[inline]
 pub fn encode_stream_raw_tx(
     psdu: &[u8],
     meta: &StreamRawTxMeta,
@@ -457,49 +455,48 @@ pub fn encode_stream_raw_tx(
     let total = STREAM_RAW_TX_META_OVERHEAD
         .checked_add(psdu.len())
         .ok_or(SpinelError::BufferTooSmall)?;
-    if out.len() < total {
+    let Some(out) = out.get_mut(..total) else {
         return Err(SpinelError::BufferTooSmall);
-    }
-    let mut pos = 0;
-    out[pos..pos + 2].copy_from_slice(&(psdu.len() as u16).to_le_bytes());
-    pos += 2;
-    out[pos..pos + psdu.len()].copy_from_slice(psdu);
-    pos += psdu.len();
-    out[pos] = meta.channel;
-    pos += 1;
-    out[pos] = meta.max_csma_backoffs;
-    pos += 1;
-    out[pos] = meta.max_frame_retries;
-    pos += 1;
-    out[pos] = meta.csma_ca_enabled as u8;
-    pos += 1;
-    out[pos] = meta.is_header_updated as u8;
-    pos += 1;
-    out[pos] = meta.is_a_retransmit as u8;
-    pos += 1;
-    out[pos] = meta.is_security_processed as u8;
-    pos += 1;
-    out[pos..pos + 4].copy_from_slice(&meta.tx_delay_us.to_le_bytes());
-    pos += 4;
-    out[pos..pos + 4].copy_from_slice(&meta.tx_delay_base_time_us.to_le_bytes());
-    pos += 4;
-    Ok(pos)
+    };
+    let (hdr, rest) = out.split_at_mut(2);
+    hdr.copy_from_slice(&(psdu.len() as u16).to_le_bytes());
+    let (psdu_dst, tail) = rest.split_at_mut(psdu.len());
+    psdu_dst.copy_from_slice(psdu);
+    let d0 = meta.tx_delay_us.to_le_bytes();
+    let d1 = meta.tx_delay_base_time_us.to_le_bytes();
+    tail.copy_from_slice(&[
+        meta.channel,
+        meta.max_csma_backoffs,
+        meta.max_frame_retries,
+        meta.csma_ca_enabled as u8,
+        meta.is_header_updated as u8,
+        meta.is_a_retransmit as u8,
+        meta.is_security_processed as u8,
+        d0[0],
+        d0[1],
+        d0[2],
+        d0[3],
+        d1[0],
+        d1[1],
+        d1[2],
+        d1[3],
+    ]);
+    Ok(total)
 }
 
 /// Decode an OpenThread Spinel `PROP_STREAM_RAW` TX payload into `(psdu, StreamRawTxMeta)`.
+#[inline]
 pub fn decode_stream_raw_tx(data: &[u8]) -> Result<(&[u8], StreamRawTxMeta), SpinelError> {
-    if data.len() < 2 {
+    let Some((len_bytes, rest)) = data.split_first_chunk::<2>() else {
         return Err(SpinelError::TooShort);
-    }
-    let psdu_len = u16::from_le_bytes([data[0], data[1]]) as usize;
-    let total = STREAM_RAW_TX_META_OVERHEAD
-        .checked_add(psdu_len)
-        .ok_or(SpinelError::TooShort)?;
-    if data.len() < total {
+    };
+    let psdu_len = u16::from_le_bytes(*len_bytes) as usize;
+    let Some((psdu, after_psdu)) = rest.split_at_checked(psdu_len) else {
         return Err(SpinelError::TooShort);
-    }
-    let psdu = &data[2..2 + psdu_len];
-    let m = &data[2 + psdu_len..];
+    };
+    let Some((m, _)) = after_psdu.split_first_chunk::<15>() else {
+        return Err(SpinelError::TooShort);
+    };
     Ok((
         psdu,
         StreamRawTxMeta {
@@ -517,6 +514,7 @@ pub fn decode_stream_raw_tx(data: &[u8]) -> Result<(&[u8], StreamRawTxMeta), Spi
 }
 
 /// Encode a Spinel packed unsigned integer (`uint21`, 1..3 bytes) into `out`.
+#[inline]
 pub fn encode_uint21(val: u32, out: &mut [u8]) -> Result<usize, SpinelError> {
     if val > MAX_UINT21 {
         return Err(SpinelError::InvalidUint21);
@@ -548,6 +546,7 @@ pub fn encode_uint21(val: u32, out: &mut [u8]) -> Result<usize, SpinelError> {
 /// Decode a Spinel packed unsigned integer (`uint21`, 1..3 bytes) from `data`.
 ///
 /// Returns `(value, bytes_consumed)`.
+#[inline]
 pub fn decode_uint21(data: &[u8]) -> Result<(u32, usize), SpinelError> {
     let mut val: u32 = 0;
     for i in 0..3 {
@@ -573,6 +572,7 @@ pub struct SpinelFrame<'a> {
 }
 
 /// Encode a [`SpinelFrame`] into raw Spinel bytes (before HDLC-Lite framing).
+#[inline]
 pub fn encode_spinel_frame(frame: &SpinelFrame<'_>, out: &mut [u8]) -> Result<usize, SpinelError> {
     if out.is_empty() {
         return Err(SpinelError::BufferTooSmall);
@@ -587,15 +587,18 @@ pub fn encode_spinel_frame(frame: &SpinelFrame<'_>, out: &mut [u8]) -> Result<us
         pos += encode_uint21(prop.to_u32(), &mut out[pos..])?;
     }
 
-    if out.len() < pos + frame.payload.len() {
+    let end = pos
+        .checked_add(frame.payload.len())
+        .ok_or(SpinelError::BufferTooSmall)?;
+    let Some(dst) = out.get_mut(pos..end) else {
         return Err(SpinelError::BufferTooSmall);
-    }
-    out[pos..pos + frame.payload.len()].copy_from_slice(frame.payload);
-    pos += frame.payload.len();
-    Ok(pos)
+    };
+    dst.copy_from_slice(frame.payload);
+    Ok(end)
 }
 
 /// Decode a raw Spinel frame (after HDLC-Lite deframing & FCS check).
+#[inline]
 pub fn decode_spinel_frame(data: &[u8]) -> Result<SpinelFrame<'_>, SpinelError> {
     if data.is_empty() {
         return Err(SpinelError::TooShort);
@@ -796,7 +799,7 @@ impl<const N: usize> HdlcDecoder<N> {
     }
 
     /// Feed a slice of bytes into the streaming HDLC-Lite decoder using bulk unescaped-run
-    /// copies and slice-by-4 FCS updates.
+    /// copies and slice-by-8 FCS updates.
     ///
     /// Returns `(bytes_consumed, result)`:
     /// - Stops as soon as a complete frame or frame error is produced, returning
@@ -848,11 +851,11 @@ impl<const N: usize> HdlcDecoder<N> {
                         i += 1;
                     } else {
                         let run_start = i;
-                        while i < len && data[i] != HDLC_FLAG && data[i] != HDLC_ESCAPE {
+                        while i < len && data[i].wrapping_sub(HDLC_ESCAPE) >= 2 {
                             i += 1;
                         }
                         let run = &data[run_start..i];
-                        if self.len + run.len() <= N {
+                        if run.len() <= N - self.len {
                             self.buf[self.len..self.len + run.len()].copy_from_slice(run);
                             self.fcs = crc16_ccitt_update_slice(self.fcs, run);
                             self.len += run.len();

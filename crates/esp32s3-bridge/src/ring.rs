@@ -282,7 +282,7 @@ impl<const N: usize> SpscRing<N> {
         if N == 0 {
             return 100;
         }
-        ((self.len() * 100) / N).min(100) as u8
+        (((self.len() as u128) * 100) / (N as u128)).min(100) as u8
     }
 
     /// Resets the ring buffer with exclusive access, clearing contents and peak telemetry.
@@ -411,9 +411,8 @@ impl<const N: usize> SpscRing<N> {
         if avail < 2 {
             return None;
         }
-        let mut hdr = [0u8; 2];
-        self.read_at(head, &mut hdr);
-        let len = u16::from_le_bytes(hdr) as usize;
+        let start = Self::phys(head);
+        let len = self.read_u16_le_at(start) as usize;
         if avail - 2 < len {
             return None;
         }
@@ -430,9 +429,8 @@ impl<const N: usize> SpscRing<N> {
             return Err(RingError::Empty);
         }
 
-        let mut hdr = [0u8; 2];
-        self.read_at(head, &mut hdr);
-        let len = u16::from_le_bytes(hdr) as usize;
+        let start = Self::phys(head);
+        let len = self.read_u16_le_at(start) as usize;
         if avail - 2 < len {
             return Err(RingError::Corrupted);
         }
@@ -455,9 +453,8 @@ impl<const N: usize> SpscRing<N> {
             return Err(RingError::Empty);
         }
 
-        let mut hdr = [0u8; 2];
-        self.read_at(head, &mut hdr);
-        let len = u16::from_le_bytes(hdr) as usize;
+        let start = Self::phys(head);
+        let len = self.read_u16_le_at(start) as usize;
         if avail - 2 < len {
             return Err(RingError::Corrupted);
         }
@@ -483,9 +480,8 @@ impl<const N: usize> SpscRing<N> {
             return Err(RingError::Empty);
         }
 
-        let mut hdr = [0u8; 2];
-        self.read_at(head, &mut hdr);
-        let len = u16::from_le_bytes(hdr) as usize;
+        let start = Self::phys(head);
+        let len = self.read_u16_le_at(start) as usize;
         if avail - 2 < len {
             return Err(RingError::Corrupted);
         }
@@ -522,24 +518,24 @@ impl<const N: usize> SpscRing<N> {
             return Ok(None);
         }
 
-        let mut hdr = [0u8; 2];
-        self.read_at(head, &mut hdr);
-        let len = u16::from_le_bytes(hdr) as usize;
+        let start = Self::phys(head);
+        let len = self.read_u16_le_at(start) as usize;
         if avail - 2 < len {
             return Ok(None);
         }
 
-        self.consume_frame_slices_with(head, len, f).map(Some)
+        self.consume_frame_slices_with(head, start, len, f)
+            .map(Some)
     }
 
     #[inline]
     fn consume_frame_slices_with<R, E>(
         &self,
         head: usize,
+        start: usize,
         len: usize,
         f: impl FnOnce(&[u8], &[u8]) -> Result<R, E>,
     ) -> Result<R, E> {
-        let start = Self::phys(head);
         let result = if start + 2 + len <= N {
             // Contiguous non-wrapping fast path: header and payload sit within [start, N).
             // SAFETY: Caller verified `2 + len` bytes starting at `head` lie strictly within
@@ -660,6 +656,23 @@ impl<const N: usize> SpscRing<N> {
         unsafe {
             let base = self.buf.get().cast::<u8>();
             base.add(idx).write(byte);
+        }
+    }
+
+    #[inline]
+    fn read_u16_le_at(&self, start: usize) -> u16 {
+        // SAFETY: Caller verified at least 2 bytes are available at physical index `start`
+        // inside the consumer-owned occupied region published via Acquire on `tail`.
+        // Raw pointer derivation via `UnsafeCell::get().cast::<u8>()` never materializes `&[u8; N]`.
+        unsafe {
+            let base = self.buf.get().cast::<u8>().cast_const();
+            let b0 = base.add(start).read();
+            let b1 = if start + 1 < N {
+                base.add(start + 1).read()
+            } else {
+                base.read()
+            };
+            u16::from_le_bytes([b0, b1])
         }
     }
 
@@ -957,19 +970,21 @@ impl<const N: usize> SpscConsumer<'_, N> {
     #[inline]
     pub fn discard_frame(&mut self) -> Result<usize, RingError> {
         let head = self.ring.head.0.load(Ordering::Relaxed);
-        if self.ensure_avail(head, 2) < 2 {
+        let mut avail = self.ensure_avail(head, 2);
+        if avail < 2 {
             return Err(RingError::Empty);
         }
 
-        let mut hdr = [0u8; 2];
-        self.ring.read_at(head, &mut hdr);
-        let len = u16::from_le_bytes(hdr) as usize;
+        let start = SpscRing::<N>::phys(head);
+        let len = self.ring.read_u16_le_at(start) as usize;
         let Some(total) = 2usize.checked_add(len) else {
             return Err(RingError::Corrupted);
         };
-        let avail = self.ensure_avail(head, total);
-        if avail < 2 || avail - 2 < len {
-            return Err(RingError::Corrupted);
+        if avail < total {
+            avail = self.ensure_avail(head, total);
+            if avail < total {
+                return Err(RingError::Corrupted);
+            }
         }
 
         let next_head = SpscRing::<N>::advance(head, total);
@@ -981,19 +996,21 @@ impl<const N: usize> SpscConsumer<'_, N> {
     #[inline]
     pub fn pop_frame(&mut self, out: &mut [u8]) -> Result<usize, RingError> {
         let head = self.ring.head.0.load(Ordering::Relaxed);
-        if self.ensure_avail(head, 2) < 2 {
+        let mut avail = self.ensure_avail(head, 2);
+        if avail < 2 {
             return Err(RingError::Empty);
         }
 
-        let mut hdr = [0u8; 2];
-        self.ring.read_at(head, &mut hdr);
-        let len = u16::from_le_bytes(hdr) as usize;
+        let start = SpscRing::<N>::phys(head);
+        let len = self.ring.read_u16_le_at(start) as usize;
         let Some(total) = 2usize.checked_add(len) else {
             return Err(RingError::Corrupted);
         };
-        let avail = self.ensure_avail(head, total);
-        if avail < 2 || avail - 2 < len {
-            return Err(RingError::Corrupted);
+        if avail < total {
+            avail = self.ensure_avail(head, total);
+            if avail < total {
+                return Err(RingError::Corrupted);
+            }
         }
         if out.len() < len {
             return Err(RingError::BufferTooSmall { needed: len });
@@ -1019,22 +1036,26 @@ impl<const N: usize> SpscConsumer<'_, N> {
         f: impl FnOnce(&[u8], &[u8]) -> Result<R, E>,
     ) -> Result<Option<R>, E> {
         let head = self.ring.head.0.load(Ordering::Relaxed);
-        if self.ensure_avail(head, 2) < 2 {
+        let mut avail = self.ensure_avail(head, 2);
+        if avail < 2 {
             return Ok(None);
         }
 
-        let mut hdr = [0u8; 2];
-        self.ring.read_at(head, &mut hdr);
-        let len = u16::from_le_bytes(hdr) as usize;
+        let start = SpscRing::<N>::phys(head);
+        let len = self.ring.read_u16_le_at(start) as usize;
         let Some(total) = 2usize.checked_add(len) else {
             return Ok(None);
         };
-        let avail = self.ensure_avail(head, total);
-        if avail < 2 || avail - 2 < len {
-            return Ok(None);
+        if avail < total {
+            avail = self.ensure_avail(head, total);
+            if avail < total {
+                return Ok(None);
+            }
         }
 
-        self.ring.consume_frame_slices_with(head, len, f).map(Some)
+        self.ring
+            .consume_frame_slices_with(head, start, len, f)
+            .map(Some)
     }
 
     #[inline]

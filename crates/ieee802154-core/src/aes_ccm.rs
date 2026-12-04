@@ -106,7 +106,7 @@ impl Aes128 {
 
     /// Encrypt a single 128-bit state represented as 4 little-endian column words.
     ///
-    /// Fully unrolled 10-round AES-128 with zero secret-dependent branches.
+    /// Manually unrolled 10-round AES-128 with zero secret-dependent branches.
     #[inline]
     fn encrypt_state(&self, mut s: [u32; 4]) -> [u32; 4] {
         let rk = &self.round_keys;
@@ -145,7 +145,8 @@ impl Aes128 {
     }
 
     /// Encrypt two independent 128-bit states in lockstep, sharing `round_keys` loads
-    /// and exposing instruction-level parallelism across rounds 1..=10.
+    /// and exposing instruction-level parallelism across manually unrolled rounds 1..=10.
+    #[inline(never)]
     fn encrypt_two_states(&self, mut s0: [u32; 4], mut s1: [u32; 4]) -> ([u32; 4], [u32; 4]) {
         let rk = &self.round_keys;
         let k0 = &rk[0];
@@ -156,13 +157,13 @@ impl Aes128 {
             ($r:expr) => {{
                 let k = &rk[$r];
                 let t0 = sub_shift_rows(s0);
-                let t1 = sub_shift_rows(s1);
                 s0 = [
                     mix_column(t0[0]) ^ k[0],
                     mix_column(t0[1]) ^ k[1],
                     mix_column(t0[2]) ^ k[2],
                     mix_column(t0[3]) ^ k[3],
                 ];
+                let t1 = sub_shift_rows(s1);
                 s1 = [
                     mix_column(t1[0]) ^ k[0],
                     mix_column(t1[1]) ^ k[1],
@@ -380,66 +381,9 @@ pub fn build_nonce(source_ext_addr: u64, frame_counter: u32, sec_level: Security
     nonce
 }
 
-/// Internal CBC-MAC block feeder supporting streaming chunks without allocation,
-/// operating natively on `[u32; 4]` AES state words.
-struct CbcMac<'a> {
-    aes: &'a Aes128,
-    state: [u32; 4],
-    pos: usize,
-}
-
-impl<'a> CbcMac<'a> {
-    fn new(aes: &'a Aes128, b0: &[u8; 16]) -> Self {
-        let state = aes.encrypt_state(bytes_to_state(b0));
-        Self { aes, state, pos: 0 }
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        if self.pos > 0 {
-            let take = (16 - self.pos).min(data.len());
-            for &b in &data[..take] {
-                self.state[self.pos >> 2] ^= (b as u32) << ((self.pos & 3) * 8);
-                self.pos += 1;
-            }
-            data = &data[take..];
-            if self.pos == 16 {
-                self.state = self.aes.encrypt_state(self.state);
-                self.pos = 0;
-            }
-        }
-
-        while data.len() >= 16 {
-            let (chunk, rest) = data.split_at(16);
-            self.state[0] ^= u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            self.state[1] ^= u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            self.state[2] ^= u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-            self.state[3] ^= u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
-            self.state = self.aes.encrypt_state(self.state);
-            data = rest;
-        }
-
-        for &b in data {
-            self.state[self.pos >> 2] ^= (b as u32) << ((self.pos & 3) * 8);
-            self.pos += 1;
-        }
-    }
-
-    fn pad_zero_to_block(&mut self) {
-        if self.pos > 0 {
-            // XOR with 0 is a no-op; encrypt remaining partial block directly.
-            self.state = self.aes.encrypt_state(self.state);
-            self.pos = 0;
-        }
-    }
-
-    fn finish(mut self) -> [u8; 16] {
-        self.pad_zero_to_block();
-        state_to_bytes(self.state)
-    }
-}
-
 /// Validate `aad` and `payload` lengths against IEEE 802.15.4 CCM* (`L = 2`) limits
 /// before any encryption/decryption or CBC-MAC work begins.
+#[inline]
 fn validate_lengths(
     aad_len: usize,
     payload_len: usize,
@@ -461,55 +405,6 @@ fn validate_lengths(
     Ok(())
 }
 
-/// Compute the raw (unencrypted) CBC-MAC tag `T` for CCM* with `L = 2`.
-fn compute_cbc_mac(
-    aes: &Aes128,
-    nonce: &[u8; 13],
-    aad_part1: &[u8],
-    aad_part2: &[u8],
-    msg: &[u8],
-    mic_len: usize,
-) -> Result<[u8; 16], CcmError> {
-    let total_aad = aad_part1
-        .len()
-        .checked_add(aad_part2.len())
-        .ok_or(CcmError::InputTooLong)?;
-    if total_aad >= 0xFF00 || msg.len() > u16::MAX as usize {
-        return Err(CcmError::InputTooLong);
-    }
-
-    // L = 2 => L' = L - 1 = 1
-    let flags: u8 = (if total_aad > 0 { 0x40 } else { 0x00 })
-        | (if mic_len > 0 {
-            (((mic_len - 2) / 2) as u8) << 3
-        } else {
-            0
-        })
-        | 0x01;
-
-    let mut b0 = [0u8; 16];
-    b0[0] = flags;
-    b0[1..14].copy_from_slice(nonce);
-    b0[14..16].copy_from_slice(&(msg.len() as u16).to_be_bytes());
-
-    let mut mac = CbcMac::new(aes, &b0);
-
-    if total_aad > 0 {
-        let la = (total_aad as u16).to_be_bytes();
-        mac.update(&la);
-        mac.update(aad_part1);
-        mac.update(aad_part2);
-        mac.pad_zero_to_block();
-    }
-
-    if !msg.is_empty() {
-        mac.update(msg);
-        mac.pad_zero_to_block();
-    }
-
-    Ok(mac.finish())
-}
-
 /// Pre-pack `A_0 = [0x01, nonce[0..13], 0x00, 0x00]` into 4 little-endian column words.
 #[inline(always)]
 fn build_a_base(nonce: &[u8; 13]) -> [u32; 4] {
@@ -521,12 +416,161 @@ fn build_a_base(nonce: &[u8; 13]) -> [u32; 4] {
     ]
 }
 
+/// Construct `B_0 = [flags, nonce[0..13], msg_len_be]` directly from pre-packed `a_base`.
+#[inline(always)]
+fn build_b0(a_base: [u32; 4], has_aad: bool, mic_len: usize, msg_len: u16) -> [u32; 4] {
+    // L = 2 => L' = L - 1 = 1
+    let flags: u8 = (if has_aad { 0x40 } else { 0x00 })
+        | (if mic_len > 0 {
+            (((mic_len - 2) / 2) as u8) << 3
+        } else {
+            0
+        })
+        | 0x01;
+    let ml = msg_len.to_be_bytes();
+    let hi = ((ml[0] as u32) << 16) | ((ml[1] as u32) << 24);
+    [
+        (a_base[0] & 0xFFFF_FF00) | (flags as u32),
+        a_base[1],
+        a_base[2],
+        a_base[3] | hi,
+    ]
+}
+
 /// Construct counter block `A_counter` from pre-packed `a_base` (`L = 2`, big-endian counter).
 #[inline(always)]
 fn ctr_block(a_base: [u32; 4], counter: u16) -> [u32; 4] {
     let ctr_be = counter.to_be_bytes();
     let hi = ((ctr_be[0] as u32) << 16) | ((ctr_be[1] as u32) << 24);
     [a_base[0], a_base[1], a_base[2], a_base[3] | hi]
+}
+
+/// XOR a full 16-byte slice into a `[u32; 4]` CBC-MAC state.
+#[inline(always)]
+fn cbc_xor_block(state: &mut [u32; 4], chunk: &[u8]) {
+    state[0] ^= u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    state[1] ^= u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+    state[2] ^= u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+    state[3] ^= u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+}
+
+/// XOR a partial (`< 16` byte) slice into a `[u32; 4]` CBC-MAC state starting at byte `offset`.
+#[inline(always)]
+fn cbc_xor_partial(state: &mut [u32; 4], offset: usize, data: &[u8]) {
+    for (i, &b) in data.iter().enumerate() {
+        let pos = offset + i;
+        state[pos >> 2] ^= (b as u32) << ((pos & 3) * 8);
+    }
+}
+
+/// Absorb non-empty single-slice `aad` (with 2-byte big-endian length prefix) into `cbc`,
+/// leaving the **final** AAD block XORed into `cbc` but **not yet encrypted**, so the caller
+/// can either encrypt it alone or pair it with `A_1` via `encrypt_two_states`.
+#[inline]
+fn cbc_absorb_aad_leave_last(aes: &Aes128, mut cbc: [u32; 4], aad: &[u8]) -> [u32; 4] {
+    let la = (aad.len() as u16).to_be_bytes();
+    if aad.len() >= 14 {
+        let (first14, mut rest) = aad.split_at(14);
+        cbc[0] ^= u32::from_le_bytes([la[0], la[1], first14[0], first14[1]]);
+        cbc[1] ^= u32::from_le_bytes([first14[2], first14[3], first14[4], first14[5]]);
+        cbc[2] ^= u32::from_le_bytes([first14[6], first14[7], first14[8], first14[9]]);
+        cbc[3] ^= u32::from_le_bytes([first14[10], first14[11], first14[12], first14[13]]);
+        if rest.is_empty() {
+            return cbc;
+        }
+        cbc = aes.encrypt_state(cbc);
+        while rest.len() > 16 {
+            let (chunk, next) = rest.split_at(16);
+            cbc_xor_block(&mut cbc, chunk);
+            cbc = aes.encrypt_state(cbc);
+            rest = next;
+        }
+        if rest.len() == 16 {
+            cbc_xor_block(&mut cbc, rest);
+        } else {
+            cbc_xor_partial(&mut cbc, 0, rest);
+        }
+        cbc
+    } else {
+        cbc[0] ^= (la[0] as u32) | ((la[1] as u32) << 8);
+        cbc_xor_partial(&mut cbc, 2, aad);
+        cbc
+    }
+}
+
+/// Absorb two concatenated AAD slices (`aad1 || aad2`, total > 0) with 2-byte big-endian length
+/// prefix into `cbc`, encrypting all blocks including the final padded block.
+fn cbc_absorb_two_aad(aes: &Aes128, mut cbc: [u32; 4], aad1: &[u8], aad2: &[u8]) -> [u32; 4] {
+    let total_aad = aad1.len() + aad2.len();
+    let la = (total_aad as u16).to_be_bytes();
+    cbc[0] ^= (la[0] as u32) | ((la[1] as u32) << 8);
+    let mut pos = 2usize;
+
+    for mut data in [aad1, aad2] {
+        if pos > 0 && !data.is_empty() {
+            let take = (16 - pos).min(data.len());
+            cbc_xor_partial(&mut cbc, pos, &data[..take]);
+            pos += take;
+            data = &data[take..];
+            if pos == 16 {
+                cbc = aes.encrypt_state(cbc);
+                pos = 0;
+            }
+        }
+        while data.len() >= 16 {
+            let (chunk, rest) = data.split_at(16);
+            cbc_xor_block(&mut cbc, chunk);
+            cbc = aes.encrypt_state(cbc);
+            data = rest;
+        }
+        if !data.is_empty() {
+            cbc_xor_partial(&mut cbc, pos, data);
+            pos += data.len();
+        }
+    }
+    if pos > 0 {
+        cbc = aes.encrypt_state(cbc);
+    }
+    cbc
+}
+
+/// Write `mic_len` (`4`, `8`, or `16`) bytes of `tag ^ s0` directly into `mic_out`.
+#[inline(always)]
+fn write_mic(tag: [u32; 4], s0: [u32; 4], mic_len: usize, mic_out: &mut [u8]) {
+    match mic_len {
+        4 => mic_out[..4].copy_from_slice(&(tag[0] ^ s0[0]).to_le_bytes()),
+        8 => {
+            mic_out[..4].copy_from_slice(&(tag[0] ^ s0[0]).to_le_bytes());
+            mic_out[4..8].copy_from_slice(&(tag[1] ^ s0[1]).to_le_bytes());
+        }
+        16 => {
+            mic_out[..4].copy_from_slice(&(tag[0] ^ s0[0]).to_le_bytes());
+            mic_out[4..8].copy_from_slice(&(tag[1] ^ s0[1]).to_le_bytes());
+            mic_out[8..12].copy_from_slice(&(tag[2] ^ s0[2]).to_le_bytes());
+            mic_out[12..16].copy_from_slice(&(tag[3] ^ s0[3]).to_le_bytes());
+        }
+        _ => {}
+    }
+}
+
+/// Constant-time verification of `mic_len` (`4`, `8`, or `16`) bytes of `tag ^ s0` against `mic`.
+#[inline(always)]
+fn verify_mic_ct(tag: [u32; 4], s0: [u32; 4], mic: &[u8]) -> bool {
+    let diff = match mic.len() {
+        4 => (tag[0] ^ s0[0]) ^ u32::from_le_bytes([mic[0], mic[1], mic[2], mic[3]]),
+        8 => {
+            ((tag[0] ^ s0[0]) ^ u32::from_le_bytes([mic[0], mic[1], mic[2], mic[3]]))
+                | ((tag[1] ^ s0[1]) ^ u32::from_le_bytes([mic[4], mic[5], mic[6], mic[7]]))
+        }
+        16 => {
+            ((tag[0] ^ s0[0]) ^ u32::from_le_bytes([mic[0], mic[1], mic[2], mic[3]]))
+                | ((tag[1] ^ s0[1]) ^ u32::from_le_bytes([mic[4], mic[5], mic[6], mic[7]]))
+                | ((tag[2] ^ s0[2]) ^ u32::from_le_bytes([mic[8], mic[9], mic[10], mic[11]]))
+                | ((tag[3] ^ s0[3]) ^ u32::from_le_bytes([mic[12], mic[13], mic[14], mic[15]]))
+        }
+        _ => return false,
+    };
+    diff == 0
 }
 
 /// XOR a full 16-byte slice in place with 4 little-endian keystream words.
@@ -610,36 +654,97 @@ pub fn ccm_star_encrypt_with_cipher(
 
     let a_base = build_a_base(nonce);
 
+    // Hot path: EncMic* with non-empty payload — fuse CBC-MAC and CTR keystream
+    // generation via lockstep `encrypt_two_states`, hiding all CTR blocks behind CBC-MAC.
     if sec_level.is_encrypted() && mic_len > 0 && !payload.is_empty() {
-        let tag = compute_cbc_mac(aes, nonce, aad, &[], payload, mic_len)?;
-        let (s0_state, ks1) = aes.encrypt_two_states(a_base, ctr_block(a_base, 1));
-        let s0 = state_to_bytes(s0_state);
-        for i in 0..mic_len {
-            mic_out[i] = tag[i] ^ s0[i];
-        }
-        if payload.len() >= 16 {
-            xor_block_16(&mut payload[..16], ks1);
-            if payload.len() > 16 {
-                ctr_crypt_from(aes, a_base, &mut payload[16..], 2);
-            }
+        let b0 = build_b0(a_base, !aad.is_empty(), mic_len, payload.len() as u16);
+        let (mut cbc, s0) = aes.encrypt_two_states(b0, a_base);
+
+        let mut ks = if !aad.is_empty() {
+            cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
+            let (next_cbc, ks1) = aes.encrypt_two_states(cbc, ctr_block(a_base, 1));
+            cbc = next_cbc;
+            ks1
         } else {
-            xor_block_partial(payload, ks1);
+            aes.encrypt_state(ctr_block(a_base, 1))
+        };
+
+        let mut counter = 2u16;
+        let mut rem = payload;
+        while rem.len() > 16 {
+            let (chunk, next_rem) = rem.split_at_mut(16);
+            let p0 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let p1 = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let p2 = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            let p3 = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+            cbc[0] ^= p0;
+            cbc[1] ^= p1;
+            cbc[2] ^= p2;
+            cbc[3] ^= p3;
+            chunk[0..4].copy_from_slice(&(p0 ^ ks[0]).to_le_bytes());
+            chunk[4..8].copy_from_slice(&(p1 ^ ks[1]).to_le_bytes());
+            chunk[8..12].copy_from_slice(&(p2 ^ ks[2]).to_le_bytes());
+            chunk[12..16].copy_from_slice(&(p3 ^ ks[3]).to_le_bytes());
+            let (next_cbc, next_ks) = aes.encrypt_two_states(cbc, ctr_block(a_base, counter));
+            cbc = next_cbc;
+            ks = next_ks;
+            counter = counter.wrapping_add(1);
+            rem = next_rem;
         }
+        if rem.len() == 16 {
+            let p0 = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
+            let p1 = u32::from_le_bytes([rem[4], rem[5], rem[6], rem[7]]);
+            let p2 = u32::from_le_bytes([rem[8], rem[9], rem[10], rem[11]]);
+            let p3 = u32::from_le_bytes([rem[12], rem[13], rem[14], rem[15]]);
+            cbc[0] ^= p0;
+            cbc[1] ^= p1;
+            cbc[2] ^= p2;
+            cbc[3] ^= p3;
+            rem[0..4].copy_from_slice(&(p0 ^ ks[0]).to_le_bytes());
+            rem[4..8].copy_from_slice(&(p1 ^ ks[1]).to_le_bytes());
+            rem[8..12].copy_from_slice(&(p2 ^ ks[2]).to_le_bytes());
+            rem[12..16].copy_from_slice(&(p3 ^ ks[3]).to_le_bytes());
+        } else {
+            let ks_bytes = state_to_bytes(ks);
+            for (i, b) in rem.iter_mut().enumerate() {
+                let pt = *b;
+                cbc[i >> 2] ^= (pt as u32) << ((i & 3) * 8);
+                *b = pt ^ ks_bytes[i];
+            }
+        }
+        cbc = aes.encrypt_state(cbc);
+        write_mic(cbc, s0, mic_len, mic_out);
         return Ok(mic_len);
     }
 
+    // Authenticated without encrypted payload (EncMic* with empty payload, e.g. Thread Enh-Ack,
+    // or MIC-only levels Mic32/Mic64/Mic128): pair (B_0, A_0) in lockstep.
     if mic_len > 0 {
-        let tag = if sec_level.is_encrypted() {
-            compute_cbc_mac(aes, nonce, aad, &[], payload, mic_len)?
+        let has_aad = if sec_level.is_encrypted() {
+            !aad.is_empty()
         } else {
-            compute_cbc_mac(aes, nonce, aad, payload, &[], mic_len)?
+            !aad.is_empty() || !payload.is_empty()
         };
-        let s0 = state_to_bytes(aes.encrypt_state(a_base));
-        for i in 0..mic_len {
-            mic_out[i] = tag[i] ^ s0[i];
+        let b0 = build_b0(a_base, has_aad, mic_len, 0);
+        let (mut cbc, s0) = aes.encrypt_two_states(b0, a_base);
+        if sec_level.is_encrypted() {
+            if !aad.is_empty() {
+                cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
+                cbc = aes.encrypt_state(cbc);
+            }
+        } else if has_aad {
+            if payload.is_empty() {
+                cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
+                cbc = aes.encrypt_state(cbc);
+            } else {
+                cbc = cbc_absorb_two_aad(aes, cbc, aad, payload);
+            }
         }
+        write_mic(cbc, s0, mic_len, mic_out);
+        return Ok(mic_len);
     }
 
+    // Enc-only (no MIC).
     if sec_level.is_encrypted() && !payload.is_empty() {
         ctr_crypt_from(aes, a_base, payload, 1);
     }
@@ -699,24 +804,66 @@ pub fn ccm_star_decrypt_with_cipher(
 
     let a_base = build_a_base(nonce);
 
+    // Hot path: EncMic* with non-empty payload — fuse CTR decryption and CBC-MAC
+    // authentication via lockstep `encrypt_two_states`.
     if sec_level.is_encrypted() && mic_len > 0 && !payload.is_empty() {
-        let (s0_state, ks1) = aes.encrypt_two_states(a_base, ctr_block(a_base, 1));
-        if payload.len() >= 16 {
-            xor_block_16(&mut payload[..16], ks1);
-            if payload.len() > 16 {
-                ctr_crypt_from(aes, a_base, &mut payload[16..], 2);
-            }
-        } else {
-            xor_block_partial(payload, ks1);
-        }
+        let b0 = build_b0(a_base, !aad.is_empty(), mic_len, payload.len() as u16);
+        let (mut cbc, s0) = aes.encrypt_two_states(b0, a_base);
 
-        let tag = compute_cbc_mac(aes, nonce, aad, &[], payload, mic_len)?;
-        let s0 = state_to_bytes(s0_state);
-        let mut diff: u8 = 0;
-        for i in 0..mic_len {
-            diff |= (tag[i] ^ s0[i]) ^ mic[i];
+        let mut ks = if !aad.is_empty() {
+            cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
+            let (next_cbc, ks1) = aes.encrypt_two_states(cbc, ctr_block(a_base, 1));
+            cbc = next_cbc;
+            ks1
+        } else {
+            aes.encrypt_state(ctr_block(a_base, 1))
+        };
+
+        let mut counter = 2u16;
+        let mut rem = &mut payload[..];
+        while rem.len() > 16 {
+            let (chunk, next_rem) = rem.split_at_mut(16);
+            let pt0 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ ks[0];
+            let pt1 = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) ^ ks[1];
+            let pt2 = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]) ^ ks[2];
+            let pt3 = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]) ^ ks[3];
+            cbc[0] ^= pt0;
+            cbc[1] ^= pt1;
+            cbc[2] ^= pt2;
+            cbc[3] ^= pt3;
+            chunk[0..4].copy_from_slice(&pt0.to_le_bytes());
+            chunk[4..8].copy_from_slice(&pt1.to_le_bytes());
+            chunk[8..12].copy_from_slice(&pt2.to_le_bytes());
+            chunk[12..16].copy_from_slice(&pt3.to_le_bytes());
+            let (next_cbc, next_ks) = aes.encrypt_two_states(cbc, ctr_block(a_base, counter));
+            cbc = next_cbc;
+            ks = next_ks;
+            counter = counter.wrapping_add(1);
+            rem = next_rem;
         }
-        if diff != 0 {
+        if rem.len() == 16 {
+            let pt0 = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]) ^ ks[0];
+            let pt1 = u32::from_le_bytes([rem[4], rem[5], rem[6], rem[7]]) ^ ks[1];
+            let pt2 = u32::from_le_bytes([rem[8], rem[9], rem[10], rem[11]]) ^ ks[2];
+            let pt3 = u32::from_le_bytes([rem[12], rem[13], rem[14], rem[15]]) ^ ks[3];
+            cbc[0] ^= pt0;
+            cbc[1] ^= pt1;
+            cbc[2] ^= pt2;
+            cbc[3] ^= pt3;
+            rem[0..4].copy_from_slice(&pt0.to_le_bytes());
+            rem[4..8].copy_from_slice(&pt1.to_le_bytes());
+            rem[8..12].copy_from_slice(&pt2.to_le_bytes());
+            rem[12..16].copy_from_slice(&pt3.to_le_bytes());
+        } else {
+            let ks_bytes = state_to_bytes(ks);
+            for (i, b) in rem.iter_mut().enumerate() {
+                let pt = *b ^ ks_bytes[i];
+                cbc[i >> 2] ^= (pt as u32) << ((i & 3) * 8);
+                *b = pt;
+            }
+        }
+        cbc = aes.encrypt_state(cbc);
+        if !verify_mic_ct(cbc, s0, mic) {
             for b in payload.iter_mut() {
                 *b = 0;
             }
@@ -725,30 +872,35 @@ pub fn ccm_star_decrypt_with_cipher(
         return Ok(());
     }
 
-    if sec_level.is_encrypted() && !payload.is_empty() {
-        ctr_crypt_from(aes, a_base, payload, 1);
-    }
-
     if mic_len > 0 {
-        let tag = if sec_level.is_encrypted() {
-            compute_cbc_mac(aes, nonce, aad, &[], payload, mic_len)?
+        let has_aad = if sec_level.is_encrypted() {
+            !aad.is_empty()
         } else {
-            compute_cbc_mac(aes, nonce, aad, payload, &[], mic_len)?
+            !aad.is_empty() || !payload.is_empty()
         };
-        let s0 = state_to_bytes(aes.encrypt_state(a_base));
-
-        let mut diff: u8 = 0;
-        for i in 0..mic_len {
-            diff |= (tag[i] ^ s0[i]) ^ mic[i];
-        }
-        if diff != 0 {
-            if sec_level.is_encrypted() {
-                for b in payload.iter_mut() {
-                    *b = 0;
-                }
+        let b0 = build_b0(a_base, has_aad, mic_len, 0);
+        let (mut cbc, s0) = aes.encrypt_two_states(b0, a_base);
+        if sec_level.is_encrypted() {
+            if !aad.is_empty() {
+                cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
+                cbc = aes.encrypt_state(cbc);
             }
+        } else if has_aad {
+            if payload.is_empty() {
+                cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
+                cbc = aes.encrypt_state(cbc);
+            } else {
+                cbc = cbc_absorb_two_aad(aes, cbc, aad, payload);
+            }
+        }
+        if !verify_mic_ct(cbc, s0, mic) {
             return Err(CcmError::AuthFailed);
         }
+        return Ok(());
+    }
+
+    if sec_level.is_encrypted() && !payload.is_empty() {
+        ctr_crypt_from(aes, a_base, payload, 1);
     }
 
     Ok(())

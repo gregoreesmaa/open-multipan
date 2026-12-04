@@ -68,9 +68,9 @@ impl core::fmt::Display for HdlcDecodeError {
 
 impl core::error::Error for HdlcDecodeError {}
 
-/// 256-entry byte lookup table for reflected PPP FCS-16 (poly `0x8408`).
-const FCS16_LUT: [u16; 256] = {
-    let mut lut = [0u16; 256];
+/// Compile-time slice-by-4 lookup tables for reflected PPP FCS-16 (poly `0x8408`, 2 KB ROM).
+const FCS16_SLICE4: [[u16; 256]; 4] = {
+    let mut tables = [[0u16; 256]; 4];
     let mut i = 0usize;
     while i < 256 {
         let mut v = i as u16;
@@ -80,26 +80,61 @@ const FCS16_LUT: [u16; 256] = {
             v = (v >> 1) ^ (0x8408 & mask);
             bit += 1;
         }
-        lut[i] = v;
+        tables[0][i] = v;
         i += 1;
     }
-    lut
+
+    let mut s = 1usize;
+    while s < 4 {
+        let mut idx = 0usize;
+        while idx < 256 {
+            let prev = tables[s - 1][idx];
+            tables[s][idx] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            idx += 1;
+        }
+        s += 1;
+    }
+
+    tables
 };
+
+/// 256-entry byte lookup table for reflected PPP FCS-16 (poly `0x8408`).
+#[cfg(test)]
+const FCS16_LUT: [u16; 256] = FCS16_SLICE4[0];
 
 /// Updates a running PPP FCS-16 (CRC-16/X-25, reflected polynomial `0x8408`) with one byte.
 #[inline]
 pub const fn fcs16_update(fcs: u16, byte: u8) -> u16 {
-    (fcs >> 8) ^ FCS16_LUT[((fcs ^ (byte as u16)) & 0xFF) as usize]
+    (fcs >> 8) ^ FCS16_SLICE4[0][((fcs as u8) ^ byte) as usize]
+}
+
+/// Updates a running PPP FCS-16 over a byte slice using slice-by-4 lookup tables.
+#[inline]
+const fn fcs16_update_slice(mut fcs: u16, data: &[u8]) -> u16 {
+    let mut i = 0usize;
+    let len = data.len();
+    while i + 4 <= len {
+        let d0 = (fcs as u8) ^ data[i];
+        let d1 = ((fcs >> 8) as u8) ^ data[i + 1];
+        let d2 = data[i + 2];
+        let d3 = data[i + 3];
+        fcs = FCS16_SLICE4[3][d0 as usize]
+            ^ FCS16_SLICE4[2][d1 as usize]
+            ^ FCS16_SLICE4[1][d2 as usize]
+            ^ FCS16_SLICE4[0][d3 as usize];
+        i += 4;
+    }
+    while i < len {
+        fcs = fcs16_update(fcs, data[i]);
+        i += 1;
+    }
+    fcs
 }
 
 /// Computes the PPP FCS-16 over a byte slice.
 #[inline]
 pub fn fcs16_slice(data: &[u8]) -> u16 {
-    let mut fcs = HDLC_FCS_INIT;
-    for &b in data {
-        fcs = fcs16_update(fcs, b);
-    }
-    fcs
+    fcs16_update_slice(HDLC_FCS_INIT, data)
 }
 
 /// Returns `true` if `fcs` matches the good PPP FCS-16 residue (`0xF0B8`).
@@ -124,6 +159,60 @@ const NEEDS_ESCAPE_BITS: [u64; 4] = {
 #[inline]
 const fn needs_escape(byte: u8) -> bool {
     ((NEEDS_ESCAPE_BITS[(byte >> 6) as usize] >> (byte & 63)) & 1) != 0
+}
+
+/// SWAR check: returns `true` if any of the 8 bytes in `word` must be HDLC-escaped.
+#[inline]
+const fn has_escaped_byte_u64(word: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const M_FLAG: u64 = LO * (HDLC_FLAG as u64);
+    const M_ESC: u64 = LO * (HDLC_ESCAPE as u64);
+    const M_XON: u64 = LO * (HDLC_XON as u64);
+    const M_XOFF: u64 = LO * (HDLC_XOFF as u64);
+    const M_SPEC: u64 = LO * (HDLC_SPECIAL as u64);
+
+    let x0 = word ^ M_FLAG;
+    let x1 = word ^ M_ESC;
+    let x2 = word ^ M_XON;
+    let x3 = word ^ M_XOFF;
+    let x4 = word ^ M_SPEC;
+    let hits = (x0.wrapping_sub(LO) & !x0)
+        | (x1.wrapping_sub(LO) & !x1)
+        | (x2.wrapping_sub(LO) & !x2)
+        | (x3.wrapping_sub(LO) & !x3)
+        | (x4.wrapping_sub(LO) & !x4);
+    (hits & HI) != 0
+}
+
+/// SWAR scan: returns the index of the first `HDLC_FLAG` (`0x7E`) or `HDLC_ESCAPE` (`0x7D`)
+/// byte in `src`, or `src.len()` if none is present.
+#[inline]
+fn find_flag_or_escape(src: &[u8]) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const M_ESC: u64 = LO * (HDLC_ESCAPE as u64);
+    const M_FLAG: u64 = LO * (HDLC_FLAG as u64);
+
+    let mut i = 0usize;
+    let (chunks, rem) = src.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let x_esc = word ^ M_ESC;
+        let x_flag = word ^ M_FLAG;
+        let hits = ((x_esc.wrapping_sub(LO) & !x_esc) | (x_flag.wrapping_sub(LO) & !x_flag)) & HI;
+        if hits != 0 {
+            return i + ((hits.trailing_zeros() as usize) >> 3);
+        }
+        i += 8;
+    }
+    for &b in rem {
+        if b.wrapping_sub(HDLC_ESCAPE) <= 1 {
+            return i;
+        }
+        i += 1;
+    }
+    src.len()
 }
 
 /// Stateless HDLC-Lite frame encoder.
@@ -157,27 +246,34 @@ impl HdlcEncoder {
 
         if let Some(max_len) = worst_case {
             if out.len() >= max_len {
-                let out = &mut out[..max_len];
-                out[0] = HDLC_FLAG;
-                let mut pos = 1usize;
-                let mut fcs = HDLC_FCS_INIT;
-
-                for &b in first {
-                    fcs = fcs16_update(fcs, b);
-                    Self::push_escaped_fast(out, &mut pos, b);
+                let mut fcs = fcs16_update_slice(HDLC_FCS_INIT, first);
+                if !second.is_empty() {
+                    fcs = fcs16_update_slice(fcs, second);
                 }
-                for &b in second {
-                    fcs = fcs16_update(fcs, b);
-                    Self::push_escaped_fast(out, &mut pos, b);
-                }
-
                 let fcs_tx = !fcs;
-                Self::push_escaped_fast(out, &mut pos, (fcs_tx & 0xFF) as u8);
-                Self::push_escaped_fast(out, &mut pos, (fcs_tx >> 8) as u8);
-                out[pos] = HDLC_FLAG;
-                pos += 1;
 
-                return Ok(pos);
+                // SAFETY: `out.len() >= max_len = 2 * (first.len() + second.len()) + 6`.
+                // Leading flag (1B) + escaped `first` (<= 2*first.len()) + escaped `second`
+                // (<= 2*second.len()) + escaped 2B FCS (<= 4B) + trailing flag (1B) <= `max_len`.
+                // Therefore every write through `dst` stays strictly within `out`.
+                unsafe {
+                    let base = out.as_mut_ptr();
+                    let mut dst = base;
+                    dst.write(HDLC_FLAG);
+                    dst = dst.add(1);
+
+                    dst = Self::escape_slice_unchecked(first, dst);
+                    if !second.is_empty() {
+                        dst = Self::escape_slice_unchecked(second, dst);
+                    }
+
+                    dst = Self::push_escaped_unchecked(dst, (fcs_tx & 0xFF) as u8);
+                    dst = Self::push_escaped_unchecked(dst, (fcs_tx >> 8) as u8);
+                    dst.write(HDLC_FLAG);
+                    dst = dst.add(1);
+
+                    return Ok(dst.offset_from(base) as usize);
+                }
             }
         }
 
@@ -211,16 +307,57 @@ impl HdlcEncoder {
         Ok(pos)
     }
 
+    /// Writes `byte` (or its 2-byte escape sequence) to `dst` and returns the updated pointer.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be valid for writes of at least 2 bytes.
     #[inline]
-    fn push_escaped_fast(out: &mut [u8], pos: &mut usize, byte: u8) {
-        if needs_escape(byte) {
-            out[*pos] = HDLC_ESCAPE;
-            out[*pos + 1] = byte ^ HDLC_ESCAPE_XOR;
-            *pos += 2;
-        } else {
-            out[*pos] = byte;
-            *pos += 1;
+    unsafe fn push_escaped_unchecked(dst: *mut u8, byte: u8) -> *mut u8 {
+        // SAFETY: Caller guarantees `dst` has at least 2 writable bytes remaining.
+        unsafe {
+            if needs_escape(byte) {
+                dst.write(HDLC_ESCAPE);
+                dst.add(1).write(byte ^ HDLC_ESCAPE_XOR);
+                dst.add(2)
+            } else {
+                dst.write(byte);
+                dst.add(1)
+            }
         }
+    }
+
+    /// HDLC-escapes `src` directly into `dst` using an 8-byte SWAR fast path for unescaped runs.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be valid for writes of at least `2 * src.len()` bytes.
+    #[inline]
+    unsafe fn escape_slice_unchecked(src: &[u8], mut dst: *mut u8) -> *mut u8 {
+        let mut i = 0usize;
+        let len = src.len();
+        // SAFETY: Caller guarantees `dst` has at least `2 * len` writable bytes.
+        // Each 8-byte step writes 8 bytes (unescaped) or <= 16 bytes (escaped), preserving
+        // the remaining capacity invariant `2 * (len - i)` at every step.
+        unsafe {
+            while i + 8 <= len {
+                let word = core::ptr::read_unaligned(src.as_ptr().add(i).cast::<u64>());
+                if !has_escaped_byte_u64(word) {
+                    core::ptr::write_unaligned(dst.cast::<u64>(), word);
+                    dst = dst.add(8);
+                } else {
+                    for &b in &src[i..i + 8] {
+                        dst = Self::push_escaped_unchecked(dst, b);
+                    }
+                }
+                i += 8;
+            }
+            while i < len {
+                dst = Self::push_escaped_unchecked(dst, *src.get_unchecked(i));
+                i += 1;
+            }
+        }
+        dst
     }
 
     #[inline]
@@ -444,18 +581,14 @@ impl<const MAX_FRAME: usize> HdlcDecoder<MAX_FRAME> {
             if len < MAX_FRAME {
                 let run_max = (MAX_FRAME - len).min(n - i);
                 let src = &bytes[i..i + run_max];
-                let dst = &mut self.buf[len..len + run_max];
-                let mut consumed = 0usize;
-                for (d, &b) in dst.iter_mut().zip(src.iter()) {
-                    if b.wrapping_sub(HDLC_ESCAPE) <= 1 {
-                        break;
-                    }
-                    *d = b;
-                    fcs = fcs16_update(fcs, b);
-                    consumed += 1;
+                let consumed = find_flag_or_escape(src);
+                if consumed > 0 {
+                    let run = &src[..consumed];
+                    self.buf[len..len + consumed].copy_from_slice(run);
+                    fcs = fcs16_update_slice(fcs, run);
+                    i += consumed;
+                    len += consumed;
                 }
-                i += consumed;
-                len += consumed;
                 if i >= n {
                     break;
                 }
@@ -798,6 +931,54 @@ mod tests {
                 });
             }
             assert_eq!(events, ref_events, "chunk_size={chunk_size} mismatch");
+        }
+    }
+
+    #[test]
+    fn fcs16_slice4_matches_bytewise_for_all_lengths_and_inits() {
+        let mut buf = [0u8; 65];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(53).wrapping_add(0x1D);
+        }
+        for init in [0x0000u16, HDLC_FCS_INIT, 0x1234, 0xF0B8] {
+            for len in 0..=buf.len() {
+                let mut expected = init;
+                for &b in &buf[..len] {
+                    expected = fcs16_update(expected, b);
+                }
+                assert_eq!(
+                    fcs16_update_slice(init, &buf[..len]),
+                    expected,
+                    "init={init:#06x} len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn swar_helpers_match_scalar_across_all_byte_lanes() {
+        // Test find_flag_or_escape at every position in a 24-byte buffer.
+        for pos in 0..24usize {
+            for special in [HDLC_FLAG, HDLC_ESCAPE] {
+                let mut buf = [0x33u8; 24];
+                buf[pos] = special;
+                assert_eq!(find_flag_or_escape(&buf), pos);
+            }
+        }
+        assert_eq!(find_flag_or_escape(&[0x33u8; 23]), 23);
+
+        // Test has_escaped_byte_u64 across all 8 lanes and all 256 byte values.
+        for lane in 0..8usize {
+            for b in 0..=255u8 {
+                let mut bytes = [0x42u8; 8];
+                bytes[lane] = b;
+                let word = u64::from_ne_bytes(bytes);
+                assert_eq!(
+                    has_escaped_byte_u64(word),
+                    needs_escape(b),
+                    "lane={lane} byte={b:#04x}"
+                );
+            }
         }
     }
 }

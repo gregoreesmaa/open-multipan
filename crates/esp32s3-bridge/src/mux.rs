@@ -576,6 +576,7 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
         out: &mut [u8],
     ) -> Result<Option<(HostPort, usize)>, RingError> {
         if let Some((port, len)) = poll_pending_soft_reset_frame(&self.pending_soft_reset, out)? {
+            self.host_tx_rings[port.index()].flush_consumer();
             self.telemetry.ports[port.index()].frames_tx += 1;
             return Ok(Some((port, len)));
         }
@@ -601,6 +602,7 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
     ) -> Result<Option<(HostPort, usize)>, HdlcEncodeError> {
         if let Some((port, encoded)) = poll_pending_soft_reset_hdlc(&self.pending_soft_reset, out)?
         {
+            self.host_tx_rings[port.index()].flush_consumer();
             self.telemetry.ports[port.index()].frames_tx += 1;
             return Ok(Some((port, encoded)));
         }
@@ -865,6 +867,7 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
         out: &mut [u8],
     ) -> Result<Option<(HostPort, usize)>, RingError> {
         if let Some((port, len)) = poll_pending_soft_reset_frame(self.pending_soft_reset, out)? {
+            self.host_tx_consumers[port.index()].flush();
             self.telemetry.ports[port.index()].frames_tx += 1;
             return Ok(Some((port, len)));
         }
@@ -885,6 +888,7 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
         out: &mut [u8],
     ) -> Result<Option<(HostPort, usize)>, HdlcEncodeError> {
         if let Some((port, encoded)) = poll_pending_soft_reset_hdlc(self.pending_soft_reset, out)? {
+            self.host_tx_consumers[port.index()].flush();
             self.telemetry.ports[port.index()].frames_tx += 1;
             return Ok(Some((port, encoded)));
         }
@@ -926,6 +930,7 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
     }
 }
 
+#[inline]
 fn feed_host_bytes_impl<const MAX_FRAME: usize>(
     port: HostPort,
     bytes: &[u8],
@@ -950,25 +955,30 @@ fn feed_host_bytes_impl<const MAX_FRAME: usize>(
             frame[0] = stamped_hdr;
 
             // Cross-IID reset isolation:
+            // Fast path: normal single-byte non-reset Spinel commands skip uint21 decoding.
             // 1. Any host CMD_RESET (bare, full, or overlong uint21 encoding) is normalized
             //    to stack-only RESET_STACK scoped to `port.iid()`.
             // 2. Any vendor SoftResetIid (0x3C00, canonical or overlong uint21 encoding)
             //    targeting another IID is rewritten to the sender's own `port.iid()`.
-            let res = match decode_uint21(&frame[1..]) {
-                Some((cmd, _)) if cmd == u32::from(SPINEL_CMD_RESET) && MAX_FRAME >= 3 => {
-                    let normalized = [stamped_hdr, SPINEL_CMD_RESET, SPINEL_RESET_STACK];
-                    push_frame(&normalized)
+            let res = if frame.len() > 1 && (frame[1] == SPINEL_CMD_RESET || frame[1] >= 0x80) {
+                match decode_uint21(&frame[1..]) {
+                    Some((cmd, _)) if cmd == u32::from(SPINEL_CMD_RESET) && MAX_FRAME >= 3 => {
+                        let normalized = [stamped_hdr, SPINEL_CMD_RESET, SPINEL_RESET_STACK];
+                        push_frame(&normalized)
+                    }
+                    Some((cmd, _)) if cmd == SPINEL_CMD_SOFT_RESET_IID && MAX_FRAME >= 4 => {
+                        let normalized = [
+                            stamped_hdr,
+                            SPINEL_CMD_SOFT_RESET_IID_WIRE[0],
+                            SPINEL_CMD_SOFT_RESET_IID_WIRE[1],
+                            port_iid,
+                        ];
+                        push_frame(&normalized)
+                    }
+                    _ => push_frame(frame),
                 }
-                Some((cmd, _)) if cmd == SPINEL_CMD_SOFT_RESET_IID && MAX_FRAME >= 4 => {
-                    let normalized = [
-                        stamped_hdr,
-                        SPINEL_CMD_SOFT_RESET_IID_WIRE[0],
-                        SPINEL_CMD_SOFT_RESET_IID_WIRE[1],
-                        port_iid,
-                    ];
-                    push_frame(&normalized)
-                }
-                _ => push_frame(frame),
+            } else {
+                push_frame(frame)
             };
 
             match res {
@@ -994,6 +1004,7 @@ fn feed_host_bytes_impl<const MAX_FRAME: usize>(
     enqueued
 }
 
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn feed_radio_bytes_impl<const MAX_FRAME: usize>(
     bytes: &[u8],
@@ -1049,9 +1060,25 @@ fn poll_pending_soft_reset_frame(
     pending_soft_reset: &[AtomicBool; 2],
     out: &mut [u8],
 ) -> Result<Option<(HostPort, usize)>, RingError> {
+    if !pending_soft_reset[0].load(Ordering::Relaxed)
+        && !pending_soft_reset[1].load(Ordering::Relaxed)
+    {
+        return Ok(None);
+    }
+    poll_pending_soft_reset_frame_slow(pending_soft_reset, out)
+}
+
+#[cold]
+#[inline(never)]
+fn poll_pending_soft_reset_frame_slow(
+    pending_soft_reset: &[AtomicBool; 2],
+    out: &mut [u8],
+) -> Result<Option<(HostPort, usize)>, RingError> {
     for port in [HostPort::Thread, HostPort::Zigbee] {
         let idx = port.index();
-        if pending_soft_reset[idx].swap(false, Ordering::AcqRel) {
+        if pending_soft_reset[idx].load(Ordering::Relaxed)
+            && pending_soft_reset[idx].swap(false, Ordering::AcqRel)
+        {
             let reset_frame = port.soft_reset_frame();
             if out.len() < reset_frame.len() {
                 pending_soft_reset[idx].store(true, Ordering::Release);
@@ -1071,9 +1098,25 @@ fn poll_pending_soft_reset_hdlc(
     pending_soft_reset: &[AtomicBool; 2],
     out: &mut [u8],
 ) -> Result<Option<(HostPort, usize)>, HdlcEncodeError> {
+    if !pending_soft_reset[0].load(Ordering::Relaxed)
+        && !pending_soft_reset[1].load(Ordering::Relaxed)
+    {
+        return Ok(None);
+    }
+    poll_pending_soft_reset_hdlc_slow(pending_soft_reset, out)
+}
+
+#[cold]
+#[inline(never)]
+fn poll_pending_soft_reset_hdlc_slow(
+    pending_soft_reset: &[AtomicBool; 2],
+    out: &mut [u8],
+) -> Result<Option<(HostPort, usize)>, HdlcEncodeError> {
     for port in [HostPort::Thread, HostPort::Zigbee] {
         let idx = port.index();
-        if pending_soft_reset[idx].swap(false, Ordering::AcqRel) {
+        if pending_soft_reset[idx].load(Ordering::Relaxed)
+            && pending_soft_reset[idx].swap(false, Ordering::AcqRel)
+        {
             let reset_frame = port.soft_reset_frame();
             match HdlcEncoder::encode(&reset_frame, out) {
                 Ok(encoded) => return Ok(Some((port, encoded))),

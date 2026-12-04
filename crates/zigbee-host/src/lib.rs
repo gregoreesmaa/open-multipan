@@ -1547,10 +1547,7 @@ mod tests {
     fn small_group_list_inline_heap_spill_and_removal() {
         use crate::storm_shaper::SmallGroupList;
 
-        assert_eq!(
-            std::mem::size_of::<SmallGroupList>(),
-            std::mem::size_of::<Vec<u16>>()
-        );
+        assert!(std::mem::size_of::<SmallGroupList>() <= 16);
 
         let mut list = SmallGroupList::default();
         assert!(list.is_empty());
@@ -3819,5 +3816,162 @@ mod tests {
             .export_incoming_frame_counters()
             .iter()
             .any(|&(ieee, _)| ieee == leaving_ieee));
+    }
+
+    #[test]
+    fn pending_on_off_overflow_spill_and_tombstone_reuse() {
+        let mut shaper = StormShaper::new(StormShaperConfig::default());
+        // Group 1 has 40 bulbs (> 32 inline capacity of PendingOnOffMap -> triggers overflow spill).
+        shaper.register_group(0x2001, 0x3001u16..=0x3028);
+
+        // Cancel & re-insert inside the inline table first (exercises tombstone path).
+        shaper.update_light_state_at(0x3001, false, 0);
+        assert!(shaper.enqueue_light_on_off(0x3001, true, 1_000));
+        assert!(!shaper.enqueue_light_on_off(0x3001, false, 2_000)); // tombstones 0x3001
+        assert!(shaper.enqueue_light_on_off(0x3001, true, 3_000)); // reuses tombstone
+
+        // Enqueue all 40 bulbs ON -> spills past 32 into FxHashMap overflow.
+        for addr in 0x3002u16..=0x3028 {
+            assert!(shaper.enqueue_light_on_off(addr, true, 4_000));
+        }
+        // Duplicate update while in overflow mode.
+        assert!(shaper.enqueue_light_on_off(0x3010, true, 5_000));
+
+        let txs = shaper.tick(120_000);
+        assert_eq!(
+            txs,
+            vec![ScheduledTx::GroupcastOnOff {
+                group_id: 0x2001,
+                on: true,
+            }]
+        );
+
+        // After drain, inline fast path works cleanly again for a normal burst.
+        shaper.register_group(0x2002, 0x4001u16..=0x400A);
+        for addr in 0x4001u16..=0x400A {
+            assert!(shaper.enqueue_light_on_off(addr, false, 200_000));
+        }
+        let txs2 = shaper.tick(320_000);
+        assert_eq!(
+            txs2,
+            vec![ScheduledTx::GroupcastOnOff {
+                group_id: 0x2002,
+                on: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn decrypt_aps_command_payload_bounds_and_source_ieee_mismatch() {
+        use crate::aps_zcl::decrypt_aps_command_payload;
+
+        let link_key = *b"TestApsLinkKey01";
+        let frame = encrypt_aps_cmd_for_test(
+            1,
+            42,
+            DEVICE_IEEE,
+            true,
+            &link_key,
+            &[APS_CMD_REQUEST_KEY, REQUEST_KEY_TYPE_TC_LINK_KEY],
+        );
+
+        // Out-of-bounds `aps_hdr_len` must return TooShort without panicking.
+        assert_eq!(
+            decrypt_aps_command_payload(&frame, frame.len() + 1, &link_key, Some(DEVICE_IEEE)),
+            Err(ApsZclError::TooShort)
+        );
+
+        // `aad_len > 23` (aps_hdr_len=12 + aux_crypto_len=13 = 25 > 23) must return BufferTooSmall.
+        let mut padded = vec![0u8; 10];
+        padded.extend_from_slice(&frame);
+        assert_eq!(
+            decrypt_aps_command_payload(&padded, 12, &link_key, Some(DEVICE_IEEE)),
+            Err(ApsZclError::BufferTooSmall)
+        );
+
+        // Mismatched `aux.source_ieee != fallback_src_ieee` must be rejected with AuthFailed.
+        assert_eq!(
+            decrypt_aps_command_payload(&frame, 2, &link_key, Some(DEVICE_IEEE ^ 1)),
+            Err(ApsZclError::Crypto(CcmError::AuthFailed))
+        );
+
+        // Matching `aux.source_ieee == fallback_src_ieee` succeeds.
+        let (fc, pt) =
+            decrypt_aps_command_payload(&frame, 2, &link_key, Some(DEVICE_IEEE)).unwrap();
+        assert_eq!(fc, 42);
+        assert_eq!(pt, vec![APS_CMD_REQUEST_KEY, REQUEST_KEY_TYPE_TC_LINK_KEY]);
+    }
+
+    #[test]
+    fn transport_key_commands_redact_keys_in_debug() {
+        let tk = TransportKeyCommand {
+            network_key: [0xAB; 16],
+            key_seq_num: 3,
+            dst_ieee: DEVICE_IEEE,
+            src_ieee: COORD_IEEE,
+        };
+        let tk_dbg = format!("{tk:?}");
+        assert!(tk_dbg.contains("[REDACTED]"));
+        assert!(!tk_dbg.contains("171")); // 0xAB in decimal
+
+        let tlk = TransportLinkKeyCommand {
+            link_key: [0xCD; 16],
+            dst_ieee: DEVICE_IEEE,
+            src_ieee: COORD_IEEE,
+        };
+        let tlk_dbg = format!("{tlk:?}");
+        assert!(tlk_dbg.contains("[REDACTED]"));
+        assert!(!tlk_dbg.contains("205")); // 0xCD in decimal
+    }
+
+    #[test]
+    fn nwk_header_rejects_more_than_255_source_route_relays() {
+        let mut fcf = NwkFrameControl::data_secured();
+        fcf.source_route = true;
+        let hdr = NwkHeader {
+            frame_ctrl: fcf,
+            dst_addr: 0x1234,
+            src_addr: 0x0000,
+            radius: 30,
+            seq_num: 1,
+            dst_ieee: None,
+            src_ieee: None,
+            multicast_ctrl: None,
+            source_route: Some(SourceRouteSubframe {
+                relay_index: 0,
+                relays: vec![0x1000; 256],
+            }),
+        };
+        let mut buf = vec![0u8; hdr.encoded_len() + 16];
+        assert_eq!(hdr.try_encode_into(&mut buf), Err(NwkError::BufferTooSmall));
+    }
+
+    #[test]
+    fn pending_on_off_remove_full_clear_resets_tombstones_and_small_group_list_canonical_eq() {
+        use crate::storm_shaper::{PendingOnOffMap, SmallGroupList};
+
+        // Inserting and removing the sole element >32 times must reset tombstones every time
+        // and never spill to overflow.
+        let mut map = PendingOnOffMap::default();
+        for addr in 0x1000u16..0x1030 {
+            assert!(!map.insert(addr, true));
+            map.remove(addr);
+            assert_eq!(map.active_len, 0);
+            assert_eq!(map.occupied_len, 0);
+            assert!(map.overflow.is_empty());
+            assert!(map.states.iter().all(|&s| s == 0));
+        }
+
+        // SmallGroupList::retain_not must zero trailing unused slots so derived PartialEq is canonical.
+        let mut a = SmallGroupList::default();
+        a.push(1);
+        a.push(2);
+        a.push(3);
+        a.retain_not(2);
+
+        let mut b = SmallGroupList::default();
+        b.push(1);
+        b.push(3);
+        assert_eq!(a, b);
     }
 }

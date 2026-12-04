@@ -366,63 +366,59 @@ pub struct AuxSecurityHeader {
 
 impl AuxSecurityHeader {
     /// Parse an Auxiliary Security Header from `bytes`, returning `(header, bytes_consumed)`.
+    #[inline]
     pub fn parse(bytes: &[u8]) -> Result<(Self, usize), FrameError> {
-        if bytes.is_empty() {
+        let Some((&sc, mut rem)) = bytes.split_first() else {
             return Err(FrameError::TooShort);
-        }
-        let sc = bytes[0];
+        };
         let sec_level =
             SecurityLevel::from_u8(sc & 0x07).ok_or(FrameError::InvalidSecurityHeader)?;
         let key_id_mode = KeyIdMode::from_u8((sc >> 3) & 0x03)?;
         let fc_suppressed = (sc & (1 << 5)) != 0;
         let asn_in_nonce = (sc & (1 << 6)) != 0;
 
-        let mut pos = 1;
         let frame_counter = if fc_suppressed {
             None
         } else {
-            if bytes.len() < pos + 4 {
+            let Some((fc_bytes, next)) = rem.split_first_chunk::<4>() else {
                 return Err(FrameError::TooShort);
-            }
-            let fc =
-                u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-            pos += 4;
-            Some(fc)
+            };
+            rem = next;
+            Some(u32::from_le_bytes(*fc_bytes))
         };
 
         let key_id = match key_id_mode {
             KeyIdMode::Implicit => KeyIdentifier::Implicit,
             KeyIdMode::KeyIndex => {
-                if bytes.len() < pos + 1 {
+                let Some((&idx, next)) = rem.split_first() else {
                     return Err(FrameError::TooShort);
-                }
-                let idx = bytes[pos];
-                pos += 1;
+                };
+                rem = next;
                 KeyIdentifier::KeyIndex(idx)
             }
             KeyIdMode::KeySource4Index => {
-                if bytes.len() < pos + 5 {
+                let Some((ks, next)) = rem.split_first_chunk::<4>() else {
                     return Err(FrameError::TooShort);
-                }
-                let mut ks = [0u8; 4];
-                ks.copy_from_slice(&bytes[pos..pos + 4]);
-                let idx = bytes[pos + 4];
-                pos += 5;
+                };
+                let Some((&idx, next)) = next.split_first() else {
+                    return Err(FrameError::TooShort);
+                };
+                rem = next;
                 KeyIdentifier::KeySource4Index {
-                    key_source: ks,
+                    key_source: *ks,
                     key_index: idx,
                 }
             }
             KeyIdMode::KeySource8Index => {
-                if bytes.len() < pos + 9 {
+                let Some((ks, next)) = rem.split_first_chunk::<8>() else {
                     return Err(FrameError::TooShort);
-                }
-                let mut ks = [0u8; 8];
-                ks.copy_from_slice(&bytes[pos..pos + 8]);
-                let idx = bytes[pos + 8];
-                pos += 9;
+                };
+                let Some((&idx, next)) = next.split_first() else {
+                    return Err(FrameError::TooShort);
+                };
+                rem = next;
                 KeyIdentifier::KeySource8Index {
-                    key_source: ks,
+                    key_source: *ks,
                     key_index: idx,
                 }
             }
@@ -435,7 +431,7 @@ impl AuxSecurityHeader {
                 frame_counter,
                 asn_in_nonce,
             },
-            pos,
+            bytes.len() - rem.len(),
         ))
     }
 
@@ -574,34 +570,32 @@ pub struct HeaderPrefix {
 ///
 /// Extracts FCF, sequence number, PAN IDs, and destination/source addresses
 /// without requiring the payload or FCS to be present.
+#[inline]
 pub fn parse_header_prefix(bytes: &[u8]) -> Result<HeaderPrefix, FrameError> {
-    if bytes.len() < 2 {
+    let Some((fcf_bytes, mut rem)) = bytes.split_first_chunk::<2>() else {
         return Err(FrameError::TooShort);
-    }
-    let fcf = FrameControl::from_u16(u16::from_le_bytes([bytes[0], bytes[1]]))?;
-    let mut pos = 2;
+    };
+    let fcf = FrameControl::from_u16(u16::from_le_bytes(*fcf_bytes))?;
 
     let seq_suppressed = fcf.frame_version == FrameVersion::Ieee2015 && fcf.seq_num_suppression;
     let seq_num = if seq_suppressed {
         None
     } else {
-        if bytes.len() < pos + 1 {
+        let Some((&s, next)) = rem.split_first() else {
             return Err(FrameError::TooShort);
-        }
-        let s = bytes[pos];
-        pos += 1;
+        };
+        rem = next;
         Some(s)
     };
 
     let (dst_pan_present, src_pan_present) = pan_id_presence(&fcf);
 
     let dst_pan_id = if dst_pan_present {
-        if bytes.len() < pos + 2 {
+        let Some((pan_bytes, next)) = rem.split_first_chunk::<2>() else {
             return Err(FrameError::TooShort);
-        }
-        let pan = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
-        pos += 2;
-        Some(pan)
+        };
+        rem = next;
+        Some(u16::from_le_bytes(*pan_bytes))
     } else {
         None
     };
@@ -609,31 +603,27 @@ pub fn parse_header_prefix(bytes: &[u8]) -> Result<HeaderPrefix, FrameError> {
     let dst_addr = match fcf.dst_addr_mode {
         AddrMode::None => Addr::None,
         AddrMode::Short => {
-            if bytes.len() < pos + 2 {
+            let Some((addr_bytes, next)) = rem.split_first_chunk::<2>() else {
                 return Err(FrameError::TooShort);
-            }
-            let a = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
-            pos += 2;
-            Addr::Short(a)
+            };
+            rem = next;
+            Addr::Short(u16::from_le_bytes(*addr_bytes))
         }
         AddrMode::Extended => {
-            if bytes.len() < pos + 8 {
+            let Some((addr_bytes, next)) = rem.split_first_chunk::<8>() else {
                 return Err(FrameError::TooShort);
-            }
-            let mut raw = [0u8; 8];
-            raw.copy_from_slice(&bytes[pos..pos + 8]);
-            pos += 8;
-            Addr::Extended(u64::from_le_bytes(raw))
+            };
+            rem = next;
+            Addr::Extended(u64::from_le_bytes(*addr_bytes))
         }
     };
 
     let src_pan_id = if src_pan_present {
-        if bytes.len() < pos + 2 {
+        let Some((pan_bytes, next)) = rem.split_first_chunk::<2>() else {
             return Err(FrameError::TooShort);
-        }
-        let pan = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
-        pos += 2;
-        Some(pan)
+        };
+        rem = next;
+        Some(u16::from_le_bytes(*pan_bytes))
     } else {
         None
     };
@@ -641,21 +631,18 @@ pub fn parse_header_prefix(bytes: &[u8]) -> Result<HeaderPrefix, FrameError> {
     let src_addr = match fcf.src_addr_mode {
         AddrMode::None => Addr::None,
         AddrMode::Short => {
-            if bytes.len() < pos + 2 {
+            let Some((addr_bytes, next)) = rem.split_first_chunk::<2>() else {
                 return Err(FrameError::TooShort);
-            }
-            let a = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
-            pos += 2;
-            Addr::Short(a)
+            };
+            rem = next;
+            Addr::Short(u16::from_le_bytes(*addr_bytes))
         }
         AddrMode::Extended => {
-            if bytes.len() < pos + 8 {
+            let Some((addr_bytes, next)) = rem.split_first_chunk::<8>() else {
                 return Err(FrameError::TooShort);
-            }
-            let mut raw = [0u8; 8];
-            raw.copy_from_slice(&bytes[pos..pos + 8]);
-            pos += 8;
-            Addr::Extended(u64::from_le_bytes(raw))
+            };
+            rem = next;
+            Addr::Extended(u64::from_le_bytes(*addr_bytes))
         }
     };
 
@@ -666,7 +653,7 @@ pub fn parse_header_prefix(bytes: &[u8]) -> Result<HeaderPrefix, FrameError> {
         dst_addr,
         src_pan_id,
         src_addr,
-        header_len: pos,
+        header_len: bytes.len() - rem.len(),
     })
 }
 
@@ -901,20 +888,33 @@ pub fn build_frame(frame: &FrameBuilder<'_>, out: &mut [u8]) -> Result<usize, Fr
 }
 
 /// Build a 5-byte IEEE 802.15.4 Immediate Acknowledgment (Imm-Ack) frame with FCS.
+#[inline]
 pub fn build_imm_ack(seq: u8, frame_pending: bool) -> [u8; 5] {
-    let fcf: u16 = (FrameType::Ack as u16) | ((frame_pending as u16) << 4);
-    let fcf_bytes = fcf.to_le_bytes();
-    let body = [fcf_bytes[0], fcf_bytes[1], seq];
-    let fcs = ieee802154_fcs(&body).to_le_bytes();
-    [body[0], body[1], body[2], fcs[0], fcs[1]]
+    let fcf0: u8 = (FrameType::Ack as u8) | ((frame_pending as u8) << 4);
+    let fcf1: u8 = 0x00;
+    let crc = crate::crc::crc16_ccitt_update(0x0000, fcf0);
+    let crc = crate::crc::crc16_ccitt_update(crc, fcf1);
+    let crc = crate::crc::crc16_ccitt_update(crc, seq);
+    let fcs = crc.to_le_bytes();
+    [fcf0, fcf1, seq, fcs[0], fcs[1]]
 }
 
 /// Optional security parameters for an IEEE 802.15.4-2015 Enhanced Acknowledgment.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct EnhAckSecurity {
     pub key: [u8; 16],
     pub source_ext_addr: u64,
     pub aux_security: AuxSecurityHeader,
+}
+
+impl core::fmt::Debug for EnhAckSecurity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EnhAckSecurity")
+            .field("key", &"[REDACTED]")
+            .field("source_ext_addr", &self.source_ext_addr)
+            .field("aux_security", &self.aux_security)
+            .finish()
+    }
 }
 
 /// Parameters for building an IEEE 802.15.4-2015 Enhanced Acknowledgment (Enh-Ack).
@@ -936,6 +936,7 @@ pub struct EnhAckParams<'a, S = Option<u8>> {
 ///
 /// Supports optional Thread CSL IE (`0x1A`) and AES-128-CCM* authentication/encryption,
 /// appending the MIC (if secured) and trailing 2-byte IEEE 802.15.4 FCS.
+#[inline]
 pub fn build_enh_ack<S: Copy + Into<Option<u8>>>(
     params: &EnhAckParams<'_, S>,
     out: &mut [u8],

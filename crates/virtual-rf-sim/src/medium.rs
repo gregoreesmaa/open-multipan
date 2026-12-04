@@ -154,8 +154,8 @@ impl From<&[u8]> for PsduBuf {
     }
 }
 
-/// Maximum number of distinct overlapping interferer [`NodeId`]s tracked inline per [`OnAirFrame`]
-/// for per-receiver spatial-reuse collision evaluation.
+/// Maximum number of distinct overlapping interferer [`NodeId`]s tracked per collided frame
+/// for per-receiver spatial-reuse collision evaluation when RF links are blocked.
 pub const MAX_COLLIDING_SENDERS: usize = 8;
 
 /// An IEEE 802.15.4 frame transmitted onto the virtual RF medium.
@@ -168,14 +168,6 @@ pub struct OnAirFrame {
     pub channel: u8,
     pub bytes: PsduBuf,
     pub collided: bool,
-    /// Inline set of distinct same-channel overlapping interferer senders for per-receiver
-    /// spatial-reuse collision evaluation.
-    pub colliding_senders: [NodeId; MAX_COLLIDING_SENDERS],
-    /// Number of valid entries in `colliding_senders` (`0..=MAX_COLLIDING_SENDERS`).
-    pub colliding_sender_count: u8,
-    /// Set if more than [`MAX_COLLIDING_SENDERS`] distinct interferers overlapped this frame
-    /// (conservatively treated as collided for all receivers).
-    pub collision_overflow: bool,
     pub delivered: bool,
     /// Discrete mid-frame `BCMATCH` timestamp (`tx_start_us + PHY_OVERHEAD_US + prefix_len * BYTE_AIRTIME_US`).
     pub bcmatch_us: Option<u64>,
@@ -185,21 +177,40 @@ pub struct OnAirFrame {
     pub bcmatch_delivered: bool,
 }
 
-impl OnAirFrame {
-    /// Records an overlapping same-channel `interferer` on this frame for per-receiver
-    /// spatial-reuse collision evaluation.
+/// Sparse per-frame interferer record, allocated only when RF links are blocked
+/// (`!blocked_links.is_empty()`) and a frame experiences a same-channel collision.
+#[derive(Clone, Copy, Debug)]
+struct CollisionRecord {
+    frame_id: u64,
+    senders: [NodeId; MAX_COLLIDING_SENDERS],
+    count: u8,
+    overflow: bool,
+}
+
+impl CollisionRecord {
     #[inline]
-    pub(crate) fn record_collision(&mut self, interferer: NodeId) {
-        self.collided = true;
-        let count = self.colliding_sender_count as usize;
-        if self.colliding_senders[..count].contains(&interferer) {
+    fn new(frame_id: u64, first_interferer: NodeId) -> Self {
+        let mut senders = [NodeId::Rcp; MAX_COLLIDING_SENDERS];
+        senders[0] = first_interferer;
+        Self {
+            frame_id,
+            senders,
+            count: 1,
+            overflow: false,
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, interferer: NodeId) {
+        let count = self.count as usize;
+        if self.senders[..count].contains(&interferer) {
             return;
         }
         if count < MAX_COLLIDING_SENDERS {
-            self.colliding_senders[count] = interferer;
-            self.colliding_sender_count = (count + 1) as u8;
+            self.senders[count] = interferer;
+            self.count = (count + 1) as u8;
         } else {
-            self.collision_overflow = true;
+            self.overflow = true;
         }
     }
 }
@@ -220,6 +231,36 @@ struct ActiveEntry {
 /// Maximum airtime of a full-size IEEE 802.15.4 frame (`MAX_PSDU_LEN = 127` bytes).
 const MAX_FRAME_AIRTIME_US: u64 = frame_airtime_us(MAX_PSDU_LEN);
 
+/// First IEEE 802.15.4 2.4 GHz channel number.
+const CH_MIN: u8 = 11;
+/// Number of IEEE 802.15.4 2.4 GHz channels (`11..=26`).
+const CH_COUNT: usize = 16;
+
+/// Maps a [`NodeId`] to a conservative `[0..32)` slot for O(1) `sender_max_end_us` fast-path
+/// rejection in `is_node_transmitting` / `has_pending_tx`.
+///
+/// Disjoint per variant so `Rcp`, `ZigbeeBulb`, `ThreadNode`, `SleepyDevice`, and `Custom`
+/// never alias each other; same-variant aliasing is conservatively sound (falls back to scan).
+#[inline]
+const fn sender_slot(node: NodeId) -> usize {
+    match node {
+        NodeId::Rcp => 0,
+        NodeId::ZigbeeBulb(a) => 1 + ((a as usize) & 7),
+        NodeId::ThreadNode(a) => 9 + ((a as usize) & 3),
+        NodeId::SleepyDevice(a) => 13 + ((a as usize) & 1),
+        NodeId::Custom(a) => 16 + ((a as usize) & 15),
+    }
+}
+
+#[inline]
+const fn channel_slot(channel: u8) -> Option<usize> {
+    if channel >= CH_MIN && (channel - CH_MIN) < CH_COUNT as u8 {
+        Some((channel - CH_MIN) as usize)
+    } else {
+        None
+    }
+}
+
 /// Deterministic microsecond-accurate 2.4 GHz IEEE 802.15.4 virtual RF medium.
 ///
 /// Models:
@@ -234,10 +275,10 @@ pub struct VirtualRfMedium {
     next_frame_id: u64,
     transmissions: Vec<OnAirFrame>,
     collision_events: u64,
-    /// Min-heap of `(bcmatch_us, frame_id, idx)` for O(1) peek / O(k log A) pop.
-    pending_bcmatch: BinaryHeap<Reverse<(u64, u64, usize)>>,
-    /// Min-heap of `(tx_end_us, frame_id, idx)` for O(1) peek / O(k log A) pop.
-    pending_end: BinaryHeap<Reverse<(u64, u64, usize)>>,
+    /// Min-heap of `(bcmatch_us, idx)` for O(1) peek / O(k log A) pop (`id == idx + 1`).
+    pending_bcmatch: BinaryHeap<Reverse<(u64, u32)>>,
+    /// Min-heap of `(tx_end_us, idx)` for O(1) peek / O(k log A) pop (`id == idx + 1`).
+    pending_end: BinaryHeap<Reverse<(u64, u32)>>,
     /// Compact active-window entries covering all frames with `tx_end_us > window_floor_us`.
     active_window: Vec<ActiveEntry>,
     /// Monotonic floor timestamp: every frame with `tx_end_us > window_floor_us` is in `active_window`.
@@ -245,6 +286,15 @@ pub struct VirtualRfMedium {
     /// Optional bidirectional RF link-block table for multi-hop and hidden-node topologies.
     /// Empty by default (zero overhead for star-topology scenarios).
     blocked_links: Vec<(NodeId, NodeId)>,
+    /// Sparse per-frame interferer records sorted by `frame_id`, populated ONLY when
+    /// `!blocked_links.is_empty()` and a same-channel collision occurs.
+    collision_records: Vec<CollisionRecord>,
+    /// Per-channel (`11..=26`) maximum `tx_end_us` seen so far for O(1) CCA and collision-free
+    /// fast-path skips.
+    channel_max_end_us: [u64; CH_COUNT],
+    /// Conservative per-sender-slot maximum `tx_end_us` seen so far for O(1) half-duplex and
+    /// `has_pending_tx` fast-path skips.
+    sender_max_end_us: [u64; 32],
 }
 
 impl Default for VirtualRfMedium {
@@ -266,6 +316,9 @@ impl VirtualRfMedium {
             active_window: Vec::new(),
             window_floor_us: 0,
             blocked_links: Vec::new(),
+            collision_records: Vec::new(),
+            channel_max_end_us: [0; CH_COUNT],
+            sender_max_end_us: [0; 32],
         }
     }
 
@@ -283,6 +336,9 @@ impl VirtualRfMedium {
             active_window: Vec::with_capacity(window_cap),
             window_floor_us: 0,
             blocked_links: Vec::new(),
+            collision_records: Vec::new(),
+            channel_max_end_us: [0; CH_COUNT],
+            sender_max_end_us: [0; 32],
         }
     }
 
@@ -299,7 +355,11 @@ impl VirtualRfMedium {
             .iter()
             .any(|&(x, y)| (x == a && y == b) || (x == b && y == a));
         if !already {
+            let was_empty = self.blocked_links.is_empty();
             self.blocked_links.push((a, b));
+            if was_empty && self.collision_events > 0 {
+                self.backfill_collision_records();
+            }
         }
     }
 
@@ -372,26 +432,90 @@ impl VirtualRfMedium {
         pcap
     }
 
+    #[inline]
     fn maybe_prune_active_window(&mut self) {
-        if self.active_window.len() <= 32 {
+        if self.active_window.len() <= 10 {
             return;
         }
-        let earliest_undelivered_tx_start_us = self
-            .active_window
-            .iter()
-            .filter_map(|entry| {
-                let f = &self.transmissions[entry.idx as usize];
-                (!f.delivered).then_some(entry.tx_start_us)
-            })
-            .min()
-            .unwrap_or(u64::MAX);
+        self.prune_active_window_slow();
+    }
+
+    #[cold]
+    fn prune_active_window_slow(&mut self) {
+        // Every undelivered frame has `tx_end_us >= min_undelivered_end` and duration
+        // `<= MAX_FRAME_AIRTIME_US`, so `tx_start_us >= min_undelivered_end - MAX_FRAME_AIRTIME_US`.
+        let min_undelivered_end = self
+            .pending_end
+            .peek()
+            .map_or(u64::MAX, |&Reverse((t, _))| t);
         let cutoff = self
             .now_us
-            .saturating_sub(MAX_FRAME_AIRTIME_US)
-            .min(earliest_undelivered_tx_start_us);
+            .min(min_undelivered_end)
+            .saturating_sub(MAX_FRAME_AIRTIME_US);
         if cutoff > self.window_floor_us {
             self.active_window.retain(|entry| entry.tx_end_us > cutoff);
-            self.window_floor_us = self.window_floor_us.max(cutoff);
+            self.window_floor_us = cutoff;
+        }
+    }
+
+    #[cold]
+    fn backfill_collision_records(&mut self) {
+        debug_assert!(self.collision_records.is_empty());
+        let collided_indices: Vec<usize> = self
+            .transmissions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| f.collided.then_some(i))
+            .collect();
+        self.collision_records.reserve(collided_indices.len());
+        for &i in &collided_indices {
+            let fi = &self.transmissions[i];
+            let mut rec: Option<CollisionRecord> = None;
+            for &j in &collided_indices {
+                if i == j {
+                    continue;
+                }
+                let fj = &self.transmissions[j];
+                if fi.channel == fj.channel
+                    && fi.tx_start_us < fj.tx_end_us
+                    && fj.tx_start_us < fi.tx_end_us
+                {
+                    match &mut rec {
+                        Some(r) => r.record(fj.sender),
+                        None => rec = Some(CollisionRecord::new(fi.id, fj.sender)),
+                    }
+                }
+            }
+            if let Some(r) = rec {
+                self.collision_records.push(r);
+            }
+        }
+    }
+
+    #[cold]
+    fn record_collision_interferer(
+        collision_records: &mut Vec<CollisionRecord>,
+        frame_id: u64,
+        interferer: NodeId,
+    ) {
+        match collision_records.binary_search_by_key(&frame_id, |r| r.frame_id) {
+            Ok(pos) => collision_records[pos].record(interferer),
+            Err(pos) => collision_records.insert(pos, CollisionRecord::new(frame_id, interferer)),
+        }
+    }
+
+    /// Returns the distinct same-channel interferer senders recorded for `frame_id` when
+    /// RF link blocking is active (empty if uncollided or if no links were blocked).
+    pub fn colliding_senders(&self, frame_id: u64) -> &[NodeId] {
+        match self
+            .collision_records
+            .binary_search_by_key(&frame_id, |r| r.frame_id)
+        {
+            Ok(pos) => {
+                let rec = &self.collision_records[pos];
+                &rec.senders[..(rec.count as usize).min(MAX_COLLIDING_SENDERS)]
+            }
+            Err(_) => &[],
         }
     }
 
@@ -404,47 +528,102 @@ impl VirtualRfMedium {
     ) -> usize {
         let psdu = PsduBuf::from_slice(bytes);
         let tx_end_us = tx_start_us.saturating_add(frame_airtime_us(bytes.len()));
+        let id = self.next_frame_id;
+        self.next_frame_id += 1;
+        let idx = self.transmissions.len();
+        let idx_u32 = u32::try_from(idx).expect("transmissions count exceeds u32::MAX");
         let mut collided = false;
-        let mut colliding_senders = [NodeId::Rcp; MAX_COLLIDING_SENDERS];
-        let mut colliding_sender_count: u8 = 0;
-        let mut collision_overflow = false;
-
-        let mut record_new_collision = |interferer: NodeId| {
-            collided = true;
-            let count = colliding_sender_count as usize;
-            if colliding_senders[..count].contains(&interferer) {
-                return;
-            }
-            if count < MAX_COLLIDING_SENDERS {
-                colliding_senders[count] = interferer;
-                colliding_sender_count = (count + 1) as u8;
-            } else {
-                collision_overflow = true;
-            }
+        let ch_slot = channel_slot(channel);
+        let may_collide = match ch_slot {
+            Some(slot) => tx_start_us < self.channel_max_end_us[slot],
+            None => true,
         };
 
-        if tx_start_us >= self.window_floor_us {
-            for entry in &self.active_window {
-                if entry.channel == channel
-                    && entry.tx_start_us < tx_end_us
-                    && tx_start_us < entry.tx_end_us
-                {
-                    self.transmissions[entry.idx as usize].record_collision(sender);
-                    record_new_collision(entry.sender);
-                    self.collision_events += 1;
+        if may_collide {
+            if self.blocked_links.is_empty() {
+                if tx_start_us >= self.window_floor_us {
+                    for entry in &self.active_window {
+                        if tx_start_us < entry.tx_end_us
+                            && entry.channel == channel
+                            && entry.tx_start_us < tx_end_us
+                        {
+                            self.transmissions[entry.idx as usize].collided = true;
+                            collided = true;
+                            self.collision_events += 1;
+                        }
+                    }
+                } else {
+                    for existing in &mut self.transmissions {
+                        if tx_start_us < existing.tx_end_us
+                            && existing.channel == channel
+                            && existing.tx_start_us < tx_end_us
+                        {
+                            existing.collided = true;
+                            collided = true;
+                            self.collision_events += 1;
+                        }
+                    }
+                }
+            } else if tx_start_us >= self.window_floor_us {
+                let mut new_rec: Option<CollisionRecord> = None;
+                for entry in &self.active_window {
+                    if tx_start_us < entry.tx_end_us
+                        && entry.channel == channel
+                        && entry.tx_start_us < tx_end_us
+                    {
+                        self.transmissions[entry.idx as usize].collided = true;
+                        collided = true;
+                        self.collision_events += 1;
+                        match &mut new_rec {
+                            Some(rec) => rec.record(entry.sender),
+                            None => new_rec = Some(CollisionRecord::new(id, entry.sender)),
+                        }
+                        let existing_id = self.transmissions[entry.idx as usize].id;
+                        Self::record_collision_interferer(
+                            &mut self.collision_records,
+                            existing_id,
+                            sender,
+                        );
+                    }
+                }
+                if let Some(rec) = new_rec {
+                    self.collision_records.push(rec);
+                }
+            } else {
+                let mut new_rec: Option<CollisionRecord> = None;
+                for existing in &mut self.transmissions {
+                    if tx_start_us < existing.tx_end_us
+                        && existing.channel == channel
+                        && existing.tx_start_us < tx_end_us
+                    {
+                        existing.collided = true;
+                        collided = true;
+                        self.collision_events += 1;
+                        match &mut new_rec {
+                            Some(rec) => rec.record(existing.sender),
+                            None => new_rec = Some(CollisionRecord::new(id, existing.sender)),
+                        }
+                        Self::record_collision_interferer(
+                            &mut self.collision_records,
+                            existing.id,
+                            sender,
+                        );
+                    }
+                }
+                if let Some(rec) = new_rec {
+                    self.collision_records.push(rec);
                 }
             }
-        } else {
-            for existing in &mut self.transmissions {
-                if existing.channel == channel
-                    && existing.tx_start_us < tx_end_us
-                    && tx_start_us < existing.tx_end_us
-                {
-                    existing.record_collision(sender);
-                    record_new_collision(existing.sender);
-                    self.collision_events += 1;
-                }
+        }
+
+        if let Some(slot) = ch_slot {
+            if tx_end_us > self.channel_max_end_us[slot] {
+                self.channel_max_end_us[slot] = tx_end_us;
             }
+        }
+        let s_slot = sender_slot(sender);
+        if tx_end_us > self.sender_max_end_us[s_slot] {
+            self.sender_max_end_us[s_slot] = tx_end_us;
         }
 
         let (bcmatch_us, bcmatch_prefix_len) = if bytes.len() >= 4 {
@@ -463,9 +642,6 @@ impl VirtualRfMedium {
             (None, 0)
         };
 
-        let id = self.next_frame_id;
-        self.next_frame_id += 1;
-        let idx = self.transmissions.len();
         self.transmissions.push(OnAirFrame {
             id,
             tx_start_us,
@@ -474,19 +650,15 @@ impl VirtualRfMedium {
             channel,
             bytes: psdu,
             collided,
-            colliding_senders,
-            colliding_sender_count,
-            collision_overflow,
             delivered: false,
             bcmatch_us,
             bcmatch_prefix_len,
             bcmatch_delivered: false,
         });
         if let Some(t) = bcmatch_us {
-            self.pending_bcmatch.push(Reverse((t, id, idx)));
+            self.pending_bcmatch.push(Reverse((t, idx_u32)));
         }
-        self.pending_end.push(Reverse((tx_end_us, id, idx)));
-        let idx_u32 = u32::try_from(idx).expect("transmissions count exceeds u32::MAX");
+        self.pending_end.push(Reverse((tx_end_us, idx_u32)));
         self.active_window.push(ActiveEntry {
             tx_start_us,
             tx_end_us,
@@ -528,14 +700,20 @@ impl VirtualRfMedium {
 
     /// Clear Channel Assessment (CCA): returns `false` if any node is currently transmitting
     /// on `channel` at `now_us`.
+    #[inline]
     pub fn is_channel_clear(&self, channel: u8, now_us: u64) -> bool {
+        if let Some(slot) = channel_slot(channel) {
+            if now_us >= self.channel_max_end_us[slot] {
+                return true;
+            }
+        }
         if now_us >= self.window_floor_us {
             !self.active_window.iter().any(|entry| {
-                entry.channel == channel && entry.tx_start_us <= now_us && now_us < entry.tx_end_us
+                now_us < entry.tx_end_us && entry.channel == channel && entry.tx_start_us <= now_us
             })
         } else {
             !self.transmissions.iter().any(|tx| {
-                tx.channel == channel && tx.tx_start_us <= now_us && now_us < tx.tx_end_us
+                now_us < tx.tx_end_us && tx.channel == channel && tx.tx_start_us <= now_us
             })
         }
     }
@@ -545,22 +723,28 @@ impl VirtualRfMedium {
     ///
     /// Hidden nodes whose RF link to `node` is blocked via [`Self::block_link`] do not trip
     /// `node`'s CCA, reproducing real IEEE 802.15.4 hidden-node collisions at a mutual receiver.
+    #[inline]
     pub fn is_channel_clear_for(&self, node: NodeId, channel: u8, now_us: u64) -> bool {
         if self.blocked_links.is_empty() {
             return self.is_channel_clear(channel, now_us);
         }
+        if let Some(slot) = channel_slot(channel) {
+            if now_us >= self.channel_max_end_us[slot] {
+                return true;
+            }
+        }
         if now_us >= self.window_floor_us {
             !self.active_window.iter().any(|entry| {
-                entry.channel == channel
+                now_us < entry.tx_end_us
+                    && entry.channel == channel
                     && entry.tx_start_us <= now_us
-                    && now_us < entry.tx_end_us
                     && self.can_hear(entry.sender, node)
             })
         } else {
             !self.transmissions.iter().any(|tx| {
-                tx.channel == channel
+                now_us < tx.tx_end_us
+                    && tx.channel == channel
                     && tx.tx_start_us <= now_us
-                    && now_us < tx.tx_end_us
                     && self.can_hear(tx.sender, node)
             })
         }
@@ -568,7 +752,11 @@ impl VirtualRfMedium {
 
     /// Returns `true` if `node` is transmitting during any part of `[start_us, end_us)`
     /// (half-duplex TX-blinds-RX).
+    #[inline]
     pub fn is_node_transmitting(&self, node: NodeId, start_us: u64, end_us: u64) -> bool {
+        if start_us >= self.sender_max_end_us[sender_slot(node)] {
+            return false;
+        }
         if start_us >= self.window_floor_us {
             self.active_window.iter().any(|entry| {
                 entry.sender == node && entry.tx_start_us < end_us && start_us < entry.tx_end_us
@@ -582,7 +770,11 @@ impl VirtualRfMedium {
 
     /// Returns `true` if `node` has an in-flight or scheduled transmission that has not
     /// yet completed (`tx_end_us > now_us`).
+    #[inline]
     pub fn has_pending_tx(&self, node: NodeId, now_us: u64) -> bool {
+        if now_us >= self.sender_max_end_us[sender_slot(node)] {
+            return false;
+        }
         if now_us >= self.window_floor_us {
             self.active_window
                 .iter()
@@ -595,7 +787,7 @@ impl VirtualRfMedium {
     }
 
     /// Returns `true` if `frame` overlapped a same-channel interferer that is audible to
-    /// `receiver` (or if the inline interferer list overflowed).
+    /// `receiver` (or if the interferer list overflowed).
     ///
     /// Enables per-receiver spatial reuse: when node A and node B collide at a mutual receiver C,
     /// a fourth node D that can hear A but cannot hear B still sees `has_audible_collision == false`.
@@ -604,14 +796,26 @@ impl VirtualRfMedium {
         if !frame.collided {
             return false;
         }
-        if frame.collision_overflow || self.blocked_links.is_empty() {
+        if self.blocked_links.is_empty() {
             return true;
         }
-        let count = (frame.colliding_sender_count as usize).min(MAX_COLLIDING_SENDERS);
-        if count == 0 {
+        self.has_audible_collision_blocked(receiver, frame.id)
+    }
+
+    #[cold]
+    fn has_audible_collision_blocked(&self, receiver: NodeId, frame_id: u64) -> bool {
+        let Ok(pos) = self
+            .collision_records
+            .binary_search_by_key(&frame_id, |r| r.frame_id)
+        else {
+            return true;
+        };
+        let rec = &self.collision_records[pos];
+        if rec.overflow || rec.count == 0 {
             return true;
         }
-        frame.colliding_senders[..count]
+        let count = (rec.count as usize).min(MAX_COLLIDING_SENDERS);
+        rec.senders[..count]
             .iter()
             .any(|&interferer| self.can_hear(interferer, receiver))
     }
@@ -619,14 +823,15 @@ impl VirtualRfMedium {
     /// Returns `true` if `receiver` tuned to `receiver_channel` can cleanly receive `frame`
     /// without self-reception, blocked RF link, channel mismatch, audible RF collision, or
     /// half-duplex TX-blinds-RX deafness.
+    #[inline]
     pub fn can_node_receive(
         &self,
         receiver: NodeId,
         receiver_channel: u8,
         frame: &OnAirFrame,
     ) -> bool {
-        if frame.sender == receiver
-            || frame.channel != receiver_channel
+        if frame.channel != receiver_channel
+            || frame.sender == receiver
             || !self.can_hear(frame.sender, receiver)
             || self.has_audible_collision(receiver, frame)
         {
@@ -638,6 +843,7 @@ impl VirtualRfMedium {
     /// Returns `true` if `receiver` tuned to `receiver_channel` cleanly received the header
     /// portion `[frame.tx_start_us, header_end_us)` of `frame` (independent of any later
     /// mid-payload collision occurring at or after `header_end_us`).
+    #[inline]
     pub fn can_node_receive_header(
         &self,
         receiver: NodeId,
@@ -645,8 +851,8 @@ impl VirtualRfMedium {
         frame: &OnAirFrame,
         header_end_us: u64,
     ) -> bool {
-        if frame.sender == receiver
-            || frame.channel != receiver_channel
+        if frame.channel != receiver_channel
+            || frame.sender == receiver
             || !self.can_hear(frame.sender, receiver)
         {
             return false;
@@ -682,17 +888,18 @@ impl VirtualRfMedium {
     }
 
     /// Returns the earliest `bcmatch_us` among frames whose `BCMATCH` event has not yet fired.
+    #[inline]
     pub fn next_undelivered_bcmatch_us(&self) -> Option<u64> {
-        if let Some(&Reverse((t, _, idx))) = self.pending_bcmatch.peek() {
-            let tx = &self.transmissions[idx];
+        if let Some(&Reverse((t, idx))) = self.pending_bcmatch.peek() {
+            let tx = &self.transmissions[idx as usize];
             if !tx.bcmatch_delivered && !tx.delivered {
                 return Some(t);
             }
             return self
                 .pending_bcmatch
                 .iter()
-                .filter_map(|&Reverse((t, _, i))| {
-                    let f = &self.transmissions[i];
+                .filter_map(|&Reverse((t, i))| {
+                    let f = &self.transmissions[i as usize];
                     (!f.bcmatch_delivered && !f.delivered).then_some(t)
                 })
                 .min();
@@ -703,13 +910,15 @@ impl VirtualRfMedium {
     /// Pops indices of all frames whose discrete mid-frame `BCMATCH` timestamp is `<= up_to_us`
     /// into `out` (clearing `out` first), marking them `bcmatch_delivered = true`, sorted by
     /// `(bcmatch_us, id)`. Zero per-frame cloning.
+    #[inline]
     pub fn pop_due_bcmatch_indices(&mut self, up_to_us: u64, out: &mut Vec<usize>) {
         out.clear();
-        while let Some(&Reverse((t, _, idx))) = self.pending_bcmatch.peek() {
+        while let Some(&Reverse((t, idx))) = self.pending_bcmatch.peek() {
             if t > up_to_us {
                 break;
             }
             self.pending_bcmatch.pop();
+            let idx = idx as usize;
             let tx = &mut self.transmissions[idx];
             if !tx.bcmatch_delivered && !tx.delivered {
                 tx.bcmatch_delivered = true;
@@ -729,20 +938,23 @@ impl VirtualRfMedium {
     }
 
     /// Returns the earliest `tx_end_us` among undelivered frames, if any.
+    #[inline]
     pub fn next_undelivered_end_us(&self) -> Option<u64> {
-        self.pending_end.peek().map(|&Reverse((t, _, _))| t)
+        self.pending_end.peek().map(|&Reverse((t, _))| t)
     }
 
     /// Pops indices of all undelivered frames whose `tx_end_us <= up_to_us` into `out`
     /// (clearing `out` first), marking them delivered, sorted by `(tx_end_us, id)`.
     /// Zero per-frame cloning.
+    #[inline]
     pub fn pop_completed_indices(&mut self, up_to_us: u64, out: &mut Vec<usize>) {
         out.clear();
-        while let Some(&Reverse((t, _, idx))) = self.pending_end.peek() {
+        while let Some(&Reverse((t, idx))) = self.pending_end.peek() {
             if t > up_to_us {
                 break;
             }
             self.pending_end.pop();
+            let idx = idx as usize;
             let tx = &mut self.transmissions[idx];
             if !tx.delivered {
                 tx.delivered = true;
@@ -1035,10 +1247,8 @@ mod tests {
         let frame_b = m.transmissions()[1];
 
         assert!(frame_a.collided && frame_b.collided);
-        assert_eq!(frame_a.colliding_sender_count, 1);
-        assert_eq!(frame_a.colliding_senders[0], node_b);
-        assert_eq!(frame_b.colliding_sender_count, 1);
-        assert_eq!(frame_b.colliding_senders[0], node_a);
+        assert_eq!(m.colliding_senders(frame_a.id), &[node_b]);
+        assert_eq!(m.colliding_senders(frame_b.id), &[node_a]);
 
         // Mutual receiver C hears both A and B -> both frames collide at C!
         assert!(m.has_audible_collision(node_c, &frame_a));
@@ -1058,8 +1268,44 @@ mod tests {
         let node_e = NodeId::Custom(500);
         let _ = m.transmit(node_e, 15, 1_250, &[0xEE; 10]);
         let frame_a_after = m.transmissions()[0];
-        assert_eq!(frame_a_after.colliding_sender_count, 2);
+        assert_eq!(m.colliding_senders(frame_a_after.id), &[node_b, node_e]);
         assert!(m.has_audible_collision(node_d, &frame_a_after));
         assert!(!m.can_node_receive(node_d, 15, &frame_a_after));
+    }
+
+    #[test]
+    fn block_link_after_collision_backfills_interferer_records() {
+        let mut m = VirtualRfMedium::new();
+        let node_a = NodeId::Custom(101);
+        let node_b = NodeId::Custom(202);
+        let node_c = NodeId::Rcp;
+        let node_e = NodeId::Custom(505);
+
+        // Collision between A and B happens BEFORE any link is blocked.
+        let _ = m.transmit(node_a, 15, 1_000, &[0xAA; 10]); // [1000, 1512)
+        let _ = m.transmit(node_b, 15, 1_200, &[0xBB; 10]); // [1200, 1712)
+        let uncollided = m.transmit(node_a, 15, 3_000, &[0xCC; 10]); // [3000, 3512)
+        let frame_a = m.transmissions()[0];
+        let frame_b = m.transmissions()[1];
+
+        assert!(frame_a.collided && frame_b.collided);
+        assert!(!uncollided.collided);
+        assert!(m.colliding_senders(frame_a.id).is_empty());
+
+        // Block E <-> C after the earlier A/B collision: backfill must populate A and B's records.
+        m.block_link(node_e, node_c);
+        assert_eq!(m.colliding_senders(frame_a.id), &[node_b]);
+        assert_eq!(m.colliding_senders(frame_b.id), &[node_a]);
+        assert!(m.colliding_senders(uncollided.id).is_empty());
+        assert!(m.has_audible_collision(node_c, &frame_a));
+        assert!(!m.can_node_receive(node_c, 15, &frame_a));
+
+        // Now E (inaudible to C) also collides with A. C must STILL detect the audible collision
+        // with B rather than seeing only inaudible E.
+        let _ = m.transmit(node_e, 15, 1_250, &[0xEE; 10]); // [1250, 1762)
+        let frame_a_after = m.transmissions()[0];
+        assert_eq!(m.colliding_senders(frame_a_after.id), &[node_b, node_e]);
+        assert!(m.has_audible_collision(node_c, &frame_a_after));
+        assert!(!m.can_node_receive(node_c, 15, &frame_a_after));
     }
 }
