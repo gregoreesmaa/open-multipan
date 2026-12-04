@@ -4831,4 +4831,86 @@ mod tests {
         assert_eq!(l1.prop, Some(SpinelProp::MacSrcMatchExtEntries));
         assert_eq!(l1.payload, &child_ieee.to_be_bytes());
     }
+
+    #[test]
+    fn fresh_state_match_dedup_still_cancels_contradicting_pending_verification() {
+        let mut shaper = StormShaper::new(StormShaperConfig::default());
+        shaper.set_verification_sweep(true, 150_000, 25_000);
+        shaper.register_group(0x1020, [0x7001, 0x7002]);
+
+        // Groupcast On schedules pending verifications (expected_on = true) for both members.
+        assert!(shaper.enqueue_light_on_off(0x7001, true, 0));
+        assert!(shaper.enqueue_light_on_off(0x7002, true, 1_000));
+        let gc = shaper.tick(100_000);
+        assert_eq!(
+            gc,
+            vec![ScheduledTx::GroupcastOnOff {
+                group_id: 0x1020,
+                on: true,
+            }]
+        );
+        assert_eq!(shaper.pending_verifications(), 2);
+
+        // 0x7001 is freshly known to be Off, and user commands Off -> dedup returns false,
+        // yet MUST still cancel the contradicting expected_on = true verification!
+        shaper.update_light_state_at(0x7001, false, 120_000);
+        assert!(!shaper.enqueue_light_on_off(0x7001, false, 130_000));
+        assert_eq!(shaper.stats().deduped_commands, 1);
+        assert_eq!(shaper.pending_verifications(), 1);
+
+        // Confirming 0x7001 as Off must NOT enqueue a corrective On retry.
+        shaper.confirm_light_state(0x7001, false, 140_000);
+        assert_eq!(shaper.stats().verification_retries_enqueued, 0);
+        assert_eq!(shaper.queued_unicast_count(), 0);
+
+        // At 250 ms (100 ms + 150 ms), 0x7001's probe would have been due, but only 0x7002
+        // remains pending (due at 275 ms).
+        assert!(shaper.tick(250_000).is_empty());
+        let probe = shaper.tick(275_000);
+        assert_eq!(probe.len(), 1);
+        match &probe[0] {
+            ScheduledTx::Unicast(u) => assert_eq!(u.dst_addr, 0x7002),
+            other => panic!("expected verification probe for 0x7002, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn same_tick_coalescer_flush_supersedes_in_flight_retry_without_double_emit() {
+        let mut shaper = StormShaper::new(StormShaperConfig::default());
+        shaper.register_group(0x1021, [0x7101, 0x7102, 0x7103]);
+
+        // Send an initial On unicast to 0x7101 at t = 0 -> retry timeout at t = 1_500_000.
+        shaper.enqueue_unicast(
+            0x7101,
+            1,
+            1,
+            CLUSTER_ON_OFF,
+            PROFILE_HA,
+            build_zcl_on_off(1, OnOffCmd::On),
+        );
+        assert_eq!(shaper.tick(0).len(), 1);
+        assert_eq!(shaper.in_flight_count(), 1);
+
+        // Mark 0x7101 freshly Off so 0x7102 + 0x7103 coalesce into Group 0x1021 Off
+        // with coalesce_window_start_us = 1_400_000 -> flush due at exact same tick 1_500_000!
+        shaper.update_light_state_at(0x7101, false, 1_400_000);
+        assert!(shaper.enqueue_light_on_off(0x7102, false, 1_400_000));
+        assert!(shaper.enqueue_light_on_off(0x7103, false, 1_405_000));
+        assert_eq!(shaper.in_flight_count(), 1);
+
+        // At t = 1_500_000, flush_coalescer runs BEFORE retry timeout evaluation:
+        // only the superseding Groupcast is emitted, 0x7101's stale retry is cancelled,
+        // and aps_retries_sent stays 0.
+        let txs = shaper.tick(1_500_000);
+        assert_eq!(
+            txs,
+            vec![ScheduledTx::GroupcastOnOff {
+                group_id: 0x1021,
+                on: false,
+            }]
+        );
+        assert_eq!(shaper.in_flight_count(), 0);
+        assert_eq!(shaper.stats().aps_retries_sent, 0);
+        assert_eq!(shaper.stats().coalesced_groupcasts, 1);
+    }
 }

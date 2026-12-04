@@ -172,12 +172,14 @@ KEYSEQ_2=$((CUR_KEYSEQ + 2))
 mpan_log "Rotating Thread keysequence counter: ${CUR_KEYSEQ} -> ${KEYSEQ_1}"
 mpan_otctl "$LEADER_CONT" keysequence counter "$KEYSEQ_1" >/dev/null
 sleep 3
+mpan_ping_assert "$LEADER_CONT" "$FTD_IP" 2 16 0.5
 mpan_ping_assert "$LEADER_CONT" "$SED1_IP" 3 16 0.5
 mpan_ping_assert "$LEADER_CONT" "$SED2_IP" 3 16 0.5
 
 mpan_log "Rotating Thread keysequence counter: ${KEYSEQ_1} -> ${KEYSEQ_2}"
 mpan_otctl "$LEADER_CONT" keysequence counter "$KEYSEQ_2" >/dev/null
 sleep 3
+mpan_ping_assert "$LEADER_CONT" "$FTD_IP" 2 16 0.5
 mpan_ping_assert "$LEADER_CONT" "$SED1_IP" 3 16 0.5
 mpan_ping_assert "$LEADER_CONT" "$SED2_IP" 3 16 0.5
 mpan_ping_assert "$FTD_CONT" "$SED1_IP" 3 16 0.5

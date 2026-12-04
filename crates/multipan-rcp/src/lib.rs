@@ -4684,4 +4684,134 @@ mod tests {
         );
         assert_eq!(rcp.hal().tx_log.len(), 2);
     }
+
+    #[test]
+    fn on_frame_received_rejects_oversized_130_byte_valid_fcs_frame_without_acking() {
+        use ieee802154_core::crc::ieee802154_fcs;
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        {
+            let pan = rcp.pan_config_mut(Iid::Zigbee).unwrap();
+            pan.pan_id = 0x1234;
+            pan.short_addr = 0x0000;
+            pan.enabled = true;
+        }
+
+        // Construct a 130-byte (> MAX_PSDU_LEN = 127) unicast Data frame with Ack Request=1
+        // and a valid trailing IEEE 802.15.4 CRC-16 FCS.
+        let mut oversized = [0u8; 130];
+        // FCF: Data (1), AckReq (0x20), PanIdComp (0x40) -> 0x61; DstShort|SrcShort|2006 -> 0x98
+        oversized[0] = 0x61;
+        oversized[1] = 0x98;
+        oversized[2] = 0x42; // seq_num
+        oversized[3..5].copy_from_slice(&0x1234u16.to_le_bytes()); // dst PAN
+        oversized[5..7].copy_from_slice(&0x0000u16.to_le_bytes()); // dst short
+        oversized[7..9].copy_from_slice(&0xABCDu16.to_le_bytes()); // src short
+        oversized[9..128].fill(0x5A);
+        let fcs = ieee802154_fcs(&oversized[..128]);
+        oversized[128..130].copy_from_slice(&fcs.to_le_bytes());
+
+        // Even if BCMATCH had previously prepared a pending ACK plan, oversized EOF must
+        // clear it, emit 0 ACK bytes on air, and return DroppedInvalidFrame.
+        let _ = rcp.on_header_prefix(&oversized[..9], 50_000, Some(127));
+        let outcome = rcp.on_frame_received(&oversized, 54_256);
+        assert_eq!(outcome, RxOutcome::DroppedInvalidFrame);
+        assert!(
+            rcp.hal().tx_log.is_empty(),
+            "oversized frame must NEVER be ACKed on air"
+        );
+        assert_eq!(rcp.telemetry().imm_acks_sent, 0);
+        assert_eq!(rcp.telemetry().rx_frames, 0);
+        assert_eq!(rcp.telemetry().fcs_drops, 0);
+    }
+
+    #[test]
+    fn poll_tx_with_spinel_short_buffer_returns_none_when_header_updated() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        let key = [0x42u8; 16];
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.ext_addr = 0x1122_3344_5566_7788;
+            pan.enabled = true;
+            pan.security_key = Some(key);
+            pan.key_index = 3;
+            pan.frame_counter = 0x0000_0200;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x21),
+            dst_pan_id: Some(0xB18F),
+            dst_addr: Addr::Short(0x1234),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x0400),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(3),
+                frame_counter: Some(0),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: b"hello\0\0\0\0",
+        };
+        let mut raw = [0u8; 127];
+        let raw_len = build_frame(&fb, &mut raw).unwrap();
+        let tx_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 0,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: false,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut sp_buf = [0u8; 160];
+        let sp_len = encode_stream_raw_tx(&raw[..raw_len], &tx_meta, &mut sp_buf).unwrap();
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                7,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &sp_buf[..sp_len],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(resp.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_OK]
+        );
+
+        // 16-byte buffer is >= 6 but < 6 + STREAM_RAW_RX_META_OVERHEAD + 5:
+        // must return (Transmitted, None) and leave out_spinel completely untouched.
+        let mut short_buf = [0xEEu8; 16];
+        let (outcome, written) = rcp.poll_tx_with_spinel(&mut short_buf);
+        assert_eq!(
+            outcome,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 7,
+            }
+        );
+        assert_eq!(written, None);
+        assert_eq!(short_buf, [0xEEu8; 16]);
+        assert_eq!(rcp.last_tx_sec_meta(), (true, 3, 0x0000_0200));
+    }
 }

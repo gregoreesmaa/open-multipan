@@ -43,6 +43,9 @@ fn decode_uint21_multibyte(bytes: &[u8]) -> Option<(u32, usize)> {
     let mut val = 0u32;
     let mut shift = 0u32;
     for (i, &b) in bytes.iter().take(3).enumerate() {
+        if i > 0 && b == 0 {
+            return None;
+        }
         val |= u32::from(b & 0x7F) << shift;
         if (b & 0x80) == 0 {
             return Some((val, i + 1));
@@ -984,10 +987,12 @@ fn feed_host_bytes_impl<const MAX_FRAME: usize>(
 
             // Cross-IID reset isolation:
             // Fast path: normal single-byte non-reset Spinel commands skip uint21 decoding.
-            // 1. Any host CMD_RESET (bare, full, or overlong uint21 encoding) is normalized
-            //    to stack-only RESET_STACK scoped to `port.iid()`.
-            // 2. Any vendor SoftResetIid (0x3C00, canonical or overlong uint21 encoding)
-            //    targeting another IID is rewritten to the sender's own `port.iid()`.
+            // 1. Any canonical host CMD_RESET (bare or full) is normalized to stack-only
+            //    RESET_STACK scoped to `port.iid()`.
+            // 2. Any canonical vendor SoftResetIid (0x3C00) targeting another IID is
+            //    rewritten to the sender's own `port.iid()`.
+            // 3. Any malformed, truncated, >3-byte, or overlong uint21 command varint is
+            //    rejected and counted as a framing error (never laundered or forwarded).
             let res = if frame.len() > 1 && (frame[1] == SPINEL_CMD_RESET || frame[1] >= 0x80) {
                 match decode_uint21(&frame[1..]) {
                     Some((cmd, _)) if cmd == u32::from(SPINEL_CMD_RESET) => {
@@ -1003,7 +1008,11 @@ fn feed_host_bytes_impl<const MAX_FRAME: usize>(
                         ];
                         push_frame(&normalized)
                     }
-                    _ => push_frame(frame),
+                    Some(_) => push_frame(frame),
+                    None => {
+                        *framing_errors += 1;
+                        return;
+                    }
                 }
             } else {
                 push_frame(frame)
@@ -1544,30 +1553,58 @@ mod tests {
         let mut bridge: DualCdcBridge<512, 512, 128> = DualCdcBridge::new();
         let mut buf = [0u8; 128];
 
-        // 1. Overlong uint21 [0x81, 0x00] decodes to CMD_RESET (1) with RESET_POWER_ON (0x01).
+        // 1. Overlong uint21 [0x81, 0x00] for CMD_RESET must be rejected (not laundered or forwarded).
         let overlong_reset = encode_frame(&[0x84, 0x81, 0x00, 0x01]);
-        assert_eq!(bridge.feed_host_bytes(HostPort::Zigbee, &overlong_reset), 1);
-        let (port, n) = bridge.poll_radio_tx_frame(&mut buf).unwrap().unwrap();
-        assert_eq!(port, HostPort::Zigbee);
-        assert_eq!(
-            &buf[..n],
-            &[0x94, SPINEL_CMD_RESET, SPINEL_RESET_STACK],
-            "overlong CMD_RESET must be normalized to canonical RESET_STACK for Zigbee IID"
-        );
+        assert_eq!(bridge.feed_host_bytes(HostPort::Zigbee, &overlong_reset), 0);
+        assert_eq!(bridge.telemetry().port(HostPort::Zigbee).framing_errors, 1);
+        assert_eq!(bridge.poll_radio_tx_frame(&mut buf).unwrap(), None);
 
-        // 2. Overlong uint21 [0x80, 0xF8, 0x00] decodes to SoftResetIid (0x3C00) targeting Thread (0).
+        // 2. Overlong uint21 [0x80, 0xF8, 0x00] for SoftResetIid targeting Thread (0) must be rejected.
         let overlong_soft_reset = encode_frame(&[0x85, 0x80, 0xF8, 0x00, HostPort::Thread.iid()]);
         assert_eq!(
             bridge.feed_host_bytes(HostPort::Zigbee, &overlong_soft_reset),
+            0
+        );
+        assert_eq!(bridge.telemetry().port(HostPort::Zigbee).framing_errors, 2);
+        assert_eq!(bridge.poll_radio_tx_frame(&mut buf).unwrap(), None);
+
+        // 3. >3-byte malformed uint21 must also be rejected and counted in framing_errors.
+        let malformed_4byte = encode_frame(&[0x86, 0x81, 0x80, 0x80, 0x01]);
+        assert_eq!(
+            bridge.feed_host_bytes(HostPort::Zigbee, &malformed_4byte),
+            0
+        );
+        assert_eq!(bridge.telemetry().port(HostPort::Zigbee).framing_errors, 3);
+        assert_eq!(bridge.poll_radio_tx_frame(&mut buf).unwrap(), None);
+
+        // 4. Canonical CMD_RESET continues to be normalized to RESET_STACK for Zigbee IID.
+        let canonical_reset = encode_frame(&[0x87, SPINEL_CMD_RESET, 0x01]);
+        assert_eq!(
+            bridge.feed_host_bytes(HostPort::Zigbee, &canonical_reset),
             1
         );
         let (port, n) = bridge.poll_radio_tx_frame(&mut buf).unwrap().unwrap();
         assert_eq!(port, HostPort::Zigbee);
         assert_eq!(
             &buf[..n],
-            &[0x95, 0x80, 0x78, HostPort::Zigbee.iid()],
-            "overlong SoftResetIid must be normalized to canonical wire bytes with sender's own IID"
+            &[0x97, SPINEL_CMD_RESET, SPINEL_RESET_STACK],
+            "canonical CMD_RESET must be normalized to RESET_STACK for Zigbee IID"
         );
+
+        // 5. Canonical SoftResetIid targeting Thread continues to be rewritten to sender's own IID.
+        let canonical_soft_reset = encode_frame(&[0x88, 0x80, 0x78, HostPort::Thread.iid()]);
+        assert_eq!(
+            bridge.feed_host_bytes(HostPort::Zigbee, &canonical_soft_reset),
+            1
+        );
+        let (port, n) = bridge.poll_radio_tx_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(port, HostPort::Zigbee);
+        assert_eq!(
+            &buf[..n],
+            &[0x98, 0x80, 0x78, HostPort::Zigbee.iid()],
+            "canonical SoftResetIid must be rewritten to sender's own IID"
+        );
+        assert_eq!(bridge.telemetry().port(HostPort::Zigbee).framing_errors, 3);
     }
 
     #[test]

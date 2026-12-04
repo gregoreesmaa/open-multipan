@@ -976,6 +976,10 @@ impl<H: RadioHal> MultipanRcp<H> {
     /// hardware timestamp `rx_end_us + 192` us (`A_TURNAROUND_TIME_US`), and emits one or
     /// more Spinel `PROP_STREAM_RAW` `PropValueIs` frames tagged with each matching `Iid`.
     pub fn on_frame_received(&mut self, raw_frame: &[u8], rx_end_us: u64) -> RxOutcome {
+        if raw_frame.len() > MAX_PSDU_LEN {
+            self.clear_pending_ack();
+            return RxOutcome::DroppedInvalidFrame;
+        }
         if raw_frame.len() < 4 || !verify_ieee802154_fcs(raw_frame) {
             self.clear_pending_ack();
             self.telemetry.fcs_drops += 1;
@@ -1296,6 +1300,10 @@ impl<H: RadioHal> MultipanRcp<H> {
             _ => return (outcome, None),
         };
 
+        if self.last_tx_header_updated && out_spinel.len() < 6 + STREAM_RAW_RX_META_OVERHEAD + 5 {
+            return (outcome, None);
+        }
+
         // Direct PropValueIs(LastStatus, [status, frame_pending=0, header_updated, ...])
         // encoding (all terminal status codes above are < 128, so uint21 is 1 byte).
         // When `header_updated == true`, OpenThread's `HandleTransmitDone` unpacks an
@@ -1317,15 +1325,16 @@ impl<H: RadioHal> MultipanRcp<H> {
                 timestamp_us: 0,
                 rx_error: 0,
             };
-            if let Ok(meta_len) = encode_stream_raw_rx(&[], &empty_ack, &mut out_spinel[6..]) {
-                let end = 6 + meta_len;
-                if end + 5 <= out_spinel.len() {
-                    out_spinel[end] = self.last_tx_key_id;
-                    out_spinel[end + 1..end + 5]
-                        .copy_from_slice(&self.last_tx_frame_counter.to_le_bytes());
-                    return (outcome, Some(end + 5));
-                }
+            let Ok(meta_len) = encode_stream_raw_rx(&[], &empty_ack, &mut out_spinel[6..]) else {
+                return (outcome, None);
+            };
+            let end = 6 + meta_len;
+            if end + 5 > out_spinel.len() {
+                return (outcome, None);
             }
+            out_spinel[end] = self.last_tx_key_id;
+            out_spinel[end + 1..end + 5].copy_from_slice(&self.last_tx_frame_counter.to_le_bytes());
+            return (outcome, Some(end + 5));
         }
         (outcome, Some(6))
     }
@@ -1334,21 +1343,12 @@ impl<H: RadioHal> MultipanRcp<H> {
     fn record_tx_header_metadata(&mut self, req: &TxRequest) {
         self.last_tx_header_updated = req.header_updated;
         if req.header_updated {
-            if let Ok(parsed) = parse_frame(req.frame_bytes()) {
-                if let Some(aux) = parsed.aux_security {
-                    self.last_tx_frame_counter = aux.frame_counter.unwrap_or(0);
-                    self.last_tx_key_id = match aux.key_id {
-                        KeyIdentifier::KeyIndex(k) => k,
-                        KeyIdentifier::KeySource4Index { key_index, .. }
-                        | KeyIdentifier::KeySource8Index { key_index, .. } => key_index,
-                        KeyIdentifier::Implicit => 0,
-                    };
-                    return;
-                }
-            }
+            self.last_tx_key_id = req.tx_key_id;
+            self.last_tx_frame_counter = req.tx_frame_counter;
+        } else {
+            self.last_tx_key_id = 0;
+            self.last_tx_frame_counter = 0;
         }
-        self.last_tx_key_id = 0;
-        self.last_tx_frame_counter = 0;
     }
 
     #[inline]
@@ -2056,6 +2056,8 @@ impl<H: RadioHal> MultipanRcp<H> {
                     .is_some_and(|p| p.stream_raw_ot_metadata);
                 let mut tx_buf = [0u8; MAX_PSDU_LEN];
                 let mut header_updated = false;
+                let mut stamped_key_id = 0u8;
+                let mut stamped_fc = 0u32;
                 let (psdu, tx_time_us, csma_ca_enabled, max_csma_backoffs) = if ot_meta {
                     let Ok((frame, meta)) = decode_stream_raw_tx(payload) else {
                         return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
@@ -2122,6 +2124,8 @@ impl<H: RadioHal> MultipanRcp<H> {
                             tx_buf[prefix_len + 1..prefix_len + 5]
                                 .copy_from_slice(&allocated_fc.to_le_bytes());
                             header_updated = true;
+                            stamped_key_id = tx_key_id;
+                            stamped_fc = allocated_fc;
                             allocated_fc
                         } else {
                             aux.frame_counter.unwrap_or(0)
@@ -2208,6 +2212,8 @@ impl<H: RadioHal> MultipanRcp<H> {
                     csma_ca_enabled,
                     max_csma_backoffs,
                     header_updated,
+                    stamped_key_id,
+                    stamped_fc,
                 ) {
                     Ok(()) => self.reply_status(iid, tid, SPINEL_STATUS_OK),
                     Err(ArbiterError::EmptyFrame | ArbiterError::InvalidFrameLen) => {

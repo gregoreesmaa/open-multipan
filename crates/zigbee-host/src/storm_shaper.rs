@@ -781,6 +781,10 @@ impl StormShaper {
     #[inline]
     pub fn enqueue_light_on_off(&mut self, short_addr: u16, on: bool, now_us: u64) -> bool {
         self.cancel_on_off_unicasts(short_addr);
+        if !self.pending_verifications.is_empty() {
+            self.pending_verifications
+                .retain(|v| !(v.dst_addr == short_addr && v.expected_on != on));
+        }
         if self.is_fresh_state_match(short_addr, on, now_us) {
             self.pending_on_off.remove(short_addr);
             if self.pending_on_off.is_empty() {
@@ -788,15 +792,6 @@ impl StormShaper {
             }
             self.stats.deduped_commands += 1;
             return false;
-        }
-        if !self.pending_verifications.is_empty() {
-            if let Some(pos) = self
-                .pending_verifications
-                .iter()
-                .position(|v| v.dst_addr == short_addr && v.expected_on != on)
-            {
-                self.pending_verifications.swap_remove(pos);
-            }
         }
         if self.coalesce_window_start_us.is_none() {
             self.coalesce_window_start_us = Some(now_us);
@@ -895,7 +890,15 @@ impl StormShaper {
     fn tick_core<S: ScheduledSink>(&mut self, now_us: u64, out: &mut S) {
         self.last_tick_us = now_us;
 
-        // 1. Check in-flight APS unicasts for retry timeouts in a single pass.
+        // 1. Flush multi-bulb coalescing window if elapsed (before retry timeout checks so
+        //    any superseded CLUSTER_ON_OFF in-flight unicast is cancelled before retrying).
+        if let Some(start) = self.coalesce_window_start_us {
+            if now_us.saturating_sub(start) >= self.config.coalesce_window_us {
+                self.flush_coalescer(now_us, out);
+            }
+        }
+
+        // 2. Check in-flight APS unicasts for retry timeouts in a single pass.
         if !self.in_flight.is_empty() {
             let ack_timeout_us = self.config.aps_ack_timeout_us;
             let max_retries = self.config.max_aps_retries;
@@ -916,13 +919,6 @@ impl StormShaper {
                     true
                 }
             });
-        }
-
-        // 2. Flush multi-bulb coalescing window if elapsed.
-        if let Some(start) = self.coalesce_window_start_us {
-            if now_us.saturating_sub(start) >= self.config.coalesce_window_us {
-                self.flush_coalescer(now_us, out);
-            }
         }
 
         // 3. Drain NWK broadcast queue respecting token bucket.

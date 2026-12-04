@@ -577,6 +577,9 @@ pub struct HeaderPrefix {
 /// without requiring the payload or FCS to be present.
 #[inline]
 pub fn parse_header_prefix(bytes: &[u8]) -> Result<HeaderPrefix, FrameError> {
+    if bytes.len() > MAX_PSDU_LEN {
+        return Err(FrameError::TooLong);
+    }
     let Some((fcf_bytes, mut rem)) = bytes.split_first_chunk::<2>() else {
         return Err(FrameError::TooShort);
     };
@@ -891,14 +894,28 @@ pub fn build_frame(frame: &FrameBuilder<'_>, out: &mut [u8]) -> Result<usize, Fr
         pos += aux.encode(&mut out[pos..])?;
     }
 
+    let mut ie_total_len: usize = 0;
     if frame.fcf.ie_present {
         for &ie in frame.header_ies {
-            pos += encode_header_ie(ie, &mut out[pos..])?;
+            let ie_len = match ie {
+                HeaderIe::Csl(_) => 6,
+                HeaderIe::HeaderTermination1 | HeaderIe::HeaderTermination2 => 2,
+                HeaderIe::Unknown { data, .. } => {
+                    if data.len() > 127 {
+                        return Err(FrameError::InvalidIe);
+                    }
+                    2 + data.len()
+                }
+            };
+            ie_total_len = ie_total_len
+                .checked_add(ie_len)
+                .ok_or(FrameError::TooLong)?;
         }
     }
 
     let total = pos
-        .checked_add(frame.payload.len())
+        .checked_add(ie_total_len)
+        .and_then(|n| n.checked_add(frame.payload.len()))
         .and_then(|n| n.checked_add(2))
         .ok_or(FrameError::TooLong)?;
     if total > MAX_PSDU_LEN {
@@ -906,6 +923,12 @@ pub fn build_frame(frame: &FrameBuilder<'_>, out: &mut [u8]) -> Result<usize, Fr
     }
     if out.len() < total {
         return Err(FrameError::BufferTooSmall);
+    }
+
+    if frame.fcf.ie_present {
+        for &ie in frame.header_ies {
+            pos += encode_header_ie(ie, &mut out[pos..])?;
+        }
     }
     out[pos..pos + frame.payload.len()].copy_from_slice(frame.payload);
     pos += frame.payload.len();
@@ -2157,5 +2180,52 @@ mod tests {
             build_enh_ack_with_cipher(&params_128, None, &mut out),
             Err(FrameError::TooLong)
         );
+    }
+
+    #[test]
+    fn max_psdu_len_enforced_in_prefix_and_oversized_header_ies() {
+        // parse_header_prefix rejects slices exceeding MAX_PSDU_LEN (127 bytes).
+        let oversized = [0u8; MAX_PSDU_LEN + 1];
+        assert_eq!(parse_header_prefix(&oversized), Err(FrameError::TooLong));
+
+        // build_frame with oversized header_ies into a MAX_PSDU_LEN buffer returns TooLong,
+        // not BufferTooSmall.
+        let fcf = FrameControl {
+            frame_type: FrameType::Data,
+            security_enabled: false,
+            frame_pending: false,
+            ack_request: false,
+            pan_id_compression: false,
+            seq_num_suppression: false,
+            ie_present: true,
+            dst_addr_mode: AddrMode::None,
+            frame_version: FrameVersion::Ieee2015,
+            src_addr_mode: AddrMode::None,
+        };
+        let ie_data = [0xABu8; 64];
+        let header_ies = [
+            HeaderIe::Unknown {
+                element_id: 0x2A,
+                data: &ie_data,
+            },
+            HeaderIe::Unknown {
+                element_id: 0x2B,
+                data: &ie_data,
+            },
+        ];
+        // 2 (FCF) + 1 (Seq) + 2*(2+64) (Header IEs) + 2 (FCS) = 137 > 127
+        let fb = FrameBuilder {
+            fcf,
+            seq_num: Some(1),
+            dst_pan_id: None,
+            dst_addr: Addr::None,
+            src_pan_id: None,
+            src_addr: Addr::None,
+            aux_security: None,
+            header_ies: &header_ies,
+            payload: &[],
+        };
+        let mut out = [0u8; MAX_PSDU_LEN];
+        assert_eq!(build_frame(&fb, &mut out), Err(FrameError::TooLong));
     }
 }
