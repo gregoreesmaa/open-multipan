@@ -50,6 +50,27 @@ jobs:
           rustup target add thumbv8m.main-none-eabihf
           cargo check --target thumbv8m.main-none-eabihf -p ieee802154-core -p multipan-rcp --no-default-features
 
+      - name: Tier 1 — Test Z2M StormShaper external extension (Node)
+        if: matrix.os == 'ubuntu-latest'
+        run: node --test extensions/z2m-storm-shaper/storm_shaper.test.mjs
+
+      - name: Tier 2 — Strict C99 compile & 12-symbol ABI check for EFR32MG24 RAIL shim
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cc -std=c99 -Wall -Wextra -Werror -Wpedantic -Wstrict-prototypes -Wmissing-prototypes \
+            -Ifirmware/efr32mg24-rail-shim/include \
+            -c firmware/efr32mg24-rail-shim/src/rail_hal_shim.c \
+            -o /tmp/rail_hal_shim.o
+          test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c ' T ')" -eq 12
+          grep -q 'ID_MM_DEVICE_IGNORE' udev/99-open-multipan-zbt2.rules
+          grep -q 'power/control' udev/99-open-multipan-zbt2.rules
+
+      - name: Tier 3 — Canary evaluator & backup validator self-tests
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python3 scripts/zbt2_canary_check.py --self-test
+          bash scripts/verify_backups.sh --self-test
+
       - name: Check embedded crates with all features
         run: >
           cargo check

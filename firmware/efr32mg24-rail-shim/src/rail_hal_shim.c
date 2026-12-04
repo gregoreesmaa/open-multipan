@@ -11,6 +11,11 @@
 
 #include "rail_hal_shim.h"
 
+#if defined(EFR32MG24_GSDK_PRESENT) && defined(SL_CATALOG_NVM3_PRESENT)
+#error "EFR32MG24 RCP must remain 100% flash-stateless at runtime (no NVM3) to protect the 192us Enh-Ack ISR."
+#endif
+
+
 #include <string.h>
 
 #ifdef EFR32MG24_GSDK_PRESENT
@@ -49,20 +54,15 @@ static volatile bool g_bcmatch_fired = false;
 static volatile uint64_t g_rx_start_us = 0u;
 
 /**
- * Extend 32-bit `RAIL_GetTime()` (wraps every ~71.58 minutes) into a monotonic
- * 64-bit microsecond counter under an IRQ-safe critical section.
+ * Extend a historical 32-bit RAIL hardware timestamp (e.g. RX packet-end time)
+ * into 64-bit monotonic microseconds relative to the current `rail_hal_now_us()`
+ * without mutating the monotonic wraparound state.
  */
-static uint64_t extend_rail_time_us(uint32_t now32)
+static uint64_t extend_historical_rail_time_us(uint32_t hw_ts32)
 {
-    CORE_DECLARE_IRQ_STATE;
-    CORE_ENTER_ATOMIC();
-    if (now32 < g_last_rail_time_32) {
-        g_time_high_32 += (1ULL << 32);
-    }
-    g_last_rail_time_32 = now32;
-    uint64_t full = g_time_high_32 | (uint64_t)now32;
-    CORE_EXIT_ATOMIC();
-    return full;
+    uint64_t now64 = rail_hal_now_us();
+    int32_t delta = (int32_t)(hw_ts32 - (uint32_t)now64);
+    return (uint64_t)((int64_t)now64 + (int64_t)delta);
 }
 
 static rail_hal_status_t map_rail_status(RAIL_Status_t st)
@@ -118,7 +118,7 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
 {
     /* 1. Frame start (SFD/PHR detected): latch rx_start_us and arm BCMATCH. */
     if ((events & RAIL_EVENT_RX_SYNC1_DETECT) != 0u) {
-        g_rx_start_us = extend_rail_time_us(RAIL_GetTime());
+        g_rx_start_us = rail_hal_now_us();
         g_bcmatch_fired = false;
         if (g_callbacks.on_rx_frame_start != NULL) {
             g_callbacks.on_rx_frame_start(g_callbacks.ctx);
@@ -168,8 +168,8 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
             };
             RAIL_Status_t det_st = RAIL_GetRxPacketDetailsAlt(handle, pkt_handle, &details);
             uint64_t rx_end_us = (det_st == RAIL_STATUS_NO_ERROR)
-                ? extend_rail_time_us(details.timeReceived.packetTime)
-                : extend_rail_time_us(RAIL_GetTime());
+                ? extend_historical_rail_time_us(details.timeReceived.packetTime)
+                : rail_hal_now_us();
 
             /* Copy PHR + PSDU (packetBytes includes 1-byte PHR). */
             uint16_t total = pkt_info.packetBytes;
@@ -327,7 +327,16 @@ uint64_t rail_hal_now_us(void)
     if (g_rail_handle == NULL) {
         return 0u;
     }
-    return extend_rail_time_us(RAIL_GetTime());
+    CORE_DECLARE_IRQ_STATE;
+    CORE_ENTER_ATOMIC();
+    uint32_t now32 = RAIL_GetTime();
+    if (now32 < g_last_rail_time_32) {
+        g_time_high_32 += (1ULL << 32);
+    }
+    g_last_rail_time_32 = now32;
+    uint64_t full = g_time_high_32 | (uint64_t)now32;
+    CORE_EXIT_ATOMIC();
+    return full;
 #else
     return g_time_high_32;
 #endif
@@ -523,11 +532,22 @@ void rail_hal_on_rx_frame_end(void)
 
 rail_hal_tx_poll_t rail_hal_poll_tx_complete(void)
 {
+#ifdef EFR32MG24_GSDK_PRESENT
+    CORE_DECLARE_IRQ_STATE;
+    CORE_ENTER_ATOMIC();
+    rail_hal_tx_poll_t st = g_tx_poll_state;
+    if (st != RAIL_HAL_TX_IN_FLIGHT) {
+        g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+    }
+    CORE_EXIT_ATOMIC();
+    return st;
+#else
     rail_hal_tx_poll_t st = g_tx_poll_state;
     if (st != RAIL_HAL_TX_IN_FLIGHT) {
         g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     }
     return st;
+#endif
 }
 
 rail_hal_status_t efr32_cryptoacc_aes128_ecb_encrypt_blocks(

@@ -412,3 +412,191 @@ test('StormShaperExtension integrates with Z2M eventBus and group.command API', 
     await ext.stop();
     assert.equal(listeners.length, 0);
 });
+
+test('stop() mid-flush prevents remaining groupcasts and OFF polarity pass from firing', async () => {
+    const clock = new FakeClock();
+    const groupcasts = [];
+    const unicasts = [];
+    let resolveFirstGroupcast;
+
+    const core = new StormShaperCore(
+        {
+            sendGroupcast(groupId, targetState) {
+                groupcasts.push({ groupId, targetState });
+                if (groupcasts.length === 1) {
+                    return new Promise((resolve) => {
+                        resolveFirstGroupcast = resolve;
+                    });
+                }
+                return Promise.resolve();
+            },
+            async sendUnicast(deviceId, targetState) {
+                unicasts.push({ deviceId, targetState });
+            },
+            async readState() {
+                return 'ON';
+            },
+        },
+        { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, maxRetries: 2 },
+        clock,
+    );
+
+    // Two ON groups + one OFF group + one uncovered device in the same coalesce batch.
+    core.enqueue('a1', 'ON', ['group_a']);
+    core.enqueue('a2', 'ON', ['group_a']);
+    core.enqueue('b1', 'ON', ['group_b']);
+    core.enqueue('b2', 'ON', ['group_b']);
+    core.enqueue('c1', 'OFF', ['group_c']);
+    core.enqueue('c2', 'OFF', ['group_c']);
+    core.enqueue('solo', 'OFF', ['group_solo']);
+
+    // Flush starts: first groupcast is in-flight.
+    await clock.advance(100);
+    assert.equal(groupcasts.length, 1);
+    assert.equal(typeof resolveFirstGroupcast, 'function');
+
+    // Call stop() while first groupcast is awaiting transport.
+    core.stop();
+    resolveFirstGroupcast();
+    await clock.flushMicrotasks();
+    await clock.advance(1000);
+
+    assert.equal(groupcasts.length, 1, 'remaining ON and OFF groupcasts must not fire after stop()');
+    assert.equal(unicasts.length, 0, 'uncovered unicasts must not fire after stop()');
+    assert.equal(clock.pendingCount, 0, 'no verification timers should be scheduled after stop()');
+});
+
+test('superseding members mid-flush prevents stale subsequent groupcasts and OFF polarity pass', async () => {
+    const clock = new FakeClock();
+    const groupcasts = [];
+    const unicasts = [];
+    let resolveFirstGroupcast;
+
+    const core = new StormShaperCore(
+        {
+            sendGroupcast(groupId, targetState) {
+                groupcasts.push({ groupId, targetState });
+                if (groupcasts.length === 1) {
+                    return new Promise((resolve) => {
+                        resolveFirstGroupcast = resolve;
+                    });
+                }
+                return Promise.resolve();
+            },
+            async sendUnicast(deviceId, targetState) {
+                unicasts.push({ deviceId, targetState });
+            },
+            async readState() {
+                return 'ON';
+            },
+        },
+        { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, maxRetries: 2 },
+        clock,
+    );
+
+    // group_a (ON) will dispatch first (alphabetical tiebreak), then group_b (ON), then group_c (OFF).
+    core.enqueue('a1', 'ON', ['group_a']);
+    core.enqueue('a2', 'ON', ['group_a']);
+    core.enqueue('b1', 'ON', ['group_b']);
+    core.enqueue('b2', 'ON', ['group_b']);
+    core.enqueue('c1', 'OFF', ['group_c']);
+    core.enqueue('c2', 'OFF', ['group_c']);
+
+    await clock.advance(100);
+    assert.equal(groupcasts.length, 1);
+    assert.deepEqual(groupcasts[0], { groupId: 'group_a', targetState: 'ON' });
+
+    // While group_a is in-flight, supersede b1 (partial group_b) and both c1 & c2 (all of group_c).
+    core.supersede('b1');
+    core.supersede('c1');
+    core.supersede('c2');
+
+    resolveFirstGroupcast();
+    await clock.flushMicrotasks();
+
+    assert.equal(groupcasts.length, 1, 'group_b and group_c must not fire groupcasts after members were superseded');
+    assert.deepEqual(
+        unicasts,
+        [{ deviceId: 'b2', targetState: 'ON' }],
+        'only the non-superseded sibling b2 should receive a direct unicast fallback',
+    );
+});
+
+test('requireFullGroupMatch fails closed to unicasts when getGroupMembers is missing, non-array, or empty', async () => {
+    const cases = [
+        { name: 'missing getGroupMembers', getGroupMembers: undefined },
+        { name: 'getGroupMembers returns undefined', getGroupMembers: () => undefined },
+        { name: 'getGroupMembers returns null', getGroupMembers: () => null },
+        { name: 'getGroupMembers returns empty array', getGroupMembers: () => [] },
+    ];
+
+    for (const tc of cases) {
+        const clock = new FakeClock();
+        const groupcasts = [];
+        const unicasts = [];
+
+        const transport = {
+            async sendGroupcast(groupId, targetState) {
+                groupcasts.push({ groupId, targetState });
+            },
+            async sendUnicast(deviceId, targetState) {
+                unicasts.push({ deviceId, targetState });
+            },
+            async readState() {
+                return 'OFF';
+            },
+        };
+        if (tc.getGroupMembers !== undefined) {
+            transport.getGroupMembers = tc.getGroupMembers;
+        }
+
+        const core = new StormShaperCore(
+            transport,
+            { coalesceWindowMs: 100, requireFullGroupMatch: true },
+            clock,
+        );
+
+        core.enqueue('bulb_01', 'OFF', ['kitchen']);
+        core.enqueue('bulb_02', 'OFF', ['kitchen']);
+
+        await clock.advance(100);
+
+        assert.equal(groupcasts.length, 0, `${tc.name}: must fail closed and not emit a groupcast`);
+        assert.deepEqual(
+            unicasts,
+            [
+                { deviceId: 'bulb_01', targetState: 'OFF' },
+                { deviceId: 'bulb_02', targetState: 'OFF' },
+            ],
+            `${tc.name}: must fall back safely to direct unicasts`,
+        );
+    }
+
+    // Positive control: when getGroupMembers returns the exact full member list, groupcast is allowed.
+    const clock = new FakeClock();
+    const groupcasts = [];
+    const unicasts = [];
+    const core = new StormShaperCore(
+        {
+            async sendGroupcast(groupId, targetState) {
+                groupcasts.push({ groupId, targetState });
+            },
+            async sendUnicast(deviceId, targetState) {
+                unicasts.push({ deviceId, targetState });
+            },
+            async readState() {
+                return 'OFF';
+            },
+            getGroupMembers: () => ['bulb_01', 'bulb_02'],
+        },
+        { coalesceWindowMs: 100, requireFullGroupMatch: true },
+        clock,
+    );
+
+    core.enqueue('bulb_01', 'OFF', ['kitchen']);
+    core.enqueue('bulb_02', 'OFF', ['kitchen']);
+    await clock.advance(100);
+
+    assert.equal(groupcasts.length, 1, 'full match with valid getGroupMembers should emit groupcast');
+    assert.equal(unicasts.length, 0);
+});

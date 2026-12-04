@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use esp32s3_bridge::{DualCdcBridge, HdlcEncoder, HostPort};
 use ieee802154_core::crc::{ieee802154_fcs, verify_ieee802154_fcs};
-use ieee802154_core::frame::parse_header_prefix;
+use ieee802154_core::frame::{parse_header_prefix, Addr, FrameType};
 use ieee802154_core::spinel::{
     decode_spinel_frame, encode_spinel_frame, encode_stream_raw_rx, Iid, SpinelCmd, SpinelFrame,
     SpinelHeader, SpinelProp, StreamRawRxMeta,
@@ -779,7 +779,7 @@ impl StdioBridgeState {
         if let Some(ref mut pcap) = self.pcap {
             pcap.record_frame(now_us, psdu);
         }
-        if psdu.len() >= 5 && (psdu[0] & 0x07) == 0x02 {
+        if psdu.len() >= 5 && (psdu[0] & 0x07) == 0x02 && verify_ieee802154_fcs(psdu) {
             if self.should_drop_ack() {
                 let drop_pct = self.rf_ack_drop_pct;
                 self.log_trace(format_args!(
@@ -796,11 +796,24 @@ impl StdioBridgeState {
                             if ack_dsn != p.dsn {
                                 return false;
                             }
-                            if let Some(ack_pan) = ack_hdr.dst_pan_id {
-                                if let Some(cfg) = rcp.pan_config(p.iid) {
+                            if let Some(cfg) = rcp.pan_config(p.iid) {
+                                if let Some(ack_pan) = ack_hdr.dst_pan_id {
                                     if cfg.pan_id != 0xFFFF && cfg.pan_id != ack_pan {
                                         return false;
                                     }
+                                }
+                                match ack_hdr.dst_addr {
+                                    Addr::Short(s) => {
+                                        if cfg.short_addr != 0xFFFF && s != cfg.short_addr {
+                                            return false;
+                                        }
+                                    }
+                                    Addr::Extended(e) => {
+                                        if cfg.ext_addr != 0 && e != cfg.ext_addr {
+                                            return false;
+                                        }
+                                    }
+                                    Addr::None => {}
                                 }
                             }
                             true
@@ -968,14 +981,13 @@ impl StdioBridgeState {
                             let after = medium.total_frames();
                             if after > tx_count_before {
                                 let psdu = medium.frame(after - 1).bytes.as_slice();
-                                if psdu.len() >= 3
-                                    && (psdu[0] & 0x20) != 0
-                                    && (psdu[0] & 0x07) != 0x02
-                                {
-                                    Some(psdu[2])
-                                } else {
-                                    None
-                                }
+                                parse_header_prefix(psdu).ok().and_then(|hdr| {
+                                    if hdr.fcf.ack_request && hdr.fcf.frame_type != FrameType::Ack {
+                                        hdr.seq_num
+                                    } else {
+                                        None
+                                    }
+                                })
                             } else {
                                 None
                             }
@@ -2777,5 +2789,170 @@ mod tests {
         state.handle_rf_rx(&enh_ack_th, now_us, &mut hub);
         assert!(state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_none());
         assert_eq!(drain_port(&mut state, HostPort::Thread).len(), 1);
+    }
+
+    #[test]
+    fn enh_ack_correlation_rejects_other_node_dst_addr_bad_fcs_and_seq_suppressed_tx() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        let mut state = StdioBridgeState::with_node_id(false, 1);
+        let server = RfHubServer::bind("127.0.0.1:0").unwrap();
+        let mut hub = RfHub::Server(server);
+
+        let drain_thread = |state: &mut StdioBridgeState| -> Vec<Vec<u8>> {
+            let mut raw = Vec::new();
+            state.drain_thread_stdout(&mut raw).unwrap();
+            decode_all_hdlc(&raw)
+        };
+        let _ = drain_thread(&mut state);
+
+        let our_pan = 0xB18Fu16;
+        let our_short = 0x0001u16;
+        let other_short = 0x0002u16;
+        let our_ext = 0x0012_4B00_0001_0001u64;
+        let other_ext = 0x0012_4B00_0001_0099u64;
+
+        for (tid, prop, payload) in [
+            (1u8, SpinelProp::PhyEnabled, &[1u8][..]),
+            (2, SpinelProp::PhyChan, &[SHARED_CHANNEL][..]),
+            (3, SpinelProp::Mac154PanId, &our_pan.to_le_bytes()[..]),
+            (4, SpinelProp::Mac154Saddr, &our_short.to_le_bytes()[..]),
+            (5, SpinelProp::Mac154Laddr, &our_ext.to_le_bytes()[..]),
+            (6, SpinelProp::MacRawStreamEnabled, &[1u8][..]),
+        ] {
+            state.feed_thread_bytes(&encode_host_hdlc(
+                Iid::Thread,
+                tid,
+                SpinelCmd::PropValueSet,
+                Some(prop),
+                payload,
+            ));
+        }
+        state.pump_bridge_to_rcp();
+        let _ = drain_thread(&mut state);
+
+        let tx_meta = StreamRawTxMeta {
+            channel: SHARED_CHANNEL,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+
+        // 1. IEEE 802.15.4-2015 TX frame with Sequence Number Suppression + AckReq must NOT arm pending_ack_wait.
+        // FCF = 0xA961: Data(1) | AckReq(1<<5) | PanIdComp(1<<6) | SeqNumSuppress(1<<8) | Dst=Short(2<<10) | Ver=2015(2<<12) | Src=Short(2<<14)
+        let seq_suppressed_psdu = [
+            0x61u8, 0xA9, 0x8F, 0xB1, 0x02, 0x00, 0x01, 0x00, 0xAA, 0xBB, 0x00, 0x00,
+        ];
+        let mut tx_buf = [0u8; 64];
+        let tx_len = encode_stream_raw_tx(&seq_suppressed_psdu, &tx_meta, &mut tx_buf).unwrap();
+        let mut now_us = 10_000u64;
+        state.advance_clock_with_hub(now_us, Some(&mut hub));
+        state.feed_thread_bytes(&encode_host_hdlc(
+            Iid::Thread,
+            7,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &tx_buf[..tx_len],
+        ));
+        state.pump_bridge_to_rcp();
+        state.poll_rcp_tx_with_hub(true);
+        assert!(
+            state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_none(),
+            "sequence-number-suppressed 2015 TX frame must not arm pending_ack_wait"
+        );
+        let _ = drain_thread(&mut state);
+
+        // 2. Normal AckReq TX with DSN 0x42 arms pending_ack_wait.
+        let dsn = 0x42u8;
+        let pan = our_pan.to_le_bytes();
+        let normal_psdu = [
+            0x61u8, 0x88, dsn, pan[0], pan[1], 0x02, 0x00, 0x01, 0x00, 0xCA, 0xFE, 0x00, 0x00,
+        ];
+        let tx_len = encode_stream_raw_tx(&normal_psdu, &tx_meta, &mut tx_buf).unwrap();
+        now_us += 5_000;
+        state.advance_clock_with_hub(now_us, Some(&mut hub));
+        state.feed_thread_bytes(&encode_host_hdlc(
+            Iid::Thread,
+            8,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &tx_buf[..tx_len],
+        ));
+        state.pump_bridge_to_rcp();
+        state.poll_rcp_tx_with_hub(true);
+        assert!(state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_some());
+
+        // Helper: 2015 Enh-Ack with Short dst_addr (FCF = 0x2802).
+        let make_short_enh_ack =
+            |dsn: u8, dst_pan: u16, dst_short: u16, valid_fcs: bool| -> RfPacket {
+                let p = dst_pan.to_le_bytes();
+                let a = dst_short.to_le_bytes();
+                let mut ack = [0x02u8, 0x28, dsn, p[0], p[1], a[0], a[1], 0x00, 0x00];
+                let fcs = ieee802154_fcs(&ack[..7]).to_le_bytes();
+                ack[7] = if valid_fcs { fcs[0] } else { fcs[0] ^ 0xFF };
+                ack[8] = fcs[1];
+                RfPacket::from_parts(SHARED_CHANNEL, RF_DEFAULT_RSSI, &ack).unwrap()
+            };
+
+        // Helper: 2015 Enh-Ack with Extended dst_addr (FCF = 0x2C02).
+        let make_ext_enh_ack = |dsn: u8, dst_pan: u16, dst_ext: u64| -> RfPacket {
+            let p = dst_pan.to_le_bytes();
+            let e = dst_ext.to_le_bytes();
+            let mut ack = [
+                0x02u8, 0x2C, dsn, p[0], p[1], e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7],
+                0x00, 0x00,
+            ];
+            let fcs = ieee802154_fcs(&ack[..13]).to_le_bytes();
+            ack[13] = fcs[0];
+            ack[14] = fcs[1];
+            RfPacket::from_parts(SHARED_CHANNEL, RF_DEFAULT_RSSI, &ack).unwrap()
+        };
+
+        // 3. Enh-Ack with matching dst_pan_id + dsn but DIFFERENT short dst_addr must NOT complete our wait.
+        now_us += 500;
+        let other_short_ack = make_short_enh_ack(dsn, our_pan, other_short, true);
+        state.handle_rf_rx(&other_short_ack, now_us, &mut hub);
+        assert!(
+            state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_some(),
+            "Enh-Ack for another short address on the same PAN must not complete our pending_ack_wait"
+        );
+        assert!(drain_thread(&mut state).is_empty());
+
+        // 4. Enh-Ack with matching dst_pan_id + dsn but DIFFERENT extended dst_addr must NOT complete our wait.
+        now_us += 500;
+        let other_ext_ack = make_ext_enh_ack(dsn, our_pan, other_ext);
+        state.handle_rf_rx(&other_ext_ack, now_us, &mut hub);
+        assert!(
+            state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_some(),
+            "Enh-Ack for another extended address on the same PAN must not complete our pending_ack_wait"
+        );
+        assert!(drain_thread(&mut state).is_empty());
+
+        // 5. Enh-Ack with matching dst_pan_id + dsn + our short dst_addr but CORRUPT FCS must NOT complete our wait.
+        now_us += 500;
+        let bad_fcs_ack = make_short_enh_ack(dsn, our_pan, our_short, false);
+        state.handle_rf_rx(&bad_fcs_ack, now_us, &mut hub);
+        assert!(
+            state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_some(),
+            "Enh-Ack with invalid FCS must not complete our pending_ack_wait"
+        );
+        assert!(drain_thread(&mut state).is_empty());
+
+        // 6. Valid Enh-Ack with matching dst_pan_id + dsn + our short dst_addr + valid FCS completes cleanly.
+        now_us += 500;
+        let good_ack = make_short_enh_ack(dsn, our_pan, our_short, true);
+        state.handle_rf_rx(&good_ack, now_us, &mut hub);
+        assert!(state.pending_ack_wait[iid_idx(Iid::Thread).unwrap()].is_none());
+        let replies = drain_thread(&mut state);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            decode_spinel_frame(&replies[0]).unwrap().payload[0],
+            SPINEL_STATUS_OK
+        );
     }
 }

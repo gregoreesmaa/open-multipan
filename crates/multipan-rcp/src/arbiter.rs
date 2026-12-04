@@ -714,6 +714,22 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         Ok(())
     }
 
+    /// Removes all reserved CSL windows whose end time has elapsed (`end_us <= now_us`).
+    #[inline]
+    pub fn expire_csl_windows(&mut self, now_us: u64) {
+        if self.csl_window_count != 0 {
+            let mut i = 0usize;
+            while i < self.csl_window_count as usize {
+                if self.csl_windows[i].end_us <= now_us {
+                    self.csl_window_count -= 1;
+                    self.csl_windows[i] = self.csl_windows[self.csl_window_count as usize];
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
     /// Removes all reserved CSL windows.
     #[inline]
     pub fn clear_csl_windows(&mut self) {
@@ -855,17 +871,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         }
 
         // 2. Expire past CSL windows in place via swap-remove (O(1) skip when count == 0).
-        if self.csl_window_count != 0 {
-            let mut i = 0usize;
-            while i < self.csl_window_count as usize {
-                if self.csl_windows[i].end_us <= now_us {
-                    self.csl_window_count -= 1;
-                    self.csl_windows[i] = self.csl_windows[self.csl_window_count as usize];
-                } else {
-                    i += 1;
-                }
-            }
-        }
+        self.expire_csl_windows(now_us);
 
         if (self.thread_high.len | self.thread_normal.len | self.zigbee_normal.len) == 0 {
             return ArbiterDecision::Idle;

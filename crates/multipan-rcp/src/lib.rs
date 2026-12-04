@@ -5092,4 +5092,67 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn mac_rx_at_12_consecutive_calls_prune_expired_csl_windows_without_poll_next() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+
+        // Call SPINEL_PROP_MAC_RX_AT 12 consecutive times across advancing timestamps
+        // (exceeding MAX_CSL_WINDOWS = 8) without ever calling poll_next() / poll_tx().
+        // Each window is [now + 1_000, now + 3_000); advancing now by 10_000 us per step
+        // ensures prior windows have expired and must be pruned before reserving the next.
+        let mut last_when_us = 0u64;
+        let duration_us: u32 = 2_000;
+        for i in 0..12u64 {
+            let now_us = 10_000 + i * 10_000;
+            rcp.hal_mut().now_us = now_us;
+            let when_us = now_us + 1_000;
+            last_when_us = when_us;
+
+            let mut payload = [0u8; 13];
+            payload[0..8].copy_from_slice(&when_us.to_le_bytes());
+            payload[8..12].copy_from_slice(&duration_us.to_le_bytes());
+            payload[12] = 15;
+
+            let tid = ((i as u8) % 15) + 1;
+            let resp = rcp
+                .handle_spinel_frame(&spinel_cmd(
+                    Iid::Thread,
+                    tid,
+                    SpinelCmd::PropValueSet,
+                    Some(SpinelProp::MacRxAt),
+                    &payload,
+                ))
+                .unwrap();
+            assert_eq!(
+                decode_spinel_frame(resp.as_bytes()).unwrap().payload,
+                &[SPINEL_STATUS_OK],
+                "MacRxAt call {} must prune expired CSL windows and succeed (not SPINEL_STATUS_NOMEM)",
+                i + 1
+            );
+        }
+
+        // Verify the 12th reserved CSL window [last_when_us, last_when_us + duration_us) is active
+        // by enqueueing an overlapping Zigbee frame and confirming local deferral.
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Zigbee,
+                1,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &[0xCC; 100],
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(resp.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_OK]
+        );
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::DeferredLocal {
+                iid: Iid::Zigbee,
+                retry_after_us: last_when_us + u64::from(duration_us),
+            }
+        );
+    }
 }

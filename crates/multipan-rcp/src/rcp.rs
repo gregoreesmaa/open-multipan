@@ -2008,8 +2008,11 @@ impl<H: RadioHal> MultipanRcp<H> {
                 let Some(end_us) = when_us.checked_add(dur_u64) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
-                if iid == Iid::Thread && self.arbiter.reserve_csl_window(when_us, end_us).is_err() {
-                    return self.reply_status(iid, tid, SPINEL_STATUS_NOMEM);
+                if iid == Iid::Thread {
+                    self.arbiter.expire_csl_windows(now);
+                    if self.arbiter.reserve_csl_window(when_us, end_us).is_err() {
+                        return self.reply_status(iid, tid, SPINEL_STATUS_NOMEM);
+                    }
                 }
                 self.reply_status(iid, tid, SPINEL_STATUS_OK)
             }
@@ -2154,6 +2157,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                             now.saturating_add(period_us)
                         };
                         let end_us = start_us.saturating_add(CSL_DEFAULT_SAMPLE_WINDOW_US);
+                        self.arbiter.expire_csl_windows(now);
                         let _ = self.arbiter.reserve_csl_window(start_us, end_us);
                     }
                 }

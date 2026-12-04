@@ -227,17 +227,30 @@ export class StormShaperCore {
         }
 
         for (const targetState of /** @type {const} */ (['ON', 'OFF'])) {
-            const entries = byPolarity[targetState];
+            if (this._stopped) return;
+            const entries = byPolarity[targetState].filter(
+                (entry) => this._getEpoch(entry.deviceId) === entry.epoch,
+            );
             if (entries.length === 0) continue;
 
             const { selectedGroups, uncovered } = this._planGroupcasts(entries);
 
             for (const { groupId, members } of selectedGroups) {
-                await this._dispatchGroupcast(groupId, targetState, members);
+                if (this._stopped) return;
+                const activeMembers = members.filter(
+                    (entry) => this._getEpoch(entry.deviceId) === entry.epoch,
+                );
+                if (activeMembers.length === 0) continue;
+                if (activeMembers.length < members.length) {
+                    uncovered.push(...activeMembers);
+                    continue;
+                }
+                await this._dispatchGroupcast(groupId, targetState, activeMembers);
             }
 
             for (const entry of uncovered) {
-                if (this._stopped || this._getEpoch(entry.deviceId) !== entry.epoch) continue;
+                if (this._stopped) return;
+                if (this._getEpoch(entry.deviceId) !== entry.epoch) continue;
                 await this._dispatchDirectUnicast(entry);
             }
         }
@@ -279,7 +292,8 @@ export class StormShaperCore {
                     ? this.transport.getGroupMembers(groupId)
                     : undefined;
 
-                if (this.config.requireFullGroupMatch && Array.isArray(knownMembers)) {
+                if (this.config.requireFullGroupMatch) {
+                    if (!Array.isArray(knownMembers) || knownMembers.length === 0) continue;
                     const eligibleIds = new Set(eligible.map((e) => e.deviceId));
                     const allPresent = knownMembers.every((id) => eligibleIds.has(id));
                     if (!allPresent) continue;
@@ -316,6 +330,7 @@ export class StormShaperCore {
      * Send a single Groupcast and schedule the staggered verification sweep.
      */
     async _dispatchGroupcast(groupId, targetState, members) {
+        if (this._stopped) return;
         try {
             await this.transport.sendGroupcast(groupId, targetState);
             this._stats.groupcastsSent += 1;

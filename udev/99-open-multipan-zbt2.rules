@@ -21,9 +21,11 @@
 #    Spinel/HDLC framing and triggering spurious resets.)
 # ------------------------------------------------------------------------------
 # Nabu Casa Connect ZBT-2 (Espressif ESP32-S3 VID 303a, ZBT-2 PID 831a)
-SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="831a", ENV{ID_MM_DEVICE_IGNORE}="1"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="831a", \
+    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
 # Generic Espressif ESP32-S3 Open-MultiPAN development composite PID (303a:4001)
-SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="4001", ENV{ID_MM_DEVICE_IGNORE}="1"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="4001", \
+    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
 
 # ------------------------------------------------------------------------------
 # 2. Stable symlinks & permissions for Nabu Casa Connect ZBT-2 (303a:831a)

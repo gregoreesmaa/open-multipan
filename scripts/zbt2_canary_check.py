@@ -149,6 +149,18 @@ def _find_column(fieldnames: Sequence[str], candidates: Sequence[str]) -> Option
     return None
 
 
+def _find_all_columns(fieldnames: Sequence[str], candidates: Sequence[str]) -> List[str]:
+    lower_map: Dict[str, str] = {name.strip().lower(): name for name in fieldnames}
+    found: List[str] = []
+    for cand in candidates:
+        if cand in lower_map:
+            found.append(lower_map[cand])
+    return found
+
+
+MISSING_NUMERIC_SENTINELS = frozenset({"", "na", "n/a", "nan", "none", "null", "-"})
+
+
 def _parse_timestamp_seconds(raw: str) -> float:
     text = raw.strip()
     if not text:
@@ -168,12 +180,21 @@ def _parse_optional_float(raw: Optional[str]) -> Optional[float]:
     if raw is None:
         return None
     text = raw.strip()
-    if not text or text.lower() in {"na", "n/a", "nan", "none", "null", "-"}:
+    if text.lower() in MISSING_NUMERIC_SENTINELS:
         return None
-    val = float(text)
+    try:
+        val = float(text)
+    except ValueError:
+        return None
     if math.isnan(val) or math.isinf(val):
         return None
     return val
+
+
+def _is_malformed_numeric(raw: Optional[str], parsed: Optional[object]) -> bool:
+    if parsed is not None or raw is None:
+        return False
+    return raw.strip().lower() not in MISSING_NUMERIC_SENTINELS
 
 
 def _parse_optional_int(raw: Optional[str]) -> Optional[int]:
@@ -284,7 +305,7 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
         time_col = _find_column(reader.fieldnames, TIME_COLUMNS)
         rss_col = _find_column(reader.fieldnames, RSS_COLUMNS)
         fd_col = _find_column(reader.fieldnames, FD_COLUMNS)
-        rtt_col = _find_column(reader.fieldnames, RTT_COLUMNS)
+        rtt_cols = _find_all_columns(reader.fieldnames, RTT_COLUMNS)
         dropout_col = _find_column(reader.fieldnames, DROPOUT_COUNT_COLUMNS)
         state_col = _find_column(reader.fieldnames, THREAD_STATE_COLUMNS)
         ping_ok_col = _find_column(reader.fieldnames, PING_OK_COLUMNS)
@@ -297,6 +318,7 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
         explicit_dropouts: List[int] = []
         unhealthy_state_rows = 0
         ping_fail_rows = 0
+        negative_rtt_failures = 0
         sample_count = 0
 
         for row_idx, row in enumerate(reader, start=2):
@@ -313,23 +335,38 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
                     reasons.append(f"Row {row_idx}: unparseable timestamp {row.get(time_col)!r}")
 
             if rss_col is not None:
-                rss_val = _parse_optional_float(row.get(rss_col))
-                if rss_val is not None and ts_val is not None:
+                rss_raw = row.get(rss_col)
+                rss_val = _parse_optional_float(rss_raw)
+                if _is_malformed_numeric(rss_raw, rss_val):
+                    reasons.append(f"Row {row_idx}: malformed numeric value {rss_raw!r} in `{rss_col}`")
+                elif rss_val is not None and ts_val is not None:
                     rss_pairs.append((ts_val, rss_val))
 
             if fd_col is not None:
-                fd_val = _parse_optional_int(row.get(fd_col))
-                if fd_val is not None:
+                fd_raw = row.get(fd_col)
+                fd_val = _parse_optional_int(fd_raw)
+                if _is_malformed_numeric(fd_raw, fd_val):
+                    reasons.append(f"Row {row_idx}: malformed numeric value {fd_raw!r} in `{fd_col}`")
+                elif fd_val is not None:
                     fd_values.append(fd_val)
 
-            if rtt_col is not None:
-                rtt_val = _parse_optional_float(row.get(rtt_col))
-                if rtt_val is not None:
-                    rtt_values.append(rtt_val)
+            for rtt_col in rtt_cols:
+                rtt_raw = row.get(rtt_col)
+                rtt_val = _parse_optional_float(rtt_raw)
+                if _is_malformed_numeric(rtt_raw, rtt_val):
+                    reasons.append(f"Row {row_idx}: malformed numeric value {rtt_raw!r} in `{rtt_col}`")
+                elif rtt_val is not None:
+                    if rtt_val < 0.0:
+                        negative_rtt_failures += 1
+                    else:
+                        rtt_values.append(rtt_val)
 
             if dropout_col is not None:
-                d_val = _parse_optional_int(row.get(dropout_col))
-                if d_val is not None:
+                d_raw = row.get(dropout_col)
+                d_val = _parse_optional_int(d_raw)
+                if _is_malformed_numeric(d_raw, d_val):
+                    reasons.append(f"Row {row_idx}: malformed numeric value {d_raw!r} in `{dropout_col}`")
+                elif d_val is not None:
                     explicit_dropouts.append(d_val)
 
             if state_col is not None:
@@ -343,8 +380,11 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
                     ping_fail_rows += 1
 
             if ping_loss_col is not None:
-                loss_val = _parse_optional_float(row.get(ping_loss_col))
-                if loss_val is not None and loss_val > 0.0:
+                loss_raw = row.get(ping_loss_col)
+                loss_val = _parse_optional_float(loss_raw)
+                if _is_malformed_numeric(loss_raw, loss_val):
+                    reasons.append(f"Row {row_idx}: malformed numeric value {loss_raw!r} in `{ping_loss_col}`")
+                elif loss_val is not None and loss_val > 0.0:
                     ping_fail_rows += 1
 
     if sample_count < 2:
@@ -375,6 +415,8 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
         dropout_details.append(f"unhealthy `{state_col}` rows={unhealthy_state_rows}")
     if ping_ok_col is not None or ping_loss_col is not None:
         dropout_details.append(f"failed ping rows={ping_fail_rows}")
+    if negative_rtt_failures > 0:
+        dropout_details.append(f"negative RTT ping failures={negative_rtt_failures}")
 
     if not dropout_details:
         thread_dropouts = 0
@@ -383,7 +425,7 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
             "Missing Thread health/dropout column (expected thread_dropouts, thread_state, ping_ok, or ping_loss_pct)"
         )
     else:
-        thread_dropouts = max(explicit_count, unhealthy_state_rows, ping_fail_rows)
+        thread_dropouts = max(explicit_count, unhealthy_state_rows, ping_fail_rows + negative_rtt_failures)
         dropouts_pass = thread_dropouts <= thresholds.max_dropouts
         if not dropouts_pass:
             reasons.append(
@@ -437,9 +479,10 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
     rtt_min = min(rtt_values) if rtt_values else None
     rtt_p50 = _percentile(rtt_values, 50.0)
     rtt_p95 = _percentile(rtt_values, 95.0)
+    all_p99_cols = bool(rtt_cols) and all("p99" in col.lower() for col in rtt_cols)
     rtt_p99 = (
         max(rtt_values)
-        if (rtt_col is not None and "p99" in rtt_col.lower() and rtt_values)
+        if (all_p99_cols and rtt_values)
         else _percentile(rtt_values, 99.0)
     )
     rtt_max = max(rtt_values) if rtt_values else None
@@ -677,6 +720,97 @@ def run_self_test() -> int:
         _write_csv(short_csv, header, [rows[0]])
         res_short = evaluate_csv(short_csv)
         check("nogo_single_sample", res_short.go is False)
+
+        # 8. run_soak.sh dual-SED schema: -1 in sed1_rtt_ms or sed2_rtt_ms -> NO-GO (thread_dropouts > 0)
+        soak_header = [
+            "timestamp",
+            "leader_rss_kb",
+            "leader_fds",
+            "leader_state",
+            "sed1_rtt_ms",
+            "sed2_rtt_ms",
+        ]
+        soak_rows = [
+            [
+                (base + dt.timedelta(minutes=5 * i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                18400 + i,
+                24,
+                "leader",
+                "15.0",
+                "18.0",
+            ]
+            for i in range(10)
+        ]
+
+        neg_sed1_csv = root / "soak_neg_sed1.csv"
+        neg_sed1_rows = [list(r) for r in soak_rows]
+        neg_sed1_rows[4][4] = "-1"
+        _write_csv(neg_sed1_csv, soak_header, neg_sed1_rows)
+        res_neg_sed1 = evaluate_csv(neg_sed1_csv)
+        check(
+            "nogo_negative_rtt_sed1",
+            res_neg_sed1.go is False
+            and not res_neg_sed1.dropouts_pass
+            and res_neg_sed1.thread_dropouts == 1
+            and (res_neg_sed1.rtt_min_ms or -1.0) >= 0.0,
+            f"dropouts={res_neg_sed1.thread_dropouts}, rtt_min={res_neg_sed1.rtt_min_ms}",
+        )
+
+        neg_sed2_csv = root / "soak_neg_sed2.csv"
+        neg_sed2_rows = [list(r) for r in soak_rows]
+        neg_sed2_rows[6][5] = "-1"
+        _write_csv(neg_sed2_csv, soak_header, neg_sed2_rows)
+        res_neg_sed2 = evaluate_csv(neg_sed2_csv)
+        check(
+            "nogo_negative_rtt_sed2",
+            res_neg_sed2.go is False
+            and not res_neg_sed2.dropouts_pass
+            and res_neg_sed2.thread_dropouts == 1
+            and (res_neg_sed2.rtt_min_ms or -1.0) >= 0.0,
+            f"dropouts={res_neg_sed2.thread_dropouts}, rtt_min={res_neg_sed2.rtt_min_ms}",
+        )
+
+        # 9. 100% failed pings (-1 everywhere) must NEVER produce GO
+        all_fail_csv = root / "soak_all_ping_fail.csv"
+        all_fail_rows = [[r[0], r[1], r[2], r[3], "-1", "-1"] for r in soak_rows]
+        _write_csv(all_fail_csv, soak_header, all_fail_rows)
+        res_all_fail = evaluate_csv(all_fail_csv)
+        check(
+            "nogo_all_pings_failed",
+            res_all_fail.go is False
+            and not res_all_fail.dropouts_pass
+            and res_all_fail.thread_dropouts == 20
+            and res_all_fail.rtt_count == 0
+            and not res_all_fail.rtt_pass,
+            f"dropouts={res_all_fail.thread_dropouts}, rtt_count={res_all_fail.rtt_count}",
+        )
+
+        # 10. Spike in sed2_rtt_ms while sed1_rtt_ms stays fast -> caught & NO-GO
+        sed2_spike_csv = root / "soak_sed2_spike.csv"
+        sed2_spike_rows = [list(r) for r in soak_rows]
+        sed2_spike_rows[-1][5] = "240.0"
+        _write_csv(sed2_spike_csv, soak_header, sed2_spike_rows)
+        res_sed2_spike = evaluate_csv(sed2_spike_csv)
+        check(
+            "nogo_sed2_rtt_spike_when_sed1_fast",
+            res_sed2_spike.go is False
+            and not res_sed2_spike.rtt_pass
+            and res_sed2_spike.rtt_count == 20
+            and (res_sed2_spike.rtt_p99_ms or 0.0) >= 150.0,
+            f"p99={res_sed2_spike.rtt_p99_ms}, count={res_sed2_spike.rtt_count}",
+        )
+
+        # 11. Malformed numeric cell handled gracefully without traceback -> NO-GO
+        malformed_csv = root / "soak_malformed_cell.csv"
+        malformed_rows = [list(r) for r in soak_rows]
+        malformed_rows[3][4] = "not_a_float"
+        _write_csv(malformed_csv, soak_header, malformed_rows)
+        res_malformed = evaluate_csv(malformed_csv)
+        check(
+            "nogo_malformed_numeric_cell_no_crash",
+            res_malformed.go is False and any("malformed numeric value" in r for r in res_malformed.reasons),
+            f"reasons={res_malformed.reasons}",
+        )
 
     if failures:
         print(f"\nSelf-test FAILED ({len(failures)} failure(s)).", file=sys.stderr)
