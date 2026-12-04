@@ -39,6 +39,12 @@ impl Aes128 {
         *self.raw_key
     }
 
+    /// Constant-time comparison against a 16-byte key.
+    #[inline]
+    pub fn matches_key(&self, key: &[u8; 16]) -> bool {
+        bool::from(self.raw_key.ct_eq(key))
+    }
+
     /// Encrypt a single 16-byte block in place.
     #[inline]
     pub fn encrypt_block(&self, block: &mut [u8; 16]) {
@@ -291,7 +297,7 @@ fn cbc_absorb_two_aad(aes: &Aes128, mut cbc: [u8; 16], aad1: &[u8], aad2: &[u8])
 
 /// Write `mic_len` (`4`, `8`, or `16`) bytes of `tag ^ s0` directly into `mic_out`.
 #[inline(always)]
-fn write_mic(tag: [u8; 16], s0: [u8; 16], mic_len: usize, mic_out: &mut [u8]) {
+fn write_mic(tag: &[u8; 16], s0: &[u8; 16], mic_len: usize, mic_out: &mut [u8]) {
     for i in 0..mic_len {
         mic_out[i] = tag[i] ^ s0[i];
     }
@@ -299,39 +305,38 @@ fn write_mic(tag: [u8; 16], s0: [u8; 16], mic_len: usize, mic_out: &mut [u8]) {
 
 /// Constant-time verification of `mic.len()` (`4`, `8`, or `16`) bytes of `tag ^ s0` against `mic`.
 #[inline(always)]
-fn verify_mic_ct(tag: [u8; 16], s0: [u8; 16], mic: &[u8]) -> bool {
+fn verify_mic_ct(tag: &[u8; 16], s0: &[u8; 16], mic: &[u8]) -> bool {
     let mut expected = [0u8; 16];
     for i in 0..mic.len() {
         expected[i] = tag[i] ^ s0[i];
     }
-    bool::from(expected[..mic.len()].ct_eq(mic))
+    let ok = bool::from(expected[..mic.len()].ct_eq(mic));
+    expected.zeroize();
+    ok
 }
 
-/// XOR `data` in place with AES-CTR keystream starting at `counter`, pairing
-/// `(A_i, A_{i+1})` via `encrypt_two_blocks` whenever `remaining >= 17` bytes.
+/// XOR `data` in place with AES-CTR keystream starting at `counter`, batching
+/// up to 8 blocks per backend `encrypt_blocks` call.
 fn ctr_crypt_from(aes: &Aes128, a_base: [u8; 16], mut data: &mut [u8], mut counter: u16) {
-    while data.len() >= 17 {
-        let (ks0, ks1) = aes.encrypt_two_blocks(
-            ctr_block(a_base, counter),
-            ctr_block(a_base, counter.wrapping_add(1)),
-        );
-        let (first, rest) = data.split_at_mut(16);
-        for (dst, &k) in first.iter_mut().zip(ks0.iter()) {
-            *dst ^= k;
+    let mut blocks = [GenericArray::from([0u8; 16]); 8];
+    while !data.is_empty() {
+        let num_blocks = data.len().div_ceil(16).min(8);
+        for (i, block) in blocks[..num_blocks].iter_mut().enumerate() {
+            *block = GenericArray::from(ctr_block(a_base, counter.wrapping_add(i as u16)));
         }
-        let take = rest.len().min(16);
-        let (second, tail) = rest.split_at_mut(take);
-        for (dst, &k) in second.iter_mut().zip(ks1.iter()) {
-            *dst ^= k;
+        aes.cipher.encrypt_blocks(&mut blocks[..num_blocks]);
+        for block in &blocks[..num_blocks] {
+            let take = data.len().min(16);
+            let (chunk, rest) = data.split_at_mut(take);
+            for (dst, &k) in chunk.iter_mut().zip(block.iter()) {
+                *dst ^= k;
+            }
+            data = rest;
         }
-        data = tail;
-        counter = counter.wrapping_add(2);
+        counter = counter.wrapping_add(num_blocks as u16);
     }
-    if !data.is_empty() {
-        let ks = aes.encrypt_block_val(ctr_block(a_base, counter));
-        for (dst, &k) in data.iter_mut().zip(ks.iter()) {
-            *dst ^= k;
-        }
+    for block in &mut blocks {
+        block.as_mut_slice().zeroize();
     }
 }
 
@@ -365,7 +370,7 @@ pub fn ccm_star_encrypt_with_cipher(
     // Hot path: EncMic* with non-empty payload — pair CBC-MAC and CTR keystream blocks.
     if sec_level.is_encrypted() && mic_len > 0 && !payload.is_empty() {
         let b0 = build_b0(a_base, !aad.is_empty(), mic_len, payload.len() as u16);
-        let (mut cbc, s0) = aes.encrypt_two_blocks(b0, a_base);
+        let (mut cbc, mut s0) = aes.encrypt_two_blocks(b0, a_base);
 
         let mut ks = if !aad.is_empty() {
             cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
@@ -397,7 +402,10 @@ pub fn ccm_star_encrypt_with_cipher(
             *b = pt ^ ks[i];
         }
         aes.encrypt_block(&mut cbc);
-        write_mic(cbc, s0, mic_len, mic_out);
+        write_mic(&cbc, &s0, mic_len, mic_out);
+        cbc.zeroize();
+        s0.zeroize();
+        ks.zeroize();
         return Ok(mic_len);
     }
 
@@ -410,7 +418,7 @@ pub fn ccm_star_encrypt_with_cipher(
             !aad.is_empty() || !payload.is_empty()
         };
         let b0 = build_b0(a_base, has_aad, mic_len, 0);
-        let (mut cbc, s0) = aes.encrypt_two_blocks(b0, a_base);
+        let (mut cbc, mut s0) = aes.encrypt_two_blocks(b0, a_base);
         if sec_level.is_encrypted() {
             if !aad.is_empty() {
                 cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
@@ -424,7 +432,9 @@ pub fn ccm_star_encrypt_with_cipher(
                 cbc = cbc_absorb_two_aad(aes, cbc, aad, payload);
             }
         }
-        write_mic(cbc, s0, mic_len, mic_out);
+        write_mic(&cbc, &s0, mic_len, mic_out);
+        cbc.zeroize();
+        s0.zeroize();
         return Ok(mic_len);
     }
 
@@ -491,7 +501,7 @@ pub fn ccm_star_decrypt_with_cipher(
     // Hot path: EncMic* with non-empty payload — fuse CTR decryption and CBC-MAC authentication.
     if sec_level.is_encrypted() && mic_len > 0 && !payload.is_empty() {
         let b0 = build_b0(a_base, !aad.is_empty(), mic_len, payload.len() as u16);
-        let (mut cbc, s0) = aes.encrypt_two_blocks(b0, a_base);
+        let (mut cbc, mut s0) = aes.encrypt_two_blocks(b0, a_base);
 
         let mut ks = if !aad.is_empty() {
             cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
@@ -523,7 +533,11 @@ pub fn ccm_star_decrypt_with_cipher(
             *b = pt;
         }
         aes.encrypt_block(&mut cbc);
-        if !verify_mic_ct(cbc, s0, mic) {
+        let ok = verify_mic_ct(&cbc, &s0, mic);
+        cbc.zeroize();
+        s0.zeroize();
+        ks.zeroize();
+        if !ok {
             payload.zeroize();
             return Err(CcmError::AuthFailed);
         }
@@ -537,7 +551,7 @@ pub fn ccm_star_decrypt_with_cipher(
             !aad.is_empty() || !payload.is_empty()
         };
         let b0 = build_b0(a_base, has_aad, mic_len, 0);
-        let (mut cbc, s0) = aes.encrypt_two_blocks(b0, a_base);
+        let (mut cbc, mut s0) = aes.encrypt_two_blocks(b0, a_base);
         if sec_level.is_encrypted() {
             if !aad.is_empty() {
                 cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
@@ -551,7 +565,10 @@ pub fn ccm_star_decrypt_with_cipher(
                 cbc = cbc_absorb_two_aad(aes, cbc, aad, payload);
             }
         }
-        if !verify_mic_ct(cbc, s0, mic) {
+        let ok = verify_mic_ct(&cbc, &s0, mic);
+        cbc.zeroize();
+        s0.zeroize();
+        if !ok {
             return Err(CcmError::AuthFailed);
         }
         return Ok(());
@@ -877,6 +894,10 @@ mod tests {
         ];
         let aes = Aes128::new(&key);
         assert_eq!(aes.raw_key(), key);
+        assert!(aes.matches_key(&key));
+        let mut wrong_key = key;
+        wrong_key[15] ^= 0x01;
+        assert!(!aes.matches_key(&wrong_key));
 
         // Exercise multi-block AAD + multi-block payload to cover CBC-MAC and CTR loops.
         let aad = [0xA1u8; 37];
@@ -996,6 +1017,111 @@ mod tests {
                 aes.ccm_star_decrypt(&nonce, &aad, &mut buf[..len], &mic[..mic_len], level)
                     .unwrap();
                 assert_eq!(&buf[..len], &full_plain[..len]);
+            }
+        }
+    }
+
+    #[test]
+    fn ccm_star_empty_and_boundary_aad_all_levels() {
+        let key: [u8; 16] = [
+            0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78, 0x87, 0x96, 0xa5, 0xb4, 0xc3, 0xd2,
+            0xe1, 0xf0,
+        ];
+        let aes = Aes128::new(&key);
+        let mut full_aad = [0u8; 31];
+        for (i, b) in full_aad.iter_mut().enumerate() {
+            *b = ((i * 19 + 7) & 0xFF) as u8;
+        }
+        let mut full_plain = [0u8; 145];
+        for (i, b) in full_plain.iter_mut().enumerate() {
+            *b = ((i * 41 + 3) & 0xFF) as u8;
+        }
+
+        for level_raw in 0u8..=7 {
+            let level = SecurityLevel::from_u8(level_raw).unwrap();
+            let nonce = build_nonce(0x1122_3344_5566_7788, 0x0000_0099, level);
+
+            for &aad_len in &[0usize, 1, 14, 15, 30, 31] {
+                let aad = &full_aad[..aad_len];
+                for &payload_len in &[0usize, 1, 16, 17, 128, 129, 145] {
+                    let mut buf = [0u8; 145];
+                    buf[..payload_len].copy_from_slice(&full_plain[..payload_len]);
+                    let mut mic = [0u8; 16];
+
+                    let mic_len = aes
+                        .ccm_star_encrypt(&nonce, aad, &mut buf[..payload_len], level, &mut mic)
+                        .unwrap();
+                    assert_eq!(mic_len, level.mic_len());
+
+                    if level.is_encrypted() && payload_len > 0 {
+                        // Verify CTR keystream against single-block reference (including >8-block batches).
+                        let mut ref_ct = [0u8; 145];
+                        ref_ct[..payload_len].copy_from_slice(&full_plain[..payload_len]);
+                        let mut counter: u16 = 1;
+                        let mut off = 0;
+                        while off < payload_len {
+                            let mut ctr = [0u8; 16];
+                            ctr[0] = 0x01;
+                            ctr[1..14].copy_from_slice(&nonce);
+                            ctr[14..16].copy_from_slice(&counter.to_be_bytes());
+                            aes.encrypt_block(&mut ctr);
+                            let take = (payload_len - off).min(16);
+                            for j in 0..take {
+                                ref_ct[off + j] ^= ctr[j];
+                            }
+                            off += take;
+                            counter = counter.wrapping_add(1);
+                        }
+                        assert_eq!(&buf[..payload_len], &ref_ct[..payload_len]);
+                    } else {
+                        assert_eq!(&buf[..payload_len], &full_plain[..payload_len]);
+                    }
+
+                    if mic_len > 0 {
+                        let mut bad_mic = mic;
+                        bad_mic[0] ^= 0x01;
+                        let mut copy = buf;
+                        assert_eq!(
+                            aes.ccm_star_decrypt(
+                                &nonce,
+                                aad,
+                                &mut copy[..payload_len],
+                                &bad_mic[..mic_len],
+                                level,
+                            ),
+                            Err(CcmError::AuthFailed)
+                        );
+                        if level.is_encrypted() {
+                            assert!(copy[..payload_len].iter().all(|&b| b == 0));
+                        }
+
+                        if aad_len > 0 {
+                            let mut bad_aad = full_aad;
+                            bad_aad[aad_len - 1] ^= 0x80;
+                            let mut copy2 = buf;
+                            assert_eq!(
+                                aes.ccm_star_decrypt(
+                                    &nonce,
+                                    &bad_aad[..aad_len],
+                                    &mut copy2[..payload_len],
+                                    &mic[..mic_len],
+                                    level,
+                                ),
+                                Err(CcmError::AuthFailed)
+                            );
+                        }
+                    }
+
+                    aes.ccm_star_decrypt(
+                        &nonce,
+                        aad,
+                        &mut buf[..payload_len],
+                        &mic[..mic_len],
+                        level,
+                    )
+                    .unwrap();
+                    assert_eq!(&buf[..payload_len], &full_plain[..payload_len]);
+                }
             }
         }
     }

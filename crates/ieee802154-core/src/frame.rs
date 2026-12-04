@@ -11,6 +11,7 @@ use crate::aes_ccm::{
     build_nonce, ccm_star_encrypt, ccm_star_encrypt_with_cipher, Aes128, CcmError, SecurityLevel,
 };
 use crate::crc::{ieee802154_fcs, verify_ieee802154_fcs};
+use zeroize::Zeroize;
 
 /// Maximum IEEE 802.15.4 PHY PSDU length (127 bytes, including 2-byte FCS).
 pub const MAX_PSDU_LEN: usize = 127;
@@ -900,11 +901,17 @@ pub fn build_imm_ack(seq: u8, frame_pending: bool) -> [u8; 5] {
 }
 
 /// Optional security parameters for an IEEE 802.15.4-2015 Enhanced Acknowledgment.
-#[derive(Clone, Copy)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EnhAckSecurity {
     pub key: [u8; 16],
     pub source_ext_addr: u64,
     pub aux_security: AuxSecurityHeader,
+}
+
+impl Drop for EnhAckSecurity {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 impl core::fmt::Debug for EnhAckSecurity {

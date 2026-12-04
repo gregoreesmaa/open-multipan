@@ -197,22 +197,22 @@ pub enum SpinelProp {
     MacSrcMatchEnabled,
     MacSrcMatchShortEntries,
     MacSrcMatchExtEntries,
-    /// `SPINEL_PROP_RADIO_CAPS` (`104` / `0x68`): OpenThread `OT_RADIO_CAPS_*` bitmask (`i`).
+    /// `SPINEL_PROP_RADIO_CAPS` (`4619` / `0x120B`): OpenThread `OT_RADIO_CAPS_*` bitmask (`i`).
     RadioCaps,
     StreamRaw,
-    /// `SPINEL_PROP_RCP_MAC_KEY` (`4608` / `0x1200`).
+    /// `SPINEL_PROP_RCP_MAC_KEY` (`2048` / `0x0800`).
     RcpMacKey,
-    /// `SPINEL_PROP_RCP_MAC_FRAME_COUNTER` (`4609` / `0x1201`).
+    /// `SPINEL_PROP_RCP_MAC_FRAME_COUNTER` (`2049` / `0x0801`).
     RcpMacFrameCounter,
-    /// `SPINEL_PROP_RCP_TIMESTAMP` (`4610` / `0x1202`).
+    /// `SPINEL_PROP_RCP_TIMESTAMP` (`2050` / `0x0802`).
     RcpTimestamp,
-    /// `SPINEL_PROP_RCP_CSL_ACCURACY` (`4612` / `0x1204`).
+    /// `SPINEL_PROP_RCP_CSL_ACCURACY` (`2052` / `0x0804`).
     RcpCslAccuracy,
-    /// `SPINEL_PROP_RCP_CSL_UNCERTAINTY` (`4613` / `0x1205`).
+    /// `SPINEL_PROP_RCP_CSL_UNCERTAINTY` (`2053` / `0x0805`).
     RcpCslUncertainty,
-    /// `SPINEL_PROP_RCP_API_VERSION` (`4619` / `0x120B`).
+    /// `SPINEL_PROP_RCP_API_VERSION` (`176` / `0xB0`).
     RcpApiVersion,
-    /// `SPINEL_PROP_RCP_MIN_HOST_API_VERSION` (`4620` / `0x120C`).
+    /// `SPINEL_PROP_RCP_MIN_HOST_API_VERSION` (`177` / `0xB1`).
     RcpMinHostApiVersion,
     /// `SPINEL_PROP_THREAD_CHILD_COUNT_MAX` (`0x1508`).
     MaxChildren,
@@ -1174,29 +1174,37 @@ mod tests {
 
     #[test]
     fn spinel_startup_and_unknown_properties_roundtrip() {
-        let props = [
-            SpinelProp::NcpVersion,
-            SpinelProp::InterfaceType,
-            SpinelProp::HwAddr,
-            SpinelProp::PhyEnabled,
-            SpinelProp::PhyChanSupported,
-            SpinelProp::PhyTxPower,
-            SpinelProp::PhyRxSensitivity,
-            SpinelProp::PhyRegionCode,
-            SpinelProp::MacRawStreamEnabled,
-            SpinelProp::MacPromiscuousMode,
-            SpinelProp::RadioCaps,
-            SpinelProp::RcpMacKey,
-            SpinelProp::RcpMacFrameCounter,
-            SpinelProp::RcpTimestamp,
-            SpinelProp::RcpCslAccuracy,
-            SpinelProp::RcpCslUncertainty,
-            SpinelProp::RcpApiVersion,
-            SpinelProp::RcpMinHostApiVersion,
-            SpinelProp::Unknown(0x3F01),
-            SpinelProp::Unknown(0x001F_1234),
+        let props: &[(SpinelProp, u32)] = &[
+            (SpinelProp::NcpVersion, 2),
+            (SpinelProp::InterfaceType, 3),
+            (SpinelProp::HwAddr, 8),
+            (SpinelProp::PhyEnabled, 32),
+            (SpinelProp::PhyChanSupported, 34),
+            (SpinelProp::PhyCcaThreshold, 36),
+            (SpinelProp::PhyTxPower, 37),
+            (SpinelProp::PhyRssi, 38),
+            (SpinelProp::PhyRxSensitivity, 39),
+            (SpinelProp::PhyRegionCode, 41),
+            (SpinelProp::MacRawStreamEnabled, 55),
+            (SpinelProp::MacPromiscuousMode, 56),
+            (SpinelProp::MacRxOnWhenIdle, 59),
+            (SpinelProp::RcpApiVersion, 176),
+            (SpinelProp::RcpMinHostApiVersion, 177),
+            (SpinelProp::RcpMacKey, 0x0800),
+            (SpinelProp::RcpMacFrameCounter, 0x0801),
+            (SpinelProp::RcpTimestamp, 0x0802),
+            (SpinelProp::RcpCslAccuracy, 0x0804),
+            (SpinelProp::RcpCslUncertainty, 0x0805),
+            (SpinelProp::RadioCaps, 0x120B),
+            (SpinelProp::MacSrcMatchEnabled, 0x1303),
+            (SpinelProp::MacSrcMatchShortEntries, 0x1304),
+            (SpinelProp::MacSrcMatchExtEntries, 0x1305),
+            (SpinelProp::Unknown(0x3F01), 0x3F01),
+            (SpinelProp::Unknown(0x001F_1234), 0x001F_1234),
         ];
-        for prop in props {
+        for &(prop, expected_id) in props {
+            assert_eq!(prop.to_u32(), expected_id);
+            assert_eq!(SpinelProp::from_u32(expected_id), prop);
             let frame = SpinelFrame {
                 header: SpinelHeader::new(Iid::Thread, 9),
                 cmd: SpinelCmd::PropValueGet,
@@ -1207,7 +1215,6 @@ mod tests {
             let len = encode_spinel_frame(&frame, &mut raw).unwrap();
             let decoded = decode_spinel_frame(&raw[..len]).unwrap();
             assert_eq!(decoded, frame);
-            assert_eq!(SpinelProp::from_u32(prop.to_u32()), prop);
         }
     }
 

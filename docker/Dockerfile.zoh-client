@@ -3,7 +3,7 @@ FROM node:22-slim
 WORKDIR /opt/zoh-harness
 
 RUN npm init -y >/dev/null 2>&1 \
-    && npm install --omit=dev zigbee-herdsman
+    && npm install --omit=dev zigbee-herdsman@^11
 
 COPY docker/run_zoh.mjs /opt/zoh-harness/run_zoh.mjs
 

@@ -5,4 +5,4 @@ contact_links:
     about: Read the deep dive into same-channel MultiPAN, BCMATCH Enh-Ack, and O(1) source matching.
   - name: Contributing & Hardware Bring-Up Guide
     url: https://github.com/gregoreesmaa/open-multipan/blob/main/CONTRIBUTING.md
-    about: Guidelines for zero-dependency no_std contributions and RadioHal implementation.
+    about: Guidelines for minimal-dependency no_std contributions and RadioHal implementation.

@@ -7,6 +7,8 @@
 //! - Storm Shaper with 2s token-bucket NWK broadcast limiter, 100 ms multi-bulb Groupcast
 //!   coalescer, state-aware deduplication, and paced APS unicast queue with bounded retries.
 
+#![forbid(unsafe_code)]
+
 pub mod aps_zcl;
 pub(crate) mod fxhash;
 pub mod host;

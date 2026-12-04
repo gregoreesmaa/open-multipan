@@ -964,11 +964,11 @@ fn feed_host_bytes_impl<const MAX_FRAME: usize>(
             //    targeting another IID is rewritten to the sender's own `port.iid()`.
             let res = if frame.len() > 1 && (frame[1] == SPINEL_CMD_RESET || frame[1] >= 0x80) {
                 match decode_uint21(&frame[1..]) {
-                    Some((cmd, _)) if cmd == u32::from(SPINEL_CMD_RESET) && MAX_FRAME >= 3 => {
+                    Some((cmd, _)) if cmd == u32::from(SPINEL_CMD_RESET) => {
                         let normalized = [stamped_hdr, SPINEL_CMD_RESET, SPINEL_RESET_STACK];
                         push_frame(&normalized)
                     }
-                    Some((cmd, _)) if cmd == SPINEL_CMD_SOFT_RESET_IID && MAX_FRAME >= 4 => {
+                    Some((cmd, _)) if cmd == SPINEL_CMD_SOFT_RESET_IID => {
                         let normalized = [
                             stamped_hdr,
                             SPINEL_CMD_SOFT_RESET_IID_WIRE[0],
@@ -1078,17 +1078,15 @@ fn poll_pending_soft_reset_frame_slow(
 ) -> Result<Option<(HostPort, usize)>, RingError> {
     for port in [HostPort::Thread, HostPort::Zigbee] {
         let idx = port.index();
-        if pending_soft_reset[idx].load(Ordering::Relaxed)
-            && pending_soft_reset[idx].swap(false, Ordering::AcqRel)
-        {
+        if pending_soft_reset[idx].load(Ordering::Acquire) {
             let reset_frame = port.soft_reset_frame();
             if out.len() < reset_frame.len() {
-                pending_soft_reset[idx].store(true, Ordering::Release);
                 return Err(RingError::BufferTooSmall {
                     needed: reset_frame.len(),
                 });
             }
             out[..reset_frame.len()].copy_from_slice(&reset_frame);
+            pending_soft_reset[idx].swap(false, Ordering::AcqRel);
             return Ok(Some((port, reset_frame.len())));
         }
     }
@@ -1116,17 +1114,11 @@ fn poll_pending_soft_reset_hdlc_slow(
 ) -> Result<Option<(HostPort, usize)>, HdlcEncodeError> {
     for port in [HostPort::Thread, HostPort::Zigbee] {
         let idx = port.index();
-        if pending_soft_reset[idx].load(Ordering::Relaxed)
-            && pending_soft_reset[idx].swap(false, Ordering::AcqRel)
-        {
+        if pending_soft_reset[idx].load(Ordering::Acquire) {
             let reset_frame = port.soft_reset_frame();
-            match HdlcEncoder::encode(&reset_frame, out) {
-                Ok(encoded) => return Ok(Some((port, encoded))),
-                Err(err) => {
-                    pending_soft_reset[idx].store(true, Ordering::Release);
-                    return Err(err);
-                }
-            }
+            let encoded = HdlcEncoder::encode(&reset_frame, out)?;
+            pending_soft_reset[idx].swap(false, Ordering::AcqRel);
+            return Ok(Some((port, encoded)));
         }
     }
     Ok(None)

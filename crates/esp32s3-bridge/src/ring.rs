@@ -847,10 +847,11 @@ impl<const N: usize> SpscProducer<'_, N> {
     }
 
     #[inline]
-    fn record_producer_peak(&self, candidate: usize, tail: usize) {
+    fn record_producer_peak(&mut self, candidate: usize, tail: usize) {
         let prev_peak = self.ring.producer.0.peak_used.load(Ordering::Relaxed);
         if candidate > prev_peak {
-            let real_head = self.ring.head.0.load(Ordering::Relaxed);
+            let real_head = self.ring.head.0.load(Ordering::Acquire);
+            self.cached_head = real_head;
             let real_used = SpscRing::<N>::distance(real_head, tail).min(N);
             self.ring.record_peak(real_used);
         }

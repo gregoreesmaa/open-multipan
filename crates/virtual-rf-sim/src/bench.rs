@@ -1,4 +1,4 @@
-//! Zero-dependency release-mode micro-benchmark suite for Open-MultiPAN hot paths.
+//! Self-contained release-mode micro-benchmark suite (no external benchmark framework) for Open-MultiPAN hot paths.
 //!
 //! Invoked via `cargo run --release -p virtual-rf-sim -- --bench`.
 

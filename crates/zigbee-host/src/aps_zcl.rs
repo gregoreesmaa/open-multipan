@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 use ieee802154_core::aes_ccm::{
     ccm_star_decrypt, ccm_star_encrypt, Aes128, CcmError, SecurityLevel,
 };
+use zeroize::Zeroize;
 
 use crate::nwk::{build_zigbee_nonce, NwkAuxSecHeader, NwkError, ZigbeeKeyType};
 
@@ -674,9 +675,9 @@ fn hmac_aes_mmo_byte(key: &[u8; 16], tag: u8) -> [u8; 16] {
     let mut inner_hash = aes_mmo_hash(&inner_input);
     outer_input[16..32].copy_from_slice(&inner_hash);
     let out = aes_mmo_hash(&outer_input);
-    zeroize_bytes(&mut inner_input);
-    zeroize_bytes(&mut outer_input);
-    zeroize_bytes(&mut inner_hash);
+    inner_input.zeroize();
+    outer_input.zeroize();
+    inner_hash.zeroize();
     out
 }
 
@@ -701,18 +702,6 @@ fn resolve_key_transport_key(tc_link_key: &[u8; 16]) -> [u8; 16] {
     }
 }
 
-/// Volatile-zeroize a cryptographic byte slice.
-#[inline]
-fn zeroize_bytes(buf: &mut [u8]) {
-    for byte in buf {
-        // SAFETY: `byte` is a valid, aligned mutable reference to a `u8`.
-        unsafe {
-            core::ptr::write_volatile(byte, 0);
-        }
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-}
-
 /// Payload of a Zigbee APS `Transport-Key` (`0x05`) Standard Network Key command.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TransportKeyCommand {
@@ -735,7 +724,7 @@ impl core::fmt::Debug for TransportKeyCommand {
 
 impl Drop for TransportKeyCommand {
     fn drop(&mut self) {
-        zeroize_bytes(&mut self.network_key);
+        self.network_key.zeroize();
     }
 }
 
@@ -819,9 +808,9 @@ pub fn build_transport_key_aps(
         SecurityLevel::EncMic32,
         &mut mic,
     );
-    zeroize_bytes(&mut key_transport_key);
+    key_transport_key.zeroize();
     if let Err(err) = enc_res {
-        zeroize_bytes(&mut payload);
+        payload.zeroize();
         return Err(err.into());
     }
 
@@ -831,7 +820,7 @@ pub fn build_transport_key_aps(
     out.extend_from_slice(&aux_crypto_buf[1..aux_len]);
     out.extend_from_slice(&payload);
     out.extend_from_slice(&mic);
-    zeroize_bytes(&mut payload);
+    payload.zeroize();
     Ok(out)
 }
 
@@ -880,14 +869,14 @@ pub fn parse_transport_key_aps(
         mic,
         SecurityLevel::EncMic32,
     );
-    zeroize_bytes(&mut key_transport_key);
+    key_transport_key.zeroize();
     if let Err(err) = dec_res {
-        zeroize_bytes(&mut plaintext);
+        plaintext.as_mut_slice().zeroize();
         return Err(err.into());
     }
 
     let parse_res = TransportKeyCommand::parse(&plaintext);
-    zeroize_bytes(&mut plaintext);
+    plaintext.as_mut_slice().zeroize();
     let cmd = parse_res?;
     Ok((aps_hdr, aux.frame_counter, cmd))
 }
@@ -913,7 +902,7 @@ impl core::fmt::Debug for TransportLinkKeyCommand {
 
 impl Drop for TransportLinkKeyCommand {
     fn drop(&mut self) {
-        zeroize_bytes(&mut self.link_key);
+        self.link_key.zeroize();
     }
 }
 
@@ -994,9 +983,9 @@ pub fn build_transport_link_key_aps(
         SecurityLevel::EncMic32,
         &mut mic,
     );
-    zeroize_bytes(&mut key_transport_key);
+    key_transport_key.zeroize();
     if let Err(err) = enc_res {
-        zeroize_bytes(&mut payload);
+        payload.zeroize();
         return Err(err.into());
     }
 
@@ -1006,7 +995,7 @@ pub fn build_transport_link_key_aps(
     out.extend_from_slice(&aux_crypto_buf[1..aux_len]);
     out.extend_from_slice(&payload);
     out.extend_from_slice(&mic);
-    zeroize_bytes(&mut payload);
+    payload.zeroize();
     Ok(out)
 }
 
@@ -1055,14 +1044,14 @@ pub fn parse_transport_link_key_aps(
         mic,
         SecurityLevel::EncMic32,
     );
-    zeroize_bytes(&mut key_transport_key);
+    key_transport_key.zeroize();
     if let Err(err) = dec_res {
-        zeroize_bytes(&mut plaintext);
+        plaintext.as_mut_slice().zeroize();
         return Err(err.into());
     }
 
     let parse_res = TransportLinkKeyCommand::parse(&plaintext);
-    zeroize_bytes(&mut plaintext);
+    plaintext.as_mut_slice().zeroize();
     let cmd = parse_res?;
     Ok((aps_hdr, aux.frame_counter, cmd))
 }
@@ -1124,9 +1113,9 @@ pub fn decrypt_aps_command_payload(
         mic,
         SecurityLevel::EncMic32,
     );
-    zeroize_bytes(&mut key);
+    key.zeroize();
     if let Err(err) = dec_res {
-        zeroize_bytes(&mut plaintext);
+        plaintext.as_mut_slice().zeroize();
         return Err(err.into());
     }
     Ok((aux.frame_counter, plaintext))

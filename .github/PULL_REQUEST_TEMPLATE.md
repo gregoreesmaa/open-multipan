@@ -14,7 +14,9 @@
 ## Verification Checklist
 
 - [ ] Firmware crates (`ieee802154-core`, `multipan-rcp`, `esp32s3-bridge`) remain `#![no_std]` with zero heap allocation
-- [ ] Zero external crate dependencies added across the workspace
+- [ ] No unapproved external crate dependencies added (`esp32s3-bridge` remains zero-dep; only audited `#![no_std]` RustCrypto `aes`/`subtle`/`zeroize`)
 - [ ] `cargo fmt --all -- --check` passes cleanly
+- [ ] `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings` passes cleanly
+- [ ] `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` passes cleanly
 - [ ] `RUSTFLAGS="-D warnings" cargo test --workspace` passes with 0 warnings
 - [ ] `cargo run --release -p virtual-rf-sim -- --bench` passes without hot-path regression

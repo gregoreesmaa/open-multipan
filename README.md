@@ -76,8 +76,8 @@ flowchart TB
 
 | Crate | Target | What It Does | Failure Mode Killed |
 | :--- | :---: | :--- | :--- |
-| **`ieee802154-core`** | `no_std` | IEEE 802.15.4-2015 MAC parser/builder (including Enh-Ack `seq_num_suppression`, `dst_pan_id` compression, and `SecurityLevel` mirroring), constant-time AES-128-CCM\* backed by RustCrypto `aes` (`Aes128Enc`) + `zeroize` + `subtle` (`#![no_std]`), slice-by-4 CRC-16-CCITT, Multi-IID Spinel (`PROP_STREAM_RAW` RX/TX metadata codec, `build_tx_done_spinel`, `SPINEL_STATUS_UNIMPLEMENTED`) & HDLC-Lite | Closed vendor radio/crypto blobs (`librail`, proprietary MAC stacks) and hand-rolled timing-leaky crypto |
-| **`esp32s3-bridge`** | `no_std` | Dual virtual USB CDC-ACM multiplexer (`HostPort::Thread` = IID 0, `HostPort::Zigbee` = IID 1) over lock-free SPSC rings with true dual-core `DualCdcBridge::split()` (`UsbCoreHalf` + `RadioCoreHalf`, `Send`, `!Sync`, zero mutexes) and USB OUT NAK backpressure (`should_nak_usb_out`) | Host-side `cpcd` single-point-of-failure; DTR/RTS drop injects `SoftResetIid` so a Zigbee crash never drops a single Thread frame |
+| **`ieee802154-core`** | `no_std` | IEEE 802.15.4-2015 MAC parser/builder (including Enh-Ack `seq_num_suppression`, `dst_pan_id` compression, and `SecurityLevel` mirroring), constant-time AES-128-CCM\* backed by RustCrypto `aes` (`Aes128Enc`) + `zeroize` + `subtle` (`#![no_std]`), slice-by-8 CRC-16-CCITT, Multi-IID Spinel (`PROP_STREAM_RAW` RX/TX metadata codec, `build_tx_done_spinel`, `SPINEL_STATUS_UNIMPLEMENTED`) & HDLC-Lite | Closed vendor radio/crypto blobs (`librail`, proprietary MAC stacks) and hand-rolled timing-leaky crypto |
+| **`esp32s3-bridge`** | `no_std` | Dual virtual USB CDC-ACM multiplexer (`HostPort::Thread` = IID 0, `HostPort::Zigbee` = IID 1) over lock-free SPSC rings with slice-by-4 PPP FCS-16, true dual-core `DualCdcBridge::split()` (`UsbCoreHalf` + `RadioCoreHalf`, `Send`, `!Sync`, zero mutexes), and USB OUT NAK backpressure (`should_nak_usb_out`) | Host-side `cpcd` single-point-of-failure; DTR/RTS drop injects `SoftResetIid` so a Zigbee crash never drops a single Thread frame |
 | **`multipan-rcp`** | `no_std` | Promiscuous same-channel RCP with `RadioSpinel::Init()` handshake (`SPINEL_CAP_CONFIG_RADIO=34`, `SPINEL_CAP_MAC_RAW=513`), `PROP_STREAM_RAW` metadata, `poll_tx_with_spinel` TX-done/ACK/FPB notifications, mid-frame `BCMATCH` pre-EOF Imm-Ack / encrypted Thread 2015 Enh-Ack + CSL IE, 256-slot Robin Hood `SourceMatchTable`, atomic `RadioHal::transmit_with_cca`, internal CSMA-CA exponential backoff (`xorshift32`), and CSL-aware `TxArbiter` with configurable `csma_guard_us` | Missed 192 µs Enh-Ack deadlines, software CCA-then-TX TOCTOU races, hardware source-match table exhaustion, and local Zigbee coordinator TX trampling Thread CSL windows or burning CSMA retries |
 | **`zigbee-host`** | `std` | **Deterministic offline simulation/reference Zigbee 3.0 stack & `StormShaper` policy library** speaking Multi-IID Spinel (`IID 1`): Permit-Join timer, BDB §10.1 Install-Code CRC-16 + MMO-128 derivation, TCLK exchange, router-mediated `Update-Device`, NV `incoming_frame_counters`, ZDO/ZCL codecs, `StormShaper`, `MAX_END_DEVICE_CHILDREN = 0`, `disable_default_response = true` (production deployments run stock `zigbee-herdsman` `zoh` or `zigpy-ziggurat` on CDC 1 for 3,500+ COTS devices) | 20-bulb Siri unicast storms (collapsed into 1 APS Groupcast), chatty default responses (~40% airtime cut), and coordinator "gravity well" SED attachment |
 | **`virtual-rf-sim`** | `std` | **Deterministic protocol & scheduling verification harness** (not a substitute for real 2.4 GHz RF/Wi-Fi hardware testing): microsecond half-duplex airtime model, per-receiver spatial-reuse collision detection, CSMA-CA backoff, 35 simulated COTS devices, `otbr_stdio_bridge` (`--zigbee-chaos` and `--zigbee-tcp` for live `otbr-agent` + `zigbee-herdsman` Docker bake-offs), Wireshark `DLT 195` `.pcap` export, and release micro-benchmarks | Shipping unverified protocol, timing-budget, and scheduling logic before real silicon arrives |
@@ -108,9 +108,16 @@ cargo run --release -p virtual-rf-sim
 # 5. Run the release-mode micro-benchmark suite (10% warmup, std::hint::black_box)
 cargo run --release -p virtual-rf-sim -- --bench
 
-# 6. Run the live dual-host Docker bake-off (stock otbr-agent + stock zigbee-herdsman zoh)
-docker build -f docker/Dockerfile.dual-host-test -t open-multipan-dual-host .
-docker run --rm --privileged open-multipan-dual-host
+# 6. Run the live stock otbr-agent + Zigbee chaos Docker test
+docker build -f docker/Dockerfile.otbr-test -t open-multipan-otbr-test .
+docker run --rm --privileged open-multipan-otbr-test
+
+# 7. Run a live dual-host bake-off (stock otbr-agent + stock zigbee-herdsman zoh)
+docker build -f docker/Dockerfile.zoh-client -t open-multipan-zoh-client .
+# Start otbr-agent with --zigbee-tcp in one terminal, then connect zoh-client over --network=container:
+docker run --rm --privileged --name open-multipan-otbr --entrypoint bash open-multipan-otbr-test -c \
+  'mkdir -p /run/dbus /var/run/dbus && dbus-daemon --system --fork && otbr-agent -I wpan0 -v -d 7 "spinel+hdlc+forkpty:///usr/local/bin/otbr_stdio_bridge?forkpty-arg=--trace&forkpty-arg=--zigbee-tcp=127.0.0.1:19999"'
+docker run --rm --network=container:open-multipan-otbr open-multipan-zoh-client
 ```
 
 ### 5 End-to-End Virtual-RF Stress Scenarios (35 Devices, Channel 15)
@@ -129,7 +136,7 @@ Verified via `cargo run --release -p virtual-rf-sim -- --bench`:
 
 | Benchmark | Latency | Throughput / Notes |
 | :--- | ---: | :--- |
-| `crc16_ccitt (64B)` | `25.88 ns/op` | `2.47 GB/s` (slice-by-4) |
+| `crc16_ccitt (64B)` | `25.88 ns/op` | `2.47 GB/s` (slice-by-8) |
 | `aes_ccm_encrypt (48B Enh-Ack, pre-expanded)` | `713.8 ns/op` | `1.40M frames/s` (RustCrypto `aes` `Aes128Enc` + `zeroize` + `subtle`, `#![no_std]` constant-time) |
 | `SourceMatchTable::contains (200 entries, 78% load)` | `5.63 ns/op` | 12-byte Robin Hood `PackedSlot` |
 | `BCMATCH -> Enh-Ack ISR path (host CPU)` | `493.2 ns/op` | `2.03M frames/s` |
@@ -146,7 +153,7 @@ No hype, no vaporware — Open-MultiPAN is a **clean-room firmware architecture 
 
 ### Proven Today
 - **Strict `#![no_std]`, warning-free workspace:** All 5 crates compile cleanly, pass `clippy --all-targets -- -D warnings` and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` on both Linux and Windows CI, and the 3 firmware crates pass strict `--no-default-features` (`#![no_std]`, zero heap allocation) checks.
-- **Live stock host interoperability harnesses (`docker/`):** `otbr_stdio_bridge` wires real upstream `otbr-agent` (`spinel+hdlc+forkpty`) into `DualCdcBridge` + `MultipanRcp` + `VirtualRfMedium`, with both `--zigbee-chaos` (`docker/Dockerfile.otbr-test`) and `--zigbee-tcp 127.0.0.1:19999` (`docker/Dockerfile.dual-host-test`) for concurrent stock `otbr-agent` (IID 0) + stock `zigbee-herdsman` (`adapter: zoh`, IID 1) crash/restart survival testing.
+- **Live stock host interoperability harnesses (`docker/`):** `otbr_stdio_bridge` wires real upstream `otbr-agent` (`spinel+hdlc+forkpty`) into `DualCdcBridge` + `MultipanRcp` + `VirtualRfMedium`, with both `--zigbee-chaos` (`docker/Dockerfile.otbr-test`) and `--zigbee-tcp 127.0.0.1:19999` (`docker/Dockerfile.otbr-test` + `docker/Dockerfile.zoh-client`) for concurrent stock `otbr-agent` (IID 0) + stock `zigbee-herdsman` (`adapter: zoh`, IID 1) crash/restart survival testing.
 - **Deterministic reference stack & `StormShaper` policy (`crates/zigbee-host`):** Permit-Join timer enforcement, official BDB §10.1 Install-Code CRC-16 + AES-MMO-128 link-key derivation, full TCLK exchange (`Request-Key`/`Transport-Key`/`Verify-Key`/`Confirm-Key`), router-mediated `Update-Device` handling, NV `incoming_frame_counters` export/restore, ZDO (`Node_Desc_rsp`, `Active_EP_rsp`, `Match_Desc_rsp`), full ZCL data types, and `StormShaper` Groupcast coalescing.
 - **True dual-core bridge & hardware-grade radio arbitration:** `DualCdcBridge::split()` yields independent `UsbCoreHalf` and `RadioCoreHalf` (`Send`, `!Sync`, zero mutexes) with USB OUT NAK backpressure (`should_nak_usb_out`). `multipan-rcp` uses atomic `RadioHal::transmit_with_cca`, an internal CSMA-CA exponential backoff timer (`xorshift32`), and configurable `csma_guard_us` CSL window protection.
 - **Audited constant-time crypto, timing & protocol verification:** AES-128-CCM\* backed by `#![no_std]` RustCrypto `aes` (`Aes128Enc`) + `zeroize` + `subtle` (FIPS-197 & IEEE 802.15.4 Annex C vectors) + tamper/replay rejection, `BCMATCH` Enh-Ack + CSL IE generation well inside the 192 µs turnaround budget, `SourceMatchTable` IID isolation, and end-to-end 35-device scenarios in `virtual-rf-sim`.

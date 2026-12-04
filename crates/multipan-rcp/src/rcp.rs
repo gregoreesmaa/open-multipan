@@ -16,6 +16,8 @@ use ieee802154_core::spinel::{
     RADIO_CAPS_TRANSMIT_TIMING, SPINEL_MD_FLAG_ACKED_FP, SPINEL_MD_FLAG_ACKED_SEC,
     STREAM_RAW_RX_META_OVERHEAD,
 };
+use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 
 use crate::arbiter::{
     ArbiterDecision, ArbiterError, CcaFailureOutcome, TxArbiter, TxPriority,
@@ -96,18 +98,6 @@ fn parse_spinel_data_wlen(data: &[u8]) -> Option<(&[u8], &[u8])> {
     rest.split_at_checked(len)
 }
 
-/// Volatile-zeroizes a 16-byte symmetric key in place to prevent dead-store elimination.
-#[inline]
-fn zeroize_key(key: &mut [u8; 16]) {
-    for byte in key.iter_mut() {
-        // SAFETY: `byte` is a valid, aligned mutable reference to a `u8`.
-        unsafe {
-            core::ptr::write_volatile(byte, 0);
-        }
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-}
-
 /// Per-IID IEEE 802.15.4 PAN configuration and Thread CSL/security state.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PanConfig {
@@ -163,7 +153,7 @@ impl core::fmt::Debug for PanConfig {
 impl Drop for PanConfig {
     fn drop(&mut self) {
         if let Some(ref mut key) = self.security_key {
-            zeroize_key(key);
+            key.zeroize();
         }
     }
 }
@@ -466,6 +456,7 @@ pub struct MultipanRcp<H: RadioHal> {
     hal: H,
     channel: u8,
     tx_power_dbm: i8,
+    cca_threshold_dbm: i8,
     region_code: u16,
     hw_addrs: [u64; 2],
     pans: [PanConfig; 2],
@@ -485,6 +476,7 @@ impl<H: RadioHal> MultipanRcp<H> {
             hal,
             channel: 15,
             tx_power_dbm: 0,
+            cca_threshold_dbm: -75,
             region_code: 0,
             hw_addrs: [0, 0],
             pans: [PanConfig::new(), PanConfig::new()],
@@ -522,6 +514,7 @@ impl<H: RadioHal> MultipanRcp<H> {
             core::ptr::addr_of_mut!((*dst).hal).write(hal);
             core::ptr::addr_of_mut!((*dst).channel).write(15);
             core::ptr::addr_of_mut!((*dst).tx_power_dbm).write(0);
+            core::ptr::addr_of_mut!((*dst).cca_threshold_dbm).write(-75);
             core::ptr::addr_of_mut!((*dst).region_code).write(0);
             core::ptr::addr_of_mut!((*dst).hw_addrs).write([0, 0]);
             core::ptr::addr_of_mut!((*dst).pans).write([PanConfig::new(), PanConfig::new()]);
@@ -563,6 +556,12 @@ impl<H: RadioHal> MultipanRcp<H> {
     #[inline]
     pub const fn tx_power_dbm(&self) -> i8 {
         self.tx_power_dbm
+    }
+
+    /// Returns the configured CCA energy detection threshold in dBm (`SPINEL_PROP_PHY_CCA_THRESHOLD`).
+    #[inline]
+    pub const fn cca_threshold_dbm(&self) -> i8 {
+        self.cca_threshold_dbm
     }
 
     /// Returns the configured IEEE 802.15.4 regulatory region code (`SPINEL_PROP_PHY_REGION_CODE`).
@@ -743,14 +742,14 @@ impl<H: RadioHal> MultipanRcp<H> {
         match iid {
             Iid::Thread => {
                 if let Some(ref mut key) = self.pans[0].security_key {
-                    zeroize_key(key);
+                    key.zeroize();
                 }
                 self.pans[0] = PanConfig::default();
                 self.cached_aes[0] = None;
             }
             Iid::Zigbee => {
                 if let Some(ref mut key) = self.pans[1].security_key {
-                    zeroize_key(key);
+                    key.zeroize();
                 }
                 self.pans[1] = PanConfig::default();
                 self.cached_aes[1] = None;
@@ -1331,9 +1330,12 @@ impl<H: RadioHal> MultipanRcp<H> {
             SpinelProp::PhyTxPower => {
                 self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[self.tx_power_dbm as u8])
             }
-            SpinelProp::PhyCcaThreshold => {
-                self.reply_prop(iid, tid, SpinelProp::PhyCcaThreshold, &[(-75i8) as u8])
-            }
+            SpinelProp::PhyCcaThreshold => self.reply_prop(
+                iid,
+                tid,
+                SpinelProp::PhyCcaThreshold,
+                &[self.cca_threshold_dbm as u8],
+            ),
             SpinelProp::PhyRssi => self.reply_prop(iid, tid, SpinelProp::PhyRssi, &[(-90i8) as u8]),
             SpinelProp::PhyRxSensitivity => {
                 self.reply_prop(iid, tid, SpinelProp::PhyRxSensitivity, &[(-100i8) as u8])
@@ -1453,17 +1455,35 @@ impl<H: RadioHal> MultipanRcp<H> {
                 if payload.len() != 1 || !(11..=26).contains(&payload[0]) {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
-                self.channel = payload[0];
-                self.hal.set_channel(self.channel);
+                let ch = payload[0];
+                if self.channel != ch {
+                    self.channel = ch;
+                    self.hal.set_channel(ch);
+                }
                 self.reply_prop(iid, tid, SpinelProp::PhyChan, &[self.channel])
             }
             SpinelProp::PhyTxPower => {
                 if payload.len() != 1 {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
-                self.tx_power_dbm = payload[0] as i8;
-                self.hal.set_tx_power(self.tx_power_dbm);
+                let dbm = payload[0] as i8;
+                if self.tx_power_dbm != dbm {
+                    self.tx_power_dbm = dbm;
+                    self.hal.set_tx_power(dbm);
+                }
                 self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[self.tx_power_dbm as u8])
+            }
+            SpinelProp::PhyCcaThreshold => {
+                if payload.len() != 1 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                self.cca_threshold_dbm = payload[0] as i8;
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::PhyCcaThreshold,
+                    &[self.cca_threshold_dbm as u8],
+                )
             }
             SpinelProp::PhyRegionCode => {
                 if payload.len() != 2 {
@@ -1504,12 +1524,12 @@ impl<H: RadioHal> MultipanRcp<H> {
                 key.copy_from_slice(curr_key);
                 let pan = &mut self.pans[idx];
                 if let Some(ref mut prev_key) = pan.security_key {
-                    zeroize_key(prev_key);
+                    prev_key.zeroize();
                 }
                 pan.key_index = key_id;
                 pan.security_key = Some(key);
                 self.cached_aes[idx] = Some(Aes128::new(&key));
-                zeroize_key(&mut key);
+                key.zeroize();
                 if self.pending_ack_valid && self.pending_ack.iid == iid {
                     self.clear_pending_ack();
                 }
@@ -1521,16 +1541,25 @@ impl<H: RadioHal> MultipanRcp<H> {
                 }
                 let fc = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
                 let set_if_larger = payload.len() == 5 && payload[4] != 0;
-                let Some(pan) = self.pan_config_mut(iid) else {
-                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
-                };
-                if !set_if_larger || fc > pan.frame_counter {
-                    pan.frame_counter = fc;
-                    if self.pending_ack_valid && self.pending_ack.iid == iid {
-                        self.clear_pending_ack();
+                let (stored_fc, updated) = {
+                    let Some(pan) = self.pan_config_mut(iid) else {
+                        return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                    };
+                    let updated = !set_if_larger || fc > pan.frame_counter;
+                    if updated {
+                        pan.frame_counter = fc;
                     }
+                    (pan.frame_counter, updated)
+                };
+                if updated && self.pending_ack_valid && self.pending_ack.iid == iid {
+                    self.clear_pending_ack();
                 }
-                self.reply_prop(iid, tid, SpinelProp::RcpMacFrameCounter, payload)
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::RcpMacFrameCounter,
+                    &stored_fc.to_le_bytes(),
+                )
             }
             SpinelProp::Mac154PanId => {
                 if payload.len() != 2 {
@@ -1650,7 +1679,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 };
                 if payload.is_empty() {
                     if let Some(ref mut key) = self.pans[idx].security_key {
-                        zeroize_key(key);
+                        key.zeroize();
                     }
                     self.pans[idx].security_key = None;
                     self.cached_aes[idx] = None;
@@ -1668,10 +1697,13 @@ impl<H: RadioHal> MultipanRcp<H> {
                 let initial_fc =
                     u32::from_le_bytes([payload[17], payload[18], payload[19], payload[20]]);
                 let pan = &mut self.pans[idx];
-                let same_key_or_index = pan.security_key == Some(key)
+                let same_key_or_index = pan
+                    .security_key
+                    .as_ref()
+                    .is_some_and(|prev| bool::from(prev.ct_eq(&key)))
                     || (pan.frame_counter > 0 && pan.key_index == key_index);
                 if let Some(ref mut prev_key) = pan.security_key {
-                    zeroize_key(prev_key);
+                    prev_key.zeroize();
                 }
                 pan.key_index = key_index;
                 pan.security_key = Some(key);
@@ -1681,7 +1713,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                     initial_fc
                 };
                 self.cached_aes[idx] = Some(Aes128::new(&key));
-                zeroize_key(&mut key);
+                key.zeroize();
                 if self.pending_ack_valid && self.pending_ack.iid == iid {
                     self.clear_pending_ack();
                 }
@@ -2125,7 +2157,7 @@ impl<H: RadioHal> MultipanRcp<H> {
 
             let (security, sec_level, cached_cipher, used_fc) = if prefix.fcf.security_enabled {
                 // Never silently downgrade a secured frame to an unsecured Enh-Ack.
-                let Some(key) = self.pans[idx].security_key else {
+                let Some(ref key) = self.pans[idx].security_key else {
                     return false;
                 };
                 let fc = self.pans[idx].frame_counter;
@@ -2136,10 +2168,12 @@ impl<H: RadioHal> MultipanRcp<H> {
                 if level.mic_len() == 0 {
                     return false;
                 }
-                let cached = self.cached_aes[idx].as_ref().filter(|c| c.raw_key() == key);
+                let cached = self.cached_aes[idx]
+                    .as_ref()
+                    .filter(|c| bool::from(c.raw_key().ct_eq(key)));
                 (
                     Some(EnhAckSecurity {
-                        key,
+                        key: *key,
                         source_ext_addr: self.pans[idx].ext_addr,
                         aux_security: AuxSecurityHeader {
                             sec_level: level,
@@ -2156,7 +2190,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 (None, None, None, None)
             };
 
-            let params = EnhAckParams {
+            let mut params = EnhAckParams {
                 seq_num: prefix.seq_num,
                 frame_pending,
                 dst_pan_id: Some(cfg_pan_id),
@@ -2168,7 +2202,11 @@ impl<H: RadioHal> MultipanRcp<H> {
 
             let slot = &mut self.pending_ack;
             let prev_len = slot.ack_len as usize;
-            match build_enh_ack_with_cipher(&params, cached_cipher, &mut slot.ack_frame) {
+            let build_res = build_enh_ack_with_cipher(&params, cached_cipher, &mut slot.ack_frame);
+            if let Some(ref mut sec) = params.security {
+                sec.key.zeroize();
+            }
+            match build_res {
                 Ok(ack_len) => {
                     if prev_len > ack_len {
                         slot.ack_frame[ack_len..prev_len].fill(0);
@@ -2591,6 +2629,7 @@ mod tests {
 
         assert_eq!(in_place.channel(), by_val.channel());
         assert_eq!(in_place.tx_power_dbm(), by_val.tx_power_dbm());
+        assert_eq!(in_place.cca_threshold_dbm(), by_val.cca_threshold_dbm());
         assert_eq!(in_place.telemetry(), by_val.telemetry());
         assert_eq!(
             in_place.pan_config(Iid::Thread),
@@ -2634,14 +2673,19 @@ mod tests {
         struct StubHal {
             now: u64,
             tx_power: i8,
+            set_chan_calls: u32,
+            set_tx_power_calls: u32,
         }
         impl RadioHal for StubHal {
             fn now_us(&self) -> u64 {
                 self.now
             }
-            fn set_channel(&mut self, _channel: u8) {}
+            fn set_channel(&mut self, _channel: u8) {
+                self.set_chan_calls += 1;
+            }
             fn set_tx_power(&mut self, dbm: i8) {
                 self.tx_power = dbm;
+                self.set_tx_power_calls += 1;
             }
             fn cca_clear(&mut self) -> bool {
                 true
@@ -2676,6 +2720,8 @@ mod tests {
         let mut rcp = MultipanRcp::new(StubHal {
             now: 0x0102_0304_0506_0708,
             tx_power: 0,
+            set_chan_calls: 0,
+            set_tx_power_calls: 0,
         });
 
         // RcpApiVersion (0x120B) -> [11]
@@ -2745,6 +2791,77 @@ mod tests {
         );
         assert_eq!(rcp.tx_power_dbm(), -4);
         assert_eq!(rcp.hal().tx_power, -4);
+        assert_eq!(rcp.hal().set_tx_power_calls, 1);
+
+        // Redundant same-TX-power and same-channel SETs must not invoke HAL re-tunes
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyTxPower,
+            &[(-4i8) as u8],
+        );
+        assert_eq!(
+            decode_spinel_frame(p.as_bytes()).unwrap().payload,
+            &[(-4i8) as u8]
+        );
+        assert_eq!(rcp.hal().set_tx_power_calls, 1);
+
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[15],
+        );
+        assert_eq!(decode_spinel_frame(p.as_bytes()).unwrap().payload, &[15]);
+        assert_eq!(rcp.hal().set_chan_calls, 0);
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[20],
+        );
+        assert_eq!(decode_spinel_frame(p.as_bytes()).unwrap().payload, &[20]);
+        assert_eq!(rcp.hal().set_chan_calls, 1);
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[20],
+        );
+        assert_eq!(decode_spinel_frame(p.as_bytes()).unwrap().payload, &[20]);
+        assert_eq!(rcp.hal().set_chan_calls, 1);
+
+        // PhyCcaThreshold (0x24) GET/SET
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueGet,
+            SpinelProp::PhyCcaThreshold,
+            &[],
+        );
+        assert_eq!(
+            decode_spinel_frame(p.as_bytes()).unwrap().payload,
+            &[(-75i8) as u8]
+        );
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyCcaThreshold,
+            &[(-82i8) as u8],
+        );
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::PhyCcaThreshold));
+        assert_eq!(f.payload, &[(-82i8) as u8]);
+        assert_eq!(rcp.cca_threshold_dbm(), -82);
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueGet,
+            SpinelProp::PhyCcaThreshold,
+            &[],
+        );
+        assert_eq!(
+            decode_spinel_frame(p.as_bytes()).unwrap().payload,
+            &[(-82i8) as u8]
+        );
 
         // PhyRegionCode (0x29) GET/SET (2-byte LE u16)
         let p = send(
@@ -2793,7 +2910,7 @@ mod tests {
         );
         assert_eq!(decode_spinel_frame(p.as_bytes()).unwrap().payload, &[20u8]);
 
-        // RcpMacKey (0x1200) SET: key_id_mode(1) | key_id(1) | prev(D) | curr(D) | next(D)
+        // RcpMacKey (0x0800) SET: key_id_mode(1) | key_id(1) | prev(D) | curr(D) | next(D)
         let prev_key = [0x11u8; 16];
         let curr_key = [0x22u8; 16];
         let next_key = [0x33u8; 16];
@@ -2855,7 +2972,7 @@ mod tests {
         );
         let f = decode_spinel_frame(p.as_bytes()).unwrap();
         assert_eq!(f.prop, Some(SpinelProp::RcpMacFrameCounter));
-        assert_eq!(f.payload, &fc_smaller);
+        assert_eq!(f.payload, &1000u32.to_le_bytes());
         assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 1000);
 
         // set_if_larger = true with larger value (2000) MUST advance counter
@@ -2870,7 +2987,7 @@ mod tests {
         );
         let f = decode_spinel_frame(p.as_bytes()).unwrap();
         assert_eq!(f.prop, Some(SpinelProp::RcpMacFrameCounter));
-        assert_eq!(f.payload, &fc_larger);
+        assert_eq!(f.payload, &2000u32.to_le_bytes());
         assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 2000);
 
         // PhyEnabled & MacPromiscuousMode GET/SET

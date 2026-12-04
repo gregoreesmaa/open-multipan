@@ -6,7 +6,7 @@ Thank you for your interest in contributing to Open-MultiPAN. This workspace is 
 
 ## Core Engineering Rules
 
-1. **Zero External Dependencies**: Do not add third-party crates to `Cargo.toml`. All protocol, crypto, framing, and data-structure code in this workspace is self-contained pure Rust.
+1. **Minimal, Audited `#![no_std]` Dependencies Only**: `esp32s3-bridge` is strictly zero-dependency pure Rust; across the rest of the workspace, only audited `#![no_std]` RustCrypto primitives (`aes`, `subtle`, `zeroize`) are permitted. Do not add other third-party crates to `Cargo.toml`.
 2. **Strict `#![no_std]` & Zero Heap Allocation**: `ieee802154-core`, `esp32s3-bridge`, and `multipan-rcp` must compile cleanly with `--no-default-features` and without `alloc`. Keep static SRAM footprints bounded and explicit.
 3. **Zero Warnings**: Every crate and test target must build cleanly under `RUSTFLAGS="-D warnings"`.
 4. **Minimal, Justified `unsafe`**: Prefer safe Rust. Any `unsafe` block must include a concise `// SAFETY:` comment proving soundness and upholding `Send`/`!Sync` and bounds invariants.
@@ -22,20 +22,26 @@ Run the full CI gate locally before submitting changes:
 # 1. Format check
 cargo fmt --all -- --check
 
-# 2. Embedded no_std verification (with warnings as errors)
+# 2. Clippy lint check (all targets, warnings as errors)
+RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings
+
+# 3. Embedded no_std verification (with warnings as errors)
 RUSTFLAGS="-D warnings" cargo check \
   -p ieee802154-core \
   -p esp32s3-bridge \
   -p multipan-rcp \
   --no-default-features
 
-# 3. Full workspace unit & integration tests
+# 4. Full workspace unit & integration tests
 RUSTFLAGS="-D warnings" cargo test --workspace
 
-# 4. Deterministic 2.4 GHz RF simulation scenarios
+# 5. Rustdoc check (warnings denied)
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+# 6. Deterministic 2.4 GHz RF simulation scenarios
 RUSTFLAGS="-D warnings" cargo run --release -p virtual-rf-sim
 
-# 5. Hot-path micro-benchmark regression check
+# 7. Hot-path micro-benchmark regression check
 RUSTFLAGS="-D warnings" cargo run --release -p virtual-rf-sim -- --bench
 ```
 

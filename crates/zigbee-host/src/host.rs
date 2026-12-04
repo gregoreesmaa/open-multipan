@@ -18,6 +18,8 @@ use ieee802154_core::spinel::{
     decode_spinel_frame, encode_spinel_frame, Iid, SpinelCmd, SpinelError, SpinelFrame,
     SpinelHeader, SpinelProp,
 };
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::aps_zcl::{
     build_aps_ack_into, build_aps_tunnel_data, build_transport_key_aps,
@@ -65,18 +67,6 @@ pub const MAC_ASSOC_STATUS_SUCCESS: u8 = 0x00;
 pub const MAC_ASSOC_STATUS_PAN_AT_CAPACITY: u8 = 0x01;
 /// IEEE 802.15.4 MAC Association Status: PAN access denied (`0x02`).
 pub const MAC_ASSOC_STATUS_PAN_ACCESS_DENIED: u8 = 0x02;
-
-/// Volatile-zeroize a 16-byte cryptographic key material buffer.
-#[inline]
-fn zeroize_key(key: &mut [u8; 16]) {
-    for byte in key {
-        // SAFETY: `byte` is a valid, aligned mutable reference to a `u8`.
-        unsafe {
-            core::ptr::write_volatile(byte, 0);
-        }
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-}
 
 /// IEEE 802.15.4 MAC Broadcast Short Address (`0xFFFF`).
 pub const MAC_BROADCAST_ADDR: u16 = 0xFFFF;
@@ -195,7 +185,7 @@ impl core::fmt::Debug for ZigbeeHostConfig {
 
 impl Drop for ZigbeeHostConfig {
     fn drop(&mut self) {
-        zeroize_key(&mut self.network_key);
+        self.network_key.zeroize();
     }
 }
 
@@ -317,7 +307,7 @@ impl Drop for ZigbeeHost {
             .chain(self.device_link_keys.values_mut())
             .chain(self.pending_tclk_keys.values_mut())
         {
-            zeroize_key(key);
+            key.zeroize();
         }
     }
 }
@@ -469,7 +459,7 @@ impl ZigbeeHost {
     ) -> Result<[u8; 16], ApsZclError> {
         let link_key = derive_install_code_link_key(install_code_with_crc)?;
         if let Some(mut old_key) = self.install_code_keys.insert(device_ieee, link_key) {
-            zeroize_key(&mut old_key);
+            old_key.zeroize();
         }
         Ok(link_key)
     }
@@ -481,7 +471,7 @@ impl ZigbeeHost {
     /// succeeds with a valid `HMAC-AES-MMO(TCLK, 0x03)` hash.
     pub fn register_pending_tclk(&mut self, device_ieee: u64, new_tclk: [u8; 16]) {
         if let Some(mut old_key) = self.pending_tclk_keys.insert(device_ieee, new_tclk) {
-            zeroize_key(&mut old_key);
+            old_key.zeroize();
         }
     }
 
@@ -562,7 +552,7 @@ impl ZigbeeHost {
             self.device_link_key_ref(device_ieee),
         )?;
         if let Some(mut old_key) = self.pending_tclk_keys.insert(device_ieee, new_tclk) {
-            zeroize_key(&mut old_key);
+            old_key.zeroize();
         }
         self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)
     }
@@ -591,12 +581,8 @@ impl ZigbeeHost {
                     )
                 };
             if let Some(tclk) = candidate {
-                let expected = derive_key_verify_hash(tclk);
-                let mut diff = 0u8;
-                for (a, b) in expected.iter().zip(cmd.initiator_hash.iter()) {
-                    diff |= a ^ b;
-                }
-                let ok = diff == 0;
+                let expected = Zeroizing::new(derive_key_verify_hash(tclk));
+                let ok = bool::from(expected.ct_eq(&cmd.initiator_hash));
                 (ok, ok && is_pending)
             } else {
                 (false, false)
@@ -606,9 +592,17 @@ impl ZigbeeHost {
         };
 
         if promote_pending {
-            if let Some(promoted) = self.pending_tclk_keys.remove(&cmd.src_ieee) {
-                if let Some(mut old_key) = self.device_link_keys.insert(cmd.src_ieee, promoted) {
-                    zeroize_key(&mut old_key);
+            if let Some(promoted) = self.pending_tclk_keys.get_mut(&cmd.src_ieee).map(|slot| {
+                let copy = Zeroizing::new(*slot);
+                slot.zeroize();
+                copy
+            }) {
+                self.pending_tclk_keys.remove(&cmd.src_ieee);
+                if let Some(old_slot) = self.device_link_keys.get_mut(&cmd.src_ieee) {
+                    old_slot.zeroize();
+                    *old_slot = *promoted;
+                } else {
+                    self.device_link_keys.insert(cmd.src_ieee, *promoted);
                 }
             }
         }
@@ -1414,12 +1408,14 @@ impl ZigbeeHost {
     fn purge_device_state(&mut self, short_addr: u16, device_ieee: u64) {
         self.short_to_ieee
             .retain(|&s, &mut i| s != short_addr && i != device_ieee);
-        if let Some(mut removed) = self.device_link_keys.remove(&device_ieee) {
-            zeroize_key(&mut removed);
+        if let Some(k) = self.device_link_keys.get_mut(&device_ieee) {
+            k.zeroize();
         }
-        if let Some(mut removed) = self.pending_tclk_keys.remove(&device_ieee) {
-            zeroize_key(&mut removed);
+        self.device_link_keys.remove(&device_ieee);
+        if let Some(k) = self.pending_tclk_keys.get_mut(&device_ieee) {
+            k.zeroize();
         }
+        self.pending_tclk_keys.remove(&device_ieee);
         self.source_routes.remove(short_addr);
         self.incoming_frame_counters.remove(&device_ieee);
         self.incoming_aps_frame_counters.remove(&device_ieee);

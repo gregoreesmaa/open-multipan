@@ -184,16 +184,18 @@ impl StdioBridgeState {
                         });
 
                     if !defer_to_tx_done {
-                        if let Ok(r) = decode_spinel_frame(resp.as_bytes()) {
-                            self.log_trace(format_args!(
-                                "[spinel rcp->host] iid={:?} tid={} cmd={:?} prop={:?} len={} payload={:02X?}",
-                                r.header.iid,
-                                r.header.tid,
-                                r.cmd,
-                                r.prop,
-                                r.payload.len(),
-                                &r.payload[..r.payload.len().min(24)]
-                            ));
+                        if self.trace_file.is_some() {
+                            if let Ok(r) = decode_spinel_frame(resp.as_bytes()) {
+                                self.log_trace(format_args!(
+                                    "[spinel rcp->host] iid={:?} tid={} cmd={:?} prop={:?} len={} payload={:02X?}",
+                                    r.header.iid,
+                                    r.header.tid,
+                                    r.cmd,
+                                    r.prop,
+                                    r.payload.len(),
+                                    &r.payload[..r.payload.len().min(24)]
+                                ));
+                            }
                         }
                         self.feed_radio_spinel(resp.as_bytes());
                     }
@@ -274,6 +276,7 @@ impl StdioBridgeState {
         self.log_trace(format_args!(
             "[zigbee-tcp] client disconnected -> SoftResetIid(Zigbee)"
         ));
+        self.drain_zigbee_rx_discard();
     }
 
     fn inject_zigbee_chaos_cycle(&mut self, now_us: u64) {
@@ -321,37 +324,14 @@ impl StdioBridgeState {
     }
 }
 
-fn write_nonblocking_all(stream: &mut TcpStream, mut data: &[u8]) -> io::Result<()> {
-    let mut would_block_retries = 0u32;
-    while !data.is_empty() {
-        match stream.write(data) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "failed to write to zigbee tcp client",
-                ));
-            }
-            Ok(n) => {
-                data = &data[n..];
-                would_block_retries = 0;
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                would_block_retries += 1;
-                if would_block_retries > 200 {
-                    return Err(err);
-                }
-                thread::sleep(Duration::from_micros(250));
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
-}
+const ZIGBEE_TCP_MAX_PENDING_TX: usize = 64 * 1024;
+const ZIGBEE_TCP_MAX_TX_FRAMES_PER_TICK: usize = 16;
 
 struct ZigbeeTcpServer {
     listener: TcpListener,
     client: Option<TcpStream>,
+    pending_tx: Vec<u8>,
+    pending_tx_off: usize,
 }
 
 impl ZigbeeTcpServer {
@@ -361,6 +341,8 @@ impl ZigbeeTcpServer {
         Ok(Self {
             listener,
             client: None,
+            pending_tx: Vec::new(),
+            pending_tx_off: 0,
         })
     }
 
@@ -369,14 +351,31 @@ impl ZigbeeTcpServer {
         self.listener.local_addr()
     }
 
+    fn clear_pending_tx(&mut self) {
+        self.pending_tx.clear();
+        self.pending_tx_off = 0;
+    }
+
+    fn disconnect_client(&mut self, state: &mut StdioBridgeState) {
+        self.client = None;
+        self.clear_pending_tx();
+        state.on_zigbee_tcp_disconnect();
+    }
+
     fn poll_accept_and_rx(&mut self, state: &mut StdioBridgeState) {
         if self.client.is_none() {
             match self.listener.accept() {
                 Ok((stream, _peer)) => {
-                    let _ = stream.set_nonblocking(true);
-                    let _ = stream.set_nodelay(true);
-                    self.client = Some(stream);
-                    state.on_zigbee_tcp_connect();
+                    if let Err(err) = stream.set_nonblocking(true) {
+                        state.log_trace(format_args!(
+                            "[zigbee-tcp] rejecting client: set_nonblocking failed: {err}"
+                        ));
+                    } else {
+                        let _ = stream.set_nodelay(true);
+                        self.clear_pending_tx();
+                        self.client = Some(stream);
+                        state.on_zigbee_tcp_connect();
+                    }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                 Err(err) => {
@@ -396,6 +395,7 @@ impl ZigbeeTcpServer {
                     }
                     Ok(n) => {
                         state.bridge.feed_host_bytes(HostPort::Zigbee, &buf[..n]);
+                        state.pump_bridge_to_rcp();
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -408,35 +408,102 @@ impl ZigbeeTcpServer {
         }
 
         if disconnected {
-            self.client = None;
-            state.on_zigbee_tcp_disconnect();
+            self.disconnect_client(state);
         }
     }
 
-    fn drain_tx(&mut self, state: &mut StdioBridgeState) {
+    fn drain_tx(&mut self, state: &mut StdioBridgeState) -> bool {
+        let mut wrote_any = false;
         let mut disconnected = false;
+
         if let Some(ref mut stream) = self.client {
-            let mut out_buf = [0u8; 1040];
-            let mut wrote_any = false;
-            while let Ok(Some(n)) = state
-                .bridge
-                .poll_host_rx_hdlc(HostPort::Zigbee, &mut out_buf)
-            {
-                if write_nonblocking_all(stream, &out_buf[..n]).is_err() {
-                    disconnected = true;
-                    break;
+            let mut would_block = false;
+
+            // 1. Flush any buffered remainder from a previous non-blocking write.
+            while self.pending_tx_off < self.pending_tx.len() {
+                match stream.write(&self.pending_tx[self.pending_tx_off..]) {
+                    Ok(0) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        self.pending_tx_off += n;
+                        wrote_any = true;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        would_block = true;
+                        break;
+                    }
+                    Err(_) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
-                wrote_any = true;
             }
-            if !disconnected && wrote_any && stream.flush().is_err() {
-                disconnected = true;
+
+            if self.pending_tx_off >= self.pending_tx.len() {
+                self.pending_tx.clear();
+                self.pending_tx_off = 0;
+            }
+
+            // 2. Only pop new HDLC frames once pending_tx is completely drained.
+            if !disconnected && !would_block {
+                let mut out_buf = [0u8; 1040];
+                for _ in 0..ZIGBEE_TCP_MAX_TX_FRAMES_PER_TICK {
+                    let Ok(Some(n)) = state
+                        .bridge
+                        .poll_host_rx_hdlc(HostPort::Zigbee, &mut out_buf)
+                    else {
+                        break;
+                    };
+
+                    let queued = self.pending_tx.len().saturating_sub(self.pending_tx_off);
+                    if queued.saturating_add(n) > ZIGBEE_TCP_MAX_PENDING_TX {
+                        disconnected = true;
+                        break;
+                    }
+                    self.pending_tx.extend_from_slice(&out_buf[..n]);
+
+                    while self.pending_tx_off < self.pending_tx.len() {
+                        match stream.write(&self.pending_tx[self.pending_tx_off..]) {
+                            Ok(0) => {
+                                disconnected = true;
+                                break;
+                            }
+                            Ok(written) => {
+                                self.pending_tx_off += written;
+                                wrote_any = true;
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                                would_block = true;
+                                break;
+                            }
+                            Err(_) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if self.pending_tx_off >= self.pending_tx.len() {
+                        self.pending_tx.clear();
+                        self.pending_tx_off = 0;
+                    }
+
+                    if disconnected || would_block {
+                        break;
+                    }
+                }
             }
         }
 
         if disconnected {
-            self.client = None;
-            state.on_zigbee_tcp_disconnect();
+            self.disconnect_client(state);
         }
+
+        wrote_any
     }
 }
 
@@ -784,8 +851,7 @@ mod tests {
             tcp.poll_accept_and_rx(&mut state);
             state.pump_bridge_to_rcp();
             state.poll_rcp_tx();
-            tcp.drain_tx(&mut state);
-            if state.rcp.telemetry().rx_frames > 0 {
+            if tcp.drain_tx(&mut state) {
                 break;
             }
             thread::sleep(Duration::from_millis(5));
