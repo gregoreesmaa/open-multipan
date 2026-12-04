@@ -1803,8 +1803,7 @@ impl<H: RadioHal> MultipanRcp<H> {
     fn match_unicast_pan(&self, prefix: &HeaderPrefix) -> Option<(Iid, usize)> {
         match prefix.dst_addr {
             Addr::Short(dst) if dst != 0xFFFF && dst != 0xFFFE => {
-                for idx in 0..2 {
-                    let cfg = &self.pans[idx];
+                for (idx, cfg) in self.pans.iter().enumerate() {
                     if cfg.phy_enabled
                         && cfg.enabled
                         && dst == cfg.short_addr
@@ -1818,8 +1817,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 None
             }
             Addr::Extended(dst) if dst != 0 => {
-                for idx in 0..2 {
-                    let cfg = &self.pans[idx];
+                for (idx, cfg) in self.pans.iter().enumerate() {
                     if cfg.phy_enabled
                         && cfg.enabled
                         && dst == cfg.ext_addr
