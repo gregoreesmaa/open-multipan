@@ -9,10 +9,16 @@
 //! `ZigbeeHost` (`IID 1`) periodically injects a full Zigbee init + 20-bulb Groupcast burst
 //! followed by a USB CDC DTR disconnect (`SoftResetIid` on IID 1) to verify Thread survival
 //! under concurrent Zigbee traffic and crashes.
+//!
+//! When `--zigbee-tcp <addr>` (or `OPEN_MULTIPAN_ZIGBEE_TCP=<addr>`) is enabled, Port 1
+//! (`HostPort::Zigbee`) is exposed over a non-blocking TCP socket so a live external
+//! Zigbee host such as `zigbee-herdsman` (`adapter: zoh`) can share the same RCP
+//! concurrently with `otbr-agent`.
 
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -246,6 +252,30 @@ impl StdioBridgeState {
         }
     }
 
+    fn drain_zigbee_rx_discard(&mut self) {
+        let mut out_buf = [0u8; 1040];
+        while let Ok(Some(_)) = self
+            .bridge
+            .poll_host_rx_hdlc(HostPort::Zigbee, &mut out_buf)
+        {}
+    }
+
+    fn on_zigbee_tcp_connect(&mut self) {
+        self.drain_zigbee_rx_discard();
+        self.bridge
+            .on_control_line_state(HostPort::Zigbee, true, true);
+        self.emit_power_on_reset(Iid::Zigbee);
+        self.log_trace(format_args!("[zigbee-tcp] client connected"));
+    }
+
+    fn on_zigbee_tcp_disconnect(&mut self) {
+        self.bridge.on_host_disconnect(HostPort::Zigbee);
+        self.pump_bridge_to_rcp();
+        self.log_trace(format_args!(
+            "[zigbee-tcp] client disconnected -> SoftResetIid(Zigbee)"
+        ));
+    }
+
     fn inject_zigbee_chaos_cycle(&mut self, now_us: u64) {
         self.chaos_cycles += 1;
         self.chaos_toggle_on = !self.chaos_toggle_on;
@@ -291,8 +321,146 @@ impl StdioBridgeState {
     }
 }
 
+fn write_nonblocking_all(stream: &mut TcpStream, mut data: &[u8]) -> io::Result<()> {
+    let mut would_block_retries = 0u32;
+    while !data.is_empty() {
+        match stream.write(data) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write to zigbee tcp client",
+                ));
+            }
+            Ok(n) => {
+                data = &data[n..];
+                would_block_retries = 0;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                would_block_retries += 1;
+                if would_block_retries > 200 {
+                    return Err(err);
+                }
+                thread::sleep(Duration::from_micros(250));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+struct ZigbeeTcpServer {
+    listener: TcpListener,
+    client: Option<TcpStream>,
+}
+
+impl ZigbeeTcpServer {
+    fn bind(addr: &str) -> io::Result<Self> {
+        let listener = TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener,
+            client: None,
+        })
+    }
+
+    #[cfg(test)]
+    fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    fn poll_accept_and_rx(&mut self, state: &mut StdioBridgeState) {
+        if self.client.is_none() {
+            match self.listener.accept() {
+                Ok((stream, _peer)) => {
+                    let _ = stream.set_nonblocking(true);
+                    let _ = stream.set_nodelay(true);
+                    self.client = Some(stream);
+                    state.on_zigbee_tcp_connect();
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => {
+                    state.log_trace(format_args!("[zigbee-tcp] accept error: {err}"));
+                }
+            }
+        }
+
+        let mut disconnected = false;
+        if let Some(ref mut stream) = self.client {
+            let mut buf = [0u8; 512];
+            for _ in 0..16 {
+                match stream.read(&mut buf) {
+                    Ok(0) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        state.bridge.feed_host_bytes(HostPort::Zigbee, &buf[..n]);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if disconnected {
+            self.client = None;
+            state.on_zigbee_tcp_disconnect();
+        }
+    }
+
+    fn drain_tx(&mut self, state: &mut StdioBridgeState) {
+        let mut disconnected = false;
+        if let Some(ref mut stream) = self.client {
+            let mut out_buf = [0u8; 1040];
+            let mut wrote_any = false;
+            while let Ok(Some(n)) = state
+                .bridge
+                .poll_host_rx_hdlc(HostPort::Zigbee, &mut out_buf)
+            {
+                if write_nonblocking_all(stream, &out_buf[..n]).is_err() {
+                    disconnected = true;
+                    break;
+                }
+                wrote_any = true;
+            }
+            if !disconnected && wrote_any && stream.flush().is_err() {
+                disconnected = true;
+            }
+        }
+
+        if disconnected {
+            self.client = None;
+            state.on_zigbee_tcp_disconnect();
+        }
+    }
+}
+
 fn env_flag_enabled(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn parse_zigbee_tcp_arg(args: &[String]) -> Option<String> {
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--zigbee-tcp" {
+            if let Some(addr) = args.get(i + 1) {
+                return Some(addr.clone());
+            }
+        } else if let Some(addr) = args[i].strip_prefix("--zigbee-tcp=") {
+            if !addr.is_empty() {
+                return Some(addr.to_string());
+            }
+        }
+        i += 1;
+    }
+    std::env::var("OPEN_MULTIPAN_ZIGBEE_TCP")
+        .ok()
+        .filter(|v| !v.is_empty())
 }
 
 fn main() -> ExitCode {
@@ -300,10 +468,27 @@ fn main() -> ExitCode {
     let trace = args.iter().any(|a| a == "--trace") || env_flag_enabled("OPEN_MULTIPAN_TRACE");
     let zigbee_chaos = args.iter().any(|a| a == "--zigbee-chaos")
         || env_flag_enabled("OPEN_MULTIPAN_ZIGBEE_CHAOS");
+    let zigbee_tcp_addr = parse_zigbee_tcp_arg(&args);
 
     let mut state = StdioBridgeState::new(trace);
+    let mut zigbee_tcp = match zigbee_tcp_addr {
+        Some(ref addr) => match ZigbeeTcpServer::bind(addr) {
+            Ok(server) => {
+                state.log_trace(format_args!("[zigbee-tcp] listening on {addr}"));
+                Some(server)
+            }
+            Err(err) => {
+                state.log_trace(format_args!("[zigbee-tcp] failed to bind {addr}: {err}"));
+                eprintln!("[otbr_stdio_bridge] failed to bind --zigbee-tcp {addr}: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
     state.log_trace(format_args!(
-        "[otbr_stdio_bridge] starting trace={trace} zigbee_chaos={zigbee_chaos} ch={SHARED_CHANNEL}"
+        "[otbr_stdio_bridge] starting trace={trace} zigbee_chaos={zigbee_chaos} zigbee_tcp={:?} ch={SHARED_CHANNEL}",
+        zigbee_tcp_addr
     ));
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -343,17 +528,26 @@ fn main() -> ExitCode {
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
+        if let Some(ref mut tcp) = zigbee_tcp {
+            tcp.poll_accept_and_rx(&mut state);
+        }
+
         let now_us = start.elapsed().as_micros() as u64;
         state.advance_clock(now_us);
         state.pump_bridge_to_rcp();
         state.poll_rcp_tx();
 
-        if zigbee_chaos && last_chaos.elapsed() >= ZIGBEE_CHAOS_INTERVAL {
+        if zigbee_tcp.is_none() && zigbee_chaos && last_chaos.elapsed() >= ZIGBEE_CHAOS_INTERVAL {
             last_chaos = Instant::now();
             state.inject_zigbee_chaos_cycle(now_us);
         }
 
-        state.drain_zigbee_rx(now_us);
+        if let Some(ref mut tcp) = zigbee_tcp {
+            tcp.drain_tx(&mut state);
+        } else {
+            state.drain_zigbee_rx(now_us);
+        }
+
         if state.drain_thread_stdout(&mut stdout).is_err() {
             break;
         }
@@ -531,5 +725,112 @@ mod tests {
         assert_eq!(tx_done.header.tid, 7);
         assert_eq!(tx_done.prop, Some(SpinelProp::LastStatus));
         assert_eq!(tx_done.payload, &[SPINEL_STATUS_OK, 0, 0]);
+    }
+
+    #[test]
+    fn zigbee_tcp_connect_exchange_disconnect_soft_reset_and_reconnect() {
+        let mut state = StdioBridgeState::new(false);
+        let mut tcp = ZigbeeTcpServer::bind("127.0.0.1:0").unwrap();
+        let addr = tcp.local_addr().unwrap();
+
+        // Configure Thread PAN first so we can verify Zigbee disconnect preserves it.
+        state.feed_thread_bytes(&encode_host_hdlc(
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &0xB18Fu16.to_le_bytes(),
+        ));
+        state.pump_bridge_to_rcp();
+        let mut thread_out = Vec::new();
+        state.drain_thread_stdout(&mut thread_out).unwrap();
+        assert_eq!(state.rcp.pan_config(Iid::Thread).unwrap().pan_id, 0xB18F);
+
+        // 1. Connect Zigbee TCP client; verify it receives RESET_POWER_ON.
+        let mut client1 = TcpStream::connect(addr).unwrap();
+        client1
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        for _ in 0..20 {
+            tcp.poll_accept_and_rx(&mut state);
+            if tcp.client.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(tcp.client.is_some());
+        tcp.drain_tx(&mut state);
+
+        let mut buf = [0u8; 256];
+        let n = client1.read(&mut buf).unwrap();
+        let boot_frames = decode_all_hdlc(&buf[..n]);
+        assert_eq!(boot_frames.len(), 1);
+        let boot = decode_spinel_frame(&boot_frames[0]).unwrap();
+        assert_eq!(boot.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(boot.payload, &[SPINEL_STATUS_RESET_POWER_ON]);
+
+        // 2. Client sends PropValueGet(HwAddr) and receives ZIGBEE_HW_ADDR.
+        let req = encode_host_hdlc(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueGet,
+            Some(SpinelProp::HwAddr),
+            &[],
+        );
+        client1.write_all(&req).unwrap();
+        client1.flush().unwrap();
+
+        for _ in 0..20 {
+            tcp.poll_accept_and_rx(&mut state);
+            state.pump_bridge_to_rcp();
+            state.poll_rcp_tx();
+            tcp.drain_tx(&mut state);
+            if state.rcp.telemetry().rx_frames > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let n = client1.read(&mut buf).unwrap();
+        let replies = decode_all_hdlc(&buf[..n]);
+        assert_eq!(replies.len(), 1);
+        let hw = decode_spinel_frame(&replies[0]).unwrap();
+        assert_eq!(hw.header.tid, 3);
+        assert_eq!(hw.payload, &ZIGBEE_HW_ADDR.to_be_bytes());
+
+        // 3. Hard-drop TCP client; verify SoftResetIid(Zigbee) fires and Thread PAN survives.
+        let resets_before = state.rcp.telemetry().soft_resets;
+        drop(client1);
+        for _ in 0..20 {
+            tcp.poll_accept_and_rx(&mut state);
+            if tcp.client.is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(tcp.client.is_none());
+        assert_eq!(state.rcp.telemetry().soft_resets, resets_before + 1);
+        assert_eq!(state.rcp.pan_config(Iid::Thread).unwrap().pan_id, 0xB18F);
+
+        // 4. Reconnect a second Zigbee TCP client; verify clean RESET_POWER_ON.
+        let mut client2 = TcpStream::connect(addr).unwrap();
+        client2
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        for _ in 0..20 {
+            tcp.poll_accept_and_rx(&mut state);
+            if tcp.client.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(tcp.client.is_some());
+        tcp.drain_tx(&mut state);
+        let n = client2.read(&mut buf).unwrap();
+        let boot2 = decode_all_hdlc(&buf[..n]);
+        assert_eq!(boot2.len(), 1);
+        assert_eq!(
+            decode_spinel_frame(&boot2[0]).unwrap().payload,
+            &[SPINEL_STATUS_RESET_POWER_ON]
+        );
     }
 }

@@ -176,7 +176,11 @@ pub enum SpinelProp {
     PhyChan,
     /// `SPINEL_PROP_PHY_CHAN_SUPPORTED` (`34` / `0x22`).
     PhyChanSupported,
+    /// `SPINEL_PROP_PHY_CCA_THRESHOLD` (`36` / `0x24`).
+    PhyCcaThreshold,
     PhyTxPower,
+    /// `SPINEL_PROP_PHY_RSSI` (`38` / `0x26`).
+    PhyRssi,
     /// `SPINEL_PROP_PHY_RX_SENSITIVITY` (`39` / `0x27`).
     PhyRxSensitivity,
     /// `SPINEL_PROP_PHY_REGION_CODE` (`41` / `0x29`).
@@ -188,6 +192,8 @@ pub enum SpinelProp {
     MacRawStreamEnabled,
     /// `SPINEL_PROP_MAC_PROMISCUOUS_MODE` (`56` / `0x38`).
     MacPromiscuousMode,
+    /// `SPINEL_PROP_MAC_RX_ON_WHEN_IDLE` (`59` / `0x3B`).
+    MacRxOnWhenIdle,
     MacSrcMatchEnabled,
     MacSrcMatchShortEntries,
     MacSrcMatchExtEntries,
@@ -239,7 +245,9 @@ impl SpinelProp {
             32 => Self::PhyEnabled,
             33 => Self::PhyChan,
             34 => Self::PhyChanSupported,
+            36 => Self::PhyCcaThreshold,
             37 => Self::PhyTxPower,
+            38 => Self::PhyRssi,
             39 => Self::PhyRxSensitivity,
             41 => Self::PhyRegionCode,
             52 => Self::Mac154Laddr,
@@ -247,6 +255,7 @@ impl SpinelProp {
             54 => Self::Mac154PanId,
             55 => Self::MacRawStreamEnabled,
             56 => Self::MacPromiscuousMode,
+            59 => Self::MacRxOnWhenIdle,
             0x1303 => Self::MacSrcMatchEnabled,
             0x1304 => Self::MacSrcMatchShortEntries,
             0x1305 => Self::MacSrcMatchExtEntries,
@@ -279,7 +288,9 @@ impl SpinelProp {
             Self::PhyEnabled => 32,
             Self::PhyChan => 33,
             Self::PhyChanSupported => 34,
+            Self::PhyCcaThreshold => 36,
             Self::PhyTxPower => 37,
+            Self::PhyRssi => 38,
             Self::PhyRxSensitivity => 39,
             Self::PhyRegionCode => 41,
             Self::Mac154Laddr => 52,
@@ -287,6 +298,7 @@ impl SpinelProp {
             Self::Mac154PanId => 54,
             Self::MacRawStreamEnabled => 55,
             Self::MacPromiscuousMode => 56,
+            Self::MacRxOnWhenIdle => 59,
             Self::MacSrcMatchEnabled => 0x1303,
             Self::MacSrcMatchShortEntries => 0x1304,
             Self::MacSrcMatchExtEntries => 0x1305,
@@ -517,30 +529,37 @@ pub fn encode_stream_raw_tx(
 }
 
 /// Decode an OpenThread Spinel `PROP_STREAM_RAW` TX payload into `(psdu, StreamRawTxMeta)`.
+///
+/// Tolerant of short trailing TX metadata (0..15 bytes after the length-prefixed PSDU) so
+/// `zigbee-herdsman` (`zoh`) and older Spinel hosts that omit optional trailing fields
+/// (such as `tx_delay_us` / `tx_delay_base_time_us`) parse cleanly with safe defaults.
 #[inline]
 pub fn decode_stream_raw_tx(data: &[u8]) -> Result<(&[u8], StreamRawTxMeta), SpinelError> {
     let Some((len_bytes, rest)) = data.split_first_chunk::<2>() else {
         return Err(SpinelError::TooShort);
     };
     let psdu_len = u16::from_le_bytes(*len_bytes) as usize;
-    let Some((psdu, after_psdu)) = rest.split_at_checked(psdu_len) else {
+    let Some((psdu, m)) = rest.split_at_checked(psdu_len) else {
         return Err(SpinelError::TooShort);
     };
-    let Some((m, _)) = after_psdu.split_first_chunk::<15>() else {
-        return Err(SpinelError::TooShort);
-    };
+    let tx_delay_us = m
+        .get(7..11)
+        .map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+    let tx_delay_base_time_us = m
+        .get(11..15)
+        .map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
     Ok((
         psdu,
         StreamRawTxMeta {
-            channel: m[0],
-            max_csma_backoffs: m[1],
-            max_frame_retries: m[2],
-            csma_ca_enabled: m[3] != 0,
-            is_header_updated: m[4] != 0,
-            is_a_retransmit: m[5] != 0,
-            is_security_processed: m[6] != 0,
-            tx_delay_us: u32::from_le_bytes([m[7], m[8], m[9], m[10]]),
-            tx_delay_base_time_us: u32::from_le_bytes([m[11], m[12], m[13], m[14]]),
+            channel: m.first().copied().unwrap_or(0),
+            max_csma_backoffs: m.get(1).copied().unwrap_or(4),
+            max_frame_retries: m.get(2).copied().unwrap_or(3),
+            csma_ca_enabled: m.get(3).is_none_or(|&b| b != 0),
+            is_header_updated: m.get(4).is_some_and(|&b| b != 0),
+            is_a_retransmit: m.get(5).is_some_and(|&b| b != 0),
+            is_security_processed: m.get(6).is_some_and(|&b| b != 0),
+            tx_delay_us,
+            tx_delay_base_time_us,
         },
     ))
 }
@@ -1265,15 +1284,94 @@ mod tests {
         assert_eq!(dec_tx_psdu, &psdu);
         assert_eq!(dec_tx_meta, tx_meta);
 
-        // Truncated TX buffer must fail with TooShort.
+        // Truncated PSDU or length header must still fail with TooShort.
+        assert_eq!(decode_stream_raw_tx(&[0x01]), Err(SpinelError::TooShort));
         assert_eq!(
-            decode_stream_raw_tx(&tx_buf[..tx_n - 1]),
+            decode_stream_raw_tx(&tx_buf[..2 + psdu.len() - 1]),
             Err(SpinelError::TooShort)
         );
         assert_eq!(
             encode_stream_raw_tx(&psdu, &tx_meta, &mut tx_buf[..tx_n - 1]),
             Err(SpinelError::BufferTooSmall)
         );
+    }
+
+    #[test]
+    fn decode_stream_raw_tx_short_trailers_use_safe_defaults() {
+        let psdu = [0x61u8, 0x88, 0x42, 0x34, 0x12, 0x11, 0x22];
+        let full_meta = StreamRawTxMeta {
+            channel: 20,
+            max_csma_backoffs: 5,
+            max_frame_retries: 2,
+            csma_ca_enabled: false,
+            is_header_updated: true,
+            is_a_retransmit: true,
+            is_security_processed: true,
+            tx_delay_us: 12_500,
+            tx_delay_base_time_us: 1_000_000,
+        };
+        let mut buf = [0u8; 64];
+        let full_len = encode_stream_raw_tx(&psdu, &full_meta, &mut buf).unwrap();
+        let psdu_end = 2 + psdu.len();
+
+        // 0-byte trailer: all fields take safe defaults.
+        let (p0, m0) = decode_stream_raw_tx(&buf[..psdu_end]).unwrap();
+        assert_eq!(p0, &psdu);
+        assert_eq!(
+            m0,
+            StreamRawTxMeta {
+                channel: 0,
+                max_csma_backoffs: 4,
+                max_frame_retries: 3,
+                csma_ca_enabled: true,
+                is_header_updated: false,
+                is_a_retransmit: false,
+                is_security_processed: false,
+                tx_delay_us: 0,
+                tx_delay_base_time_us: 0,
+            }
+        );
+
+        // 3-byte trailer: channel, max_csma_backoffs, max_frame_retries parsed; rest defaulted.
+        let (p3, m3) = decode_stream_raw_tx(&buf[..psdu_end + 3]).unwrap();
+        assert_eq!(p3, &psdu);
+        assert_eq!(
+            m3,
+            StreamRawTxMeta {
+                channel: 20,
+                max_csma_backoffs: 5,
+                max_frame_retries: 2,
+                csma_ca_enabled: true,
+                is_header_updated: false,
+                is_a_retransmit: false,
+                is_security_processed: false,
+                tx_delay_us: 0,
+                tx_delay_base_time_us: 0,
+            }
+        );
+
+        // 7-byte trailer (typical older Spinel / zoh omitting tx_delay fields).
+        let (p7, m7) = decode_stream_raw_tx(&buf[..psdu_end + 7]).unwrap();
+        assert_eq!(p7, &psdu);
+        assert_eq!(
+            m7,
+            StreamRawTxMeta {
+                channel: 20,
+                max_csma_backoffs: 5,
+                max_frame_retries: 2,
+                csma_ca_enabled: false,
+                is_header_updated: true,
+                is_a_retransmit: true,
+                is_security_processed: true,
+                tx_delay_us: 0,
+                tx_delay_base_time_us: 0,
+            }
+        );
+
+        // Full 15-byte trailer: all fields parsed verbatim.
+        let (p15, m15) = decode_stream_raw_tx(&buf[..full_len]).unwrap();
+        assert_eq!(p15, &psdu);
+        assert_eq!(m15, full_meta);
     }
 
     #[test]

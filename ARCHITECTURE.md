@@ -1,10 +1,10 @@
 # Open-MultiPAN Architecture
 
-Open-MultiPAN is a zero-dependency, pure-Rust IEEE 802.15.4 Multi-PAN (Thread + Zigbee) architecture and virtual-RF simulation prototype designed to run both networks concurrently on a single 2.4 GHz radio without host-side `cpcd` indirection.
+Open-MultiPAN is a clean-room Rust IEEE 802.15.4 Multi-PAN (Thread + Zigbee) firmware architecture and virtual-RF verification harness designed to run **stock `otbr-agent`** (Thread, `IID 0`) and **stock `zigbee-herdsman` (`adapter: zoh`, Zigbee2MQTT) or `zigpy-ziggurat` (ZHA)** (Zigbee, `IID 1`) concurrently on a single 2.4 GHz radio without host-side `cpcd` indirection.
 
 ```
-  [OTBR / Thread Host (IID 0)]      [zigbee-host (IID 1)]
-               |                              |
+  [Stock otbr-agent (IID 0)]    [Stock zigbee-herdsman (zoh / Z2M)
+               |                 or zigpy-ziggurat (ZHA) (IID 1)]
         USB CDC-ACM 0                  USB CDC-ACM 1
                \                              /
              [esp32s3-bridge: DualCdcBridge (no_std)]
@@ -18,7 +18,7 @@ Open-MultiPAN is a zero-dependency, pure-Rust IEEE 802.15.4 Multi-PAN (Thread + 
                         RadioHal trait
                                |
         [Hardware Radio (EFR32MG24 / ESP32-H2 / nRF54L15)]
-                   or [virtual-rf-sim]
+          or [virtual-rf-sim (+ zigbee-host offline sim)]
 ```
 
 ---
@@ -27,11 +27,11 @@ Open-MultiPAN is a zero-dependency, pure-Rust IEEE 802.15.4 Multi-PAN (Thread + 
 
 | Crate | `no_std` | Role |
 |---|---|---|
-| `ieee802154-core` | Yes (`default = []`) | IEEE 802.15.4-2015 MAC frame parser/builder (Imm-Ack, Enh-Ack with `seq_num_suppression`, `dst_pan_id` compression, and `SecurityLevel` mirroring, Header IEs, CSL IE), clean-room FIPS-197 AES-128 & CCM* (`L = 2`, all 8 security levels), IEEE 802.15.4 FCS-16 & PPP FCS-16, Multi-IID Spinel (`PROP_STREAM_RAW` RX/TX metadata codec, `build_tx_done_spinel`, `SPINEL_STATUS_UNIMPLEMENTED`) & HDLC-Lite codec. |
+| `ieee802154-core` | Yes (`default = []`) | IEEE 802.15.4-2015 MAC frame parser/builder (Imm-Ack, Enh-Ack with `seq_num_suppression`, `dst_pan_id` compression, and `SecurityLevel` mirroring, Header IEs, CSL IE), constant-time AES-128 & CCM* (`L = 2`, all 8 security levels) backed by `#![no_std]` RustCrypto `aes` (`Aes128Enc`) + `zeroize` + `subtle`, IEEE 802.15.4 FCS-16 & PPP FCS-16, Multi-IID Spinel (`PROP_STREAM_RAW` RX/TX metadata codec, `build_tx_done_spinel`, `SPINEL_STATUS_UNIMPLEMENTED`) & HDLC-Lite codec. |
 | `esp32s3-bridge` | Yes (`default = []`) | Hardware-abstracted dual-CDC USB bridge firmware core replacing host `cpcd`. Multiplexes `HostPort::Thread` (`IID 0`) and `HostPort::Zigbee` (`IID 1`) onto a single HDLC-Lite RCP link over lock-free SPSC rings with true dual-core `DualCdcBridge::split()` (`UsbCoreHalf` + `RadioCoreHalf`, `Send`, `!Sync`, zero mutexes), fair scheduling, and USB OUT NAK backpressure (`should_nak_usb_out`). |
 | `multipan-rcp` | Yes (`default = []`) | Same-channel promiscuous Multi-PAN RCP. Implements `RadioSpinel::Init()` handshake (`SPINEL_CAP_CONFIG_RADIO=34`, `SPINEL_CAP_MAC_RAW=513`), `PROP_STREAM_RAW` metadata, `poll_tx_with_spinel` TX-done/ACK/FPB notifications, atomic `RadioHal::transmit_with_cca`, O(1) SRAM `SourceMatchTable`, `BCMATCH` pre-EOF Imm-Ack/Enh-Ack synthesis, CSL-aware `TxArbiter` with internal CSMA-CA exponential backoff (`xorshift32`) and configurable `csma_guard_us`, and stack-isolated per-IID soft reset (`SPINEL_RESET_STACK`). |
-| `zigbee-host` | `std` | Zigbee 3.0 / PRO Coordinator Host speaking Multi-IID Spinel (`IID 1`). Implements Permit-Join timer, BDB §10.1 Install-Code CRC-16 + MMO-128 derivation, TCLK exchange (`Request-Key`/`Transport-Key`/`Verify-Key`/`Confirm-Key`), router-mediated `Update-Device`, NV `incoming_frame_counters` export/restore, ZDO (`Node_Desc_rsp`, `Active_EP_rsp`, `Match_Desc_rsp`), full ZCL data types, fallible `try_encode_into` + `Display`/`Error`, `MAX_END_DEVICE_CHILDREN = 0`, ZCL `disable_default_response = true`, NWK/APS AES-128-CCM* security, Many-to-One source routing (`MTORR` / `Route Record`), and `StormShaper`. |
-| `virtual-rf-sim` | `std` | **Deterministic protocol & scheduling verification harness** (not a substitute for real 2.4 GHz RF/Wi-Fi hardware testing): microsecond-accurate half-duplex RF medium model (`VirtualRfMedium`) with per-receiver spatial-reuse collisions, 35 simulated COTS nodes (20 Zigbee bulbs, 10 Thread nodes, 5 SEDs), stress scenarios, Wireshark PCAP exporter (`LINKTYPE_IEEE802_15_4_WITHFCS = 195`), and `--bench` hot-path micro-benchmarks. |
+| `zigbee-host` | `std` | **Deterministic offline simulation/reference Zigbee 3.0 stack & `StormShaper` policy library** speaking Multi-IID Spinel (`IID 1`). Implements Permit-Join timer, BDB §10.1 Install-Code CRC-16 + MMO-128 derivation, TCLK exchange (`Request-Key`/`Transport-Key`/`Verify-Key`/`Confirm-Key`), router-mediated `Update-Device`, NV `incoming_frame_counters` export/restore, ZDO (`Node_Desc_rsp`, `Active_EP_rsp`, `Match_Desc_rsp`), full ZCL data types, fallible `try_encode_into` + `Display`/`Error`, `MAX_END_DEVICE_CHILDREN = 0`, ZCL `disable_default_response = true`, NWK/APS AES-128-CCM* security, Many-to-One source routing (`MTORR` / `Route Record`), and `StormShaper`. Production deployments run stock `zigbee-herdsman` (`adapter: zoh`, Zigbee2MQTT) or `zigpy-ziggurat` (ZHA) on CDC 1 for 3,500+ COTS devices. |
+| `virtual-rf-sim` | `std` | **Deterministic protocol & scheduling verification harness** (not a substitute for real 2.4 GHz RF/Wi-Fi hardware testing): microsecond-accurate half-duplex RF medium model (`VirtualRfMedium`) with per-receiver spatial-reuse collisions, 35 simulated COTS nodes (20 Zigbee bulbs, 10 Thread nodes, 5 SEDs), stress scenarios, `otbr_stdio_bridge` (`--zigbee-chaos` and `--zigbee-tcp` for live `otbr-agent` + `zigbee-herdsman` Docker bake-offs), Wireshark PCAP exporter (`LINKTYPE_IEEE802_15_4_WITHFCS = 195`), and `--bench` hot-path micro-benchmarks. |
 
 ---
 
@@ -52,7 +52,7 @@ Bit:   7   6 | 5   4 | 3   2   1   0
 - **TID (4 bits)**: Transaction ID (`0` for unsolicited notifications such as `PROP_STREAM_RAW`).
 - **Stack-Isolated Soft Reset**: `SPINEL_CMD_RESET` with `SPINEL_RESET_STACK = 0x02` resets only the issuing IID's PAN config, TX queue entries, and `SourceMatchTable` entries (`clear_iid`), leaving the sibling stack uninterrupted (zero Thread packet loss during a Zigbee host crash/restart).
 - **Packed Integers**: Standard Spinel `uint21` (`MAX_UINT21 = 0x001F_FFFF`) for command and property IDs; Spinel protocol version `4.3`.
-- **OpenThread `RadioSpinel::Init()` & Spinel Wire Capabilities**: Implements the `RadioSpinel::Init()` property handshake advertising `SPINEL_CAP_CONFIG_RADIO = 34` and `SPINEL_CAP_MAC_RAW = 513`, returns `SPINEL_STATUS_UNIMPLEMENTED` on unknown properties, encodes/decodes `PROP_STREAM_RAW` RX/TX metadata (PSDU length, RSSI, LQI, noise floor, timestamp, channel, TX flags), and emits async TX-done / ACK / FPB confirmations via `poll_tx_with_spinel` / `build_tx_done_spinel`. Currently verified offline against simulated hosts; live `otbr-agent` interoperability on bare-metal silicon remains to be tested.
+- **OpenThread `RadioSpinel::Init()` & Spinel Wire Capabilities**: Implements the `RadioSpinel::Init()` property handshake advertising `SPINEL_CAP_CONFIG_RADIO = 34` and `SPINEL_CAP_MAC_RAW = 513`, returns `SPINEL_STATUS_UNIMPLEMENTED` on unknown properties, encodes/decodes `PROP_STREAM_RAW` RX/TX metadata (PSDU length, RSSI, LQI, noise floor, timestamp, channel, TX flags), and emits async TX-done / ACK / FPB confirmations via `poll_tx_with_spinel` / `build_tx_done_spinel`. Verified against live `otbr-agent` + `zigbee-herdsman` (`adapter: zoh`) via `otbr_stdio_bridge` in Docker (`docker/Dockerfile.dual-host-test`); bare-metal silicon bring-up is the next step.
 
 ### 2.2 HDLC-Lite Transport (RFC 1662 / OpenThread)
 Frames on the bridge-to-RCP link use:
@@ -107,15 +107,15 @@ All embedded crates (`ieee802154-core`, `esp32s3-bridge`, `multipan-rcp`) are st
 
 ## 4. Safety & Cryptographic Invariants
 
-- **Zero External Runtime Dependencies**: Every protocol parser, CRC table, AES-128 block cipher, CCM* mode, SPSC ring, and hash table is clean-room Rust with no third-party crates.
+- **Minimal, Audited `#![no_std]` Crypto Dependencies**: Protocol parsers, CRC tables, SPSC rings, and hash tables are clean-room `#![no_std]` Rust; AES-128 block encryption, zeroization, and constant-time MAC verification are delegated to audited `#![no_std]` RustCrypto crates (`aes`, `zeroize`, `subtle`).
 - **Minimal, Audited `unsafe`**:
   - `esp32s3-bridge` enforces `#![deny(unsafe_op_in_unsafe_fn)]`.
   - `SpscRing<N>` is `Send` and deliberately `!Sync`; concurrent lock-free access is only possible via `split(&mut self) -> (SpscProducer, SpscConsumer)`, where each handle is `Send + !Sync` and uses `Acquire`/`Release` atomic ordering to guarantee disjoint mutable access to ring slots.
   - `SpinelPacket` bounds-checks `total <= MAX_SPINEL_PACKET_LEN` before `copy_nonoverlapping` into `MaybeUninit<u8>` and only exposes `&buf[..len as usize]`.
 - **Cryptographic & Timing Invariants**:
-  - `Aes128::encrypt_state` is a fully unrolled 10-round FIPS-197 implementation using **branchless SWAR `MixColumns` + a 256-byte S-box lookup table** with pre-expanded round keys (`[[u32; 4]; 11]`) reused across frames. It has zero secret-dependent branches and is constant-time on **cacheless Cortex-M33 MCUs**, but is **not** cache-timing-immune on cached desktop CPUs — production silicon should bind hardware AES-ECB peripherals.
-  - Key schedules and sensitive key material use volatile zeroization on `Drop` and per-IID soft-reset.
-  - CCM* decryption verifies authentication tags in constant time and never releases unauthenticated plaintext on MIC mismatch.
+  - `Aes128` wraps RustCrypto's `#![no_std]` `aes::Aes128Enc` constant-time backend (bitsliced fixslice software implementation on Cortex-M / generic targets and hardware AES-NI / ARMv8 crypto extensions where available), reusing pre-expanded round keys across frames. Production radio MCUs may additionally bind hardware AES-ECB peripherals behind the cipher boundary.
+  - Key schedules and sensitive key material are scrubbed via `zeroize` on `Drop` and per-IID soft-reset.
+  - CCM* decryption verifies authentication tags in constant time via `subtle::ConstantTimeEq` and never releases unauthenticated plaintext on MIC mismatch.
   - Frame counters are checked monotonically per sender (with NV persistence hooks) to prevent replay attacks and reject counter exhaustion (`u32::MAX`).
 
 ---
@@ -124,4 +124,4 @@ All embedded crates (`ieee802154-core`, `esp32s3-bridge`, `multipan-rcp`) are st
 
 - **Deterministic Harness vs. Real 2.4 GHz RF**: `virtual-rf-sim` is a **deterministic protocol & scheduling verification harness** covering exact 250 kbps airtime, half-duplex TX-blinds-RX, per-receiver spatial-reuse collisions, 192 µs ACK turnaround, CSMA-CA backoff, and end-to-end crypto/state-machine flows. It does **not** model real-world 2.4 GHz RF propagation, multipath fading, capture effect, receiver sensitivity curves, or Wi-Fi/BLE co-channel interference and is not a substitute for hardware RF testing.
 - **Local Coordinator Arbitration vs. Autonomous Routers**: Same-channel MultiPAN `TxArbiter` coordinates transmissions originating from the local MultiPAN radio so local Zigbee coordinator traffic does not trample Thread CSL windows. Autonomous Zigbee routers and end devices on the shared channel are outside the coordinator's scheduler and rely on standard IEEE 802.15.4 CSMA-CA.
-- **Live Silicon & Host Stack Bring-Up**: `RadioSpinel::Init()` (`SPINEL_CAP_CONFIG_RADIO=34`, `SPINEL_CAP_MAC_RAW=513`), `PROP_STREAM_RAW` metadata, and `poll_tx_with_spinel` are verified offline against simulated hosts; testing against stock `otbr-agent` and ZHA/Zigbee2MQTT on real radio silicon is the next phase.
+- **Live Dual-Host Bake-Off & Silicon Bring-Up**: `docker/Dockerfile.dual-host-test` exercises stock `otbr-agent` (CDC 0 / `IID 0`) + stock `zigbee-herdsman` (`adapter: zoh`, CDC 1 / `IID 1`) concurrently over `otbr_stdio_bridge --zigbee-tcp 127.0.0.1:19999`, including hard `SIGKILL` crash + `SoftResetIid(Zigbee)` + clean reconnect while Thread stays Leader on Channel 15. Bare-metal `RadioHal` bring-up on ESP32-H2 / nRF54L15 / EFR32MG24 silicon is the next phase.

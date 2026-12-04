@@ -2,6 +2,7 @@
 //! OpenThread Multi-IID Spinel / HDLC-Lite protocol core.
 
 #![cfg_attr(not(feature = "std"), no_std)]
+#![forbid(unsafe_code)]
 
 pub mod aes_ccm;
 pub mod crc;

@@ -1,35 +1,22 @@
-//! Clean-room FIPS-197 AES-128 block cipher and IEEE 802.15.4 / RFC 3610 AES-128-CCM*.
+//! IEEE 802.15.4 / RFC 3610 AES-128-CCM* backed by audited `#![no_std]` RustCrypto `aes`.
 //!
 //! Supports all 8 IEEE 802.15.4 security levels (`0..=7`), MIC sizes 0/4/8/16 bytes,
-//! and `L = 2` (13-byte nonces). Zero external dependencies, `#![no_std]`.
+//! and `L = 2` (13-byte nonces), with constant-time MIC verification (`subtle`) and
+//! automatic key/plaintext zeroization (`zeroize`).
 
-/// AES-128 forward S-box (FIPS-197 Section 5.1.1).
-const SBOX: [u8; 256] = [
-    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
-    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
-    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
-    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
-    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
-    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
-    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
-    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
-    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
-    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
-    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
-    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
-    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
-    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
-    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
-    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
-];
-
-/// AES-128 round constants (FIPS-197 Section 5.2).
-const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+use aes::Aes128Enc;
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 /// FIPS-197 AES-128 block cipher (encryption direction, sufficient for CCM*).
+///
+/// Backed by RustCrypto's [`Aes128Enc`] with automatic zeroization of expanded round keys
+/// and raw key material on drop.
 #[derive(Clone)]
 pub struct Aes128 {
-    round_keys: [[u32; 4]; 11],
+    cipher: Aes128Enc,
+    raw_key: Zeroizing<[u8; 16]>,
 }
 
 impl core::fmt::Debug for Aes128 {
@@ -38,168 +25,40 @@ impl core::fmt::Debug for Aes128 {
     }
 }
 
-impl Drop for Aes128 {
-    fn drop(&mut self) {
-        for round in &mut self.round_keys {
-            for word in round {
-                // SAFETY: `word` is a valid, aligned mutable reference to a `u32` owned by `self`.
-                unsafe {
-                    core::ptr::write_volatile(word, 0);
-                }
-            }
-        }
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 impl Aes128 {
-    /// Expand a 128-bit key into 11 round keys (stored as little-endian column words).
+    /// Expand a 128-bit key into an AES-128 encryption cipher.
     pub fn new(key: &[u8; 16]) -> Self {
-        let mut round_keys = [[0u32; 4]; 11];
-        round_keys[0] = [
-            u32::from_le_bytes([key[0], key[1], key[2], key[3]]),
-            u32::from_le_bytes([key[4], key[5], key[6], key[7]]),
-            u32::from_le_bytes([key[8], key[9], key[10], key[11]]),
-            u32::from_le_bytes([key[12], key[13], key[14], key[15]]),
-        ];
-
-        for round in 1..=10 {
-            let prev = round_keys[round - 1];
-            let p3 = prev[3].to_le_bytes();
-
-            // RotWord + SubWord + Rcon on the last word of previous round key
-            let t = u32::from_le_bytes([
-                SBOX[p3[1] as usize] ^ RCON[round - 1],
-                SBOX[p3[2] as usize],
-                SBOX[p3[3] as usize],
-                SBOX[p3[0] as usize],
-            ]);
-
-            let w0 = prev[0] ^ t;
-            let w1 = prev[1] ^ w0;
-            let w2 = prev[2] ^ w1;
-            let w3 = prev[3] ^ w2;
-            round_keys[round] = [w0, w1, w2, w3];
+        Self {
+            cipher: Aes128Enc::new(GenericArray::from_slice(key)),
+            raw_key: Zeroizing::new(*key),
         }
-
-        Self { round_keys }
     }
 
-    /// Reconstruct the original 16-byte key from round key 0 without extra storage.
+    /// Return the original 16-byte key.
     pub fn raw_key(&self) -> [u8; 16] {
-        let rk = &self.round_keys[0];
-        let b0 = rk[0].to_le_bytes();
-        let b1 = rk[1].to_le_bytes();
-        let b2 = rk[2].to_le_bytes();
-        let b3 = rk[3].to_le_bytes();
-        [
-            b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3], b2[0], b2[1], b2[2], b2[3],
-            b3[0], b3[1], b3[2], b3[3],
-        ]
+        *self.raw_key
     }
 
     /// Encrypt a single 16-byte block in place.
-    pub fn encrypt_block(&self, block: &mut [u8; 16]) {
-        let s = self.encrypt_state(bytes_to_state(block));
-        *block = state_to_bytes(s);
-    }
-
-    /// Encrypt a single 128-bit state represented as 4 little-endian column words.
-    ///
-    /// Manually unrolled 10-round AES-128 with zero secret-dependent branches.
     #[inline]
-    fn encrypt_state(&self, mut s: [u32; 4]) -> [u32; 4] {
-        let rk = &self.round_keys;
-        let k0 = &rk[0];
-        s[0] ^= k0[0];
-        s[1] ^= k0[1];
-        s[2] ^= k0[2];
-        s[3] ^= k0[3];
-
-        macro_rules! aes_round {
-            ($r:expr) => {{
-                let t = sub_shift_rows(s);
-                let k = &rk[$r];
-                s = [
-                    mix_column(t[0]) ^ k[0],
-                    mix_column(t[1]) ^ k[1],
-                    mix_column(t[2]) ^ k[2],
-                    mix_column(t[3]) ^ k[3],
-                ];
-            }};
-        }
-
-        aes_round!(1);
-        aes_round!(2);
-        aes_round!(3);
-        aes_round!(4);
-        aes_round!(5);
-        aes_round!(6);
-        aes_round!(7);
-        aes_round!(8);
-        aes_round!(9);
-
-        let t = sub_shift_rows(s);
-        let k10 = &rk[10];
-        [t[0] ^ k10[0], t[1] ^ k10[1], t[2] ^ k10[2], t[3] ^ k10[3]]
+    pub fn encrypt_block(&self, block: &mut [u8; 16]) {
+        self.cipher
+            .encrypt_block(GenericArray::from_mut_slice(block));
     }
 
-    /// Encrypt two independent 128-bit states in lockstep, sharing `round_keys` loads
-    /// and exposing instruction-level parallelism across manually unrolled rounds 1..=10.
-    #[inline(never)]
-    fn encrypt_two_states(&self, mut s0: [u32; 4], mut s1: [u32; 4]) -> ([u32; 4], [u32; 4]) {
-        let rk = &self.round_keys;
-        let k0 = &rk[0];
-        s0 = [s0[0] ^ k0[0], s0[1] ^ k0[1], s0[2] ^ k0[2], s0[3] ^ k0[3]];
-        s1 = [s1[0] ^ k0[0], s1[1] ^ k0[1], s1[2] ^ k0[2], s1[3] ^ k0[3]];
+    /// Encrypt a single 16-byte block by value.
+    #[inline]
+    fn encrypt_block_val(&self, mut block: [u8; 16]) -> [u8; 16] {
+        self.encrypt_block(&mut block);
+        block
+    }
 
-        macro_rules! aes_round2 {
-            ($r:expr) => {{
-                let k = &rk[$r];
-                let t0 = sub_shift_rows(s0);
-                s0 = [
-                    mix_column(t0[0]) ^ k[0],
-                    mix_column(t0[1]) ^ k[1],
-                    mix_column(t0[2]) ^ k[2],
-                    mix_column(t0[3]) ^ k[3],
-                ];
-                let t1 = sub_shift_rows(s1);
-                s1 = [
-                    mix_column(t1[0]) ^ k[0],
-                    mix_column(t1[1]) ^ k[1],
-                    mix_column(t1[2]) ^ k[2],
-                    mix_column(t1[3]) ^ k[3],
-                ];
-            }};
-        }
-
-        aes_round2!(1);
-        aes_round2!(2);
-        aes_round2!(3);
-        aes_round2!(4);
-        aes_round2!(5);
-        aes_round2!(6);
-        aes_round2!(7);
-        aes_round2!(8);
-        aes_round2!(9);
-
-        let k10 = &rk[10];
-        let t0 = sub_shift_rows(s0);
-        let t1 = sub_shift_rows(s1);
-        (
-            [
-                t0[0] ^ k10[0],
-                t0[1] ^ k10[1],
-                t0[2] ^ k10[2],
-                t0[3] ^ k10[3],
-            ],
-            [
-                t1[0] ^ k10[0],
-                t1[1] ^ k10[1],
-                t1[2] ^ k10[2],
-                t1[3] ^ k10[3],
-            ],
-        )
+    /// Encrypt two independent 16-byte blocks in one batched backend call.
+    #[inline]
+    fn encrypt_two_blocks(&self, b0: [u8; 16], b1: [u8; 16]) -> ([u8; 16], [u8; 16]) {
+        let mut blocks = [GenericArray::from(b0), GenericArray::from(b1)];
+        self.cipher.encrypt_blocks(&mut blocks);
+        (blocks[0].into(), blocks[1].into())
     }
 
     /// Encrypt and/or authenticate `payload` in place using this pre-expanded cipher.
@@ -225,72 +84,6 @@ impl Aes128 {
     ) -> Result<(), CcmError> {
         ccm_star_decrypt_with_cipher(self, nonce, aad, payload, mic, sec_level)
     }
-}
-
-/// Pack a 16-byte block into 4 little-endian column words.
-#[inline(always)]
-fn bytes_to_state(b: &[u8; 16]) -> [u32; 4] {
-    [
-        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-        u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
-        u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
-        u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
-    ]
-}
-
-/// Unpack 4 little-endian column words into a 16-byte block.
-#[inline(always)]
-fn state_to_bytes(s: [u32; 4]) -> [u8; 16] {
-    let b0 = s[0].to_le_bytes();
-    let b1 = s[1].to_le_bytes();
-    let b2 = s[2].to_le_bytes();
-    let b3 = s[3].to_le_bytes();
-    [
-        b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3], b2[0], b2[1], b2[2], b2[3], b3[0],
-        b3[1], b3[2], b3[3],
-    ]
-}
-
-/// Fused `SubBytes` + `ShiftRows` constructing 4 little-endian column words
-/// via direct shift/mask indexing into `SBOX`.
-#[inline(always)]
-fn sub_shift_rows(s: [u32; 4]) -> [u32; 4] {
-    let s0 = s[0];
-    let s1 = s[1];
-    let s2 = s[2];
-    let s3 = s[3];
-    [
-        (SBOX[(s0 & 0xFF) as usize] as u32)
-            | ((SBOX[((s1 >> 8) & 0xFF) as usize] as u32) << 8)
-            | ((SBOX[((s2 >> 16) & 0xFF) as usize] as u32) << 16)
-            | ((SBOX[(s3 >> 24) as usize] as u32) << 24),
-        (SBOX[(s1 & 0xFF) as usize] as u32)
-            | ((SBOX[((s2 >> 8) & 0xFF) as usize] as u32) << 8)
-            | ((SBOX[((s3 >> 16) & 0xFF) as usize] as u32) << 16)
-            | ((SBOX[(s0 >> 24) as usize] as u32) << 24),
-        (SBOX[(s2 & 0xFF) as usize] as u32)
-            | ((SBOX[((s3 >> 8) & 0xFF) as usize] as u32) << 8)
-            | ((SBOX[((s0 >> 16) & 0xFF) as usize] as u32) << 16)
-            | ((SBOX[(s1 >> 24) as usize] as u32) << 24),
-        (SBOX[(s3 & 0xFF) as usize] as u32)
-            | ((SBOX[((s0 >> 8) & 0xFF) as usize] as u32) << 8)
-            | ((SBOX[((s1 >> 16) & 0xFF) as usize] as u32) << 16)
-            | ((SBOX[(s2 >> 24) as usize] as u32) << 24),
-    ]
-}
-
-/// Branchless, constant-time 4-lane SWAR GF(2^8) multiplication by `x` (`0x02`).
-#[inline(always)]
-fn xtime_u32(x: u32) -> u32 {
-    let hi = x & 0x8080_8080;
-    ((x & 0x7F7F_7F7F) << 1) ^ ((hi >> 7) * 0x1b)
-}
-
-/// Branchless, constant-time 32-bit SWAR `MixColumns` for one little-endian column word.
-#[inline(always)]
-fn mix_column(c: u32) -> u32 {
-    let d = c ^ c.rotate_right(8);
-    xtime_u32(d) ^ c.rotate_right(8) ^ d.rotate_right(16)
 }
 
 /// IEEE 802.15.4-2015 security level (`0..=7`).
@@ -405,224 +198,139 @@ fn validate_lengths(
     Ok(())
 }
 
-/// Pre-pack `A_0 = [0x01, nonce[0..13], 0x00, 0x00]` into 4 little-endian column words.
+/// Construct `A_0 = [0x01, nonce[0..13], 0x00, 0x00]`.
 #[inline(always)]
-fn build_a_base(nonce: &[u8; 13]) -> [u32; 4] {
-    [
-        u32::from_le_bytes([0x01, nonce[0], nonce[1], nonce[2]]),
-        u32::from_le_bytes([nonce[3], nonce[4], nonce[5], nonce[6]]),
-        u32::from_le_bytes([nonce[7], nonce[8], nonce[9], nonce[10]]),
-        u32::from_le_bytes([nonce[11], nonce[12], 0, 0]),
-    ]
+fn build_a_base(nonce: &[u8; 13]) -> [u8; 16] {
+    let mut a = [0u8; 16];
+    a[0] = 0x01; // L' = L - 1 = 1
+    a[1..14].copy_from_slice(nonce);
+    a
 }
 
-/// Construct `B_0 = [flags, nonce[0..13], msg_len_be]` directly from pre-packed `a_base`.
+/// Construct `B_0 = [flags, nonce[0..13], msg_len_be]` from `a_base`.
 #[inline(always)]
-fn build_b0(a_base: [u32; 4], has_aad: bool, mic_len: usize, msg_len: u16) -> [u32; 4] {
-    // L = 2 => L' = L - 1 = 1
-    let flags: u8 = (if has_aad { 0x40 } else { 0x00 })
+fn build_b0(mut b0: [u8; 16], has_aad: bool, mic_len: usize, msg_len: u16) -> [u8; 16] {
+    b0[0] = (if has_aad { 0x40 } else { 0x00 })
         | (if mic_len > 0 {
             (((mic_len - 2) / 2) as u8) << 3
         } else {
             0
         })
         | 0x01;
-    let ml = msg_len.to_be_bytes();
-    let hi = ((ml[0] as u32) << 16) | ((ml[1] as u32) << 24);
-    [
-        (a_base[0] & 0xFFFF_FF00) | (flags as u32),
-        a_base[1],
-        a_base[2],
-        a_base[3] | hi,
-    ]
+    b0[14..16].copy_from_slice(&msg_len.to_be_bytes());
+    b0
 }
 
-/// Construct counter block `A_counter` from pre-packed `a_base` (`L = 2`, big-endian counter).
+/// Construct counter block `A_counter` from `a_base` (`L = 2`, big-endian counter).
 #[inline(always)]
-fn ctr_block(a_base: [u32; 4], counter: u16) -> [u32; 4] {
-    let ctr_be = counter.to_be_bytes();
-    let hi = ((ctr_be[0] as u32) << 16) | ((ctr_be[1] as u32) << 24);
-    [a_base[0], a_base[1], a_base[2], a_base[3] | hi]
+fn ctr_block(mut a: [u8; 16], counter: u16) -> [u8; 16] {
+    a[14..16].copy_from_slice(&counter.to_be_bytes());
+    a
 }
 
-/// XOR a full 16-byte slice into a `[u32; 4]` CBC-MAC state.
+/// XOR `data` into `state` starting at byte `offset`.
 #[inline(always)]
-fn cbc_xor_block(state: &mut [u32; 4], chunk: &[u8]) {
-    state[0] ^= u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-    state[1] ^= u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-    state[2] ^= u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-    state[3] ^= u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
-}
-
-/// XOR a partial (`< 16` byte) slice into a `[u32; 4]` CBC-MAC state starting at byte `offset`.
-#[inline(always)]
-fn cbc_xor_partial(state: &mut [u32; 4], offset: usize, data: &[u8]) {
-    for (i, &b) in data.iter().enumerate() {
-        let pos = offset + i;
-        state[pos >> 2] ^= (b as u32) << ((pos & 3) * 8);
+fn xor_into(state: &mut [u8; 16], offset: usize, data: &[u8]) {
+    for (dst, &src) in state[offset..].iter_mut().zip(data) {
+        *dst ^= src;
     }
 }
 
 /// Absorb non-empty single-slice `aad` (with 2-byte big-endian length prefix) into `cbc`,
 /// leaving the **final** AAD block XORed into `cbc` but **not yet encrypted**, so the caller
-/// can either encrypt it alone or pair it with `A_1` via `encrypt_two_states`.
+/// can either encrypt it alone or pair it with `A_1` via `encrypt_two_blocks`.
 #[inline]
-fn cbc_absorb_aad_leave_last(aes: &Aes128, mut cbc: [u32; 4], aad: &[u8]) -> [u32; 4] {
+fn cbc_absorb_aad_leave_last(aes: &Aes128, mut cbc: [u8; 16], aad: &[u8]) -> [u8; 16] {
     let la = (aad.len() as u16).to_be_bytes();
-    if aad.len() >= 14 {
-        let (first14, mut rest) = aad.split_at(14);
-        cbc[0] ^= u32::from_le_bytes([la[0], la[1], first14[0], first14[1]]);
-        cbc[1] ^= u32::from_le_bytes([first14[2], first14[3], first14[4], first14[5]]);
-        cbc[2] ^= u32::from_le_bytes([first14[6], first14[7], first14[8], first14[9]]);
-        cbc[3] ^= u32::from_le_bytes([first14[10], first14[11], first14[12], first14[13]]);
-        if rest.is_empty() {
-            return cbc;
-        }
-        cbc = aes.encrypt_state(cbc);
-        while rest.len() > 16 {
-            let (chunk, next) = rest.split_at(16);
-            cbc_xor_block(&mut cbc, chunk);
-            cbc = aes.encrypt_state(cbc);
-            rest = next;
-        }
-        if rest.len() == 16 {
-            cbc_xor_block(&mut cbc, rest);
-        } else {
-            cbc_xor_partial(&mut cbc, 0, rest);
-        }
-        cbc
-    } else {
-        cbc[0] ^= (la[0] as u32) | ((la[1] as u32) << 8);
-        cbc_xor_partial(&mut cbc, 2, aad);
-        cbc
+    cbc[0] ^= la[0];
+    cbc[1] ^= la[1];
+
+    let first = aad.len().min(14);
+    xor_into(&mut cbc, 2, &aad[..first]);
+    let mut rest = &aad[first..];
+    if rest.is_empty() {
+        return cbc;
     }
+
+    aes.encrypt_block(&mut cbc);
+    while rest.len() > 16 {
+        let (chunk, next) = rest.split_at(16);
+        xor_into(&mut cbc, 0, chunk);
+        aes.encrypt_block(&mut cbc);
+        rest = next;
+    }
+    xor_into(&mut cbc, 0, rest);
+    cbc
 }
 
 /// Absorb two concatenated AAD slices (`aad1 || aad2`, total > 0) with 2-byte big-endian length
 /// prefix into `cbc`, encrypting all blocks including the final padded block.
-fn cbc_absorb_two_aad(aes: &Aes128, mut cbc: [u32; 4], aad1: &[u8], aad2: &[u8]) -> [u32; 4] {
-    let total_aad = aad1.len() + aad2.len();
-    let la = (total_aad as u16).to_be_bytes();
-    cbc[0] ^= (la[0] as u32) | ((la[1] as u32) << 8);
+fn cbc_absorb_two_aad(aes: &Aes128, mut cbc: [u8; 16], aad1: &[u8], aad2: &[u8]) -> [u8; 16] {
+    let la = ((aad1.len() + aad2.len()) as u16).to_be_bytes();
+    cbc[0] ^= la[0];
+    cbc[1] ^= la[1];
     let mut pos = 2usize;
 
     for mut data in [aad1, aad2] {
-        if pos > 0 && !data.is_empty() {
+        while !data.is_empty() {
             let take = (16 - pos).min(data.len());
-            cbc_xor_partial(&mut cbc, pos, &data[..take]);
+            xor_into(&mut cbc, pos, &data[..take]);
             pos += take;
             data = &data[take..];
             if pos == 16 {
-                cbc = aes.encrypt_state(cbc);
+                aes.encrypt_block(&mut cbc);
                 pos = 0;
             }
         }
-        while data.len() >= 16 {
-            let (chunk, rest) = data.split_at(16);
-            cbc_xor_block(&mut cbc, chunk);
-            cbc = aes.encrypt_state(cbc);
-            data = rest;
-        }
-        if !data.is_empty() {
-            cbc_xor_partial(&mut cbc, pos, data);
-            pos += data.len();
-        }
     }
     if pos > 0 {
-        cbc = aes.encrypt_state(cbc);
+        aes.encrypt_block(&mut cbc);
     }
     cbc
 }
 
 /// Write `mic_len` (`4`, `8`, or `16`) bytes of `tag ^ s0` directly into `mic_out`.
 #[inline(always)]
-fn write_mic(tag: [u32; 4], s0: [u32; 4], mic_len: usize, mic_out: &mut [u8]) {
-    match mic_len {
-        4 => mic_out[..4].copy_from_slice(&(tag[0] ^ s0[0]).to_le_bytes()),
-        8 => {
-            mic_out[..4].copy_from_slice(&(tag[0] ^ s0[0]).to_le_bytes());
-            mic_out[4..8].copy_from_slice(&(tag[1] ^ s0[1]).to_le_bytes());
-        }
-        16 => {
-            mic_out[..4].copy_from_slice(&(tag[0] ^ s0[0]).to_le_bytes());
-            mic_out[4..8].copy_from_slice(&(tag[1] ^ s0[1]).to_le_bytes());
-            mic_out[8..12].copy_from_slice(&(tag[2] ^ s0[2]).to_le_bytes());
-            mic_out[12..16].copy_from_slice(&(tag[3] ^ s0[3]).to_le_bytes());
-        }
-        _ => {}
+fn write_mic(tag: [u8; 16], s0: [u8; 16], mic_len: usize, mic_out: &mut [u8]) {
+    for i in 0..mic_len {
+        mic_out[i] = tag[i] ^ s0[i];
     }
 }
 
-/// Constant-time verification of `mic_len` (`4`, `8`, or `16`) bytes of `tag ^ s0` against `mic`.
+/// Constant-time verification of `mic.len()` (`4`, `8`, or `16`) bytes of `tag ^ s0` against `mic`.
 #[inline(always)]
-fn verify_mic_ct(tag: [u32; 4], s0: [u32; 4], mic: &[u8]) -> bool {
-    let diff = match mic.len() {
-        4 => (tag[0] ^ s0[0]) ^ u32::from_le_bytes([mic[0], mic[1], mic[2], mic[3]]),
-        8 => {
-            ((tag[0] ^ s0[0]) ^ u32::from_le_bytes([mic[0], mic[1], mic[2], mic[3]]))
-                | ((tag[1] ^ s0[1]) ^ u32::from_le_bytes([mic[4], mic[5], mic[6], mic[7]]))
-        }
-        16 => {
-            ((tag[0] ^ s0[0]) ^ u32::from_le_bytes([mic[0], mic[1], mic[2], mic[3]]))
-                | ((tag[1] ^ s0[1]) ^ u32::from_le_bytes([mic[4], mic[5], mic[6], mic[7]]))
-                | ((tag[2] ^ s0[2]) ^ u32::from_le_bytes([mic[8], mic[9], mic[10], mic[11]]))
-                | ((tag[3] ^ s0[3]) ^ u32::from_le_bytes([mic[12], mic[13], mic[14], mic[15]]))
-        }
-        _ => return false,
-    };
-    diff == 0
-}
-
-/// XOR a full 16-byte slice in place with 4 little-endian keystream words.
-#[inline(always)]
-fn xor_block_16(chunk: &mut [u8], ks: [u32; 4]) {
-    let w0 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ ks[0];
-    let w1 = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) ^ ks[1];
-    let w2 = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]) ^ ks[2];
-    let w3 = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]) ^ ks[3];
-    chunk[0..4].copy_from_slice(&w0.to_le_bytes());
-    chunk[4..8].copy_from_slice(&w1.to_le_bytes());
-    chunk[8..12].copy_from_slice(&w2.to_le_bytes());
-    chunk[12..16].copy_from_slice(&w3.to_le_bytes());
-}
-
-/// XOR a partial (`< 16` byte) slice in place with a keystream block.
-#[inline(always)]
-fn xor_block_partial(chunk: &mut [u8], ks: [u32; 4]) {
-    let ks_bytes = state_to_bytes(ks);
-    for (dst, &k) in chunk.iter_mut().zip(ks_bytes.iter()) {
-        *dst ^= k;
+fn verify_mic_ct(tag: [u8; 16], s0: [u8; 16], mic: &[u8]) -> bool {
+    let mut expected = [0u8; 16];
+    for i in 0..mic.len() {
+        expected[i] = tag[i] ^ s0[i];
     }
+    bool::from(expected[..mic.len()].ct_eq(mic))
 }
 
-/// XOR `data` in place with AES-CTR keystream starting at `start_counter`, pairing
-/// `(A_i, A_{i+1})` via `encrypt_two_states` whenever `remaining >= 17` bytes.
-fn ctr_crypt_from(aes: &Aes128, a_base: [u32; 4], data: &mut [u8], mut counter: u16) {
-    let mut offset = 0;
-    let len = data.len();
-    while len - offset >= 17 {
-        let (ks0, ks1) = aes.encrypt_two_states(
+/// XOR `data` in place with AES-CTR keystream starting at `counter`, pairing
+/// `(A_i, A_{i+1})` via `encrypt_two_blocks` whenever `remaining >= 17` bytes.
+fn ctr_crypt_from(aes: &Aes128, a_base: [u8; 16], mut data: &mut [u8], mut counter: u16) {
+    while data.len() >= 17 {
+        let (ks0, ks1) = aes.encrypt_two_blocks(
             ctr_block(a_base, counter),
             ctr_block(a_base, counter.wrapping_add(1)),
         );
-        xor_block_16(&mut data[offset..offset + 16], ks0);
-        offset += 16;
-        let rem = len - offset;
-        if rem >= 16 {
-            xor_block_16(&mut data[offset..offset + 16], ks1);
-            offset += 16;
-        } else {
-            xor_block_partial(&mut data[offset..], ks1);
-            offset = len;
+        let (first, rest) = data.split_at_mut(16);
+        for (dst, &k) in first.iter_mut().zip(ks0.iter()) {
+            *dst ^= k;
         }
+        let take = rest.len().min(16);
+        let (second, tail) = rest.split_at_mut(take);
+        for (dst, &k) in second.iter_mut().zip(ks1.iter()) {
+            *dst ^= k;
+        }
+        data = tail;
         counter = counter.wrapping_add(2);
     }
-    if offset < len {
-        let ks = aes.encrypt_state(ctr_block(a_base, counter));
-        if len - offset == 16 {
-            xor_block_16(&mut data[offset..offset + 16], ks);
-        } else {
-            xor_block_partial(&mut data[offset..], ks);
+    if !data.is_empty() {
+        let ks = aes.encrypt_block_val(ctr_block(a_base, counter));
+        for (dst, &k) in data.iter_mut().zip(ks.iter()) {
+            *dst ^= k;
         }
     }
 }
@@ -654,71 +362,47 @@ pub fn ccm_star_encrypt_with_cipher(
 
     let a_base = build_a_base(nonce);
 
-    // Hot path: EncMic* with non-empty payload — fuse CBC-MAC and CTR keystream
-    // generation via lockstep `encrypt_two_states`, hiding all CTR blocks behind CBC-MAC.
+    // Hot path: EncMic* with non-empty payload — pair CBC-MAC and CTR keystream blocks.
     if sec_level.is_encrypted() && mic_len > 0 && !payload.is_empty() {
         let b0 = build_b0(a_base, !aad.is_empty(), mic_len, payload.len() as u16);
-        let (mut cbc, s0) = aes.encrypt_two_states(b0, a_base);
+        let (mut cbc, s0) = aes.encrypt_two_blocks(b0, a_base);
 
         let mut ks = if !aad.is_empty() {
             cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
-            let (next_cbc, ks1) = aes.encrypt_two_states(cbc, ctr_block(a_base, 1));
+            let (next_cbc, ks1) = aes.encrypt_two_blocks(cbc, ctr_block(a_base, 1));
             cbc = next_cbc;
             ks1
         } else {
-            aes.encrypt_state(ctr_block(a_base, 1))
+            aes.encrypt_block_val(ctr_block(a_base, 1))
         };
 
         let mut counter = 2u16;
         let mut rem = payload;
         while rem.len() > 16 {
             let (chunk, next_rem) = rem.split_at_mut(16);
-            let p0 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let p1 = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            let p2 = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-            let p3 = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
-            cbc[0] ^= p0;
-            cbc[1] ^= p1;
-            cbc[2] ^= p2;
-            cbc[3] ^= p3;
-            chunk[0..4].copy_from_slice(&(p0 ^ ks[0]).to_le_bytes());
-            chunk[4..8].copy_from_slice(&(p1 ^ ks[1]).to_le_bytes());
-            chunk[8..12].copy_from_slice(&(p2 ^ ks[2]).to_le_bytes());
-            chunk[12..16].copy_from_slice(&(p3 ^ ks[3]).to_le_bytes());
-            let (next_cbc, next_ks) = aes.encrypt_two_states(cbc, ctr_block(a_base, counter));
+            for i in 0..16 {
+                let pt = chunk[i];
+                cbc[i] ^= pt;
+                chunk[i] = pt ^ ks[i];
+            }
+            let (next_cbc, next_ks) = aes.encrypt_two_blocks(cbc, ctr_block(a_base, counter));
             cbc = next_cbc;
             ks = next_ks;
             counter = counter.wrapping_add(1);
             rem = next_rem;
         }
-        if rem.len() == 16 {
-            let p0 = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
-            let p1 = u32::from_le_bytes([rem[4], rem[5], rem[6], rem[7]]);
-            let p2 = u32::from_le_bytes([rem[8], rem[9], rem[10], rem[11]]);
-            let p3 = u32::from_le_bytes([rem[12], rem[13], rem[14], rem[15]]);
-            cbc[0] ^= p0;
-            cbc[1] ^= p1;
-            cbc[2] ^= p2;
-            cbc[3] ^= p3;
-            rem[0..4].copy_from_slice(&(p0 ^ ks[0]).to_le_bytes());
-            rem[4..8].copy_from_slice(&(p1 ^ ks[1]).to_le_bytes());
-            rem[8..12].copy_from_slice(&(p2 ^ ks[2]).to_le_bytes());
-            rem[12..16].copy_from_slice(&(p3 ^ ks[3]).to_le_bytes());
-        } else {
-            let ks_bytes = state_to_bytes(ks);
-            for (i, b) in rem.iter_mut().enumerate() {
-                let pt = *b;
-                cbc[i >> 2] ^= (pt as u32) << ((i & 3) * 8);
-                *b = pt ^ ks_bytes[i];
-            }
+        for (i, b) in rem.iter_mut().enumerate() {
+            let pt = *b;
+            cbc[i] ^= pt;
+            *b = pt ^ ks[i];
         }
-        cbc = aes.encrypt_state(cbc);
+        aes.encrypt_block(&mut cbc);
         write_mic(cbc, s0, mic_len, mic_out);
         return Ok(mic_len);
     }
 
     // Authenticated without encrypted payload (EncMic* with empty payload, e.g. Thread Enh-Ack,
-    // or MIC-only levels Mic32/Mic64/Mic128): pair (B_0, A_0) in lockstep.
+    // or MIC-only levels Mic32/Mic64/Mic128).
     if mic_len > 0 {
         let has_aad = if sec_level.is_encrypted() {
             !aad.is_empty()
@@ -726,16 +410,16 @@ pub fn ccm_star_encrypt_with_cipher(
             !aad.is_empty() || !payload.is_empty()
         };
         let b0 = build_b0(a_base, has_aad, mic_len, 0);
-        let (mut cbc, s0) = aes.encrypt_two_states(b0, a_base);
+        let (mut cbc, s0) = aes.encrypt_two_blocks(b0, a_base);
         if sec_level.is_encrypted() {
             if !aad.is_empty() {
                 cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
-                cbc = aes.encrypt_state(cbc);
+                aes.encrypt_block(&mut cbc);
             }
         } else if has_aad {
             if payload.is_empty() {
                 cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
-                cbc = aes.encrypt_state(cbc);
+                aes.encrypt_block(&mut cbc);
             } else {
                 cbc = cbc_absorb_two_aad(aes, cbc, aad, payload);
             }
@@ -804,69 +488,43 @@ pub fn ccm_star_decrypt_with_cipher(
 
     let a_base = build_a_base(nonce);
 
-    // Hot path: EncMic* with non-empty payload — fuse CTR decryption and CBC-MAC
-    // authentication via lockstep `encrypt_two_states`.
+    // Hot path: EncMic* with non-empty payload — fuse CTR decryption and CBC-MAC authentication.
     if sec_level.is_encrypted() && mic_len > 0 && !payload.is_empty() {
         let b0 = build_b0(a_base, !aad.is_empty(), mic_len, payload.len() as u16);
-        let (mut cbc, s0) = aes.encrypt_two_states(b0, a_base);
+        let (mut cbc, s0) = aes.encrypt_two_blocks(b0, a_base);
 
         let mut ks = if !aad.is_empty() {
             cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
-            let (next_cbc, ks1) = aes.encrypt_two_states(cbc, ctr_block(a_base, 1));
+            let (next_cbc, ks1) = aes.encrypt_two_blocks(cbc, ctr_block(a_base, 1));
             cbc = next_cbc;
             ks1
         } else {
-            aes.encrypt_state(ctr_block(a_base, 1))
+            aes.encrypt_block_val(ctr_block(a_base, 1))
         };
 
         let mut counter = 2u16;
         let mut rem = &mut payload[..];
         while rem.len() > 16 {
             let (chunk, next_rem) = rem.split_at_mut(16);
-            let pt0 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ ks[0];
-            let pt1 = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) ^ ks[1];
-            let pt2 = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]) ^ ks[2];
-            let pt3 = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]) ^ ks[3];
-            cbc[0] ^= pt0;
-            cbc[1] ^= pt1;
-            cbc[2] ^= pt2;
-            cbc[3] ^= pt3;
-            chunk[0..4].copy_from_slice(&pt0.to_le_bytes());
-            chunk[4..8].copy_from_slice(&pt1.to_le_bytes());
-            chunk[8..12].copy_from_slice(&pt2.to_le_bytes());
-            chunk[12..16].copy_from_slice(&pt3.to_le_bytes());
-            let (next_cbc, next_ks) = aes.encrypt_two_states(cbc, ctr_block(a_base, counter));
+            for i in 0..16 {
+                let pt = chunk[i] ^ ks[i];
+                cbc[i] ^= pt;
+                chunk[i] = pt;
+            }
+            let (next_cbc, next_ks) = aes.encrypt_two_blocks(cbc, ctr_block(a_base, counter));
             cbc = next_cbc;
             ks = next_ks;
             counter = counter.wrapping_add(1);
             rem = next_rem;
         }
-        if rem.len() == 16 {
-            let pt0 = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]) ^ ks[0];
-            let pt1 = u32::from_le_bytes([rem[4], rem[5], rem[6], rem[7]]) ^ ks[1];
-            let pt2 = u32::from_le_bytes([rem[8], rem[9], rem[10], rem[11]]) ^ ks[2];
-            let pt3 = u32::from_le_bytes([rem[12], rem[13], rem[14], rem[15]]) ^ ks[3];
-            cbc[0] ^= pt0;
-            cbc[1] ^= pt1;
-            cbc[2] ^= pt2;
-            cbc[3] ^= pt3;
-            rem[0..4].copy_from_slice(&pt0.to_le_bytes());
-            rem[4..8].copy_from_slice(&pt1.to_le_bytes());
-            rem[8..12].copy_from_slice(&pt2.to_le_bytes());
-            rem[12..16].copy_from_slice(&pt3.to_le_bytes());
-        } else {
-            let ks_bytes = state_to_bytes(ks);
-            for (i, b) in rem.iter_mut().enumerate() {
-                let pt = *b ^ ks_bytes[i];
-                cbc[i >> 2] ^= (pt as u32) << ((i & 3) * 8);
-                *b = pt;
-            }
+        for (i, b) in rem.iter_mut().enumerate() {
+            let pt = *b ^ ks[i];
+            cbc[i] ^= pt;
+            *b = pt;
         }
-        cbc = aes.encrypt_state(cbc);
+        aes.encrypt_block(&mut cbc);
         if !verify_mic_ct(cbc, s0, mic) {
-            for b in payload.iter_mut() {
-                *b = 0;
-            }
+            payload.zeroize();
             return Err(CcmError::AuthFailed);
         }
         return Ok(());
@@ -879,16 +537,16 @@ pub fn ccm_star_decrypt_with_cipher(
             !aad.is_empty() || !payload.is_empty()
         };
         let b0 = build_b0(a_base, has_aad, mic_len, 0);
-        let (mut cbc, s0) = aes.encrypt_two_states(b0, a_base);
+        let (mut cbc, s0) = aes.encrypt_two_blocks(b0, a_base);
         if sec_level.is_encrypted() {
             if !aad.is_empty() {
                 cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
-                cbc = aes.encrypt_state(cbc);
+                aes.encrypt_block(&mut cbc);
             }
         } else if has_aad {
             if payload.is_empty() {
                 cbc = cbc_absorb_aad_leave_last(aes, cbc, aad);
-                cbc = aes.encrypt_state(cbc);
+                aes.encrypt_block(&mut cbc);
             } else {
                 cbc = cbc_absorb_two_aad(aes, cbc, aad, payload);
             }
@@ -1220,7 +878,7 @@ mod tests {
         let aes = Aes128::new(&key);
         assert_eq!(aes.raw_key(), key);
 
-        // Exercise multi-block AAD + multi-block payload to cover CbcMac fast-path and ctr_crypt loop.
+        // Exercise multi-block AAD + multi-block payload to cover CBC-MAC and CTR loops.
         let aad = [0xA1u8; 37];
         let orig = [0x5Cu8; 53];
         let nonce = build_nonce(0x0102_0304_0506_0708, 0xDEAD_BEEF, SecurityLevel::EncMic128);
@@ -1266,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn encrypt_two_states_matches_single_and_multiblock_ccm_star_parity() {
+    fn encrypt_two_blocks_matches_single_and_multiblock_ccm_star_parity() {
         let key: [u8; 16] = [
             0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
             0x4f, 0x3c,
@@ -1282,11 +940,11 @@ mod tests {
             0xee, 0xff,
         ];
 
-        let (o0, o1) = aes.encrypt_two_states(bytes_to_state(&b0), bytes_to_state(&b1));
+        let (o0, o1) = aes.encrypt_two_blocks(b0, b1);
         aes.encrypt_block(&mut b0);
         aes.encrypt_block(&mut b1);
-        assert_eq!(state_to_bytes(o0), b0);
-        assert_eq!(state_to_bytes(o1), b1);
+        assert_eq!(o0, b0);
+        assert_eq!(o1, b1);
 
         // Multi-block (>32B) and boundary-length CCM* roundtrip parity against single-block CTR.
         let aad = [0x3Au8; 29];

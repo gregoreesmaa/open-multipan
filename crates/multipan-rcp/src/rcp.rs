@@ -128,6 +128,8 @@ pub struct PanConfig {
     pub phy_enabled: bool,
     /// MAC promiscuous mode (`0 = OFF`, `1 = NETWORK`, `2 = FULL`).
     pub promiscuous_mode: u8,
+    /// MAC RX-on-when-idle state (`SPINEL_PROP_MAC_RX_ON_WHEN_IDLE`, `59` / `0x3B`).
+    pub rx_on_when_idle: bool,
     /// When `true`, `PROP_STREAM_RAW` RX/TX frames use full OpenThread Spinel wire metadata
     /// (`u16 LE psdu_len || psdu || metadata...`). Default `false` (bare PSDU).
     pub stream_raw_ot_metadata: bool,
@@ -152,6 +154,7 @@ impl core::fmt::Debug for PanConfig {
             .field("csl_phase_ref_us", &self.csl_phase_ref_us)
             .field("phy_enabled", &self.phy_enabled)
             .field("promiscuous_mode", &self.promiscuous_mode)
+            .field("rx_on_when_idle", &self.rx_on_when_idle)
             .field("stream_raw_ot_metadata", &self.stream_raw_ot_metadata)
             .finish()
     }
@@ -188,6 +191,7 @@ impl PanConfig {
             csl_phase_ref_us: 0,
             phy_enabled: true,
             promiscuous_mode: 0,
+            rx_on_when_idle: true,
             stream_raw_ot_metadata: false,
         }
     }
@@ -1327,6 +1331,10 @@ impl<H: RadioHal> MultipanRcp<H> {
             SpinelProp::PhyTxPower => {
                 self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[self.tx_power_dbm as u8])
             }
+            SpinelProp::PhyCcaThreshold => {
+                self.reply_prop(iid, tid, SpinelProp::PhyCcaThreshold, &[(-75i8) as u8])
+            }
+            SpinelProp::PhyRssi => self.reply_prop(iid, tid, SpinelProp::PhyRssi, &[(-90i8) as u8]),
             SpinelProp::PhyRxSensitivity => {
                 self.reply_prop(iid, tid, SpinelProp::PhyRxSensitivity, &[(-100i8) as u8])
             }
@@ -1345,6 +1353,17 @@ impl<H: RadioHal> MultipanRcp<H> {
                     tid,
                     SpinelProp::MacPromiscuousMode,
                     &[pan.promiscuous_mode],
+                )
+            }
+            SpinelProp::MacRxOnWhenIdle => {
+                let Some(pan) = self.pan_config(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::MacRxOnWhenIdle,
+                    &[u8::from(pan.rx_on_when_idle)],
                 )
             }
             SpinelProp::MacRawStreamEnabled => {
@@ -1571,6 +1590,17 @@ impl<H: RadioHal> MultipanRcp<H> {
                 };
                 pan.promiscuous_mode = mode;
                 self.reply_prop(iid, tid, SpinelProp::MacPromiscuousMode, &[mode])
+            }
+            SpinelProp::MacRxOnWhenIdle => {
+                if payload.len() != 1 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let rx_on = payload[0] != 0;
+                let Some(pan) = self.pan_config_mut(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                pan.rx_on_when_idle = rx_on;
+                self.reply_prop(iid, tid, SpinelProp::MacRxOnWhenIdle, &[u8::from(rx_on)])
             }
             SpinelProp::MacRawStreamEnabled => {
                 if payload.len() != 1 {
