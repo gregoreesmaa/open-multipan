@@ -1,0 +1,19 @@
+FROM rust:alpine AS builder
+
+RUN apk add --no-cache musl-dev
+
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p virtual-rf-sim --bin otbr_stdio_bridge
+
+FROM openthread/otbr:latest
+
+COPY --from=builder /src/target/release/otbr_stdio_bridge /usr/local/bin/otbr_stdio_bridge
+COPY docker/run_otbr_test.sh /usr/local/bin/run_otbr_test.sh
+
+RUN chmod +x /usr/local/bin/otbr_stdio_bridge /usr/local/bin/run_otbr_test.sh
+
+ENTRYPOINT ["/usr/local/bin/run_otbr_test.sh"]

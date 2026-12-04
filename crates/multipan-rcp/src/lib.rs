@@ -27,10 +27,11 @@ pub use hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US, MAX_ACK_GEN_
 pub use rcp::{
     resolve_tx_delay_time_us, MultipanRcp, PanConfig, PendingAckPlan, RcpTelemetry, RxOutcome,
     SpinelPacket, TxPollOutcome, MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN, NCP_VERSION_STRING,
-    RCP_API_VERSION, RCP_MIN_HOST_API_VERSION, RCP_RADIO_CAPS, SPINEL_CAP_802_15_4_2450MHZ_OQPSK,
-    SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW, SPINEL_INTERFACE_TYPE_802_15_4,
-    SPINEL_RESET_STACK, SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_INVALID_ARGUMENT,
-    SPINEL_STATUS_NOMEM, SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK, SPINEL_STATUS_RESET_SOFTWARE,
+    PHY_CHANNELS_24GHZ, RCP_API_VERSION, RCP_MIN_HOST_API_VERSION, RCP_RADIO_CAPS,
+    SPINEL_CAP_802_15_4_2450MHZ_OQPSK, SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW,
+    SPINEL_INTERFACE_TYPE_802_15_4, SPINEL_RCP_API_VERSION, SPINEL_RESET_STACK,
+    SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_INVALID_ARGUMENT, SPINEL_STATUS_NOMEM,
+    SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK, SPINEL_STATUS_RESET_SOFTWARE,
     SPINEL_STATUS_UNIMPLEMENTED,
 };
 pub use src_match::{MatchAddr, MatchKey, SourceMatchTable, SrcMatchError};
@@ -2551,16 +2552,13 @@ mod tests {
         assert_eq!(caps_dec.prop, Some(SpinelProp::RadioCaps));
         let (caps_val, consumed) = decode_uint21(caps_dec.payload).unwrap();
         assert_eq!(consumed, caps_dec.payload.len());
-        assert_eq!(
-            caps_val,
-            RADIO_CAPS_ACK_TIMEOUT
-                | RADIO_CAPS_CSMA_BACKOFF
-                | RADIO_CAPS_TRANSMIT_TIMING
-                | RADIO_CAPS_RECEIVE_TIMING
-        );
-        assert_eq!(caps_val & RADIO_CAPS_TRANSMIT_SEC, 0);
-        assert_eq!(caps_val & RADIO_CAPS_TRANSMIT_RETRIES, 0);
         assert_eq!(caps_val, RCP_RADIO_CAPS);
+        assert_ne!(caps_val & RADIO_CAPS_ACK_TIMEOUT, 0);
+        assert_ne!(caps_val & RADIO_CAPS_CSMA_BACKOFF, 0);
+        assert_ne!(caps_val & RADIO_CAPS_TRANSMIT_RETRIES, 0);
+        assert_ne!(caps_val & RADIO_CAPS_TRANSMIT_SEC, 0);
+        assert_ne!(caps_val & RADIO_CAPS_TRANSMIT_TIMING, 0);
+        assert_ne!(caps_val & RADIO_CAPS_RECEIVE_TIMING, 0);
     }
 
     #[test]

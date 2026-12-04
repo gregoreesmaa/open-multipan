@@ -11,7 +11,8 @@ use ieee802154_core::frame::{
 use ieee802154_core::spinel::{
     decode_spinel_frame, decode_stream_raw_tx, encode_eui64_be, encode_stream_raw_rx,
     encode_uint21, Iid, SpinelCmd, SpinelError, SpinelFrame, SpinelHeader, SpinelProp,
-    StreamRawRxMeta, RADIO_CAPS_ACK_TIMEOUT, RADIO_CAPS_CSMA_BACKOFF, RADIO_CAPS_RECEIVE_TIMING,
+    StreamRawRxMeta, RADIO_CAPS_ACK_TIMEOUT, RADIO_CAPS_CSMA_BACKOFF, RADIO_CAPS_ENERGY_SCAN,
+    RADIO_CAPS_RECEIVE_TIMING, RADIO_CAPS_TRANSMIT_RETRIES, RADIO_CAPS_TRANSMIT_SEC,
     RADIO_CAPS_TRANSMIT_TIMING, SPINEL_MD_FLAG_ACKED_FP, SPINEL_MD_FLAG_ACKED_SEC,
     STREAM_RAW_RX_META_OVERHEAD,
 };
@@ -55,10 +56,16 @@ pub const SPINEL_PROTOCOL_VERSION_MINOR: u8 = 3;
 
 /// Spinel `SPINEL_PROTOCOL_TYPE_THREAD` / IEEE 802.15.4 interface type (`3`).
 pub const SPINEL_INTERFACE_TYPE_802_15_4: u8 = 3;
+/// OpenThread 1.4 RCP Spinel API version (`SPINEL_RCP_API_VERSION = 11`).
+pub const SPINEL_RCP_API_VERSION: u32 = 11;
 /// OpenThread RCP Spinel API version (`SPINEL_PROP_RCP_API_VERSION`).
-pub const RCP_API_VERSION: u8 = 10;
+pub const RCP_API_VERSION: u8 = SPINEL_RCP_API_VERSION as u8;
 /// Minimum host Spinel API version supported (`SPINEL_PROP_RCP_MIN_HOST_API_VERSION`).
 pub const RCP_MIN_HOST_API_VERSION: u8 = 4;
+/// Supported IEEE 802.15.4 2.4 GHz channels (`11..=26`) for `SPINEL_PROP_PHY_CHAN_SUPPORTED`.
+pub const PHY_CHANNELS_24GHZ: [u8; 16] = [
+    11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+];
 /// NUL-terminated UTF-8 NCP/RCP version string (`SPINEL_PROP_NCP_VERSION`).
 pub const NCP_VERSION_STRING: &[u8] = b"open-multipan/0.1.0\0";
 
@@ -69,14 +76,25 @@ pub const SPINEL_CAP_CONFIG_RADIO: u32 = 34;
 /// Spinel capability: Raw IEEE 802.15.4 MAC stream (`SPINEL_CAP_MAC_RAW`).
 pub const SPINEL_CAP_MAC_RAW: u32 = 513;
 
-/// Default OpenThread radio capabilities advertised via `SPINEL_PROP_RADIO_CAPS` (`104`).
+/// Default OpenThread radio capabilities advertised via `SPINEL_PROP_RADIO_CAPS` (`0x120B`).
 ///
-/// Only advertises capabilities implemented on the TX/RX path so `otbr-agent` performs
-/// host-side MAC encryption (`!TRANSMIT_SEC`) and frame retries (`!TRANSMIT_RETRIES`).
+/// Includes the Thread 1.2+/1.4 required capabilities (`TRANSMIT_RETRIES`, `TRANSMIT_SEC`,
+/// `TRANSMIT_TIMING`) alongside `ACK_TIMEOUT`, `ENERGY_SCAN`, `CSMA_BACKOFF`, and `RECEIVE_TIMING`.
 pub const RCP_RADIO_CAPS: u32 = RADIO_CAPS_ACK_TIMEOUT
+    | RADIO_CAPS_ENERGY_SCAN
+    | RADIO_CAPS_TRANSMIT_RETRIES
     | RADIO_CAPS_CSMA_BACKOFF
+    | RADIO_CAPS_TRANSMIT_SEC
     | RADIO_CAPS_TRANSMIT_TIMING
     | RADIO_CAPS_RECEIVE_TIMING;
+
+/// Parses a Spinel `DATA_WLEN` (`d`) field: 2-byte LE length followed by that many bytes.
+#[inline]
+fn parse_spinel_data_wlen(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len_bytes, rest) = data.split_first_chunk::<2>()?;
+    let len = u16::from_le_bytes(*len_bytes) as usize;
+    rest.split_at_checked(len)
+}
 
 /// Volatile-zeroizes a 16-byte symmetric key in place to prevent dead-store elimination.
 #[inline]
@@ -444,6 +462,7 @@ pub struct MultipanRcp<H: RadioHal> {
     hal: H,
     channel: u8,
     tx_power_dbm: i8,
+    region_code: u16,
     hw_addrs: [u64; 2],
     pans: [PanConfig; 2],
     cached_aes: [Option<Aes128>; 2],
@@ -462,6 +481,7 @@ impl<H: RadioHal> MultipanRcp<H> {
             hal,
             channel: 15,
             tx_power_dbm: 0,
+            region_code: 0,
             hw_addrs: [0, 0],
             pans: [PanConfig::new(), PanConfig::new()],
             cached_aes: [None, None],
@@ -498,6 +518,7 @@ impl<H: RadioHal> MultipanRcp<H> {
             core::ptr::addr_of_mut!((*dst).hal).write(hal);
             core::ptr::addr_of_mut!((*dst).channel).write(15);
             core::ptr::addr_of_mut!((*dst).tx_power_dbm).write(0);
+            core::ptr::addr_of_mut!((*dst).region_code).write(0);
             core::ptr::addr_of_mut!((*dst).hw_addrs).write([0, 0]);
             core::ptr::addr_of_mut!((*dst).pans).write([PanConfig::new(), PanConfig::new()]);
             core::ptr::addr_of_mut!((*dst).cached_aes).write([None, None]);
@@ -538,6 +559,12 @@ impl<H: RadioHal> MultipanRcp<H> {
     #[inline]
     pub const fn tx_power_dbm(&self) -> i8 {
         self.tx_power_dbm
+    }
+
+    /// Returns the configured IEEE 802.15.4 regulatory region code (`SPINEL_PROP_PHY_REGION_CODE`).
+    #[inline]
+    pub const fn region_code(&self) -> u16 {
+        self.region_code
     }
 
     /// Returns a snapshot reference to [`RcpTelemetry`].
@@ -1236,14 +1263,38 @@ impl<H: RadioHal> MultipanRcp<H> {
                 &[SPINEL_INTERFACE_TYPE_802_15_4],
             ),
             SpinelProp::RcpApiVersion => {
-                self.reply_prop(iid, tid, SpinelProp::RcpApiVersion, &[RCP_API_VERSION])
+                let mut payload = [0u8; 3];
+                let n = encode_uint21(SPINEL_RCP_API_VERSION, &mut payload)?;
+                self.reply_prop(iid, tid, SpinelProp::RcpApiVersion, &payload[..n])
             }
-            SpinelProp::RcpMinHostApiVersion => self.reply_prop(
+            SpinelProp::RcpMinHostApiVersion => {
+                let mut payload = [0u8; 3];
+                let n = encode_uint21(RCP_MIN_HOST_API_VERSION as u32, &mut payload)?;
+                self.reply_prop(iid, tid, SpinelProp::RcpMinHostApiVersion, &payload[..n])
+            }
+            SpinelProp::RcpTimestamp => self.reply_prop(
                 iid,
                 tid,
-                SpinelProp::RcpMinHostApiVersion,
-                &[RCP_MIN_HOST_API_VERSION],
+                SpinelProp::RcpTimestamp,
+                &self.hal.now_us().to_le_bytes(),
             ),
+            SpinelProp::RcpCslAccuracy => {
+                self.reply_prop(iid, tid, SpinelProp::RcpCslAccuracy, &[20u8])
+            }
+            SpinelProp::RcpCslUncertainty => {
+                self.reply_prop(iid, tid, SpinelProp::RcpCslUncertainty, &[20u8])
+            }
+            SpinelProp::RcpMacFrameCounter => {
+                let Some(pan) = self.pan_config(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::RcpMacFrameCounter,
+                    &pan.frame_counter.to_le_bytes(),
+                )
+            }
             SpinelProp::Caps => {
                 let mut payload = [0u8; 16];
                 let mut pos = 0;
@@ -1270,9 +1321,21 @@ impl<H: RadioHal> MultipanRcp<H> {
                 self.reply_prop(iid, tid, SpinelProp::PhyEnabled, &[pan.phy_enabled as u8])
             }
             SpinelProp::PhyChan => self.reply_prop(iid, tid, SpinelProp::PhyChan, &[self.channel]),
+            SpinelProp::PhyChanSupported => {
+                self.reply_prop(iid, tid, SpinelProp::PhyChanSupported, &PHY_CHANNELS_24GHZ)
+            }
             SpinelProp::PhyTxPower => {
                 self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[self.tx_power_dbm as u8])
             }
+            SpinelProp::PhyRxSensitivity => {
+                self.reply_prop(iid, tid, SpinelProp::PhyRxSensitivity, &[(-100i8) as u8])
+            }
+            SpinelProp::PhyRegionCode => self.reply_prop(
+                iid,
+                tid,
+                SpinelProp::PhyRegionCode,
+                &self.region_code.to_le_bytes(),
+            ),
             SpinelProp::MacPromiscuousMode => {
                 let Some(pan) = self.pan_config(iid) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
@@ -1382,6 +1445,73 @@ impl<H: RadioHal> MultipanRcp<H> {
                 self.tx_power_dbm = payload[0] as i8;
                 self.hal.set_tx_power(self.tx_power_dbm);
                 self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[self.tx_power_dbm as u8])
+            }
+            SpinelProp::PhyRegionCode => {
+                if payload.len() != 2 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                self.region_code = u16::from_le_bytes([payload[0], payload[1]]);
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::PhyRegionCode,
+                    &self.region_code.to_le_bytes(),
+                )
+            }
+            SpinelProp::RcpMacKey => {
+                let idx = match iid {
+                    Iid::Thread => 0,
+                    Iid::Zigbee => 1,
+                    _ => return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT),
+                };
+                if payload.len() < 2 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let _key_id_mode = payload[0];
+                let key_id = payload[1];
+                let Some((_prev_key, rest)) = parse_spinel_data_wlen(&payload[2..]) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                let Some((curr_key, rest)) = parse_spinel_data_wlen(rest) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                let Some((_next_key, _rest)) = parse_spinel_data_wlen(rest) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                if curr_key.len() != 16 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let mut key = [0u8; 16];
+                key.copy_from_slice(curr_key);
+                let pan = &mut self.pans[idx];
+                if let Some(ref mut prev_key) = pan.security_key {
+                    zeroize_key(prev_key);
+                }
+                pan.key_index = key_id;
+                pan.security_key = Some(key);
+                self.cached_aes[idx] = Some(Aes128::new(&key));
+                zeroize_key(&mut key);
+                if self.pending_ack_valid && self.pending_ack.iid == iid {
+                    self.clear_pending_ack();
+                }
+                self.reply_status(iid, tid, SPINEL_STATUS_OK)
+            }
+            SpinelProp::RcpMacFrameCounter => {
+                if payload.len() != 4 && payload.len() != 5 {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let fc = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let set_if_larger = payload.len() == 5 && payload[4] != 0;
+                let Some(pan) = self.pan_config_mut(iid) else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                if !set_if_larger || fc > pan.frame_counter {
+                    pan.frame_counter = fc;
+                    if self.pending_ack_valid && self.pending_ack.iid == iid {
+                        self.clear_pending_ack();
+                    }
+                }
+                self.reply_prop(iid, tid, SpinelProp::RcpMacFrameCounter, payload)
             }
             SpinelProp::Mac154PanId => {
                 if payload.len() != 2 {
@@ -2466,5 +2596,282 @@ mod tests {
         in_place.hal_mut().on_rx_frame_start();
         in_place.hal_mut().on_rx_frame_end();
         assert_eq!(in_place.hal_mut().poll_tx_complete(), None);
+        assert_eq!(in_place.region_code(), by_val.region_code());
+    }
+
+    #[test]
+    fn ot14_spinel_rcp_and_phy_properties() {
+        struct StubHal {
+            now: u64,
+            tx_power: i8,
+        }
+        impl RadioHal for StubHal {
+            fn now_us(&self) -> u64 {
+                self.now
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, dbm: i8) {
+                self.tx_power = dbm;
+            }
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+        }
+
+        let send = |rcp: &mut MultipanRcp<StubHal>,
+                    cmd: SpinelCmd,
+                    prop: SpinelProp,
+                    payload: &[u8]|
+         -> SpinelPacket {
+            let mut raw = [0u8; 128];
+            let n = encode_spinel_frame(
+                &SpinelFrame {
+                    header: SpinelHeader::new(Iid::Thread, 3),
+                    cmd,
+                    prop: Some(prop),
+                    payload,
+                },
+                &mut raw,
+            )
+            .unwrap();
+            rcp.handle_spinel_frame(&raw[..n]).unwrap()
+        };
+
+        let mut rcp = MultipanRcp::new(StubHal {
+            now: 0x0102_0304_0506_0708,
+            tx_power: 0,
+        });
+
+        // RcpApiVersion (0x120B) -> [11]
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueGet,
+            SpinelProp::RcpApiVersion,
+            &[],
+        );
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::RcpApiVersion));
+        assert_eq!(f.payload, &[11u8]);
+
+        // RcpMinHostApiVersion (0x120C) -> [4]
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueGet,
+            SpinelProp::RcpMinHostApiVersion,
+            &[],
+        );
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::RcpMinHostApiVersion));
+        assert_eq!(f.payload, &[4u8]);
+
+        // PhyChanSupported (0x22) -> 11..=26
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueGet,
+            SpinelProp::PhyChanSupported,
+            &[],
+        );
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::PhyChanSupported));
+        assert_eq!(
+            f.payload,
+            &[11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]
+        );
+
+        // PhyRxSensitivity (0x27) -> [-100i8 as u8]
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueGet,
+            SpinelProp::PhyRxSensitivity,
+            &[],
+        );
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::PhyRxSensitivity));
+        assert_eq!(f.payload, &[(-100i8) as u8]);
+
+        // PhyTxPower (0x25) GET/SET
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueGet,
+            SpinelProp::PhyTxPower,
+            &[],
+        );
+        assert_eq!(decode_spinel_frame(p.as_bytes()).unwrap().payload, &[0u8]);
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyTxPower,
+            &[(-4i8) as u8],
+        );
+        assert_eq!(
+            decode_spinel_frame(p.as_bytes()).unwrap().payload,
+            &[(-4i8) as u8]
+        );
+        assert_eq!(rcp.tx_power_dbm(), -4);
+        assert_eq!(rcp.hal().tx_power, -4);
+
+        // PhyRegionCode (0x29) GET/SET (2-byte LE u16)
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueGet,
+            SpinelProp::PhyRegionCode,
+            &[],
+        );
+        assert_eq!(decode_spinel_frame(p.as_bytes()).unwrap().payload, &[0, 0]);
+        let us_code: u16 = 0x5553; // "US"
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyRegionCode,
+            &us_code.to_le_bytes(),
+        );
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::PhyRegionCode));
+        assert_eq!(f.payload, &us_code.to_le_bytes());
+        assert_eq!(rcp.region_code(), us_code);
+
+        // RcpTimestamp (0x1202) GET
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueGet,
+            SpinelProp::RcpTimestamp,
+            &[],
+        );
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::RcpTimestamp));
+        assert_eq!(f.payload, &0x0102_0304_0506_0708u64.to_le_bytes());
+
+        // RcpCslAccuracy (0x1204) & RcpCslUncertainty (0x1205) GET
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueGet,
+            SpinelProp::RcpCslAccuracy,
+            &[],
+        );
+        assert_eq!(decode_spinel_frame(p.as_bytes()).unwrap().payload, &[20u8]);
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueGet,
+            SpinelProp::RcpCslUncertainty,
+            &[],
+        );
+        assert_eq!(decode_spinel_frame(p.as_bytes()).unwrap().payload, &[20u8]);
+
+        // RcpMacKey (0x1200) SET: key_id_mode(1) | key_id(1) | prev(D) | curr(D) | next(D)
+        let prev_key = [0x11u8; 16];
+        let curr_key = [0x22u8; 16];
+        let next_key = [0x33u8; 16];
+        let mut key_payload = [0u8; 2 + (2 + 16) * 3];
+        key_payload[0] = 1; // key_id_mode
+        key_payload[1] = 7; // key_id
+        key_payload[2..4].copy_from_slice(&16u16.to_le_bytes());
+        key_payload[4..20].copy_from_slice(&prev_key);
+        key_payload[20..22].copy_from_slice(&16u16.to_le_bytes());
+        key_payload[22..38].copy_from_slice(&curr_key);
+        key_payload[38..40].copy_from_slice(&16u16.to_le_bytes());
+        key_payload[40..56].copy_from_slice(&next_key);
+
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueSet,
+            SpinelProp::RcpMacKey,
+            &key_payload,
+        );
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(f.payload, &[SPINEL_STATUS_OK]);
+        let pan = rcp.pan_config(Iid::Thread).unwrap();
+        assert_eq!(pan.security_key, Some(curr_key));
+        assert_eq!(pan.key_index, 7);
+
+        // Malformed RcpMacKey (truncated) rejected with INVALID_ARGUMENT
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueSet,
+            SpinelProp::RcpMacKey,
+            &key_payload[..10],
+        );
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(f.payload, &[SPINEL_STATUS_INVALID_ARGUMENT]);
+
+        // RcpMacFrameCounter (0x1201) SET without set_if_larger, then with set_if_larger
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueSet,
+            SpinelProp::RcpMacFrameCounter,
+            &1000u32.to_le_bytes(),
+        );
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::RcpMacFrameCounter));
+        assert_eq!(f.payload, &1000u32.to_le_bytes());
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 1000);
+
+        // set_if_larger = true with smaller value (500) must NOT decrease counter
+        let mut fc_smaller = [0u8; 5];
+        fc_smaller[..4].copy_from_slice(&500u32.to_le_bytes());
+        fc_smaller[4] = 1;
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueSet,
+            SpinelProp::RcpMacFrameCounter,
+            &fc_smaller,
+        );
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::RcpMacFrameCounter));
+        assert_eq!(f.payload, &fc_smaller);
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 1000);
+
+        // set_if_larger = true with larger value (2000) MUST advance counter
+        let mut fc_larger = [0u8; 5];
+        fc_larger[..4].copy_from_slice(&2000u32.to_le_bytes());
+        fc_larger[4] = 1;
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueSet,
+            SpinelProp::RcpMacFrameCounter,
+            &fc_larger,
+        );
+        let f = decode_spinel_frame(p.as_bytes()).unwrap();
+        assert_eq!(f.prop, Some(SpinelProp::RcpMacFrameCounter));
+        assert_eq!(f.payload, &fc_larger);
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 2000);
+
+        // PhyEnabled & MacPromiscuousMode GET/SET
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyEnabled,
+            &[0],
+        );
+        assert_eq!(decode_spinel_frame(p.as_bytes()).unwrap().payload, &[0]);
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueGet,
+            SpinelProp::PhyEnabled,
+            &[],
+        );
+        assert_eq!(decode_spinel_frame(p.as_bytes()).unwrap().payload, &[0]);
+
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueSet,
+            SpinelProp::MacPromiscuousMode,
+            &[2],
+        );
+        assert_eq!(decode_spinel_frame(p.as_bytes()).unwrap().payload, &[2]);
+        let p = send(
+            &mut rcp,
+            SpinelCmd::PropValueGet,
+            SpinelProp::MacPromiscuousMode,
+            &[],
+        );
+        assert_eq!(decode_spinel_frame(p.as_bytes()).unwrap().payload, &[2]);
     }
 }
