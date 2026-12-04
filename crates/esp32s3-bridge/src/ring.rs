@@ -311,6 +311,9 @@ impl<const N: usize> SpscRing<N> {
     /// only if `target_tail` lies within the currently occupied range `[head, tail]`.
     #[inline]
     pub fn flush_consumer_to(&self, target_tail: usize) {
+        if N == 0 || target_tail >= 2 * N {
+            return;
+        }
         let cur_head = self.head.0.load(Ordering::Relaxed);
         let cur_tail = self.producer.0.tail.load(Ordering::Acquire);
         if Self::distance(cur_head, target_tail) <= Self::distance(cur_head, cur_tail) {
@@ -966,6 +969,9 @@ impl<const N: usize> SpscConsumer<'_, N> {
     /// `target_tail` while preserving any newer bytes enqueued after it.
     #[inline]
     pub fn flush_to(&mut self, target_tail: usize) {
+        if N == 0 || target_tail >= 2 * N {
+            return;
+        }
         let cur_head = self.ring.head.0.load(Ordering::Relaxed);
         let cur_tail = self.ring.producer.0.tail.load(Ordering::Acquire);
         if SpscRing::<N>::distance(cur_head, target_tail)
@@ -1389,5 +1395,124 @@ mod tests {
         cons.flush_to(disconnect_tail);
         let n = cons.pop_frame(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"after!");
+    }
+
+    fn assert_flush_out_of_range_noop<const N: usize>() {
+        let bad_targets = [2 * N, 2 * N + 1, 2 * N + 3, usize::MAX];
+
+        // 1. Direct SpscRing::flush_consumer_to — unwrapped cursors (head < tail).
+        let ring: SpscRing<N> = SpscRing::new();
+        ring.push_slice(&[0x11, 0x22, 0x33, 0x44]).unwrap();
+        for &target in &bad_targets {
+            ring.flush_consumer_to(target);
+            assert!(!ring.is_empty());
+            assert_eq!(ring.len(), 4);
+        }
+        let mut out = [0u8; 4];
+        assert_eq!(ring.pop_slice(&mut out), 4);
+        assert_eq!(out, [0x11, 0x22, 0x33, 0x44]);
+        assert!(ring.is_empty());
+
+        // 2. Direct SpscRing::flush_consumer_to — wrapped cursors (head > tail in 0..2*N).
+        // Advance both cursors close to 2*N, then push across 2*N wrap boundary.
+        let step = N - 2;
+        let mut scratch = [0u8; 16];
+        for _ in 0..3 {
+            ring.push_slice(&[0xAA; 16][..step]).unwrap();
+            assert_eq!(ring.pop_slice(&mut scratch[..step]), step);
+        }
+        // Now head == tail in the upper half (>= N); push bytes so tail wraps past 2*N.
+        let mut wrapped = false;
+        for _ in 0..4 {
+            ring.push_slice(&[0x51, 0x52, 0x53, 0x54, 0x55]).unwrap();
+            let h = ring.head.0.load(Ordering::Relaxed);
+            let t = ring.producer.0.tail.load(Ordering::Relaxed);
+            if h > t {
+                wrapped = true;
+                for &target in &bad_targets {
+                    ring.flush_consumer_to(target);
+                    assert!(!ring.is_empty());
+                    assert_eq!(ring.len(), 5);
+                }
+                let mut got = [0u8; 5];
+                assert_eq!(ring.pop_slice(&mut got), 5);
+                assert_eq!(got, [0x51, 0x52, 0x53, 0x54, 0x55]);
+                assert!(ring.is_empty());
+                break;
+            }
+            let mut got = [0u8; 5];
+            assert_eq!(ring.pop_slice(&mut got), 5);
+        }
+        assert!(
+            wrapped,
+            "expected to exercise wrapped cursor state (head > tail)"
+        );
+
+        // 3. Split SpscConsumer::flush_to — unwrapped and wrapped cursors + empty ring.
+        let mut split_ring: SpscRing<N> = SpscRing::new();
+        let (mut prod, mut cons) = split_ring.split();
+
+        // Empty ring: out-of-range flush_to must not corrupt is_empty().
+        for &target in &bad_targets {
+            cons.flush_to(target);
+            assert!(cons.is_empty());
+            assert_eq!(cons.len(), 0);
+            assert_eq!(cons.pop_byte(), None);
+        }
+
+        // Unwrapped non-empty ring.
+        prod.push_slice(&[0xA1, 0xA2, 0xA3]).unwrap();
+        for &target in &bad_targets {
+            cons.flush_to(target);
+            assert!(!cons.is_empty());
+            assert_eq!(cons.len(), 3);
+        }
+        let mut out3 = [0u8; 3];
+        assert_eq!(cons.pop_slice(&mut out3), 3);
+        assert_eq!(out3, [0xA1, 0xA2, 0xA3]);
+        assert!(cons.is_empty());
+
+        // Wrapped non-empty ring on split consumer.
+        let mut split_wrapped = false;
+        for _ in 0..8 {
+            prod.push_slice(&[0xB1, 0xB2, 0xB3, 0xB4, 0xB5]).unwrap();
+            let h = cons.ring.head.0.load(Ordering::Relaxed);
+            let t = cons.ring.producer.0.tail.load(Ordering::Relaxed);
+            if h > t {
+                split_wrapped = true;
+                for &target in &bad_targets {
+                    cons.flush_to(target);
+                    assert!(!cons.is_empty());
+                    assert_eq!(cons.len(), 5);
+                }
+                let mut got = [0u8; 5];
+                assert_eq!(cons.pop_slice(&mut got), 5);
+                assert_eq!(got, [0xB1, 0xB2, 0xB3, 0xB4, 0xB5]);
+                assert!(cons.is_empty());
+                break;
+            }
+            let mut got = [0u8; 5];
+            assert_eq!(cons.pop_slice(&mut got), 5);
+        }
+        assert!(
+            split_wrapped,
+            "expected split consumer test to exercise wrapped cursor state (head > tail)"
+        );
+    }
+
+    #[test]
+    fn flush_to_out_of_range_target_is_noop_pow2_and_non_pow2() {
+        assert_flush_out_of_range_noop::<16>();
+        assert_flush_out_of_range_noop::<10>();
+
+        // Zero-capacity ring guard: must be a safe no-op.
+        let mut zero_ring: SpscRing<0> = SpscRing::new();
+        zero_ring.flush_consumer_to(0);
+        zero_ring.flush_consumer_to(usize::MAX);
+        assert!(zero_ring.is_empty());
+        let (_prod, mut cons) = zero_ring.split();
+        cons.flush_to(0);
+        cons.flush_to(usize::MAX);
+        assert!(cons.is_empty());
     }
 }

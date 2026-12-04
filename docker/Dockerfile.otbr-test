@@ -4,7 +4,7 @@ RUN apk add --no-cache musl-dev
 
 WORKDIR /src
 
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock README.md ./
 COPY crates ./crates
 
 RUN RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p virtual-rf-sim --bin otbr_stdio_bridge

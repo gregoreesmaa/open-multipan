@@ -99,7 +99,7 @@ fn parse_spinel_data_wlen(data: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// Per-IID IEEE 802.15.4 PAN configuration and Thread CSL/security state.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct PanConfig {
     pub pan_id: u16,
     pub short_addr: u16,
@@ -124,6 +124,33 @@ pub struct PanConfig {
     /// (`u16 LE psdu_len || psdu || metadata...`). Default `false` (bare PSDU).
     pub stream_raw_ot_metadata: bool,
 }
+
+impl PartialEq for PanConfig {
+    fn eq(&self, other: &Self) -> bool {
+        let key_eq = match (&self.security_key, &other.security_key) {
+            (Some(a), Some(b)) => bool::from(a.ct_eq(b)),
+            (None, None) => true,
+            _ => false,
+        };
+        key_eq
+            && self.pan_id == other.pan_id
+            && self.short_addr == other.short_addr
+            && self.ext_addr == other.ext_addr
+            && self.enabled == other.enabled
+            && self.src_match_enabled == other.src_match_enabled
+            && self.max_children == other.max_children
+            && self.key_index == other.key_index
+            && self.frame_counter == other.frame_counter
+            && self.csl_period == other.csl_period
+            && self.csl_phase_ref_us == other.csl_phase_ref_us
+            && self.phy_enabled == other.phy_enabled
+            && self.promiscuous_mode == other.promiscuous_mode
+            && self.rx_on_when_idle == other.rx_on_when_idle
+            && self.stream_raw_ot_metadata == other.stream_raw_ot_metadata
+    }
+}
+
+impl Eq for PanConfig {}
 
 impl core::fmt::Debug for PanConfig {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -3060,5 +3087,26 @@ mod tests {
             &[],
         );
         assert_eq!(decode_spinel_frame(p.as_bytes()).unwrap().payload, &[2]);
+    }
+
+    #[test]
+    fn pan_config_equality_constant_time_security_key() {
+        let mut a = PanConfig::new();
+        let mut b = PanConfig::new();
+        assert_eq!(a, b);
+
+        a.security_key = Some([0x11; 16]);
+        assert_ne!(a, b);
+
+        b.security_key = Some([0x11; 16]);
+        assert_eq!(a, b);
+
+        b.security_key = Some([0x22; 16]);
+        assert_ne!(a, b);
+
+        // Matching key but different non-key field
+        b.security_key = Some([0x11; 16]);
+        b.pan_id = 0x1234;
+        assert_ne!(a, b);
     }
 }

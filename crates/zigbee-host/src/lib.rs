@@ -4104,4 +4104,173 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn aps_command_error_emits_no_aps_ack_and_reserved_src_never_acks() {
+        use ieee802154_core::aes_ccm::{ccm_star_encrypt, SecurityLevel};
+
+        let pan_id = 0x1A62;
+        let cfg = ZigbeeHostConfig::new(pan_id, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        let dev_short = 0x2222u16;
+        let dev_ieee = 0x0015_8D00_0000_2222u64;
+        let pending_tclk = [0x5Au8; 16];
+        host.register_pending_tclk(dev_ieee, pending_tclk);
+
+        let encrypt_aps_cmd_ack_req = |aps_counter: u8, aps_fc: u32, plaintext: &[u8]| -> Vec<u8> {
+            let aps_hdr = ApsHeader::command(aps_counter, true, true).encode();
+            let aux = NwkAuxSecHeader {
+                key_type: ZigbeeKeyType::DataKey,
+                extended_nonce: true,
+                frame_counter: aps_fc,
+                source_ieee: Some(dev_ieee),
+                key_seq_num: None,
+            };
+            let mut aad = Vec::with_capacity(aps_hdr.len() + aux.encoded_len());
+            aad.extend_from_slice(&aps_hdr);
+            aad.extend_from_slice(&aux.encode_crypto());
+            let mut ct = plaintext.to_vec();
+            let nonce = build_zigbee_nonce(dev_ieee, aps_fc, aux.sec_ctrl_crypto());
+            let mut mic = [0u8; 4];
+            ccm_star_encrypt(
+                &ZIGBEE_ALLIANCE_09_KEY,
+                &nonce,
+                &aad,
+                &mut ct,
+                SecurityLevel::EncMic32,
+                &mut mic,
+            )
+            .unwrap();
+            let mut out = aps_hdr;
+            out.extend_from_slice(&aux.encode_wire());
+            out.extend_from_slice(&ct);
+            out.extend_from_slice(&mic);
+            out
+        };
+
+        let req_key_payload = RequestKeyCommand::trust_center_link_key().encode();
+
+        // 1. Tampered APS Command with ack_request = true -> Err(AuthFailed) and NO APS ACK queued.
+        let mut tampered_aps = encrypt_aps_cmd_ack_req(0x11, 10, &req_key_payload);
+        *tampered_aps.last_mut().unwrap() ^= 0x01;
+        let tampered_frame = wrap_device_spinel_data(
+            pan_id,
+            dev_short,
+            dev_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Data,
+            &tampered_aps,
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&tampered_frame, 1_000),
+            Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)))
+        );
+        assert!(
+            host.tick(1_000).is_empty(),
+            "tampered APS Command must not emit an APS ACK"
+        );
+
+        // 2. Unsecured Request-Key APS Command with ack_request = true -> Err(SecurityNotEnabled) and NO APS ACK queued.
+        let mut unsec_aps = ApsHeader::command(0x12, false, true).encode();
+        unsec_aps.extend_from_slice(&req_key_payload);
+        let unsec_frame = wrap_device_spinel_data(
+            pan_id,
+            dev_short,
+            dev_ieee,
+            &TEST_NWK_KEY,
+            2,
+            NwkFrameType::Data,
+            &unsec_aps,
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&unsec_frame, 2_000),
+            Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled))
+        );
+        assert!(
+            host.tick(2_000).is_empty(),
+            "unsecured APS Command must not emit an APS ACK"
+        );
+
+        // 3. Valid APS Command with ack_request = true -> Ok(TclkRequested) and emits APS ACK + Transport-Key.
+        let valid_aps = encrypt_aps_cmd_ack_req(0x13, 20, &req_key_payload);
+        let valid_frame = wrap_device_spinel_data(
+            pan_id,
+            dev_short,
+            dev_ieee,
+            &TEST_NWK_KEY,
+            3,
+            NwkFrameType::Data,
+            &valid_aps,
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&valid_frame, 3_000),
+            Ok(HostEvent::TclkRequested {
+                src_addr: dev_short,
+                device_ieee: dev_ieee,
+            })
+        );
+        let tx = host.tick(3_000);
+        assert_eq!(
+            tx.len(),
+            2,
+            "valid APS Command with ack_request=true must emit APS ACK and Transport-Key"
+        );
+        // Verify first emitted frame is the APS ACK for counter 0x13.
+        let sp = decode_spinel_frame(&tx[0]).unwrap();
+        let mac = parse_frame(sp.payload).unwrap();
+        let nwk = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, None).unwrap();
+        let ack = parse_aps_ack(&nwk.payload).unwrap();
+        assert_eq!(ack.aps_counter, 0x13);
+        assert!(ack.ack_format);
+
+        // 4. Replayed APS Command (same APS frame counter 20) with ack_request = true -> Err(ReplayDetected) and NO APS ACK queued.
+        let replayed_frame = wrap_device_spinel_data(
+            pan_id,
+            dev_short,
+            dev_ieee,
+            &TEST_NWK_KEY,
+            4,
+            NwkFrameType::Data,
+            &valid_aps,
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&replayed_frame, 4_000),
+            Err(HostError::ApsZcl(ApsZclError::ReplayDetected))
+        );
+        assert!(
+            host.tick(4_000).is_empty(),
+            "replayed APS Command must not emit an APS ACK"
+        );
+
+        // 5. APS Data frame with ack_request = true from broadcast/reserved or coordinator src_addr must NOT emit APS ACK.
+        let mut data_aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 0x44, true).encode();
+        data_aps.extend_from_slice(&build_zcl_on_off(1, OnOffCmd::On));
+        for (idx, bad_src) in [COORDINATOR_SHORT_ADDR, 0xFFF8, 0xFFFF]
+            .into_iter()
+            .enumerate()
+        {
+            let fc = 10 + (idx as u32);
+            let nwk_hdr = NwkHeader {
+                frame_ctrl: NwkFrameControl::data_secured(),
+                dst_addr: COORDINATOR_SHORT_ADDR,
+                src_addr: bad_src,
+                radius: 10,
+                seq_num: fc as u8,
+                dst_ieee: None,
+                src_ieee: None,
+                multicast_ctrl: None,
+                source_route: None,
+            };
+            let aux = NwkAuxSecHeader::network_key(fc, dev_ieee, 0);
+            let enc_nwk = encrypt_nwk_frame(&nwk_hdr, &aux, &data_aps, &TEST_NWK_KEY).unwrap();
+            let raw = wrap_raw_nwk_spinel(pan_id, bad_src, &enc_nwk);
+            host.handle_spinel_rx(&raw, 5_000 + u64::from(fc)).unwrap();
+            assert!(
+                host.tick(5_000 + u64::from(fc)).is_empty(),
+                "APS Data from invalid unicast src 0x{bad_src:04X} must not emit an APS ACK"
+            );
+        }
+    }
 }

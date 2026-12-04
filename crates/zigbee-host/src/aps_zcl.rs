@@ -706,12 +706,21 @@ fn resolve_key_transport_key(tc_link_key: &[u8; 16]) -> [u8; 16] {
 }
 
 /// Payload of a Zigbee APS `Transport-Key` (`0x05`) Standard Network Key command.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct TransportKeyCommand {
     pub network_key: [u8; 16],
     pub key_seq_num: u8,
     pub dst_ieee: u64,
     pub src_ieee: u64,
+}
+
+impl PartialEq for TransportKeyCommand {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.network_key.ct_eq(&other.network_key))
+            && self.key_seq_num == other.key_seq_num
+            && self.dst_ieee == other.dst_ieee
+            && self.src_ieee == other.src_ieee
+    }
 }
 
 impl core::fmt::Debug for TransportKeyCommand {
@@ -886,11 +895,19 @@ pub fn parse_transport_key_aps(
 
 /// Payload of a Zigbee APS `Transport-Key` (`0x05`) Trust Center Link Key (`0x04`) command
 /// (Zigbee PRO r22 §4.4.9.1.2).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct TransportLinkKeyCommand {
     pub link_key: [u8; 16],
     pub dst_ieee: u64,
     pub src_ieee: u64,
+}
+
+impl PartialEq for TransportLinkKeyCommand {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.link_key.ct_eq(&other.link_key))
+            && self.dst_ieee == other.dst_ieee
+            && self.src_ieee == other.src_ieee
+    }
 }
 
 impl core::fmt::Debug for TransportLinkKeyCommand {
@@ -1239,11 +1256,19 @@ impl RequestKeyCommand {
 }
 
 /// Payload of a Zigbee APS `Verify-Key` (`0x0F`) command (Zigbee PRO r22 §4.4.9.8).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq)]
 pub struct VerifyKeyCommand {
     pub key_type: u8,
     pub src_ieee: u64,
     pub initiator_hash: [u8; 16],
+}
+
+impl PartialEq for VerifyKeyCommand {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.initiator_hash.ct_eq(&other.initiator_hash))
+            && self.key_type == other.key_type
+            && self.src_ieee == other.src_ieee
+    }
 }
 
 impl VerifyKeyCommand {

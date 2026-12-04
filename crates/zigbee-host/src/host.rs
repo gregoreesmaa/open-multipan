@@ -1119,14 +1119,8 @@ impl ZigbeeHost {
                     });
                 }
 
-                if aps.ack_request {
-                    let mut ack_buf = [0u8; 8];
-                    let ack_len = build_aps_ack_into(&aps, &mut ack_buf);
-                    if let Ok(ack_spinel) =
-                        self.build_encrypted_nwk_data_spinel(src_addr, true, &ack_buf[..ack_len])
-                    {
-                        self.immediate_tx.push_back(ack_spinel);
-                    }
+                if aps.frame_type == ApsFrameType::Data {
+                    self.maybe_enqueue_aps_ack(src_addr, &aps);
                 }
 
                 if aps.frame_type == ApsFrameType::Command {
@@ -1188,7 +1182,9 @@ impl ZigbeeHost {
                                 return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                             }
                             let upd = UpdateDeviceCommand::parse(cmd_payload)?;
-                            return self.handle_update_device(src_addr, upd, now_us);
+                            let event = self.handle_update_device(src_addr, upd, now_us)?;
+                            self.maybe_enqueue_aps_ack(src_addr, &aps);
+                            return Ok(event);
                         }
                         APS_CMD_REQUEST_KEY => {
                             if !aps.security {
@@ -1209,12 +1205,14 @@ impl ZigbeeHost {
                                     aps_originator_ieee,
                                     *new_tclk,
                                 )?;
+                                self.maybe_enqueue_aps_ack(src_addr, &aps);
                                 self.immediate_tx.push_back(tk_frame);
                                 return Ok(HostEvent::TclkRequested {
                                     src_addr,
                                     device_ieee: aps_originator_ieee,
                                 });
                             }
+                            self.maybe_enqueue_aps_ack(src_addr, &aps);
                         }
                         APS_CMD_VERIFY_KEY => {
                             if !aps.security {
@@ -1239,6 +1237,7 @@ impl ZigbeeHost {
                                     true,
                                     &aps_buf[..hdr_len + confirm_bytes.len()],
                                 )?;
+                                self.maybe_enqueue_aps_ack(src_addr, &aps);
                                 self.immediate_tx.push_back(confirm_frame);
                                 return Ok(HostEvent::TclkVerifyFailed {
                                     device_ieee: verify.src_ieee,
@@ -1246,6 +1245,7 @@ impl ZigbeeHost {
                             }
                             let (verified, confirm_frame) =
                                 self.handle_tclk_verify_key(src_addr, &verify)?;
+                            self.maybe_enqueue_aps_ack(src_addr, &aps);
                             self.immediate_tx.push_back(confirm_frame);
                             return if verified {
                                 Ok(HostEvent::TclkVerified {
@@ -1257,7 +1257,9 @@ impl ZigbeeHost {
                                 })
                             };
                         }
-                        _ => {}
+                        _ => {
+                            self.maybe_enqueue_aps_ack(src_addr, &aps);
+                        }
                     }
                 }
 
@@ -1418,6 +1420,18 @@ impl ZigbeeHost {
                 })
             }
             other => Ok(HostEvent::IgnoredMacFrame(other)),
+        }
+    }
+
+    fn maybe_enqueue_aps_ack(&mut self, src_addr: u16, aps: &ApsHeader) {
+        if aps.ack_request && src_addr != COORDINATOR_SHORT_ADDR && src_addr < 0xFFF8 {
+            let mut ack_buf = [0u8; 8];
+            let ack_len = build_aps_ack_into(aps, &mut ack_buf);
+            if let Ok(ack_spinel) =
+                self.build_encrypted_nwk_data_spinel(src_addr, true, &ack_buf[..ack_len])
+            {
+                self.immediate_tx.push_back(ack_spinel);
+            }
         }
     }
 
