@@ -1,0 +1,880 @@
+/*
+ * Comprehensive C99 unit test suite for spinel_iid_mux.
+ *
+ * Build & run on host:
+ *   cc -std=c99 -Wall -Wextra -Werror -Wpedantic -I../main \
+ *      test_spinel_iid_mux.c ../main/spinel_iid_mux.c -o test_spinel_iid_mux
+ *   ./test_spinel_iid_mux
+ */
+
+#include "spinel_iid_mux.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_tests_run = 0;
+static int g_tests_failed = 0;
+
+#define ASSERT_TRUE(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: %s\n", __func__, __LINE__, #cond); \
+        g_tests_failed++; \
+        return; \
+    } \
+} while (0)
+
+#define ASSERT_EQ_U(a, b) do { \
+    size_t _a = (size_t)(a); \
+    size_t _b = (size_t)(b); \
+    if (_a != _b) { \
+        fprintf(stderr, "FAIL [%s:%d]: %s (%zu) != %s (%zu)\n", \
+                __func__, __LINE__, #a, _a, #b, _b); \
+        g_tests_failed++; \
+        return; \
+    } \
+} while (0)
+
+#define RUN_TEST(fn) do { \
+    int _before = g_tests_failed; \
+    g_tests_run++; \
+    fn(); \
+    if (g_tests_failed == _before) { \
+        printf("PASS: %s\n", #fn); \
+    } \
+} while (0)
+
+static void test_hdlc_roundtrip_all_special_bytes(void)
+{
+    /* Payload containing all 5 escaped bytes: 0x7E, 0x7D, 0x11, 0x13, 0xF8 */
+    const uint8_t payload[] = {
+        0x81, 0x02, 0x7E, 0x7D, 0x11, 0x13, 0xF8, 0x00, 0xFF, 0x5E, 0x5D
+    };
+    uint8_t encoded[SPINEL_HDLC_MAX_ENCODED];
+    size_t enc_len = spinel_hdlc_encode(payload, sizeof(payload), encoded, sizeof(encoded));
+    ASSERT_TRUE(enc_len > sizeof(payload) + 4U);
+    ASSERT_EQ_U(encoded[0], SPINEL_HDLC_FLAG);
+    ASSERT_EQ_U(encoded[enc_len - 1U], SPINEL_HDLC_FLAG);
+
+    /* Ensure no unescaped special bytes appear inside the frame body */
+    for (size_t i = 1U; i < enc_len - 1U; i++) {
+        uint8_t b = encoded[i];
+        ASSERT_TRUE(b != SPINEL_HDLC_FLAG);
+        ASSERT_TRUE(b != SPINEL_HDLC_XON);
+        ASSERT_TRUE(b != SPINEL_HDLC_XOFF);
+        ASSERT_TRUE(b != SPINEL_HDLC_SPECIAL);
+    }
+
+    /* Decode byte-by-byte */
+    spinel_hdlc_decoder_t dec;
+    spinel_hdlc_decoder_init(&dec);
+
+    uint8_t decoded[SPINEL_HDLC_MAX_FRAME];
+    size_t dec_len = 0U;
+    int got_frame = 0;
+
+    for (size_t i = 0U; i < enc_len; i++) {
+        spinel_hdlc_result_t r = spinel_hdlc_decoder_feed(
+            &dec, encoded[i], decoded, sizeof(decoded), &dec_len
+        );
+        if (r == SPINEL_HDLC_RESULT_FRAME_OK) {
+            got_frame++;
+        } else {
+            ASSERT_EQ_U(r, SPINEL_HDLC_RESULT_INCOMPLETE);
+        }
+    }
+
+    ASSERT_EQ_U(got_frame, 1U);
+    ASSERT_EQ_U(dec.frame_count, 1U);
+    ASSERT_EQ_U(dec_len, sizeof(payload));
+    ASSERT_TRUE(memcmp(decoded, payload, sizeof(payload)) == 0);
+}
+
+static void test_hdlc_abort_recovery(void)
+{
+    /* Partial frame aborted with RFC 1662 0x7D 0x7E, immediately followed by a valid frame */
+    const uint8_t valid_payload[] = {0x82, 0x06, 0x00, 0xAA, 0x55};
+    uint8_t valid_hdlc[64];
+    size_t valid_len = spinel_hdlc_encode(valid_payload, sizeof(valid_payload), valid_hdlc, sizeof(valid_hdlc));
+    ASSERT_TRUE(valid_len > 0U);
+
+    uint8_t stream[128];
+    size_t pos = 0U;
+    stream[pos++] = SPINEL_HDLC_FLAG;
+    stream[pos++] = 0x81;
+    stream[pos++] = 0x02;
+    stream[pos++] = 0xDE;
+    stream[pos++] = SPINEL_HDLC_ESCAPE; /* 0x7D */
+    stream[pos++] = SPINEL_HDLC_FLAG;   /* 0x7E -> abort! */
+    /* Immediately start next frame without an extra leading flag (0x7E also synchronizes) */
+    memcpy(stream + pos, valid_hdlc + 1U, valid_len - 1U);
+    pos += (valid_len - 1U);
+
+    spinel_hdlc_decoder_t dec;
+    spinel_hdlc_decoder_init(&dec);
+
+    uint8_t out[SPINEL_HDLC_MAX_FRAME];
+    size_t out_len = 0U;
+    int aborts = 0;
+    int frames = 0;
+
+    for (size_t i = 0U; i < pos; i++) {
+        spinel_hdlc_result_t r = spinel_hdlc_decoder_feed(&dec, stream[i], out, sizeof(out), &out_len);
+        if (r == SPINEL_HDLC_RESULT_ABORT) {
+            aborts++;
+        } else if (r == SPINEL_HDLC_RESULT_FRAME_OK) {
+            frames++;
+        }
+    }
+
+    ASSERT_EQ_U(aborts, 1U);
+    ASSERT_EQ_U(dec.abort_count, 1U);
+    ASSERT_EQ_U(frames, 1U);
+    ASSERT_EQ_U(dec.frame_count, 1U);
+    ASSERT_EQ_U(out_len, sizeof(valid_payload));
+    ASSERT_TRUE(memcmp(out, valid_payload, sizeof(valid_payload)) == 0);
+}
+
+static void test_hdlc_fcs_error_and_overflow(void)
+{
+    const uint8_t payload[] = {0x81, 0x02, 0x03, 0x04};
+    uint8_t encoded[64];
+    size_t enc_len = spinel_hdlc_encode(payload, sizeof(payload), encoded, sizeof(encoded));
+    ASSERT_TRUE(enc_len > 4U);
+
+    /* Corrupt one payload byte */
+    encoded[2] ^= 0x01U;
+
+    spinel_hdlc_decoder_t dec;
+    spinel_hdlc_decoder_init(&dec);
+    uint8_t out[SPINEL_HDLC_MAX_FRAME];
+    size_t out_len = 0U;
+    int fcs_errs = 0;
+
+    for (size_t i = 0U; i < enc_len; i++) {
+        spinel_hdlc_result_t r = spinel_hdlc_decoder_feed(&dec, encoded[i], out, sizeof(out), &out_len);
+        if (r == SPINEL_HDLC_RESULT_FCS_ERROR) {
+            fcs_errs++;
+        }
+    }
+    ASSERT_EQ_U(fcs_errs, 1U);
+    ASSERT_EQ_U(dec.fcs_error_count, 1U);
+
+    /* Overflow test: feed > MAX_FRAME + 2 bytes followed by 0x7E */
+    int overflows = 0;
+    spinel_hdlc_decoder_feed(&dec, SPINEL_HDLC_FLAG, out, sizeof(out), &out_len);
+    for (size_t i = 0U; i < SPINEL_HDLC_MAX_FRAME + 10U; i++) {
+        spinel_hdlc_decoder_feed(&dec, 0x42U, out, sizeof(out), &out_len);
+    }
+    spinel_hdlc_result_t r = spinel_hdlc_decoder_feed(&dec, SPINEL_HDLC_FLAG, out, sizeof(out), &out_len);
+    if (r == SPINEL_HDLC_RESULT_OVERFLOW) {
+        overflows++;
+    }
+    ASSERT_EQ_U(overflows, 1U);
+    ASSERT_EQ_U(dec.overflow_count, 1U);
+}
+
+static void test_host_to_rcp_iid_stamping(void)
+{
+    /* Thread (IID 0): header 0x85 (FLG=10, IID=00, TID=5), CMD_PROP_VALUE_GET (0x02) */
+    const uint8_t thread_in[] = {0x85, 0x02, 0x01};
+    uint8_t out[32];
+    size_t out_len = spinel_mux_host_to_rcp(
+        SPINEL_MUX_IID_THREAD, thread_in, sizeof(thread_in), out, sizeof(out)
+    );
+    ASSERT_EQ_U(out_len, sizeof(thread_in));
+    ASSERT_EQ_U(out[0], 0x85U); /* IID 0, TID 5 preserved */
+    ASSERT_EQ_U(out[1], 0x02U);
+    ASSERT_EQ_U(out[2], 0x01U);
+
+    /* Zigbee (IID 1): header 0x8A (FLG=10, IID=00, TID=A) -> stamped to 0x9A (IID=01, TID=A) */
+    const uint8_t zigbee_in[] = {0x8A, 0x02, 0x02, 0x33};
+    out_len = spinel_mux_host_to_rcp(
+        SPINEL_MUX_IID_ZIGBEE, zigbee_in, sizeof(zigbee_in), out, sizeof(out)
+    );
+    ASSERT_EQ_U(out_len, sizeof(zigbee_in));
+    ASSERT_EQ_U(out[0], 0x9AU); /* (0x8A & 0xCF) | (1 << 4) = 0x9A */
+    ASSERT_EQ_U(out[1], 0x02U);
+    ASSERT_EQ_U(out[2], 0x02U);
+    ASSERT_EQ_U(out[3], 0x33U);
+
+    /* Even if host sent non-zero IID bits (e.g. 0xB3), port_iid overwrites bits 5..4 */
+    const uint8_t dirty_in[] = {0xB3, 0x02, 0x00};
+    out_len = spinel_mux_host_to_rcp(
+        SPINEL_MUX_IID_THREAD, dirty_in, sizeof(dirty_in), out, sizeof(out)
+    );
+    ASSERT_EQ_U(out_len, sizeof(dirty_in));
+    ASSERT_EQ_U(out[0], 0x83U);
+
+    /* Invalid Spinel header flag bits (must be 0b10xxxxxx) -> dropped (0) */
+    const uint8_t bad_flag[] = {0x41, 0x02, 0x00};
+    ASSERT_EQ_U(spinel_mux_host_to_rcp(0, bad_flag, sizeof(bad_flag), out, sizeof(out)), 0U);
+    const uint8_t bad_flag2[] = {0xC1, 0x02, 0x00};
+    ASSERT_EQ_U(spinel_mux_host_to_rcp(1, bad_flag2, sizeof(bad_flag2), out, sizeof(out)), 0U);
+
+    /* Out-of-range port_iid -> dropped (0) */
+    ASSERT_EQ_U(spinel_mux_host_to_rcp(2, thread_in, sizeof(thread_in), out, sizeof(out)), 0U);
+}
+
+static void test_zigbee_cmd_reset_normalization(void)
+{
+    uint8_t out[16];
+
+    /* 1) Zigbee sends CMD_RESET(RESET_PLATFORM = 0x01) -> rewritten to RESET_STACK (0x02) */
+    const uint8_t zb_reset_plat[] = {0x81, SPINEL_CMD_RESET, SPINEL_RESET_PLATFORM};
+    size_t len = spinel_mux_host_to_rcp(
+        SPINEL_MUX_IID_ZIGBEE, zb_reset_plat, sizeof(zb_reset_plat), out, sizeof(out)
+    );
+    ASSERT_EQ_U(len, 3U);
+    ASSERT_EQ_U(out[0], 0x91U); /* IID 1 stamped, TID 1 preserved */
+    ASSERT_EQ_U(out[1], SPINEL_CMD_RESET);
+    ASSERT_EQ_U(out[2], SPINEL_RESET_STACK);
+
+    /* 2) Zigbee sends CMD_RESET(RESET_BOOTLOADER = 0x03) -> rewritten to RESET_STACK (0x02) */
+    const uint8_t zb_reset_btl[] = {0x80, SPINEL_CMD_RESET, SPINEL_RESET_BOOTLOADER};
+    len = spinel_mux_host_to_rcp(
+        SPINEL_MUX_IID_ZIGBEE, zb_reset_btl, sizeof(zb_reset_btl), out, sizeof(out)
+    );
+    ASSERT_EQ_U(len, 3U);
+    ASSERT_EQ_U(out[0], 0x90U);
+    ASSERT_EQ_U(out[1], SPINEL_CMD_RESET);
+    ASSERT_EQ_U(out[2], SPINEL_RESET_STACK);
+
+    /* 3) Zigbee sends bare 2-byte CMD_RESET (no reason byte) -> expanded to 3 bytes with RESET_STACK */
+    const uint8_t zb_reset_bare[] = {0x84, SPINEL_CMD_RESET};
+    len = spinel_mux_host_to_rcp(
+        SPINEL_MUX_IID_ZIGBEE, zb_reset_bare, sizeof(zb_reset_bare), out, sizeof(out)
+    );
+    ASSERT_EQ_U(len, 3U);
+    ASSERT_EQ_U(out[0], 0x94U);
+    ASSERT_EQ_U(out[1], SPINEL_CMD_RESET);
+    ASSERT_EQ_U(out[2], SPINEL_RESET_STACK);
+
+    /* 4) Thread (IID 0) CMD_RESET(RESET_PLATFORM) is NOT rewritten */
+    const uint8_t th_reset_plat[] = {0x81, SPINEL_CMD_RESET, SPINEL_RESET_PLATFORM};
+    len = spinel_mux_host_to_rcp(
+        SPINEL_MUX_IID_THREAD, th_reset_plat, sizeof(th_reset_plat), out, sizeof(out)
+    );
+    ASSERT_EQ_U(len, 3U);
+    ASSERT_EQ_U(out[0], 0x81U);
+    ASSERT_EQ_U(out[1], SPINEL_CMD_RESET);
+    ASSERT_EQ_U(out[2], SPINEL_RESET_PLATFORM);
+}
+
+static void test_rcp_to_host_demux_and_stripping(void)
+{
+    uint8_t port_iid = 0xFFU;
+    uint8_t out[32];
+
+    /* IID 0 frame -> routed to port 0, header 0x87 stays 0x87 */
+    const uint8_t rcp_iid0[] = {0x87, 0x06, 0x00, 0x70};
+    size_t len = spinel_mux_rcp_to_host(rcp_iid0, sizeof(rcp_iid0), &port_iid, out, sizeof(out));
+    ASSERT_EQ_U(len, sizeof(rcp_iid0));
+    ASSERT_EQ_U(port_iid, SPINEL_MUX_IID_THREAD);
+    ASSERT_EQ_U(out[0], 0x87U);
+    ASSERT_TRUE(memcmp(out + 1, rcp_iid0 + 1, sizeof(rcp_iid0) - 1U) == 0);
+
+    /* IID 1 frame -> routed to port 1, header 0x9C stripped to 0x8C (TID=C preserved) */
+    const uint8_t rcp_iid1[] = {0x9C, 0x06, 0x02, 0x11, 0x22};
+    len = spinel_mux_rcp_to_host(rcp_iid1, sizeof(rcp_iid1), &port_iid, out, sizeof(out));
+    ASSERT_EQ_U(len, sizeof(rcp_iid1));
+    ASSERT_EQ_U(port_iid, SPINEL_MUX_IID_ZIGBEE);
+    ASSERT_EQ_U(out[0], 0x8CU);
+    ASSERT_TRUE(memcmp(out + 1, rcp_iid1 + 1, sizeof(rcp_iid1) - 1U) == 0);
+
+    /* Unknown IID 2 (0xA1) and IID 3 (0xB1) -> dropped (returns 0) */
+    const uint8_t rcp_iid2[] = {0xA1, 0x06, 0x00};
+    ASSERT_EQ_U(spinel_mux_rcp_to_host(rcp_iid2, sizeof(rcp_iid2), &port_iid, out, sizeof(out)), 0U);
+
+    const uint8_t rcp_iid3[] = {0xB1, 0x06, 0x00};
+    ASSERT_EQ_U(spinel_mux_rcp_to_host(rcp_iid3, sizeof(rcp_iid3), &port_iid, out, sizeof(out)), 0U);
+}
+
+static void test_dtr_reset_stack_builder(void)
+{
+    uint8_t hdlc[32];
+    size_t enc_len = spinel_mux_build_reset_stack(SPINEL_MUX_IID_ZIGBEE, hdlc, sizeof(hdlc));
+    ASSERT_TRUE(enc_len > 0U);
+    ASSERT_EQ_U(hdlc[0], SPINEL_HDLC_FLAG);
+    ASSERT_EQ_U(hdlc[enc_len - 1U], SPINEL_HDLC_FLAG);
+
+    /* Feed through HDLC decoder and verify payload is [0x90, 0x01, 0x02] */
+    spinel_hdlc_decoder_t dec;
+    spinel_hdlc_decoder_init(&dec);
+    uint8_t decoded[32];
+    size_t dec_len = 0U;
+    spinel_hdlc_result_t last = SPINEL_HDLC_RESULT_INCOMPLETE;
+
+    for (size_t i = 0U; i < enc_len; i++) {
+        last = spinel_hdlc_decoder_feed(&dec, hdlc[i], decoded, sizeof(decoded), &dec_len);
+    }
+
+    ASSERT_EQ_U(last, SPINEL_HDLC_RESULT_FRAME_OK);
+    ASSERT_EQ_U(dec_len, 3U);
+    ASSERT_EQ_U(decoded[0], 0x90U); /* FLG=10, IID=01, TID=0 */
+    ASSERT_EQ_U(decoded[1], SPINEL_CMD_RESET);
+    ASSERT_EQ_U(decoded[2], SPINEL_RESET_STACK);
+
+    /* Invalid IID returns 0 */
+    ASSERT_EQ_U(spinel_mux_build_reset_stack(2U, hdlc, sizeof(hdlc)), 0U);
+}
+
+/* Deterministic xorshift32 PRNG for reproducible chaos simulation */
+static uint32_t sim_rng_next(uint32_t *state)
+{
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+static uint8_t special_byte_bit(uint8_t b)
+{
+    switch (b) {
+        case SPINEL_HDLC_FLAG:    return 0x01U;
+        case SPINEL_HDLC_ESCAPE:  return 0x02U;
+        case SPINEL_HDLC_XON:     return 0x04U;
+        case SPINEL_HDLC_XOFF:    return 0x08U;
+        case SPINEL_HDLC_SPECIAL: return 0x10U;
+        default:                  return 0x00U;
+    }
+}
+
+static uint8_t track_fcs_specials(const uint8_t *payload, size_t len)
+{
+    uint16_t fcs = SPINEL_HDLC_CRC_INIT;
+    for (size_t i = 0U; i < len; i++) {
+        fcs = spinel_hdlc_crc16_update(fcs, payload[i]);
+    }
+    fcs = (uint16_t)(fcs ^ 0xFFFFU);
+    uint8_t lo = (uint8_t)(fcs & 0xFFU);
+    uint8_t hi = (uint8_t)((fcs >> 8) & 0xFFU);
+    return (uint8_t)(special_byte_bit(lo) | special_byte_bit(hi));
+}
+
+typedef struct {
+    spinel_hdlc_decoder_t dec_cdc[SPINEL_MUX_NUM_PORTS];
+    spinel_hdlc_decoder_t dec_rcp_rx;
+    spinel_hdlc_decoder_t dec_uart_rx;
+    spinel_hdlc_decoder_t dec_host_rx[SPINEL_MUX_NUM_PORTS];
+
+    uint8_t expected_rcp[SPINEL_MUX_NUM_PORTS][SPINEL_HDLC_MAX_FRAME];
+    size_t expected_rcp_len[SPINEL_MUX_NUM_PORTS];
+    int expected_rcp_valid[SPINEL_MUX_NUM_PORTS];
+
+    uint8_t expected_host[SPINEL_MUX_NUM_PORTS][SPINEL_HDLC_MAX_FRAME];
+    size_t expected_host_len[SPINEL_MUX_NUM_PORTS];
+    int expected_host_valid[SPINEL_MUX_NUM_PORTS];
+
+    uint32_t thread_h2r_ok;
+    uint32_t thread_r2h_ok;
+    uint32_t zigbee_h2r_ok;
+    uint32_t zigbee_r2h_ok;
+    uint32_t zigbee_reset_seen;
+    uint32_t zigbee_reset_leaked;
+    uint32_t thread_reset_preserved;
+    uint32_t dtr_reset_decoded_ok;
+    uint32_t uart_corruptions_injected;
+    uint32_t uart_corruptions_caught;
+    uint32_t uart_corruptions_leaked;
+    uint32_t usb_fs_packets_sent;
+    uint32_t usb_fs_packets_recv;
+    uint8_t payload_special_mask;
+    uint8_t fcs_special_mask;
+    int sim_error;
+} dual_stack_sim_t;
+
+static dual_stack_sim_t g_sim;
+
+static void sim_feed_rcp_to_host_wire(
+    dual_stack_sim_t *sim,
+    const uint8_t *uart_bytes,
+    size_t uart_len,
+    int expect_corrupt)
+{
+    uint8_t rcp_decoded[SPINEL_HDLC_MAX_FRAME];
+    size_t rcp_dec_len = 0U;
+    int caught_err = 0;
+
+    for (size_t i = 0U; i < uart_len; i++) {
+        spinel_hdlc_result_t r = spinel_hdlc_decoder_feed(
+            &sim->dec_uart_rx, uart_bytes[i], rcp_decoded, sizeof(rcp_decoded), &rcp_dec_len
+        );
+
+        if (r == SPINEL_HDLC_RESULT_INCOMPLETE) {
+            continue;
+        }
+        if (r != SPINEL_HDLC_RESULT_FRAME_OK) {
+            caught_err = 1;
+            continue;
+        }
+
+        /* Valid HDLC frame decoded from RCP UART */
+        if (expect_corrupt) {
+            sim->uart_corruptions_leaked++;
+            sim->sim_error = 1;
+            continue;
+        }
+
+        uint8_t out_port = 0xFFU;
+        uint8_t host_payload[SPINEL_HDLC_MAX_FRAME];
+        size_t host_len = spinel_mux_rcp_to_host(
+            rcp_decoded, rcp_dec_len, &out_port, host_payload, sizeof(host_payload)
+        );
+        if ((host_len == 0U) || (out_port >= SPINEL_MUX_NUM_PORTS)) {
+            sim->sim_error = 1;
+            continue;
+        }
+
+        /* Re-encode for USB CDC TX to host */
+        uint8_t usb_tx_hdlc[SPINEL_HDLC_MAX_ENCODED];
+        size_t usb_tx_len = spinel_hdlc_encode(
+            host_payload, host_len, usb_tx_hdlc, sizeof(usb_tx_hdlc)
+        );
+        if (usb_tx_len == 0U) {
+            sim->sim_error = 1;
+            continue;
+        }
+
+        /* Slice USB TX into <= 64-byte USB Full-Speed packets */
+        for (size_t off = 0U; off < usb_tx_len; off += 64U) {
+            size_t chunk = (usb_tx_len - off > 64U) ? 64U : (usb_tx_len - off);
+            sim->usb_fs_packets_recv++;
+            for (size_t j = 0U; j < chunk; j++) {
+                uint8_t host_rx[SPINEL_HDLC_MAX_FRAME];
+                size_t host_rx_len = 0U;
+                spinel_hdlc_result_t hr = spinel_hdlc_decoder_feed(
+                    &sim->dec_host_rx[out_port],
+                    usb_tx_hdlc[off + j],
+                    host_rx,
+                    sizeof(host_rx),
+                    &host_rx_len
+                );
+                if (hr == SPINEL_HDLC_RESULT_FRAME_OK) {
+                    if (!sim->expected_host_valid[out_port] ||
+                        (host_rx_len != sim->expected_host_len[out_port]) ||
+                        ((host_rx[0] & SPINEL_HEADER_IID_MASK) != 0U) ||
+                        (memcmp(host_rx, sim->expected_host[out_port], host_rx_len) != 0)) {
+                        sim->sim_error = 1;
+                    } else {
+                        sim->expected_host_valid[out_port] = 0;
+                        if (out_port == SPINEL_MUX_IID_THREAD) {
+                            sim->thread_r2h_ok++;
+                        } else {
+                            sim->zigbee_r2h_ok++;
+                        }
+                    }
+                } else if (hr != SPINEL_HDLC_RESULT_INCOMPLETE) {
+                    sim->sim_error = 1;
+                }
+            }
+        }
+    }
+
+    if (expect_corrupt && caught_err) {
+        sim->uart_corruptions_caught++;
+    }
+}
+
+static void sim_feed_host_to_rcp_usb_chunk(
+    dual_stack_sim_t *sim,
+    uint8_t port_iid,
+    const uint8_t *chunk,
+    size_t chunk_len,
+    int is_garbage)
+{
+    sim->usb_fs_packets_sent++;
+    uint8_t cdc_decoded[SPINEL_HDLC_MAX_FRAME];
+    size_t cdc_dec_len = 0U;
+
+    for (size_t i = 0U; i < chunk_len; i++) {
+        spinel_hdlc_result_t r = spinel_hdlc_decoder_feed(
+            &sim->dec_cdc[port_iid], chunk[i], cdc_decoded, sizeof(cdc_decoded), &cdc_dec_len
+        );
+        if (r == SPINEL_HDLC_RESULT_INCOMPLETE) {
+            continue;
+        }
+        if (r != SPINEL_HDLC_RESULT_FRAME_OK) {
+            if (!is_garbage) {
+                sim->sim_error = 1;
+            }
+            continue;
+        }
+
+        if (is_garbage) {
+            /* ModemManager AT probes or truncated bytes must never form a valid frame */
+            sim->sim_error = 1;
+            continue;
+        }
+
+        /* Bridge stamps IID and normalizes Zigbee CMD_RESET */
+        uint8_t muxed[SPINEL_HDLC_MAX_FRAME];
+        size_t muxed_len = spinel_mux_host_to_rcp(
+            port_iid, cdc_decoded, cdc_dec_len, muxed, sizeof(muxed)
+        );
+        if (muxed_len == 0U) {
+            sim->sim_error = 1;
+            continue;
+        }
+
+        sim->fcs_special_mask |= track_fcs_specials(muxed, muxed_len);
+
+        uint8_t uart_tx_hdlc[SPINEL_HDLC_MAX_ENCODED];
+        size_t uart_tx_len = spinel_hdlc_encode(
+            muxed, muxed_len, uart_tx_hdlc, sizeof(uart_tx_hdlc)
+        );
+        if (uart_tx_len == 0U) {
+            sim->sim_error = 1;
+            continue;
+        }
+
+        /* Simulated MG24 RCP receives UART TX stream */
+        for (size_t u = 0U; u < uart_tx_len; u++) {
+            uint8_t rcp_in[SPINEL_HDLC_MAX_FRAME];
+            size_t rcp_in_len = 0U;
+            spinel_hdlc_result_t rr = spinel_hdlc_decoder_feed(
+                &sim->dec_rcp_rx, uart_tx_hdlc[u], rcp_in, sizeof(rcp_in), &rcp_in_len
+            );
+            if (rr == SPINEL_HDLC_RESULT_INCOMPLETE) {
+                continue;
+            }
+            if (rr != SPINEL_HDLC_RESULT_FRAME_OK) {
+                sim->sim_error = 1;
+                continue;
+            }
+
+            uint8_t rx_iid = (uint8_t)((rcp_in[0] >> SPINEL_HEADER_IID_SHIFT) & 0x03U);
+            if (rx_iid != port_iid) {
+                sim->sim_error = 1;
+                continue;
+            }
+
+            /* Check Zigbee CMD_RESET normalization invariant */
+            if ((rx_iid == SPINEL_MUX_IID_ZIGBEE) && (rcp_in_len >= 2U) &&
+                (rcp_in[1] == SPINEL_CMD_RESET)) {
+                sim->zigbee_reset_seen++;
+                if ((rcp_in_len != 3U) || (rcp_in[2] != SPINEL_RESET_STACK)) {
+                    sim->zigbee_reset_leaked++;
+                    sim->sim_error = 1;
+                }
+            }
+            if ((rx_iid == SPINEL_MUX_IID_THREAD) && (rcp_in_len >= 3U) &&
+                (rcp_in[1] == SPINEL_CMD_RESET) && (rcp_in[2] == SPINEL_RESET_PLATFORM)) {
+                sim->thread_reset_preserved++;
+            }
+
+            /* Verify byte-for-byte match against expected RCP frame */
+            if (!sim->expected_rcp_valid[port_iid] ||
+                (rcp_in_len != sim->expected_rcp_len[port_iid]) ||
+                (memcmp(rcp_in, sim->expected_rcp[port_iid], rcp_in_len) != 0)) {
+                sim->sim_error = 1;
+                continue;
+            }
+            sim->expected_rcp_valid[port_iid] = 0;
+
+            if (port_iid == SPINEL_MUX_IID_THREAD) {
+                sim->thread_h2r_ok++;
+            } else {
+                sim->zigbee_h2r_ok++;
+            }
+
+            /* Build MG24 RCP response (keeps IID + TID, echoes transformed payload) */
+            uint8_t rsp_rcp[SPINEL_HDLC_MAX_FRAME];
+            size_t rsp_len = (rcp_in_len >= 12U) ? rcp_in_len : 12U;
+            rsp_rcp[0] = rcp_in[0]; /* FLG=10, IID=port_iid, same TID */
+            rsp_rcp[1] = 0x06U;     /* CMD_PROP_VALUE_IS */
+            for (size_t k = 2U; k < rcp_in_len; k++) {
+                rsp_rcp[k] = (uint8_t)(rcp_in[k] ^ 0xA5U);
+            }
+            for (size_t k = rcp_in_len; k < rsp_len; k++) {
+                rsp_rcp[k] = (uint8_t)(k * 17U + port_iid);
+            }
+            /* Embed all 5 HDLC special bytes in response too */
+            rsp_rcp[rsp_len - 5U] = SPINEL_HDLC_FLAG;
+            rsp_rcp[rsp_len - 4U] = SPINEL_HDLC_ESCAPE;
+            rsp_rcp[rsp_len - 3U] = SPINEL_HDLC_XON;
+            rsp_rcp[rsp_len - 2U] = SPINEL_HDLC_XOFF;
+            rsp_rcp[rsp_len - 1U] = SPINEL_HDLC_SPECIAL;
+
+            /* Record expected host-side demuxed frame (IID stripped to 0) */
+            memcpy(sim->expected_host[port_iid], rsp_rcp, rsp_len);
+            sim->expected_host[port_iid][0] = (uint8_t)(rsp_rcp[0] & SPINEL_HEADER_CLEAR_IID);
+            sim->expected_host_len[port_iid] = rsp_len;
+            sim->expected_host_valid[port_iid] = 1;
+
+            sim->fcs_special_mask |= track_fcs_specials(rsp_rcp, rsp_len);
+
+            uint8_t uart_rx_hdlc[SPINEL_HDLC_MAX_ENCODED];
+            size_t uart_rx_len = spinel_hdlc_encode(
+                rsp_rcp, rsp_len, uart_rx_hdlc, sizeof(uart_rx_hdlc)
+            );
+            if (uart_rx_len == 0U) {
+                sim->sim_error = 1;
+                continue;
+            }
+
+            sim_feed_rcp_to_host_wire(sim, uart_rx_hdlc, uart_rx_len, 0);
+        }
+    }
+}
+
+static size_t sim_build_host_frame(
+    uint8_t port_iid,
+    uint32_t seq,
+    uint32_t *rng,
+    uint8_t *host_payload,
+    uint8_t *expected_rcp,
+    size_t *expected_rcp_len,
+    uint8_t *payload_special_mask)
+{
+    uint8_t tid = (uint8_t)((seq + (uint32_t)port_iid * 7U) & 0x0FU);
+    uint8_t hdr = (uint8_t)(SPINEL_HEADER_FLG_VALID | tid);
+    size_t len = 0U;
+
+    if ((port_iid == SPINEL_MUX_IID_ZIGBEE) && ((seq % 50U) == 0U)) {
+        /* 100 Zigbee CMD_RESET frames covering PLATFORM, BOOTLOADER, and bare 2-byte */
+        host_payload[0] = hdr;
+        host_payload[1] = SPINEL_CMD_RESET;
+        uint32_t kind = (seq / 50U) % 3U;
+        if (kind == 0U) {
+            host_payload[2] = SPINEL_RESET_PLATFORM;
+            len = 3U;
+        } else if (kind == 1U) {
+            host_payload[2] = SPINEL_RESET_BOOTLOADER;
+            len = 3U;
+        } else {
+            len = 2U; /* bare CMD_RESET */
+        }
+
+        expected_rcp[0] = (uint8_t)((hdr & SPINEL_HEADER_CLEAR_IID) |
+                                    ((port_iid & 0x03U) << SPINEL_HEADER_IID_SHIFT));
+        expected_rcp[1] = SPINEL_CMD_RESET;
+        expected_rcp[2] = SPINEL_RESET_STACK;
+        *expected_rcp_len = 3U;
+        return len;
+    }
+
+    if ((port_iid == SPINEL_MUX_IID_THREAD) && ((seq % 500U) == 0U)) {
+        /* Thread CMD_RESET(RESET_PLATFORM) must pass through untouched */
+        host_payload[0] = hdr;
+        host_payload[1] = SPINEL_CMD_RESET;
+        host_payload[2] = SPINEL_RESET_PLATFORM;
+        len = 3U;
+
+        memcpy(expected_rcp, host_payload, len);
+        *expected_rcp_len = len;
+        return len;
+    }
+
+    /* Realistic Spinel frames (16..200 bytes, occasionally up to 300 bytes -> multi-packet USB FS) */
+    uint32_t r = sim_rng_next(rng);
+    len = ((seq % 40U) == 0U) ? (220U + (size_t)(r % 81U)) : (16U + (size_t)(r % 165U));
+
+    host_payload[0] = hdr;
+    host_payload[1] = (uint8_t)(0x02U + (seq % 4U)); /* PROP_VALUE_GET/SET/INSERT/REMOVE */
+    host_payload[2] = port_iid;
+    host_payload[3] = (uint8_t)(seq & 0xFFU);
+    host_payload[4] = (uint8_t)((seq >> 8) & 0xFFU);
+    host_payload[5] = (uint8_t)((seq >> 16) & 0xFFU);
+
+    for (size_t i = 6U; i < len; i++) {
+        host_payload[i] = (uint8_t)(sim_rng_next(rng) & 0xFFU);
+    }
+
+    /* Guarantee all 5 HDLC special bytes appear in payload */
+    host_payload[6]  = SPINEL_HDLC_FLAG;
+    host_payload[7]  = SPINEL_HDLC_ESCAPE;
+    host_payload[8]  = SPINEL_HDLC_XON;
+    host_payload[9]  = SPINEL_HDLC_XOFF;
+    host_payload[10] = SPINEL_HDLC_SPECIAL;
+
+    for (size_t i = 0U; i < len; i++) {
+        *payload_special_mask |= special_byte_bit(host_payload[i]);
+    }
+
+    memcpy(expected_rcp, host_payload, len);
+    expected_rcp[0] = (uint8_t)((hdr & SPINEL_HEADER_CLEAR_IID) |
+                                ((port_iid & 0x03U) << SPINEL_HEADER_IID_SHIFT));
+    *expected_rcp_len = len;
+    return len;
+}
+
+static void test_10k_dual_stack_chaos_simulation(void)
+{
+    memset(&g_sim, 0, sizeof(g_sim));
+    spinel_hdlc_decoder_init(&g_sim.dec_cdc[SPINEL_MUX_IID_THREAD]);
+    spinel_hdlc_decoder_init(&g_sim.dec_cdc[SPINEL_MUX_IID_ZIGBEE]);
+    spinel_hdlc_decoder_init(&g_sim.dec_rcp_rx);
+    spinel_hdlc_decoder_init(&g_sim.dec_uart_rx);
+    spinel_hdlc_decoder_init(&g_sim.dec_host_rx[SPINEL_MUX_IID_THREAD]);
+    spinel_hdlc_decoder_init(&g_sim.dec_host_rx[SPINEL_MUX_IID_ZIGBEE]);
+
+    uint32_t rng = 0x20261204U;
+    const uint32_t frames_per_stack = 5000U;
+
+    for (uint32_t seq = 0U; seq < frames_per_stack; seq++) {
+        /* 1) Build one Thread (CDC 0) and one Zigbee (CDC 1) Spinel frame */
+        uint8_t th_payload[SPINEL_HDLC_MAX_FRAME];
+        uint8_t zb_payload[SPINEL_HDLC_MAX_FRAME];
+        size_t th_len = sim_build_host_frame(
+            SPINEL_MUX_IID_THREAD, seq, &rng,
+            th_payload,
+            g_sim.expected_rcp[SPINEL_MUX_IID_THREAD],
+            &g_sim.expected_rcp_len[SPINEL_MUX_IID_THREAD],
+            &g_sim.payload_special_mask
+        );
+        g_sim.expected_rcp_valid[SPINEL_MUX_IID_THREAD] = 1;
+
+        size_t zb_len = sim_build_host_frame(
+            SPINEL_MUX_IID_ZIGBEE, seq, &rng,
+            zb_payload,
+            g_sim.expected_rcp[SPINEL_MUX_IID_ZIGBEE],
+            &g_sim.expected_rcp_len[SPINEL_MUX_IID_ZIGBEE],
+            &g_sim.payload_special_mask
+        );
+        g_sim.expected_rcp_valid[SPINEL_MUX_IID_ZIGBEE] = 1;
+
+        g_sim.fcs_special_mask |= track_fcs_specials(th_payload, th_len);
+        g_sim.fcs_special_mask |= track_fcs_specials(zb_payload, zb_len);
+
+        uint8_t th_hdlc[SPINEL_HDLC_MAX_ENCODED];
+        uint8_t zb_hdlc[SPINEL_HDLC_MAX_ENCODED];
+        size_t th_hdlc_len = spinel_hdlc_encode(th_payload, th_len, th_hdlc, sizeof(th_hdlc));
+        size_t zb_hdlc_len = spinel_hdlc_encode(zb_payload, zb_len, zb_hdlc, sizeof(zb_hdlc));
+        ASSERT_TRUE(th_hdlc_len > 0U);
+        ASSERT_TRUE(zb_hdlc_len > 0U);
+
+        /* Interleave 64-byte USB Full-Speed packets across CDC 0 and CDC 1 */
+        size_t th_off = 0U;
+        size_t zb_off = 0U;
+        while ((th_off < th_hdlc_len) || (zb_off < zb_hdlc_len)) {
+            if (th_off < th_hdlc_len) {
+                size_t chunk = (th_hdlc_len - th_off > 64U) ? 64U : (th_hdlc_len - th_off);
+                sim_feed_host_to_rcp_usb_chunk(&g_sim, SPINEL_MUX_IID_THREAD, th_hdlc + th_off, chunk, 0);
+                th_off += chunk;
+            }
+            if (zb_off < zb_hdlc_len) {
+                size_t chunk = (zb_hdlc_len - zb_off > 64U) ? 64U : (zb_hdlc_len - zb_off);
+                sim_feed_host_to_rcp_usb_chunk(&g_sim, SPINEL_MUX_IID_ZIGBEE, zb_hdlc + zb_off, chunk, 0);
+                zb_off += chunk;
+            }
+        }
+
+        /* 2) Inject 25 Zigbee host crashes (every 200 rounds) */
+        if ((seq % 200U) == 100U) {
+            /* Mid-frame truncation ending right on 0x7D escape byte */
+            const uint8_t truncated_escape[] = {
+                SPINEL_HDLC_FLAG, 0x85U, 0x02U, 0x10U, 0x20U, SPINEL_HDLC_ESCAPE
+            };
+            sim_feed_host_to_rcp_usb_chunk(
+                &g_sim, SPINEL_MUX_IID_ZIGBEE, truncated_escape, sizeof(truncated_escape), 1
+            );
+            ASSERT_EQ_U(g_sim.dec_cdc[SPINEL_MUX_IID_ZIGBEE].state, SPINEL_HDLC_STATE_ESCAPE);
+
+            /* ModemManager AT/ATI probe garbage arriving on CDC 1 */
+            const uint8_t mm_probe[] = "AT\r\nATI\r\nAT+CGMM\r\n";
+            sim_feed_host_to_rcp_usb_chunk(
+                &g_sim, SPINEL_MUX_IID_ZIGBEE, mm_probe, sizeof(mm_probe) - 1U, 1
+            );
+
+            /* CDC 1 DTR falling edge: reset CDC 1 decoder and inject RESET_STACK on IID 1 */
+            spinel_hdlc_decoder_init(&g_sim.dec_cdc[SPINEL_MUX_IID_ZIGBEE]);
+
+            uint8_t reset_hdlc[32];
+            size_t reset_len = spinel_mux_build_reset_stack(
+                SPINEL_MUX_IID_ZIGBEE, reset_hdlc, sizeof(reset_hdlc)
+            );
+            ASSERT_TRUE(reset_len > 0U);
+
+            /* Feed DTR RESET_STACK into the live MG24 RCP decoder */
+            uint8_t rcp_rst[SPINEL_HDLC_MAX_FRAME];
+            size_t rcp_rst_len = 0U;
+            spinel_hdlc_result_t last_r = SPINEL_HDLC_RESULT_INCOMPLETE;
+            for (size_t k = 0U; k < reset_len; k++) {
+                last_r = spinel_hdlc_decoder_feed(
+                    &g_sim.dec_rcp_rx, reset_hdlc[k], rcp_rst, sizeof(rcp_rst), &rcp_rst_len
+                );
+            }
+            ASSERT_EQ_U(last_r, SPINEL_HDLC_RESULT_FRAME_OK);
+            ASSERT_EQ_U(rcp_rst_len, 3U);
+            ASSERT_EQ_U(rcp_rst[0], 0x90U); /* FLG=10, IID=01, TID=0 */
+            ASSERT_EQ_U(rcp_rst[1], SPINEL_CMD_RESET);
+            ASSERT_EQ_U(rcp_rst[2], SPINEL_RESET_STACK);
+            g_sim.dtr_reset_decoded_ok++;
+        }
+
+        /* 3) Inject 50 single-bit UART corruptions on the radio->bridge stream (every 100 rounds) */
+        if ((seq % 100U) == 50U) {
+            uint8_t bad_iid = (uint8_t)((seq / 100U) & 1U);
+            uint8_t bad_payload[24];
+            bad_payload[0] = (uint8_t)(SPINEL_HEADER_FLG_VALID |
+                                       ((bad_iid & 0x03U) << SPINEL_HEADER_IID_SHIFT) |
+                                       (seq & 0x0FU));
+            bad_payload[1] = 0x06U;
+            for (size_t b = 2U; b < sizeof(bad_payload); b++) {
+                bad_payload[b] = (uint8_t)(sim_rng_next(&rng) & 0xFFU);
+            }
+
+            uint8_t bad_hdlc[SPINEL_HDLC_MAX_ENCODED];
+            size_t bad_len = spinel_hdlc_encode(
+                bad_payload, sizeof(bad_payload), bad_hdlc, sizeof(bad_hdlc)
+            );
+            ASSERT_TRUE(bad_len > 6U);
+
+            /* Flip exactly one bit strictly inside the HDLC body/FCS */
+            size_t flip_pos = 1U + (size_t)(sim_rng_next(&rng) % (uint32_t)(bad_len - 2U));
+            uint8_t flip_mask = (uint8_t)(1U << (sim_rng_next(&rng) % 8U));
+            bad_hdlc[flip_pos] ^= flip_mask;
+
+            g_sim.uart_corruptions_injected++;
+            sim_feed_rcp_to_host_wire(&g_sim, bad_hdlc, bad_len, 1);
+        }
+
+        ASSERT_EQ_U(g_sim.sim_error, 0U);
+    }
+
+    /* Final assertions */
+    ASSERT_EQ_U(g_sim.sim_error, 0U);
+    ASSERT_EQ_U(g_sim.thread_h2r_ok, 5000U);
+    ASSERT_EQ_U(g_sim.thread_r2h_ok, 5000U);
+    ASSERT_EQ_U(g_sim.zigbee_h2r_ok, 5000U);
+    ASSERT_EQ_U(g_sim.zigbee_r2h_ok, 5000U);
+    ASSERT_EQ_U(g_sim.zigbee_reset_seen, 100U);
+    ASSERT_EQ_U(g_sim.zigbee_reset_leaked, 0U);
+    ASSERT_EQ_U(g_sim.thread_reset_preserved, 10U);
+    ASSERT_EQ_U(g_sim.dtr_reset_decoded_ok, 25U);
+    ASSERT_EQ_U(g_sim.uart_corruptions_injected, 50U);
+    ASSERT_EQ_U(g_sim.uart_corruptions_caught, 50U);
+    ASSERT_EQ_U(g_sim.uart_corruptions_leaked, 0U);
+    ASSERT_EQ_U(g_sim.payload_special_mask, 0x1FU);
+    ASSERT_EQ_U(g_sim.fcs_special_mask, 0x1FU);
+
+    printf("  [10k-sim] Thread H2R=%u/5000 R2H=%u/5000 | Zigbee H2R=%u/5000 R2H=%u/5000\n",
+           g_sim.thread_h2r_ok, g_sim.thread_r2h_ok,
+           g_sim.zigbee_h2r_ok, g_sim.zigbee_r2h_ok);
+    printf("  [10k-sim] Zigbee CMD_RESET normalized=%u leaked=%u | Thread RESET_PLATFORM preserved=%u\n",
+           g_sim.zigbee_reset_seen, g_sim.zigbee_reset_leaked, g_sim.thread_reset_preserved);
+    printf("  [10k-sim] DTR RESET_STACK decoded=%u/25 | UART bit-flips caught=%u/50 leaked=%u\n",
+           g_sim.dtr_reset_decoded_ok, g_sim.uart_corruptions_caught, g_sim.uart_corruptions_leaked);
+    printf("  [10k-sim] USB FS 64B pkts TX=%u RX=%u | special_mask payload=0x%02X fcs=0x%02X\n",
+           g_sim.usb_fs_packets_sent, g_sim.usb_fs_packets_recv,
+           g_sim.payload_special_mask, g_sim.fcs_special_mask);
+}
+
+int main(void)
+{
+    RUN_TEST(test_hdlc_roundtrip_all_special_bytes);
+    RUN_TEST(test_hdlc_abort_recovery);
+    RUN_TEST(test_hdlc_fcs_error_and_overflow);
+    RUN_TEST(test_host_to_rcp_iid_stamping);
+    RUN_TEST(test_zigbee_cmd_reset_normalization);
+    RUN_TEST(test_rcp_to_host_demux_and_stripping);
+    RUN_TEST(test_dtr_reset_stack_builder);
+    RUN_TEST(test_10k_dual_stack_chaos_simulation);
+
+    printf("\nSummary: %d/%d tests passed\n", g_tests_run - g_tests_failed, g_tests_run);
+    return (g_tests_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
+}

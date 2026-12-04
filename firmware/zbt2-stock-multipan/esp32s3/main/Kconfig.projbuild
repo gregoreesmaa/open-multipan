@@ -1,0 +1,34 @@
+menu "ZBT-2 Dual-CDC MultiPAN Bridge"
+
+    config BOARD_UART_TXD_PIN
+        int "UART TXD pin (ESP32-S3 -> MG24 RX)"
+        default 14
+    config BOARD_UART_RXD_PIN
+        int "UART RXD pin (MG24 TX -> ESP32-S3)"
+        default 13
+    config BOARD_MG24_RESET_PIN
+        int "MG24 RESET pin (active low, open-drain)"
+        default 4
+    config BOARD_MG24_BTL_PIN
+        int "MG24 Bootloader pin (active low, pull-up)"
+        default 10
+    config BOARD_UART_DEFAULT_BAUD_RATE
+        int "Default MG24 RCP UART baudrate"
+        default 460800
+    config BOARD_UART_BOOTLOADER_BAUD_RATE
+        int "MG24 Gecko Bootloader UART baudrate"
+        default 115200
+    config UART_RX_BUF_SIZE
+        int "UART RX buffer size (Bytes)"
+        default 2048
+    config UART_TX_BUF_SIZE
+        int "UART TX buffer size (Bytes)"
+        default 2048
+    config USB_RX_BUF_SIZE
+        int "USB RX buffer size per CDC port (Bytes)"
+        default 2048
+    config USB_TX_BUF_SIZE
+        int "USB TX buffer size per CDC port (Bytes)"
+        default 2048
+
+endmenu

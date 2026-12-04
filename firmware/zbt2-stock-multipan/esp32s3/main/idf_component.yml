@@ -1,0 +1,7 @@
+targets:
+  - esp32s3
+dependencies:
+  espressif/esp_tinyusb:
+    version: "~=1.7.4"
+    rules:
+      - if: "idf_version >=5.0"

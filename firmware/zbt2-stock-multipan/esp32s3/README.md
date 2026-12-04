@@ -1,0 +1,51 @@
+# ZBT-2 Dual-CDC Spinel Multi-IID Bridge (ESP32-S3)
+
+ESP-IDF firmware for the Nabu Casa **Home Assistant Connect ZBT-2** ESP32-S3 USB bridge that exposes **two independent USB CDC-ACM serial ports** multiplexed over the single MG24 Multi-IID Spinel RCP UART:
+
+- **CDC 0 (`TINYUSB_CDC_ACM_0`) — Thread (Spinel IID 0)**: Connects directly to stock `otbr-agent` (no `cpcd`, no `multipan` add-on required). Also owns the unbrickable `150 -> 300 -> 1200` magic command mode and MG24 XMODEM-CRC Gecko Bootloader pass-through.
+- **CDC 1 (`TINYUSB_CDC_ACM_1`) — Zigbee (Spinel IID 1)**: Connects directly to stock `zigbee-herdsman` (`zoh` / Spinel). Isolated from Thread:
+  - Every host->RCP frame on CDC 1 is stamped with IID 1 (`bits 5..4`).
+  - Any Zigbee `CMD_RESET` (`0x01`) is normalized to `RESET_STACK` (`0x02`) so Zigbee can never trigger a chip-wide hardware reset of Thread.
+  - On CDC 1 DTR falling edge (Zigbee host disconnect/crash), the bridge automatically injects an IID 1 `CMD_RESET(RESET_STACK)` frame to cleanly reset only the Zigbee stack.
+  - Every RCP->host frame is routed by IID (`0` -> CDC 0, `1` -> CDC 1, unknown `2`/`3` dropped) with its IID bits stripped back to `0` so each stock host daemon sees a standard IID 0 Spinel stream.
+
+## Preserved ZBT-2 Hardware Configuration
+
+Derived directly from Nabu Casa's `zwave-esp-bridge` (`puddly/zbt2-final`):
+
+| Parameter | Value |
+|---|---|
+| MCU | ESP32-S3 @ 240 MHz (QIO flash, FreeRTOS 1000 Hz) |
+| USB VID:PID | `0x303A:0x831A` (`bcdDevice = 0x0101`) |
+| USB Strings | Manufacturer `"Nabu Casa"`, Product `"ZBT-2 MultiPAN"` |
+| UART | `UART_NUM_1`, `TXD = GPIO14`, `RXD = GPIO13`, `460800` 8N1 (switches to `115200` on `bz`) |
+| MG24 RESET | `GPIO4` (open-drain output, initialized high `1`) |
+| MG24 BTL | `GPIO10` (output with pull-up, initialized high `1`) |
+
+## Unbrickable Recovery (Magic Command Mode on CDC 0)
+
+Open CDC 0 sequentially at `150` -> `300` -> `1200` baud within 5 seconds to receive the `cmd> ` prompt:
+
+- `i` — Print bridge version string (`USB2UART bridge\r\nversion <ver>\r\n`), stay in command mode.
+- `be` — Reboot ESP32-S3 into ROM USB Download Bootloader (`esptool` / `universal-silabs-flasher`).
+- `bz` — Switch UART to `115200`, enter MG24 Gecko Bootloader via `GPIO4`/`GPIO10`, and enable raw XMODEM pass-through on CDC 0.
+- `re` — Reboot ESP32-S3.
+- `rz` — Reboot MG24 and restore `460800` baud MultiPAN mode.
+- `x` — Exit command mode.
+
+## Building & Testing
+
+### Host Unit Tests (`spinel_iid_mux`, strict C99)
+
+```sh
+cc -std=c99 -Wall -Wextra -Werror -Wpedantic -Imain \
+    tests/test_spinel_iid_mux.c main/spinel_iid_mux.c -o test_spinel_iid_mux
+./test_spinel_iid_mux
+```
+
+### ESP32-S3 Firmware Build (ESP-IDF >= 5.2)
+
+```sh
+idf.py set-target esp32s3
+idf.py build
+```

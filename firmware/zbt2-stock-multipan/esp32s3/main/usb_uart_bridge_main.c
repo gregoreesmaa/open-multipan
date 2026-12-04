@@ -1,0 +1,790 @@
+/*
+ * SPDX-FileCopyrightText: 2022-2023 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2024-2026 Nabu Casa / Open-MultiPAN Contributors
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Nabu Casa ZBT-2 Dual-CDC Spinel Multi-IID Bridge for ESP32-S3.
+ *
+ * Preserves 100% of ZBT-2 hardware configuration:
+ *   - UART_NUM_1: TXD = GPIO14, RXD = GPIO13, default 460800 8N1
+ *   - MG24_RESET = GPIO4 (open-drain output, init 1)
+ *   - MG24_BTL   = GPIO10 (output with pull-up, init 1)
+ *   - Unbrickable 150 -> 300 -> 1200 magic baudrate command mode on CDC 0
+ *     ('i' = version info, 'be' = ESP32-S3 ROM USB Download Bootloader,
+ *      'bz' = MG24 XMODEM Gecko Bootloader @ 115200, 're'/'rz' = reboot, 'x' = exit)
+ *
+ * Adds Dual-CDC Spinel Multi-IID HDLC-Lite multiplexing:
+ *   - TINYUSB_CDC_ACM_0 -> Thread (Spinel IID 0)
+ *   - TINYUSB_CDC_ACM_1 -> Zigbee (Spinel IID 1, CMD_RESET normalized to RESET_STACK,
+ *                          DTR falling edge injects IID 1 RESET_STACK)
+ */
+
+#include <inttypes.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/param.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/ringbuf.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#include "driver/gpio.h"
+#include "driver/uart.h"
+#include "esp_app_desc.h"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "rom/ets_sys.h"
+#include "soc/rtc_cntl_reg.h"
+
+#include "tinyusb.h"
+#include "tusb.h"
+#include "tusb_cdc_acm.h"
+
+#include "spinel_iid_mux.h"
+
+static const char *TAG = "ZBT2_MPAN";
+
+/*
+ * To allow entering command mode to access the ESP32-S3 / MG24 bootloaders
+ * *without* RTS/DTR, set these baudrates on CDC 0 in this order.
+ * Some OSes reset the serial port to a default baudrate, so as long as these
+ * are opened in this order within 5s, command mode will be triggered.
+ */
+static const uint32_t MAGIC_CMDMODE_TRIGGER_BAUDRATES[] = {150, 300, 1200};
+static const uint64_t MAGIC_CMDMODE_TRIGGER_TIMEOUT_MICROS = 5000000ULL;
+
+#define BOARD_UART_PORT             UART_NUM_1
+#define BOARD_UART_TXD_PIN          CONFIG_BOARD_UART_TXD_PIN
+#define BOARD_UART_RXD_PIN          CONFIG_BOARD_UART_RXD_PIN
+#define BOARD_MG24_RESET_PIN        CONFIG_BOARD_MG24_RESET_PIN
+#define BOARD_MG24_BTL_PIN          CONFIG_BOARD_MG24_BTL_PIN
+#define BOARD_UART_DEFAULT_BAUD     CONFIG_BOARD_UART_DEFAULT_BAUD_RATE
+#define BOARD_UART_BOOTLOADER_BAUD  CONFIG_BOARD_UART_BOOTLOADER_BAUD_RATE
+
+#define UART_RX_BUF_SIZE            CONFIG_UART_RX_BUF_SIZE
+#define UART_TX_BUF_SIZE            CONFIG_UART_TX_BUF_SIZE
+#define UART_QUEUE_SIZE             32
+
+#define USB_RX_BUF_SIZE             CONFIG_USB_RX_BUF_SIZE
+#define USB_TX_BUF_SIZE             CONFIG_USB_TX_BUF_SIZE
+
+/* Atomic frame ringbuffer for UART TX (holds multiple max-size HDLC frames) */
+#define UART_TX_FRAME_RINGBUF_SIZE  4096
+#define BOOT_RAW_CHUNK_SIZE         512
+
+#define CFG_BAUD_RATE(b) (b)
+#define CFG_STOP_BITS(s) (((s)==2)?UART_STOP_BITS_2:(((s)==1)?UART_STOP_BITS_1_5:UART_STOP_BITS_1))
+#define CFG_PARITY(p) (((p)==2)?UART_PARITY_EVEN:(((p)==1)?UART_PARITY_ODD:UART_PARITY_DISABLE))
+#define CFG_DATA_BITS(b) (((b)==5)?UART_DATA_5_BITS:(((b)==6)?UART_DATA_6_BITS:(((b)==7)?UART_DATA_7_BITS:UART_DATA_8_BITS)))
+
+#define STR_STOP_BITS(s) (((s)==2)?"UART_STOP_BITS_2":(((s)==1)?"UART_STOP_BITS_1_5":"UART_STOP_BITS_1"))
+#define STR_PARITY(p) (((p)==2)?"UART_PARITY_EVEN":(((p)==1)?"UART_PARITY_ODD":"UART_PARITY_DISABLE"))
+#define STR_DATA_BITS(b) (((b)==5)?"UART_DATA_5_BITS":(((b)==6)?"UART_DATA_6_BITS":(((b)==7)?"UART_DATA_7_BITS":"UART_DATA_8_BITS")))
+
+static uint32_t s_baud_rate_active = BOARD_UART_DEFAULT_BAUD;
+static uint8_t s_stop_bits_active = 0;
+static uint8_t s_parity_active = 0;
+static uint8_t s_data_bits_active = 8;
+
+static volatile bool s_cmd_mode_enabled = false;
+static volatile bool s_in_boot = false;
+static volatile bool s_reset_uart_decoder = false;
+
+static RingbufHandle_t s_usb_tx_ringbuf[SPINEL_MUX_NUM_PORTS] = {NULL, NULL};
+static RingbufHandle_t s_uart_tx_ringbuf = NULL;
+static SemaphoreHandle_t s_trigger_bootloader = NULL;
+static TaskHandle_t s_usb_tx_handle[SPINEL_MUX_NUM_PORTS] = {NULL, NULL};
+
+/* Per-CDC streaming HDLC decoders (accessed only from TinyUSB task context) */
+static spinel_hdlc_decoder_t s_cdc_decoders[SPINEL_MUX_NUM_PORTS];
+static bool s_cdc_prev_dtr[SPINEL_MUX_NUM_PORTS] = {false, false};
+
+static bool board_mg24_reset_gpio_init(void)
+{
+    /*
+     * Make sure both pins are inactive (high) before configuring them as outputs.
+     * Otherwise, this will reset the MG24.
+     */
+    gpio_set_level(BOARD_MG24_RESET_PIN, 1);
+    gpio_set_level(BOARD_MG24_BTL_PIN, 1);
+
+    /*
+     * The BOOT line is active low, and not used otherwise.
+     * Set it as an output with a pull-up resistor, so it is in a defined state when not in use.
+     */
+    gpio_config_t io_conf = {0};
+    io_conf.intr_type = GPIO_INTR_DISABLE;
+    io_conf.mode = GPIO_MODE_OUTPUT;
+    io_conf.pin_bit_mask = (1ULL << BOARD_MG24_BTL_PIN);
+    io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    io_conf.pull_up_en = GPIO_PULLUP_ENABLE;
+    esp_err_t ret = gpio_config(&io_conf);
+    if (ret != ESP_OK) {
+        return false;
+    }
+
+    /*
+     * The RESET line has an external pull-up resistor and we should not actively
+     * drive it high so the debugger can drive it while we don't.
+     * Configure it as an open-drain output.
+     */
+    io_conf = (gpio_config_t) {0};
+    io_conf.intr_type = GPIO_INTR_DISABLE;
+    io_conf.mode = GPIO_MODE_OUTPUT_OD;
+    io_conf.pin_bit_mask = (1ULL << BOARD_MG24_RESET_PIN);
+    io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
+    ret = gpio_config(&io_conf);
+    if (ret != ESP_OK) {
+        return false;
+    }
+
+    return true;
+}
+
+static void usb_tx_enqueue(uint8_t port_iid, const uint8_t *data, size_t len)
+{
+    if ((port_iid >= SPINEL_MUX_NUM_PORTS) || (len == 0U)) {
+        return;
+    }
+    BaseType_t res = xRingbufferSend(s_usb_tx_ringbuf[port_iid], data, len, 0);
+    if (res != pdTRUE) {
+        ESP_LOGW(TAG, "CDC%u TX ringbuf full, dropped %u bytes", (unsigned)port_iid, (unsigned)len);
+    }
+    if (s_usb_tx_handle[port_iid] != NULL) {
+        xTaskNotifyGive(s_usb_tx_handle[port_iid]);
+    }
+}
+
+static void uart_tx_enqueue_frame(const uint8_t *data, size_t len)
+{
+    if (len == 0U) {
+        return;
+    }
+    BaseType_t res = xRingbufferSend(s_uart_tx_ringbuf, data, len, 0);
+    if (res != pdTRUE) {
+        ESP_LOGE(TAG, "UART TX ringbuf full, dropped %u bytes", (unsigned)len);
+    }
+}
+
+static void set_uart_baudrate(uint32_t baud)
+{
+    if (s_baud_rate_active != baud) {
+        if (uart_set_baudrate(BOARD_UART_PORT, CFG_BAUD_RATE(baud)) == ESP_OK) {
+            s_baud_rate_active = baud;
+            ESP_LOGI(TAG, "UART baudrate set to %" PRIu32, baud);
+        }
+    }
+}
+
+static void enter_mg24_bootloader(void)
+{
+    ESP_LOGW(TAG, "Invoking MG24 Gecko Bootloader (115200 baud, raw pass-through)");
+    s_in_boot = true;
+    set_uart_baudrate(BOARD_UART_BOOTLOADER_BAUD);
+
+    gpio_set_level(BOARD_MG24_BTL_PIN, 1);
+    gpio_set_level(BOARD_MG24_RESET_PIN, 0);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    gpio_set_level(BOARD_MG24_BTL_PIN, 0);
+    gpio_set_level(BOARD_MG24_RESET_PIN, 1);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    gpio_set_level(BOARD_MG24_BTL_PIN, 1);
+}
+
+static void reboot_mg24(void)
+{
+    ESP_LOGW(TAG, "Rebooting MG24 (restoring %u baud MultiPAN mode)", (unsigned)BOARD_UART_DEFAULT_BAUD);
+    s_in_boot = false;
+    set_uart_baudrate(BOARD_UART_DEFAULT_BAUD);
+    spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
+    spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
+    s_reset_uart_decoder = true;
+
+    gpio_set_level(BOARD_MG24_RESET_PIN, 0);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    gpio_set_level(BOARD_MG24_RESET_PIN, 1);
+}
+
+/* TinyUSB device callbacks */
+void tud_mount_cb(void)
+{
+    ESP_LOGI(TAG, "USB Mounted");
+}
+
+void tud_umount_cb(void)
+{
+    ESP_LOGI(TAG, "USB Unmounted");
+}
+
+void tud_suspend_cb(bool remote_wakeup_en)
+{
+    (void)remote_wakeup_en;
+    ESP_LOGI(TAG, "USB Suspend");
+}
+
+void tud_resume_cb(void)
+{
+    ESP_LOGI(TAG, "USB Resume");
+}
+
+void tud_cdc_tx_complete_cb(const uint8_t itf)
+{
+    ESP_LOGD(TAG, "USB CDC%u TX completed", (unsigned)itf);
+}
+
+static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
+{
+    switch (rx_buf[0]) {
+        case 'I':
+        case 'i': {
+            const esp_app_desc_t *app_desc = esp_app_get_description();
+            char info_buf[96];
+            int len = snprintf(info_buf, sizeof(info_buf), "USB2UART bridge\r\nversion %s\r\n", app_desc->version);
+            if (len > 0) {
+                usb_tx_enqueue(TINYUSB_CDC_ACM_0, (const uint8_t *)info_buf, (size_t)len);
+            }
+            /* Do not exit command mode on 'i' */
+            return;
+        }
+        case 'B':
+        case 'b':
+            if (rx_size >= 2U && (rx_buf[1] == 'e' || rx_buf[1] == 'E')) {
+                ESP_LOGW(TAG, "Invoking ESP32-S3 ROM USB Download Bootloader");
+                xSemaphoreGive(s_trigger_bootloader);
+            } else if (rx_size >= 2U && (rx_buf[1] == 'z' || rx_buf[1] == 'Z')) {
+                enter_mg24_bootloader();
+            } else {
+                ESP_LOGW(TAG, "Unknown command: %c%c", rx_buf[0], rx_size >= 2U ? rx_buf[1] : '?');
+            }
+            break;
+        case 'R':
+        case 'r':
+            if (rx_size >= 2U && (rx_buf[1] == 'e' || rx_buf[1] == 'E')) {
+                ESP_LOGW(TAG, "Rebooting ESP32-S3");
+                esp_restart();
+            } else if (rx_size >= 2U && (rx_buf[1] == 'z' || rx_buf[1] == 'Z')) {
+                reboot_mg24();
+            } else {
+                ESP_LOGW(TAG, "Unknown command: %c%c", rx_buf[0], rx_size >= 2U ? rx_buf[1] : '?');
+            }
+            break;
+        case 'X':
+        case 'x':
+            /* Exit command mode without doing anything */
+            break;
+        default:
+            ESP_LOGW(TAG, "Unknown command: %c", rx_buf[0]);
+            break;
+    }
+
+    s_cmd_mode_enabled = false;
+    ESP_LOGW(TAG, "Exited command mode");
+}
+
+static void tinyusb_cdc_rx_callback(int itf, cdcacm_event_t *event)
+{
+    (void)event;
+
+    if ((itf < 0) || (itf >= (int)SPINEL_MUX_NUM_PORTS)) {
+        return;
+    }
+
+    static uint8_t rx_buf[USB_RX_BUF_SIZE];
+    static uint8_t decoded_frame[SPINEL_HDLC_MAX_FRAME];
+    static uint8_t stamped_frame[SPINEL_HDLC_MAX_FRAME];
+    static uint8_t encoded_frame[SPINEL_HDLC_MAX_ENCODED];
+
+    size_t rx_size = 0;
+    esp_err_t ret = tinyusb_cdcacm_read((tinyusb_cdcacm_itf_t)itf, rx_buf, sizeof(rx_buf), &rx_size);
+    if ((ret != ESP_OK) || (rx_size == 0U)) {
+        return;
+    }
+
+    ESP_LOGD(TAG, "CDC%d RX (%u bytes)", itf, (unsigned)rx_size);
+    ESP_LOG_BUFFER_HEXDUMP(TAG, rx_buf, rx_size, ESP_LOG_VERBOSE);
+
+    /* CDC 0 owns command mode and MG24 Gecko Bootloader raw pass-through */
+    if (itf == TINYUSB_CDC_ACM_0) {
+        if (s_cmd_mode_enabled) {
+            handle_cmd_mode_rx(rx_buf, rx_size);
+            return;
+        }
+        if (s_in_boot) {
+            /* Raw XMODEM-CRC pass-through to MG24 bootloader */
+            size_t offset = 0U;
+            while (offset < rx_size) {
+                size_t chunk = MIN(rx_size - offset, (size_t)BOOT_RAW_CHUNK_SIZE);
+                uart_tx_enqueue_frame(rx_buf + offset, chunk);
+                offset += chunk;
+            }
+            return;
+        }
+    } else if (s_in_boot) {
+        /* Drop CDC 1 (Zigbee) bytes while MG24 is in Gecko Bootloader */
+        return;
+    }
+
+    /* Normal MultiPAN mode: HDLC decode -> stamp port IID -> HDLC encode -> UART TX */
+    uint8_t port_iid = (uint8_t)itf;
+    spinel_hdlc_decoder_t *dec = &s_cdc_decoders[port_iid];
+
+    for (size_t i = 0U; i < rx_size; i++) {
+        size_t decoded_len = 0U;
+        spinel_hdlc_result_t res = spinel_hdlc_decoder_feed(
+            dec, rx_buf[i], decoded_frame, sizeof(decoded_frame), &decoded_len
+        );
+        if (res == SPINEL_HDLC_RESULT_FRAME_OK) {
+            size_t stamped_len = spinel_mux_host_to_rcp(
+                port_iid, decoded_frame, decoded_len, stamped_frame, sizeof(stamped_frame)
+            );
+            if (stamped_len > 0U) {
+                size_t enc_len = spinel_hdlc_encode(
+                    stamped_frame, stamped_len, encoded_frame, sizeof(encoded_frame)
+                );
+                if (enc_len > 0U) {
+                    uart_tx_enqueue_frame(encoded_frame, enc_len);
+                }
+            }
+        }
+    }
+}
+
+static void tinyusb_cdc_line_state_changed_callback(int itf, cdcacm_event_t *event)
+{
+    if ((itf < 0) || (itf >= (int)SPINEL_MUX_NUM_PORTS)) {
+        return;
+    }
+
+    bool dtr = event->line_state_changed_data.dtr != 0;
+    bool rts = event->line_state_changed_data.rts != 0;
+    ESP_LOGD(TAG, "CDC%d line state: dtr=%d rts=%d", itf, dtr ? 1 : 0, rts ? 1 : 0);
+
+    /*
+     * On CDC 1 (Zigbee) DTR falling edge (host daemon closed/crashed),
+     * reset its HDLC decoder and inject IID 1 CMD_RESET(RESET_STACK) so
+     * Zigbee state is cleanly reset on the MG24 without touching Thread (IID 0).
+     */
+    if ((itf == TINYUSB_CDC_ACM_1) && s_cdc_prev_dtr[1] && !dtr && !s_in_boot) {
+        spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
+        uint8_t reset_hdlc[16];
+        size_t enc_len = spinel_mux_build_reset_stack(
+            SPINEL_MUX_IID_ZIGBEE, reset_hdlc, sizeof(reset_hdlc)
+        );
+        if (enc_len > 0U) {
+            ESP_LOGI(TAG, "CDC1 DTR fell: injecting IID 1 CMD_RESET(RESET_STACK)");
+            uart_tx_enqueue_frame(reset_hdlc, enc_len);
+        }
+    }
+
+    s_cdc_prev_dtr[itf] = dtr;
+}
+
+static void tinyusb_cdc_line_coding_changed_callback(int itf, cdcacm_event_t *event)
+{
+    uint32_t bit_rate = event->line_coding_changed_data.p_line_coding->bit_rate;
+    uint8_t stop_bits = event->line_coding_changed_data.p_line_coding->stop_bits;
+    uint8_t parity = event->line_coding_changed_data.p_line_coding->parity;
+    uint8_t data_bits = event->line_coding_changed_data.p_line_coding->data_bits;
+    ESP_LOGV(TAG, "CDC%d line coding: bit_rate=%" PRIu32 " stop_bits=%u parity=%u data_bits=%u",
+             itf, bit_rate, stop_bits, parity, data_bits);
+
+    /* Only CDC 0 controls magic command mode and bootloader UART line coding */
+    if (itf != TINYUSB_CDC_ACM_0) {
+        return;
+    }
+
+    static uint8_t magic_cmdmode_trigger_stage = 0;
+    static uint64_t magic_cmdmode_trigger_time = 0;
+
+    uint64_t now = (uint64_t)esp_timer_get_time();
+
+    if (((now - magic_cmdmode_trigger_time) > MAGIC_CMDMODE_TRIGGER_TIMEOUT_MICROS) &&
+        (magic_cmdmode_trigger_stage > 0U)) {
+        ESP_LOGW(TAG, "Magic command mode baudrate period timed out, resetting state");
+        magic_cmdmode_trigger_stage = 0U;
+    }
+
+    if (bit_rate == MAGIC_CMDMODE_TRIGGER_BAUDRATES[magic_cmdmode_trigger_stage]) {
+        if (magic_cmdmode_trigger_stage == 0U) {
+            magic_cmdmode_trigger_time = now;
+        }
+
+        ESP_LOGW(TAG, "Received magic command mode baudrate, stage %u (%" PRIu32 " baud)",
+                 (unsigned)magic_cmdmode_trigger_stage, bit_rate);
+        magic_cmdmode_trigger_stage++;
+
+        if (magic_cmdmode_trigger_stage ==
+            (sizeof(MAGIC_CMDMODE_TRIGGER_BAUDRATES) / sizeof(MAGIC_CMDMODE_TRIGGER_BAUDRATES[0]))) {
+            ESP_LOGW(TAG, "Enabling command mode");
+            magic_cmdmode_trigger_stage = 0U;
+            s_cmd_mode_enabled = true;
+
+            /* Send 'cmd> ' prompt on CDC 0 so host tools detect command mode */
+            const char *cmd_prompt = "cmd> ";
+            usb_tx_enqueue(TINYUSB_CDC_ACM_0, (const uint8_t *)cmd_prompt, strlen(cmd_prompt));
+            return;
+        }
+        /* Do not apply 150/300 baud to MG24 UART while sequencing magic trigger */
+        return;
+    }
+
+    /*
+     * In normal MultiPAN mode, keep MG24 UART locked at 460800 8N1 so Thread
+     * and Zigbee share a stable link. Only apply host line-coding changes
+     * while in MG24 Gecko Bootloader raw pass-through mode.
+     */
+    if (!s_in_boot) {
+        return;
+    }
+
+    set_uart_baudrate(bit_rate);
+
+    if (s_stop_bits_active != stop_bits) {
+        if (uart_set_stop_bits(BOARD_UART_PORT, CFG_STOP_BITS(stop_bits)) == ESP_OK) {
+            s_stop_bits_active = stop_bits;
+            ESP_LOGI(TAG, "set stop_bits=%s", STR_STOP_BITS(stop_bits));
+        }
+    }
+
+    if (s_parity_active != parity) {
+        if (uart_set_parity(BOARD_UART_PORT, CFG_PARITY(parity)) == ESP_OK) {
+            s_parity_active = parity;
+            ESP_LOGI(TAG, "set parity=%s", STR_PARITY(parity));
+        }
+    }
+
+    if (s_data_bits_active != data_bits) {
+        if (uart_set_word_length(BOARD_UART_PORT, CFG_DATA_BITS(data_bits)) == ESP_OK) {
+            s_data_bits_active = data_bits;
+            ESP_LOGI(TAG, "set data_bits=%s", STR_DATA_BITS(data_bits));
+        }
+    }
+}
+
+static esp_err_t _ringbuf_read_bytes(
+    RingbufHandle_t ring_buf,
+    uint8_t *out_buf,
+    size_t req_bytes,
+    size_t *read_bytes,
+    TickType_t xTicksToWait)
+{
+    uint8_t *buf = (uint8_t *)xRingbufferReceiveUpTo(ring_buf, read_bytes, xTicksToWait, req_bytes);
+    if (buf != NULL) {
+        memcpy(out_buf, buf, *read_bytes);
+        vRingbufferReturnItem(ring_buf, (void *)buf);
+        return ESP_OK;
+    }
+    return ESP_FAIL;
+}
+
+static esp_err_t ringbuf_read_bytes(
+    RingbufHandle_t ring_buf,
+    uint8_t *out_buf,
+    size_t out_buf_sz,
+    size_t *rx_data_size,
+    TickType_t xTicksToWait)
+{
+    size_t read_sz = 0U;
+    esp_err_t res = _ringbuf_read_bytes(ring_buf, out_buf, out_buf_sz, &read_sz, xTicksToWait);
+    if (res != ESP_OK) {
+        return res;
+    }
+
+    *rx_data_size = read_sz;
+
+    /* Handle wrap-around in BYTEBUF */
+    if ((out_buf_sz > read_sz) &&
+        (_ringbuf_read_bytes(ring_buf, out_buf + read_sz, out_buf_sz - read_sz, &read_sz, 0) == ESP_OK)) {
+        *rx_data_size += read_sz;
+    }
+
+    return ESP_OK;
+}
+
+static void usb_tx_task(void *arg)
+{
+    tinyusb_cdcacm_itf_t itf = (tinyusb_cdcacm_itf_t)(intptr_t)arg;
+    uint8_t data[USB_TX_BUF_SIZE];
+
+    while (1) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        while (1) {
+            size_t tx_data_size = 0U;
+            esp_err_t ret = ringbuf_read_bytes(
+                s_usb_tx_ringbuf[itf], data, sizeof(data), &tx_data_size, 0
+            );
+            if ((ret != ESP_OK) || (tx_data_size == 0U)) {
+                break;
+            }
+
+            ESP_LOGD(TAG, "CDC%d TX: %u bytes", (int)itf, (unsigned)tx_data_size);
+            ESP_LOG_BUFFER_HEXDUMP(TAG, data, tx_data_size, ESP_LOG_VERBOSE);
+
+            const uint8_t *data_head = data;
+            while (tx_data_size > 0U) {
+                size_t queued = tinyusb_cdcacm_write_queue(itf, data_head, tx_data_size);
+                tx_data_size -= queued;
+                data_head += queued;
+
+                esp_err_t flush_ret = tinyusb_cdcacm_write_flush(itf, pdMS_TO_TICKS(10));
+                if (flush_ret != ESP_OK) {
+                    ESP_LOGD(TAG, "CDC%d TX flush timeout/disconnected", (int)itf);
+                    tud_cdc_n_write_clear((uint8_t)itf);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static void uart_rx_task(void *arg)
+{
+    QueueHandle_t uart_queue = (QueueHandle_t)arg;
+
+    static uint8_t rx_buf[UART_RX_BUF_SIZE];
+    static spinel_hdlc_decoder_t uart_decoder;
+    static uint8_t decoded_frame[SPINEL_HDLC_MAX_FRAME];
+    static uint8_t stripped_frame[SPINEL_HDLC_MAX_FRAME];
+    static uint8_t encoded_frame[SPINEL_HDLC_MAX_ENCODED];
+
+    spinel_hdlc_decoder_init(&uart_decoder);
+    uart_event_t event;
+
+    while (1) {
+        if (!xQueueReceive(uart_queue, (void *)&event, portMAX_DELAY)) {
+            continue;
+        }
+
+        if (s_reset_uart_decoder) {
+            s_reset_uart_decoder = false;
+            spinel_hdlc_decoder_init(&uart_decoder);
+        }
+
+        switch (event.type) {
+            case UART_DATA:
+                while (1) {
+                    int rx_data_size = uart_read_bytes(
+                        BOARD_UART_PORT, rx_buf, MIN((size_t)UART_RX_BUF_SIZE, event.size), 0
+                    );
+                    if (rx_data_size <= 0) {
+                        break;
+                    }
+
+                    if (s_in_boot) {
+                        /* Raw pass-through to CDC 0 during MG24 Gecko Bootloader */
+                        usb_tx_enqueue(TINYUSB_CDC_ACM_0, rx_buf, (size_t)rx_data_size);
+                        continue;
+                    }
+
+                    for (int i = 0; i < rx_data_size; i++) {
+                        size_t decoded_len = 0U;
+                        spinel_hdlc_result_t res = spinel_hdlc_decoder_feed(
+                            &uart_decoder, rx_buf[i], decoded_frame, sizeof(decoded_frame), &decoded_len
+                        );
+                        if (res == SPINEL_HDLC_RESULT_FRAME_OK) {
+                            uint8_t port_iid = 0U;
+                            size_t stripped_len = spinel_mux_rcp_to_host(
+                                decoded_frame, decoded_len, &port_iid,
+                                stripped_frame, sizeof(stripped_frame)
+                            );
+                            if (stripped_len > 0U) {
+                                /* Keep CDC 0 output clean while host is in command mode */
+                                if ((port_iid == TINYUSB_CDC_ACM_0) && s_cmd_mode_enabled) {
+                                    continue;
+                                }
+                                size_t enc_len = spinel_hdlc_encode(
+                                    stripped_frame, stripped_len, encoded_frame, sizeof(encoded_frame)
+                                );
+                                if (enc_len > 0U) {
+                                    usb_tx_enqueue(port_iid, encoded_frame, enc_len);
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+
+            case UART_FIFO_OVF:
+            case UART_BUFFER_FULL:
+                ESP_LOGW(TAG, "UART RX overflow (event=%d), flushing", event.type);
+                uart_flush_input(BOARD_UART_PORT);
+                xQueueReset(uart_queue);
+                spinel_hdlc_decoder_init(&uart_decoder);
+                break;
+
+            default:
+                ESP_LOGD(TAG, "UART event type: %d", event.type);
+                break;
+        }
+    }
+}
+
+static void uart_tx_task(void *arg)
+{
+    (void)arg;
+
+    while (1) {
+        size_t item_size = 0U;
+        uint8_t *item = (uint8_t *)xRingbufferReceive(s_uart_tx_ringbuf, &item_size, portMAX_DELAY);
+        if (item == NULL) {
+            continue;
+        }
+
+        int xfer_size = uart_write_bytes(BOARD_UART_PORT, item, item_size);
+        if (xfer_size != (int)item_size) {
+            ESP_LOGW(TAG, "UART write short (%d/%u)", xfer_size, (unsigned)item_size);
+        }
+
+        vRingbufferReturnItem(s_uart_tx_ringbuf, (void *)item);
+        ESP_ERROR_CHECK(uart_wait_tx_done(BOARD_UART_PORT, portMAX_DELAY));
+    }
+}
+
+static void bootloader_reset_task(void *arg)
+{
+    (void)arg;
+    xSemaphoreTake(s_trigger_bootloader, portMAX_DELAY);
+
+    /* Give the USB stack time to finish ACK before uninstalling */
+    vTaskDelay(pdMS_TO_TICKS(500));
+
+    ESP_LOGW(TAG, "Uninstalling TinyUSB driver");
+    tinyusb_driver_uninstall();
+
+    vTaskDelay(pdMS_TO_TICKS(500));
+
+    ESP_LOGW(TAG, "Triggering ESP32-S3 ROM USB Download Bootloader");
+    REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+    esp_restart();
+}
+
+void app_main(void)
+{
+    spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
+    spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
+
+    uart_config_t uart_config = {
+        .baud_rate = CFG_BAUD_RATE(s_baud_rate_active),
+        .data_bits = CFG_DATA_BITS(s_data_bits_active),
+        .parity = CFG_PARITY(s_parity_active),
+        .stop_bits = CFG_STOP_BITS(s_stop_bits_active),
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_APB,
+    };
+
+    QueueHandle_t uart_queue = NULL;
+    ESP_ERROR_CHECK(uart_driver_install(
+        BOARD_UART_PORT, UART_RX_BUF_SIZE, UART_TX_BUF_SIZE, UART_QUEUE_SIZE, &uart_queue, 0
+    ));
+    ESP_ERROR_CHECK(uart_param_config(BOARD_UART_PORT, &uart_config));
+    ESP_ERROR_CHECK(uart_set_pin(
+        BOARD_UART_PORT, BOARD_UART_TXD_PIN, BOARD_UART_RXD_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE
+    ));
+    ESP_LOGI(TAG, "init UART%d: %" PRIu32 " %s %s %s",
+             BOARD_UART_PORT, s_baud_rate_active,
+             STR_DATA_BITS(s_data_bits_active), STR_PARITY(s_parity_active), STR_STOP_BITS(s_stop_bits_active));
+
+    board_mg24_reset_gpio_init();
+
+    s_trigger_bootloader = xSemaphoreCreateBinary();
+    assert(s_trigger_bootloader != NULL);
+
+    for (uint8_t i = 0U; i < SPINEL_MUX_NUM_PORTS; i++) {
+        s_usb_tx_ringbuf[i] = xRingbufferCreate(USB_TX_BUF_SIZE, RINGBUF_TYPE_BYTEBUF);
+        assert(s_usb_tx_ringbuf[i] != NULL);
+    }
+
+    s_uart_tx_ringbuf = xRingbufferCreate(UART_TX_FRAME_RINGBUF_SIZE, RINGBUF_TYPE_NOSPLIT);
+    assert(s_uart_tx_ringbuf != NULL);
+
+    /* Determine MAC address and use it as USB serial number */
+    uint8_t mac[8];
+    esp_efuse_mac_get_default(mac);
+    char serial_str[13];
+    snprintf(serial_str, sizeof(serial_str), "%02X%02X%02X%02X%02X%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+    const char *string_descriptor[] = {
+        (char[]){0x09, 0x04},                    /* 0: English (0x0409) */
+        /* 1: Manufacturer */
+        #ifdef ADAPTER_USB_MANUFACTURER_OVERRIDE
+            ADAPTER_USB_MANUFACTURER_OVERRIDE,
+        #else
+            CONFIG_TINYUSB_DESC_MANUFACTURER_STRING,
+        #endif
+        /* 2: Product */
+        #ifdef ADAPTER_USB_PRODUCT_OVERRIDE
+            ADAPTER_USB_PRODUCT_OVERRIDE,
+        #else
+            CONFIG_TINYUSB_DESC_PRODUCT_STRING,
+        #endif
+        serial_str,                              /* 3: Serial number */
+        #if CONFIG_TINYUSB_CDC_ENABLED
+            /* 4: CDC Interface */
+            #ifdef ADAPTER_USB_CDC_STRING_OVERRIDE
+                ADAPTER_USB_CDC_STRING_OVERRIDE,
+            #else
+                CONFIG_TINYUSB_DESC_CDC_STRING,
+            #endif
+        #else
+            "",
+        #endif
+        #if CONFIG_TINYUSB_MSC_ENABLED
+            CONFIG_TINYUSB_DESC_MSC_STRING,      /* 5: MSC Interface */
+        #else
+            "",
+        #endif
+        NULL
+    };
+
+    tinyusb_config_t tusb_cfg = {
+        .descriptor = NULL,
+        .string_descriptor = string_descriptor,
+        .string_descriptor_count = 6,
+        .external_phy = false
+    };
+    ESP_ERROR_CHECK(tinyusb_driver_install(&tusb_cfg));
+
+    /* Initialize both CDC-ACM ports (CDC 0 = Thread IID 0, CDC 1 = Zigbee IID 1) */
+    for (int port = 0; port < (int)SPINEL_MUX_NUM_PORTS; port++) {
+        tinyusb_config_cdcacm_t acm_cfg = {
+            .usb_dev = TINYUSB_USBDEV_0,
+            .cdc_port = (tinyusb_cdcacm_itf_t)port,
+            .rx_unread_buf_sz = USB_RX_BUF_SIZE,
+            .callback_rx = &tinyusb_cdc_rx_callback,
+            .callback_rx_wanted_char = NULL,
+            .callback_line_state_changed = &tinyusb_cdc_line_state_changed_callback,
+            .callback_line_coding_changed = &tinyusb_cdc_line_coding_changed_callback
+        };
+        ESP_ERROR_CHECK(tusb_cdc_acm_init(&acm_cfg));
+    }
+
+    size_t stack_size = 4096;
+    if (esp_log_level_get(TAG) >= ESP_LOG_DEBUG) {
+        stack_size = 8192;
+    }
+
+    xTaskCreate(usb_tx_task, "usb_tx0", stack_size, (void *)(intptr_t)TINYUSB_CDC_ACM_0, 4, &s_usb_tx_handle[0]);
+    xTaskCreate(usb_tx_task, "usb_tx1", stack_size, (void *)(intptr_t)TINYUSB_CDC_ACM_1, 4, &s_usb_tx_handle[1]);
+    xTaskCreate(uart_tx_task, "uart_tx", stack_size, NULL, 4, NULL);
+    xTaskCreate(bootloader_reset_task, "bootloader_reset", 2048, NULL, 4, NULL);
+
+    vTaskDelay(pdMS_TO_TICKS(500));
+
+    xTaskCreate(uart_rx_task, "uart_rx", stack_size, (void *)uart_queue, 4, NULL);
+
+    ESP_LOGI(TAG, "ZBT-2 Dual-CDC MultiPAN bridge initialized (CDC0=Thread IID0, CDC1=Zigbee IID1)");
+
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}

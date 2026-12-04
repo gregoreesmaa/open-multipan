@@ -54,7 +54,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: node --test extensions/z2m-storm-shaper/storm_shaper.test.mjs
 
-      - name: Tier 2 — Strict C99 compile & 12-symbol ABI check for EFR32MG24 RAIL shim
+      - name: Tier 2 — Strict C99 compile & 12-symbol ABI check for EFR32MG24 RAIL shim + ESP32-S3 Multi-IID mux tests
         if: matrix.os == 'ubuntu-latest'
         run: |
           cc -std=c99 -Wall -Wextra -Werror -Wpedantic -Wstrict-prototypes -Wmissing-prototypes \
@@ -62,6 +62,12 @@ jobs:
             -c firmware/efr32mg24-rail-shim/src/rail_hal_shim.c \
             -o /tmp/rail_hal_shim.o
           test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c ' T ')" -eq 12
+          cc -std=c99 -Wall -Wextra -Werror -Wpedantic \
+            -Ifirmware/zbt2-stock-multipan/esp32s3/main \
+            firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
+            firmware/zbt2-stock-multipan/esp32s3/tests/test_spinel_iid_mux.c \
+            -o /tmp/test_spinel_iid_mux
+          /tmp/test_spinel_iid_mux
           grep -q 'ID_MM_DEVICE_IGNORE' udev/99-open-multipan-zbt2.rules
           grep -q 'power/control' udev/99-open-multipan-zbt2.rules
 
