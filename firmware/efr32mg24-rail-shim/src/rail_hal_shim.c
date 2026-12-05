@@ -69,7 +69,13 @@ static int8_t g_cca_threshold_dbm = RAIL_HAL_CCA_THRESHOLD_DBM;
 static volatile rail_hal_tx_poll_t g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
 static volatile bool g_ack_tx_in_flight = false;
 static volatile bool g_host_tx_in_flight = false;
+static volatile bool g_ignore_next_tx_abort = false;
+static volatile uint64_t g_ack_tx_started_us = 0ULL;
+static volatile uint64_t g_host_tx_started_us = 0ULL;
 static volatile bool g_initialized = false;
+
+#define RAIL_HAL_ACK_TX_WATCHDOG_US  3000ULL
+#define RAIL_HAL_HOST_TX_WATCHDOG_US 40000ULL
 
 /* 32-bit RAIL_GetTime() -> 64-bit monotonic microsecond extension state. */
 static uint32_t g_last_rail_time_32 = 0u;
@@ -164,6 +170,7 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
      *    and ISR-scheduled ACK TX completions clear `g_ack_tx_in_flight` without
      *    clobbering host `g_tx_poll_state`). */
     if ((events & RAIL_EVENT_TX_PACKET_SENT) != 0u) {
+        g_ignore_next_tx_abort = false;
         if (g_ack_tx_in_flight) {
             g_ack_tx_in_flight = false;
         } else if (g_host_tx_in_flight) {
@@ -171,6 +178,7 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
             g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
         }
     } else if ((events & RAIL_EVENT_TX_CHANNEL_BUSY) != 0u) {
+        g_ignore_next_tx_abort = false;
         if (g_ack_tx_in_flight) {
             g_ack_tx_in_flight = false;
         } else if (g_host_tx_in_flight) {
@@ -181,7 +189,13 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
                           | RAIL_EVENT_TX_BLOCKED
                           | RAIL_EVENT_TX_UNDERFLOW
                           | RAIL_EVENT_TX_SCHEDULED_TX_MISSED)) != 0u) {
-        if (g_ack_tx_in_flight) {
+        if ((events & RAIL_EVENT_TX_ABORTED) != 0u && g_ignore_next_tx_abort) {
+            /* Found on real ZBT-2 hardware (2026-12-05): ignore the deferred
+             * TX_ABORTED from a CSMA-backoff host TX we just preempted via
+             * RAIL_StopTx(RAIL_STOP_MODE_PENDING) so it cannot clear
+             * g_ack_tx_in_flight for the newly scheduled ACK. */
+            g_ignore_next_tx_abort = false;
+        } else if (g_ack_tx_in_flight) {
             g_ack_tx_in_flight = false;
         } else if (g_host_tx_in_flight) {
             g_host_tx_in_flight = false;
@@ -672,6 +686,7 @@ rail_hal_status_t rail_hal_transmit_immediate(const uint8_t *frame, size_t len)
     if (rst == RAIL_STATUS_NO_ERROR) {
         g_ack_tx_in_flight = false;
         g_host_tx_in_flight = true;
+        g_host_tx_started_us = rail_hal_now_us_locked();
         g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     }
     CORE_EXIT_ATOMIC();
@@ -704,15 +719,14 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
 #ifdef EFR32MG24_GSDK_PRESENT
     /* Found on real ZBT-2 hardware (2026-12-05):
      * 1. NEVER use RAIL_SCHEDULED_TX_DURING_RX_ABORT_TX on 192 us Imm-Ack / Enh-Ack
-     *    replies: any stray neighbor preamble starting during the 192 us turnaround
-     *    gap would abort our own ACK TX (causing 14-45% RxDuplicated).
-     * 2. For is_ack_tx == true, synchronously call RAIL_Idle(...,
-     *    RAIL_IDLE_FORCE_SHUTDOWN_CLEAR_FLAGS, true) BEFORE loading TX FIFO and
-     *    scheduling the ACK. This both clears any stale TX_ABORTED event from a
-     *    preempted CSMA-backoff host TX (preventing g_ack_tx_in_flight desync ->
-     *    2 s OTBR radio tx timeout) AND keeps the radio cleanly in IDLE during the
-     *    remaining ~100 us turnaround gap so no stray RX can interfere with the ACK.
-     *    After ACK TX finishes, txTransitions.success/error auto-returns to RX. */
+     *    replies: stray preambles abort our own ACK TX (14-45% RxDuplicated).
+     * 2. NEVER call RAIL_Idle(RAIL_IDLE_FORCE_SHUTDOWN_CLEAR_FLAGS, true) on the
+     *    ACK path: shutting down the RF synth turns fast rxToTx into slow idleToTx
+     *    (blowing past 192 us -> 66% RxDuplicated) and wipes pending host TX flags.
+     * 3. Keep synth locked in RX; only call RAIL_StopTx(RAIL_STOP_MODE_PENDING)
+     *    when preempting a pending CSMA-backoff host TX, and set
+     *    g_ignore_next_tx_abort so a deferred TX_ABORTED never clears
+     *    g_ack_tx_in_flight. */
     RAIL_ScheduleTxConfig_t sched = {
         .when = (RAIL_Time_t)(tx_time_us & 0xFFFFFFFFULL),
         .mode = RAIL_TIME_ABSOLUTE,
@@ -721,6 +735,10 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
     CORE_DECLARE_IRQ_STATE;
     CORE_ENTER_ATOMIC();
     uint64_t now = rail_hal_now_us_locked();
+    if (g_ack_tx_in_flight && (now - g_ack_tx_started_us) > RAIL_HAL_ACK_TX_WATCHDOG_US) {
+        g_ack_tx_in_flight = false;
+        g_ignore_next_tx_abort = false;
+    }
     if (tx_time_us <= now
         || (tx_time_us - now) < RAIL_HAL_MIN_SCHEDULE_LEAD_US
         || (tx_time_us - now) >= 0x80000000ULL) {
@@ -729,7 +747,6 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
     }
     RAIL_RadioState_t rstate = RAIL_GetRadioState(g_rail_handle);
     bool tx_active = (rstate & RAIL_RF_STATE_TX_ACTIVE) == RAIL_RF_STATE_TX_ACTIVE;
-    bool idled_for_ack = false;
     if (is_ack_tx) {
         if (g_ack_tx_in_flight
             || (g_host_tx_in_flight && tx_active)
@@ -738,13 +755,12 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
             return RAIL_HAL_ERR_RADIO_BUSY;
         }
         if (g_host_tx_in_flight) {
-            /* Preempt pending CSMA-backoff host TX; FORCE_SHUTDOWN_CLEAR_FLAGS
-             * guarantees no deferred TX_ABORTED leaks into g_ack_tx_in_flight. */
+            /* Preempt pending CSMA-backoff host TX without shutting down RX synth. */
+            (void)RAIL_StopTx(g_rail_handle, RAIL_STOP_MODE_PENDING);
             g_host_tx_in_flight = false;
             g_tx_poll_state = RAIL_HAL_TX_COMPLETE_PREEMPTED;
+            g_ignore_next_tx_abort = true;
         }
-        RAIL_Idle(g_rail_handle, RAIL_IDLE_FORCE_SHUTDOWN_CLEAR_FLAGS, true);
-        idled_for_ack = true;
     } else if (g_ack_tx_in_flight
                || g_host_tx_in_flight
                || (rstate & RAIL_RF_STATE_TX) != 0u) {
@@ -753,9 +769,6 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
     }
     rail_hal_status_t st = load_tx_fifo(frame, len);
     if (st != RAIL_HAL_OK) {
-        if (idled_for_ack) {
-            (void)RAIL_StartRx(g_rail_handle, g_active_channel, NULL);
-        }
         CORE_EXIT_ATOMIC();
         return st;
     }
@@ -768,13 +781,15 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
     if (rst == RAIL_STATUS_NO_ERROR) {
         if (is_ack_tx) {
             g_ack_tx_in_flight = true;
+            g_ack_tx_started_us = now;
         } else {
             g_ack_tx_in_flight = false;
             g_host_tx_in_flight = true;
+            g_host_tx_started_us = now;
             g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
         }
-    } else if (idled_for_ack) {
-        (void)RAIL_StartRx(g_rail_handle, g_active_channel, NULL);
+    } else if (is_ack_tx) {
+        g_ignore_next_tx_abort = false;
     }
     CORE_EXIT_ATOMIC();
     if (rst == RAIL_STATUS_SCHED_ERROR) {
@@ -910,6 +925,7 @@ rail_hal_status_t rail_hal_transmit_with_cca(
     if (rst == RAIL_STATUS_NO_ERROR) {
         g_ack_tx_in_flight = false;
         g_host_tx_in_flight = true;
+        g_host_tx_started_us = rail_hal_now_us_locked();
         g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     }
     CORE_EXIT_ATOMIC();
@@ -940,13 +956,30 @@ void rail_hal_on_rx_frame_end(void)
 rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
 {
 #ifdef EFR32MG24_GSDK_PRESENT
-    /* Lock-free fast-path: skip PRIMASK critical section when idle. */
-    if (g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT && !g_cal_needed) {
+    /* Lock-free fast-path: skip PRIMASK critical section when completely idle. */
+    if (g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT
+        && !g_cal_needed
+        && !g_ack_tx_in_flight
+        && !g_host_tx_in_flight) {
         return RAIL_HAL_TX_IN_FLIGHT;
     }
 
     CORE_DECLARE_IRQ_STATE;
     CORE_ENTER_ATOMIC();
+    uint64_t now = rail_hal_now_us_locked();
+    /* Anti-wedge watchdogs (Found on real ZBT-2 hardware 2026-12-05):
+     * Never let a missed/swallowed RAIL TX event stall OTBR into a 2 s radio tx timeout. */
+    if (g_ack_tx_in_flight && (now - g_ack_tx_started_us) > RAIL_HAL_ACK_TX_WATCHDOG_US) {
+        g_ack_tx_in_flight = false;
+        g_ignore_next_tx_abort = false;
+    }
+    if (g_host_tx_in_flight
+        && g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT
+        && (now - g_host_tx_started_us) > RAIL_HAL_HOST_TX_WATCHDOG_US) {
+        (void)RAIL_StopTx(g_rail_handle, RAIL_STOP_MODE_ACTIVE | RAIL_STOP_MODE_PENDING);
+        g_host_tx_in_flight = false;
+        g_tx_poll_state = RAIL_HAL_TX_COMPLETE_FAULT;
+    }
     rail_hal_tx_poll_t st = g_tx_poll_state;
     if (st != RAIL_HAL_TX_IN_FLIGHT) {
         g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;

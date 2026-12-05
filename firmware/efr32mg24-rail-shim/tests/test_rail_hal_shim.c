@@ -1408,37 +1408,48 @@ static void test_s_ack_abort_tx_and_csma_preemption(void)
     mock_radio_state = RAIL_RF_STATE_TX;
 
     /* 2. Found on real ZBT-2 hardware (2026-12-05): Time-critical ACK TX preempts
-     *    pending CSMA-backoff host TX using synchronous FORCE_SHUTDOWN_CLEAR_FLAGS
-     *    (clearing stale TX_ABORTED flags so g_ack_tx_in_flight never desyncs) and
-     *    uses POSTPONE_TX (never ABORT_TX) while radio is cleanly IDLE until ACK TX. */
+     *    pending CSMA-backoff host TX using RAIL_StopTx(RAIL_STOP_MODE_PENDING)
+     *    (keeping RF synth locked in RX — NEVER RAIL_Idle(FORCE_SHUTDOWN) which
+     *    blows past 192 us SIFS and causes 66% RxDuplicated) and ignores the
+     *    deferred TX_ABORTED so g_ack_tx_in_flight never desyncs. */
     int idle_before = mock_idle_calls;
+    int stop_tx_before = mock_stop_tx_calls;
     assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_OK);
-    assert(mock_idle_calls == idle_before + 1);
-    assert(mock_last_idle_mode == RAIL_IDLE_FORCE_SHUTDOWN_CLEAR_FLAGS);
-    assert(mock_last_idle_wait == true);
+    assert(mock_idle_calls == idle_before);
+    assert(mock_stop_tx_calls == stop_tx_before + 1);
     assert(mock_last_sched_tx_cfg.txDuringRx == RAIL_SCHEDULED_TX_DURING_RX_POSTPONE_TX);
     assert(g_ack_tx_in_flight == true);
     assert(g_host_tx_in_flight == false);
     assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_PREEMPTED);
 
+    /* Deferred TX_ABORTED from preempted host TX must NOT clear g_ack_tx_in_flight! */
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_ABORTED);
+    assert(g_ack_tx_in_flight == true);
+
     /* Complete ACK TX. */
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
     assert(g_ack_tx_in_flight == false);
 
-    /* 2b. ACK TX when radio is in RX (no host TX pending) ALSO idles synchronously
-     *     with FORCE_SHUTDOWN_CLEAR_FLAGS so stray neighbor preambles cannot enter RX
-     *     and abort/postpone our 192 us ACK. */
+    /* 2b. ACK TX when radio is in RX (no host TX pending) keeps RF synth locked
+     *     (ZERO RAIL_Idle calls!) and uses POSTPONE_TX (never ABORT_TX). */
     mock_radio_state = RAIL_RF_STATE_RX;
     idle_before = mock_idle_calls;
     assert(rail_hal_transmit_at(now + 400u, frame, sizeof(frame)) == RAIL_HAL_OK);
-    assert(mock_idle_calls == idle_before + 1);
-    assert(mock_last_idle_mode == RAIL_IDLE_FORCE_SHUTDOWN_CLEAR_FLAGS);
-    assert(mock_last_idle_wait == true);
+    assert(mock_idle_calls == idle_before);
     assert(mock_last_sched_tx_cfg.txDuringRx == RAIL_SCHEDULED_TX_DURING_RX_POSTPONE_TX);
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
     assert(g_ack_tx_in_flight == false);
 
+    /* 2c. Anti-wedge 40 ms host TX watchdog recovers cleanly instead of 2 s OTBR timeout. */
+    mock_radio_state = RAIL_RF_STATE_RX;
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    assert(g_host_tx_in_flight == true);
+    mock_time_us += 45000u;
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_FAULT);
+    assert(g_host_tx_in_flight == false);
+
     /* 3. Non-ACK scheduled TX (cca_enabled = false, has_tx_time = true) still uses POSTPONE_TX. */
+    now = rail_hal_now_us();
     mock_radio_state = RAIL_RF_STATE_RX;
     const rail_hal_csma_t nocca = { .max_backoffs = 0u, .min_be = 0u, .max_be = 0u, .cca_enabled = false };
     assert(rail_hal_transmit_with_cca(true, now + 500u, frame, sizeof(frame), &nocca) == RAIL_HAL_OK);
