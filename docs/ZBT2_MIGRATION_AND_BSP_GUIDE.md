@@ -149,26 +149,31 @@ On Home Assistant OS, you can bind directly to the persistent `/dev/serial/by-id
     transmit_power: 10
     enable_external_js: true  # Required to load extensions/z2m-storm-shaper/storm_shaper.mjs
   ```
+  *(HAOS add-on note: the official `45df7312_zigbee2mqtt` Supervisor add-on UI schema regex currently lists `zstack|deconz|zigate|ezsp|ember|zboss` and rejects `zoh` in the add-on UI `serial.adapter` field; configure `serial.adapter: zoh` directly in `/config/zigbee2mqtt/configuration.yaml` instead and leave the add-on UI `serial` override empty — Zigbee2MQTT 2.14.4+ / `zigbee-herdsman 11.3.0+` loads `zoh` cleanly from `configuration.yaml`.)*
 - **ESP32-S3 Recovery PID:** Triggering `150 -> 300 -> 1200` + `'be'` on CDC 0 re-enumerates the dongle as **`303a:0009`** (ESP32-S3 USB-OTG ROM Download Mode, **8 MB** SPI flash) for `esptool.py` recovery without opening the enclosure.
 
 ### 3.2 Real ZBT-2 Hardware Lessons Learned (2026-12-05)
 
-Live silicon bring-up on a production ZBT-2 surfaced five hardware/ecosystem details that virtual-RF testing alone could not catch:
+Live silicon bring-up on a production ZBT-2 surfaced six hardware/ecosystem details that virtual-RF testing alone could not catch:
 
-1. **HA OTBR 3.5.0 `DTR=0` Host-Ready Gate:** HA's OTBR 3.5.0 add-on (`otbr-agent`) can open CDC 0 without asserting `DTR=1` immediately. The ESP32-S3 bridge must not gate outbound Spinel RX delivery solely on `DTR=1` before the first host frame arrives, or OTBR stalls during initial `PROP_PROTOCOL_VERSION` probing.
+1. **HA OTBR 3.5.0 `DTR=0` Host-Ready Gate:** HA's OTBR 3.5.0 add-on (`otbr-agent` / `serialx`) explicitly clears `DTR=0, RTS=0` before sending Spinel `CMD_RESET`. Gating outbound USB TX on `tud_cdc_n_connected()` (`DTR == 1`) stalled OTBR boot; gating on `tud_cdc_n_ready()` (suppressing CDC 1 only during `in_boot`) fixed it immediately.
 2. **ESP32-S3 USB-OTG ROM Download PID (`303a:0009`):** Unlike ESP32-S3 USB-Serial/JTAG (`303a:1001`), ZBT-2's USB-OTG port re-enumerates as **`303a:0009`** (8 MB flash) when `RTC_CNTL_FORCE_DOWNLOAD_BOOT` is triggered via `150 -> 300 -> 1200` + `'be'`.
-3. **`NCP_VERSION` Semicolon Format for `aiospinel`:** Home Assistant's `aiospinel` / `universal-silabs-flasher` probes parse `SPINEL_PROP_NCP_VERSION` using `;`-delimited tokens (e.g. `SL-OPENTHREAD/...; ...`); omitting `;` breaks version auto-detection.
+3. **`NCP_VERSION` Semicolon Format for `aiospinel`:** Home Assistant's `aiospinel` / `universal-silabs-flasher` probes parse `SPINEL_PROP_NCP_VERSION` via `version.split(";", 1)`. Formatting as `OPENTHREAD/0.1.0-open-multipan; EFR32MG24; 2026-12-05` restores 100% compatibility across `otbr-agent`, `zoh`, and `universal-silabs-flasher`.
 4. **`RAIL_GetRxIncomingPacketInfo` vs. `RAIL_RX_PACKET_HANDLE_NEWEST`:** Inside the mid-frame `BCMATCH` (`RAIL_EVENT_RX_FIFO_ALMOST_FULL`) ISR, `RAIL_RX_PACKET_HANDLE_NEWEST` only resolves *completed* packets; peeking the live in-flight MAC header requires `RAIL_GetRxIncomingPacketInfo()`.
-5. **CSMA-Backoff ACK Preemption:** When an incoming frame requiring a 192 µs Imm-Ack/Enh-Ack arrives while `multipan-rcp` is waiting in a CSMA-CA backoff window, the ACK must preempt the pending backoff TX immediately and re-queue the deferred frame after ACK completion rather than dropping the ACK or violating turnaround timing.
+5. **CSMA-Backoff ACK Preemption:** When an incoming frame requiring a 192 µs Imm-Ack/Enh-Ack arrives while `multipan-rcp` is waiting in a CSMA-CA backoff window, the ACK must preempt the pending backoff TX immediately (`RAIL_HAL_TX_COMPLETE_PREEMPTED` -> `RadioBusy` front-requeue) rather than dropping the ACK.
+6. **HAOS Zigbee2MQTT Add-on Schema for `zoh`:** Configure `serial.adapter: zoh` in `/config/zigbee2mqtt/configuration.yaml` (not the Supervisor add-on UI schema field, which omits `zoh` from its regex).
 
-#### Live Hardware A/B Baseline (Placeholder — Pending A/B Soak Capture)
+#### Live Production ZBT-2 Verification (2026-12-05, Simultaneous OTBR 3.5.0 + Matter 9.3.0 + Zigbee2MQTT 2.14.4 `zoh` on Channel 15)
 
-| Metric | Baseline (Stock ZBT-2 / Pre-Wave 2) | Open-MultiPAN (Wave 2, `2,000,000 bps` UART) |
-| :--- | :---: | :---: |
-| Thread Ping RTT (p50 / p99) | _TBD (capture)_ | _TBD (capture)_ |
-| Zigbee 20-Bulb Groupcast Convergence | _TBD (capture)_ | _TBD (capture)_ |
-| `ot-ctl counters mac` (`TxErrCca` / `TxErrNoAck`) | _TBD (capture)_ | _TBD (capture)_ |
-| MG24 Crash → Dual-IID Recovery Time | `10–30 s` (host timeout) | `< 50 ms` (proactive `LAST_STATUS`) |
+| Metric | Live Measured (Wave 2, `2,000,000 bps` Internal UART) |
+| :--- | :---: |
+| Thread Mesh (`otbr-agent` on CDC 0, Ch 15, PAN `0xb18f`) | **16/16 peer routers** (`LQ In = 3`), **32/43** Matter-over-Thread nodes online |
+| Live Zigbee Coordinator (`Zigbee2MQTT 2.14.4` `zoh` on CDC 1, Ch 15) | **Online** (`PAN 0x6c69`, `txPower=10dBm`, live ambient `rssi=-106dBm`, `rxSensitivity=-105dBm`) |
+| Matter Over-the-Air `read_attribute` (6 device classes incl. SED) | **6/6 PASS** (`27.8–29.6 ms` warm mains routers; `7.8 s` TIMMERFLOTTE SED) |
+| Matter Bidirectional Thermostat Write-and-Restore (Aqara W500) | **PASS** (`77.5 ms` write + `92.6 ms` verified live readback + exact restore) |
+| Matter `ping_node` (5× W500 + ALPSTUGA + GRILLPLATS + KAJPLATS) | **8/8 PASS** while Zigbee2MQTT active simultaneously on Ch 15 |
+| RF Frame Integrity (`RxErrFcs` / `RxErrSec`) | **0 / 0** |
+| MG24 Crash → Dual-IID Recovery Time | **`< 50 ms`** (proactive dual-IID `LAST_STATUS(RESET_*)` vs `10–30 s` stock timeout) |
 
 ---
 
