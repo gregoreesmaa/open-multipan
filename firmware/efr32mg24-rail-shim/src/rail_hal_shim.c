@@ -71,11 +71,11 @@ static volatile bool g_ack_tx_in_flight = false;
 static volatile bool g_host_tx_in_flight = false;
 static volatile bool g_ignore_next_tx_abort = false;
 static volatile uint64_t g_ack_tx_started_us = 0ULL;
-static volatile uint64_t g_host_tx_started_us = 0ULL;
+static volatile uint64_t g_host_tx_deadline_us = 0ULL;
 static volatile bool g_initialized = false;
 
 #define RAIL_HAL_ACK_TX_WATCHDOG_US  3000ULL
-#define RAIL_HAL_HOST_TX_WATCHDOG_US 40000ULL
+#define RAIL_HAL_HOST_TX_WATCHDOG_US 100000ULL
 
 /* 32-bit RAIL_GetTime() -> 64-bit monotonic microsecond extension state. */
 static uint32_t g_last_rail_time_32 = 0u;
@@ -686,7 +686,7 @@ rail_hal_status_t rail_hal_transmit_immediate(const uint8_t *frame, size_t len)
     if (rst == RAIL_STATUS_NO_ERROR) {
         g_ack_tx_in_flight = false;
         g_host_tx_in_flight = true;
-        g_host_tx_started_us = rail_hal_now_us_locked();
+        g_host_tx_deadline_us = rail_hal_now_us_locked() + RAIL_HAL_HOST_TX_WATCHDOG_US;
         g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     }
     CORE_EXIT_ATOMIC();
@@ -785,7 +785,7 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
         } else {
             g_ack_tx_in_flight = false;
             g_host_tx_in_flight = true;
-            g_host_tx_started_us = now;
+            g_host_tx_deadline_us = tx_time_us + RAIL_HAL_HOST_TX_WATCHDOG_US;
             g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
         }
     } else if (is_ack_tx) {
@@ -923,9 +923,10 @@ rail_hal_status_t rail_hal_transmit_with_cca(
             NULL);
     }
     if (rst == RAIL_STATUS_NO_ERROR) {
+        uint64_t base_us = has_tx_time ? tx_time_us : rail_hal_now_us_locked();
         g_ack_tx_in_flight = false;
         g_host_tx_in_flight = true;
-        g_host_tx_started_us = rail_hal_now_us_locked();
+        g_host_tx_deadline_us = base_us + RAIL_HAL_HOST_TX_WATCHDOG_US;
         g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     }
     CORE_EXIT_ATOMIC();
@@ -975,7 +976,7 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
     }
     if (g_host_tx_in_flight
         && g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT
-        && (now - g_host_tx_started_us) > RAIL_HAL_HOST_TX_WATCHDOG_US) {
+        && now > g_host_tx_deadline_us) {
         (void)RAIL_StopTx(g_rail_handle, RAIL_STOP_MODE_ACTIVE | RAIL_STOP_MODE_PENDING);
         g_host_tx_in_flight = false;
         g_tx_poll_state = RAIL_HAL_TX_COMPLETE_FAULT;

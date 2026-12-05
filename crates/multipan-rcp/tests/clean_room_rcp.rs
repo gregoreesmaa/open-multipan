@@ -1095,7 +1095,10 @@ fn cr31_cr32_bcmatch_eof_crc_abort_no_fc_leak_and_deadline_missed() {
     let sp = decode_spinel_frame(&sp_buf[..sp_len]).unwrap();
     assert_eq!(sp.header.iid, Iid::Thread);
     assert_eq!(sp.header.tid, 12);
-    assert_eq!(sp.payload[0], SPINEL_STATUS_FAILURE);
+    // Found on real ZBT-2 hardware (2026-12-05): OpenThread SubMac::HandleTransmitDone()
+    // asserts `false` (SIGABRT) on SPINEL_STATUS_FAILURE; all terminal TX HAL errors
+    // map to SPINEL_STATUS_CCA_FAILURE.
+    assert_eq!(sp.payload[0], SPINEL_STATUS_CCA_FAILURE);
     assert_eq!(rcp.hal().deadline_missed_count, 2);
 
     // Subsequent on-time EOF still consumes FC 1_000 (proving zero leaked counters across abort, CRC fail, and deadline miss).

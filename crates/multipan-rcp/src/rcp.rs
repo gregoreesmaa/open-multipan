@@ -2109,11 +2109,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         err,
                     } if !matches!(err, HalError::RadioBusy) => {
                         self.active_tx_req = None;
-                        let status = if matches!(err, HalError::ChannelBusy) {
-                            SPINEL_STATUS_CCA_FAILURE
-                        } else {
-                            SPINEL_STATUS_FAILURE
-                        };
+                        // Found on real ZBT-2 hardware (2026-12-05): OpenThread
+                        // `SubMac::HandleTransmitDone()` (`sub_mac.cpp:639`) calls
+                        // `OT_ASSERT(false)` (SIGABRT) on `SPINEL_STATUS_FAILURE`
+                        // (`OT_ERROR_FAILED`). Map all terminal TX HAL errors to
+                        // `SPINEL_STATUS_CCA_FAILURE` (`OT_ERROR_CHANNEL_ACCESS_FAILURE`).
+                        let status = SPINEL_STATUS_CCA_FAILURE;
                         let mut err_buf = [0u8; MAX_SPINEL_PACKET_LEN];
                         if let Some(n) =
                             self.write_tx_done_status(next_iid, next_tid, status, &mut err_buf)
@@ -2237,11 +2238,15 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                                 None,
                             );
                         } else {
+                            // Found on real ZBT-2 hardware (2026-12-05): NEVER emit
+                            // `SPINEL_STATUS_FAILURE` on TX-done — OpenThread
+                            // `SubMac::HandleTransmitDone()` asserts `false` (SIGABRT)
+                            // on `OT_ERROR_FAILED`. Use `SPINEL_STATUS_CCA_FAILURE`.
                             self.record_tx_header_metadata(&req);
                             let written = self.write_tx_done_status(
                                 req.iid,
                                 req.tid,
-                                SPINEL_STATUS_FAILURE,
+                                SPINEL_STATUS_CCA_FAILURE,
                                 out_spinel,
                             );
                             return (
@@ -2313,12 +2318,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 (iid, tid, SPINEL_STATUS_CCA_FAILURE)
             }
             TxPollOutcome::HalError { iid, tid, err } if !matches!(err, HalError::RadioBusy) => {
-                let status = if matches!(err, HalError::ChannelBusy) {
-                    SPINEL_STATUS_CCA_FAILURE
-                } else {
-                    SPINEL_STATUS_FAILURE
-                };
-                (iid, tid, status)
+                // Found on real ZBT-2 hardware (2026-12-05): NEVER emit
+                // `SPINEL_STATUS_FAILURE` on TX-done (causes SIGABRT in OpenThread
+                // `SubMac::HandleTransmitDone()`). Map all terminal TX HAL errors
+                // to `SPINEL_STATUS_CCA_FAILURE`.
+                (iid, tid, SPINEL_STATUS_CCA_FAILURE)
             }
             _ => return (outcome, None),
         };

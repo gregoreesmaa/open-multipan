@@ -1440,11 +1440,11 @@ static void test_s_ack_abort_tx_and_csma_preemption(void)
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
     assert(g_ack_tx_in_flight == false);
 
-    /* 2c. Anti-wedge 40 ms host TX watchdog recovers cleanly instead of 2 s OTBR timeout. */
+    /* 2c. Anti-wedge 100 ms host TX watchdog recovers cleanly instead of 2 s OTBR timeout. */
     mock_radio_state = RAIL_RF_STATE_RX;
     assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
     assert(g_host_tx_in_flight == true);
-    mock_time_us += 45000u;
+    mock_time_us += 105000u;
     assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_FAULT);
     assert(g_host_tx_in_flight == false);
 

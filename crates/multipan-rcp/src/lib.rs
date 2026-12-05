@@ -4650,7 +4650,10 @@ mod tests {
         );
         let n3 = len3.expect("non-RadioBusy HalError must emit TX-done Spinel frame");
         let dec3 = decode_spinel_frame(&tx_done[..n3]).unwrap();
-        assert_eq!(dec3.payload[..3], [SPINEL_STATUS_FAILURE, 0, 1]);
+        // Found on real ZBT-2 hardware (2026-12-05): OpenThread SubMac::HandleTransmitDone()
+        // asserts `false` (SIGABRT) on SPINEL_STATUS_FAILURE (OT_ERROR_FAILED), so all
+        // terminal TX HAL errors map to SPINEL_STATUS_CCA_FAILURE.
+        assert_eq!(dec3.payload[..3], [SPINEL_STATUS_CCA_FAILURE, 0, 1]);
         assert_eq!(
             &dec3.payload[dec3.payload.len() - 5..],
             &[6, 0x02, 0x01, 0x00, 0x00]
