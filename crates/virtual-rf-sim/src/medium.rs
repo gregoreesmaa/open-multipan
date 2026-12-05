@@ -7,7 +7,7 @@ use std::collections::BinaryHeap;
 use std::rc::Rc;
 
 use ieee802154_core::frame::{parse_header_prefix, MAX_PSDU_LEN};
-use multipan_rcp::{HalError, RadioHal, A_TURNAROUND_TIME_US};
+use multipan_rcp::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US};
 
 use crate::pcap::PcapWriter;
 
@@ -1101,6 +1101,449 @@ impl RadioHal for SimRadioHal {
     }
 }
 
+/// Configuration toggles modeling Silicon Labs EFR32MG24 RAIL firmware behavior across
+/// v3.4 / v3.5 / v3.6 fixes for mutation-proof simulation testing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RailBugConfig {
+    /// When `true` (v3.6 fix), unscheduled host TX (`tx_time_us == None`) defers with
+    /// `HalError::RadioBusy` while an incoming on-air frame is actively being received
+    /// (`g_rx_in_progress`), and paused CSMA backoff waits while RX is in progress.
+    /// When `false` (v3.4 bug), host TX starts during active RX, aborting the in-progress
+    /// RX frame and forcing CSMA against the active on-air frame.
+    pub defer_tx_during_rx: bool,
+    /// When `true` (v3.6 fix), a scheduled 192 us Enh-Ack / Imm-Ack (`transmit_at`) preempts
+    /// a paused CSMA-backoff host TX (latching `Some(Err(HalError::RadioBusy))` in
+    /// `poll_tx_complete()` so `MultipanRcp` cleanly requeues the host TX).
+    /// When `false` (v3.5 bug), `transmit_at` returns `Err(HalError::RadioBusy)` and drops
+    /// the 192 us ACK.
+    pub preempt_paused_csma_for_ack: bool,
+    /// Host TX watchdog timeout in microseconds (default `65_000` us, matching
+    /// `RAIL_HAL_HOST_TX_WATCHDOG_US` on EFR32MG24 hardware).
+    pub host_tx_watchdog_us: u64,
+}
+
+impl RailBugConfig {
+    /// Healthy v3.6 EFR32MG24 RAIL configuration with all ZBT-2 fixes enabled.
+    pub const FIXED_V3_6: Self = Self {
+        defer_tx_during_rx: true,
+        preempt_paused_csma_for_ack: true,
+        host_tx_watchdog_us: 65_000,
+    };
+}
+
+impl Default for RailBugConfig {
+    fn default() -> Self {
+        Self::FIXED_V3_6
+    }
+}
+
+/// Telemetry counters exposed by [`AsyncSimRadioHal`] for diagnostics and mutation tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AsyncHalStats {
+    pub tx_deferred_during_rx: u64,
+    pub rx_aborted_by_tx: u64,
+    pub csma_preempted_for_ack: u64,
+    pub ack_dropped_by_csma: u64,
+    pub cca_failures: u64,
+    pub watchdog_aborts: u64,
+}
+
+#[derive(Clone, Debug)]
+enum AsyncTxState {
+    Idle,
+    CsmaBackoff {
+        frame: PsduBuf,
+        csma: CsmaParams,
+        attempt: u8,
+        next_cca_us: u64,
+        deadline_us: u64,
+    },
+    Transmitting {
+        tx_end_us: u64,
+    },
+}
+
+/// Asynchronous hardware-CSMA [`multipan_rcp::RadioHal`] implementation (`ASYNC_TX = true`,
+/// `HW_CSMA_BACKOFF = true`) backed by [`VirtualRfMedium`].
+///
+/// Models real EFR32MG24 RAIL asynchronous DMA TX behavior:
+/// - Deterministic IEEE 802.15.4 CSMA-CA backoff (`320..=2240 us` per attempt)
+/// - `g_rx_in_progress` deferral (controlled by [`RailBugConfig::defer_tx_during_rx`])
+/// - 192 us Enh-Ack / Imm-Ack preemption of paused CSMA host TX
+///   (controlled by [`RailBugConfig::preempt_paused_csma_for_ack`])
+/// - `host_tx_watchdog_us` safety timeout (`65 ms` default)
+/// - Non-blocking completion reporting via [`RadioHal::poll_tx_complete`]
+pub struct AsyncSimRadioHal {
+    medium: Rc<RefCell<VirtualRfMedium>>,
+    channel: u8,
+    tx_power_dbm: i8,
+    last_tx_end_us: u64,
+    config: RailBugConfig,
+    prng_state: u64,
+    rx_in_progress: bool,
+    rx_aborted_by_tx: bool,
+    tx_state: AsyncTxState,
+    pending_completion: Option<Result<(), HalError>>,
+    stats: AsyncHalStats,
+}
+
+impl AsyncSimRadioHal {
+    /// Creates a new [`AsyncSimRadioHal`] bound to `medium` on `channel` with `config`.
+    pub fn new(medium: Rc<RefCell<VirtualRfMedium>>, channel: u8, config: RailBugConfig) -> Self {
+        Self {
+            medium,
+            channel,
+            tx_power_dbm: 0,
+            last_tx_end_us: 0,
+            config,
+            prng_state: 0x9E37_79B9_7F4A_7C15,
+            rx_in_progress: false,
+            rx_aborted_by_tx: false,
+            tx_state: AsyncTxState::Idle,
+            pending_completion: None,
+            stats: AsyncHalStats::default(),
+        }
+    }
+
+    /// Returns a handle to the shared [`VirtualRfMedium`].
+    #[inline]
+    pub fn medium(&self) -> &Rc<RefCell<VirtualRfMedium>> {
+        &self.medium
+    }
+
+    /// Returns the active [`RailBugConfig`].
+    #[inline]
+    pub fn config(&self) -> RailBugConfig {
+        self.config
+    }
+
+    /// Returns diagnostic counters recorded by this HAL.
+    #[inline]
+    pub fn stats(&self) -> AsyncHalStats {
+        self.stats
+    }
+
+    /// Returns `true` if the radio is currently receiving an on-air frame (`g_rx_in_progress`).
+    #[inline]
+    pub fn is_rx_in_progress(&self) -> bool {
+        self.rx_in_progress
+    }
+
+    /// Returns `true` and clears the latch if a host TX aborted the current in-progress RX
+    /// frame (occurs only when `config.defer_tx_during_rx == false`).
+    #[inline]
+    pub fn take_rx_aborted_by_tx(&mut self) -> bool {
+        let v = self.rx_aborted_by_tx;
+        self.rx_aborted_by_tx = false;
+        v
+    }
+
+    /// Returns the active IEEE 802.15.4 channel.
+    #[inline]
+    pub fn channel(&self) -> u8 {
+        self.channel
+    }
+
+    /// Returns the active TX power in dBm.
+    #[inline]
+    pub fn tx_power_dbm(&self) -> i8 {
+        self.tx_power_dbm
+    }
+
+    /// Returns the end timestamp of the most recent RCP transmission.
+    #[inline]
+    pub fn last_tx_end_us(&self) -> u64 {
+        self.last_tx_end_us
+    }
+
+    /// Returns the next discrete-event wake-up timestamp (in us) for pending async CSMA/TX work.
+    pub fn next_event_us(&self) -> Option<u64> {
+        if self.pending_completion.is_some() {
+            return Some(self.medium.borrow().now_us());
+        }
+        match self.tx_state {
+            AsyncTxState::Idle => None,
+            AsyncTxState::CsmaBackoff {
+                next_cca_us,
+                deadline_us,
+                ..
+            } => Some(next_cca_us.min(deadline_us)),
+            AsyncTxState::Transmitting { tx_end_us } => Some(tx_end_us),
+        }
+    }
+
+    /// Deterministic xorshift64 backoff in `320..=2240 us` (`1..=7` IEEE 802.15.4 backoff slots).
+    #[inline]
+    fn sample_backoff_us(&mut self) -> u64 {
+        let mut x = self.prng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.prng_state = x;
+        let slots = (x % 7) + 1;
+        slots * 320
+    }
+}
+
+impl RadioHal for AsyncSimRadioHal {
+    const ASYNC_TX: bool = true;
+    const HW_CSMA_BACKOFF: bool = true;
+
+    fn now_us(&self) -> u64 {
+        self.medium.borrow().now_us()
+    }
+
+    fn set_channel(&mut self, channel: u8) {
+        self.channel = channel;
+    }
+
+    fn set_tx_power(&mut self, dbm: i8) {
+        self.tx_power_dbm = dbm;
+    }
+
+    fn abort_tx(&mut self) {
+        self.tx_state = AsyncTxState::Idle;
+        self.pending_completion = None;
+    }
+
+    fn cca_clear(&mut self) -> bool {
+        let m = self.medium.borrow();
+        m.is_channel_clear_for(NodeId::Rcp, self.channel, m.now_us())
+    }
+
+    fn on_rx_frame_start(&mut self) {
+        self.rx_in_progress = true;
+        self.rx_aborted_by_tx = false;
+    }
+
+    fn on_rx_frame_end(&mut self) {
+        self.rx_in_progress = false;
+    }
+
+    fn transmit_immediate(&mut self, frame: &[u8]) -> Result<(), HalError> {
+        self.transmit_with_cca(
+            None,
+            frame,
+            CsmaParams {
+                cca_enabled: false,
+                ..CsmaParams::DEFAULT_802154
+            },
+        )
+    }
+
+    fn transmit_at(&mut self, tx_time_us: u64, frame: &[u8]) -> Result<(), HalError> {
+        if frame.is_empty() || frame.len() > MAX_PSDU_LEN {
+            return Err(HalError::FrameTooLong);
+        }
+        let now = self.medium.borrow().now_us();
+        if tx_time_us < now {
+            return Err(HalError::TxDeadlineMissed);
+        }
+
+        match self.tx_state {
+            AsyncTxState::CsmaBackoff { .. } => {
+                if self.config.preempt_paused_csma_for_ack {
+                    self.tx_state = AsyncTxState::Idle;
+                    self.pending_completion = Some(Err(HalError::RadioBusy));
+                    self.stats.csma_preempted_for_ack += 1;
+                } else {
+                    self.stats.ack_dropped_by_csma += 1;
+                    return Err(HalError::RadioBusy);
+                }
+            }
+            AsyncTxState::Transmitting { tx_end_us } if tx_time_us < tx_end_us => {
+                return Err(HalError::RadioBusy);
+            }
+            _ => {}
+        }
+
+        let mut m = self.medium.borrow_mut();
+        let tx_end_us = tx_time_us.saturating_add(frame_airtime_us(frame.len()));
+        if m.is_node_transmitting(NodeId::Rcp, tx_time_us, tx_end_us) {
+            return Err(HalError::RadioBusy);
+        }
+        self.last_tx_end_us = m.transmit_end_us(NodeId::Rcp, self.channel, tx_time_us, frame);
+        Ok(())
+    }
+
+    fn transmit_with_cca(
+        &mut self,
+        tx_time_us: Option<u64>,
+        frame: &[u8],
+        csma: CsmaParams,
+    ) -> Result<(), HalError> {
+        if frame.is_empty() || frame.len() > MAX_PSDU_LEN {
+            return Err(HalError::FrameTooLong);
+        }
+        if self.pending_completion.is_some() || !matches!(self.tx_state, AsyncTxState::Idle) {
+            return Err(HalError::RadioBusy);
+        }
+
+        if tx_time_us.is_none() && self.rx_in_progress {
+            if self.config.defer_tx_during_rx {
+                self.stats.tx_deferred_during_rx += 1;
+                return Err(HalError::RadioBusy);
+            }
+            // v3.4 bug (M1): starting host TX during active RX aborts the incoming RX frame.
+            self.rx_aborted_by_tx = true;
+            self.rx_in_progress = false;
+            self.stats.rx_aborted_by_tx += 1;
+        }
+
+        let now = self.medium.borrow().now_us();
+
+        if let Some(ts) = tx_time_us {
+            if ts < now {
+                return Err(HalError::TxDeadlineMissed);
+            }
+            let mut m = self.medium.borrow_mut();
+            if csma.cca_enabled && !m.is_channel_clear_for(NodeId::Rcp, self.channel, ts) {
+                self.stats.cca_failures += 1;
+                return Err(HalError::ChannelBusy);
+            }
+            let tx_end_us = ts.saturating_add(frame_airtime_us(frame.len()));
+            if m.is_node_transmitting(NodeId::Rcp, ts, tx_end_us) {
+                return Err(HalError::RadioBusy);
+            }
+            self.last_tx_end_us = m.transmit_end_us(NodeId::Rcp, self.channel, ts, frame);
+            self.tx_state = AsyncTxState::Transmitting { tx_end_us };
+            return Ok(());
+        }
+
+        if !csma.cca_enabled {
+            let mut m = self.medium.borrow_mut();
+            let tx_end_us = now.saturating_add(frame_airtime_us(frame.len()));
+            if m.is_node_transmitting(NodeId::Rcp, now, tx_end_us) {
+                return Err(HalError::RadioBusy);
+            }
+            self.last_tx_end_us = m.transmit_end_us(NodeId::Rcp, self.channel, now, frame);
+            self.tx_state = AsyncTxState::Transmitting { tx_end_us };
+            return Ok(());
+        }
+
+        let backoff_us = self.sample_backoff_us();
+        let next_cca_us = now.saturating_add(backoff_us);
+        let deadline_us = now.saturating_add(self.config.host_tx_watchdog_us);
+        self.tx_state = AsyncTxState::CsmaBackoff {
+            frame: PsduBuf::from_slice(frame),
+            csma,
+            attempt: 0,
+            next_cca_us,
+            deadline_us,
+        };
+        Ok(())
+    }
+
+    fn poll_tx_complete(&mut self) -> Option<Result<(), HalError>> {
+        if let Some(res) = self.pending_completion.take() {
+            return Some(res);
+        }
+
+        let now = self.medium.borrow().now_us();
+        match self.tx_state.clone() {
+            AsyncTxState::Idle => None,
+            AsyncTxState::Transmitting { tx_end_us } => {
+                if now >= tx_end_us {
+                    self.tx_state = AsyncTxState::Idle;
+                    Some(Ok(()))
+                } else {
+                    None
+                }
+            }
+            AsyncTxState::CsmaBackoff {
+                frame,
+                csma,
+                mut attempt,
+                mut next_cca_us,
+                deadline_us,
+            } => {
+                if now >= deadline_us {
+                    self.tx_state = AsyncTxState::Idle;
+                    self.stats.watchdog_aborts += 1;
+                    self.stats.cca_failures += 1;
+                    return Some(Err(HalError::ChannelBusy));
+                }
+
+                while now >= next_cca_us {
+                    // Pause CSMA backoff while an incoming frame is actively being received
+                    // under v3.6 (`defer_tx_during_rx = true`).
+                    if self.rx_in_progress && self.config.defer_tx_during_rx {
+                        next_cca_us = now.saturating_add(160);
+                        self.tx_state = AsyncTxState::CsmaBackoff {
+                            frame,
+                            csma,
+                            attempt,
+                            next_cca_us,
+                            deadline_us,
+                        };
+                        return None;
+                    }
+
+                    // Under v3.4 bug (`defer_tx_during_rx = false`), a CSMA wake-up during RX
+                    // aborts the ongoing RX frame.
+                    if self.rx_in_progress && !self.config.defer_tx_during_rx {
+                        self.rx_aborted_by_tx = true;
+                        self.rx_in_progress = false;
+                        self.stats.rx_aborted_by_tx += 1;
+                    }
+
+                    let tx_start = next_cca_us;
+                    let airtime = frame_airtime_us(frame.len());
+                    let tx_end = tx_start.saturating_add(airtime);
+                    let can_tx = {
+                        let m = self.medium.borrow();
+                        m.is_channel_clear_for(NodeId::Rcp, self.channel, tx_start)
+                            && !m.is_node_transmitting(NodeId::Rcp, tx_start, tx_end)
+                    };
+
+                    if can_tx {
+                        let actual_end = self.medium.borrow_mut().transmit_end_us(
+                            NodeId::Rcp,
+                            self.channel,
+                            tx_start,
+                            &frame,
+                        );
+                        self.last_tx_end_us = actual_end;
+                        if now >= actual_end {
+                            self.tx_state = AsyncTxState::Idle;
+                            return Some(Ok(()));
+                        }
+                        self.tx_state = AsyncTxState::Transmitting {
+                            tx_end_us: actual_end,
+                        };
+                        return None;
+                    }
+
+                    // CCA reported channel busy.
+                    if attempt >= csma.max_backoffs {
+                        self.tx_state = AsyncTxState::Idle;
+                        self.stats.cca_failures += 1;
+                        return Some(Err(HalError::ChannelBusy));
+                    }
+                    attempt += 1;
+                    let backoff = self.sample_backoff_us();
+                    next_cca_us = next_cca_us.saturating_add(backoff);
+                    if next_cca_us >= deadline_us {
+                        self.tx_state = AsyncTxState::Idle;
+                        self.stats.watchdog_aborts += 1;
+                        self.stats.cca_failures += 1;
+                        return Some(Err(HalError::ChannelBusy));
+                    }
+                }
+
+                self.tx_state = AsyncTxState::CsmaBackoff {
+                    frame,
+                    csma,
+                    attempt,
+                    next_cca_us,
+                    deadline_us,
+                };
+                None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1366,5 +1809,79 @@ mod tests {
         let f_up = m.transmit(weak_node, 15, 3_000, &[0xBB; 10]);
         assert!(!m.can_node_receive(high_power, 15, &f_up));
         assert!(m.is_channel_clear_for(high_power, 15, 3_200));
+    }
+
+    #[test]
+    fn async_sim_radio_hal_v36_deferral_and_ack_preemption_vs_mutations() {
+        // 1. FIXED_V3_6: defers host TX during RX and preempts paused CSMA for 192 us ACK.
+        let m = Rc::new(RefCell::new(VirtualRfMedium::new()));
+        let mut hal = AsyncSimRadioHal::new(Rc::clone(&m), 15, RailBugConfig::FIXED_V3_6);
+        const { assert!(AsyncSimRadioHal::ASYNC_TX) };
+        const { assert!(AsyncSimRadioHal::HW_CSMA_BACKOFF) };
+
+        m.borrow_mut().advance_to(1_000);
+        hal.on_rx_frame_start();
+        assert!(hal.is_rx_in_progress());
+        assert_eq!(
+            hal.transmit_with_cca(None, &[0xAA; 20], CsmaParams::DEFAULT_802154),
+            Err(HalError::RadioBusy)
+        );
+        assert_eq!(hal.stats().tx_deferred_during_rx, 1);
+        assert!(!hal.take_rx_aborted_by_tx());
+        hal.on_rx_frame_end();
+
+        // Start async CSMA host TX, then preempt it with a 192 us ACK via transmit_at.
+        assert_eq!(
+            hal.transmit_with_cca(None, &[0xBB; 20], CsmaParams::DEFAULT_802154),
+            Ok(())
+        );
+        let next_cca = hal.next_event_us().unwrap();
+        assert!((1_320..=3_240).contains(&next_cca));
+        assert_eq!(
+            hal.transmit_at(1_192, &[0x02, 0x00, 0x01, 0x00, 0x00]),
+            Ok(())
+        );
+        assert_eq!(hal.stats().csma_preempted_for_ack, 1);
+        assert_eq!(hal.poll_tx_complete(), Some(Err(HalError::RadioBusy)));
+
+        // 2. Mutation M1 (defer_tx_during_rx = false): aborts in-progress RX.
+        let m1 = Rc::new(RefCell::new(VirtualRfMedium::new()));
+        let mut hal_m1 = AsyncSimRadioHal::new(
+            Rc::clone(&m1),
+            15,
+            RailBugConfig {
+                defer_tx_during_rx: false,
+                ..RailBugConfig::FIXED_V3_6
+            },
+        );
+        m1.borrow_mut().advance_to(1_000);
+        hal_m1.on_rx_frame_start();
+        assert_eq!(
+            hal_m1.transmit_with_cca(None, &[0xAA; 20], CsmaParams::DEFAULT_802154),
+            Ok(())
+        );
+        assert!(hal_m1.take_rx_aborted_by_tx());
+        assert_eq!(hal_m1.stats().rx_aborted_by_tx, 1);
+
+        // 3. Mutation M2 (preempt_paused_csma_for_ack = false): drops 192 us ACK during CSMA.
+        let m2 = Rc::new(RefCell::new(VirtualRfMedium::new()));
+        let mut hal_m2 = AsyncSimRadioHal::new(
+            Rc::clone(&m2),
+            15,
+            RailBugConfig {
+                preempt_paused_csma_for_ack: false,
+                ..RailBugConfig::FIXED_V3_6
+            },
+        );
+        m2.borrow_mut().advance_to(1_000);
+        assert_eq!(
+            hal_m2.transmit_with_cca(None, &[0xBB; 20], CsmaParams::DEFAULT_802154),
+            Ok(())
+        );
+        assert_eq!(
+            hal_m2.transmit_at(1_192, &[0x02, 0x00, 0x01, 0x00, 0x00]),
+            Err(HalError::RadioBusy)
+        );
+        assert_eq!(hal_m2.stats().ack_dropped_by_csma, 1);
     }
 }

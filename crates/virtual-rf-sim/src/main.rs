@@ -1,6 +1,6 @@
 //! Runnable CLI runner for the Open-MultiPAN Virtual RF Stress-Test Suite.
 //!
-//! Executes all 11 end-to-end stress scenarios, prints a summary metrics table,
+//! Executes all 12 end-to-end stress scenarios, prints a summary metrics table,
 //! and exports `target/sim_capture.pcap` (`LINKTYPE_IEEE802_15_4_WITHFCS = 195`).
 //!
 //! Supported CLI flags:
@@ -16,7 +16,8 @@ use virtual_rf_sim::{
     scenario_asymmetric_rf_and_cross_protocol_hidden_node,
     scenario_coordinator_reboot_nv_frame_counter_persistence,
     scenario_csl_window_protection_and_pcap_export,
-    scenario_dirigera_closed_door_stubborn_desk_lamp, scenario_megascale_200_zigbee_200_thread,
+    scenario_dirigera_closed_door_stubborn_desk_lamp,
+    scenario_matter_200_light_burst_mrp_coexistence, scenario_megascale_200_zigbee_200_thread,
     scenario_multihop_router_relay_and_hidden_node, scenario_sed_poll_storm_and_192us_enh_ack,
     scenario_siri_20_bulb_plus_10_thread_burst, scenario_zigbee_crash_hot_restart_zero_thread_loss,
     THREAD_KEY, THREAD_KEY_INDEX, ZIGBEE_NWK_KEY,
@@ -79,6 +80,7 @@ fn main() -> ExitCode {
         scenario_dirigera_closed_door_stubborn_desk_lamp(),
         scenario_megascale_200_zigbee_200_thread(),
         scenario_adversarial_kitchen_sink(),
+        scenario_matter_200_light_burst_mrp_coexistence(),
     ];
 
     println!("========================================================================================================================");

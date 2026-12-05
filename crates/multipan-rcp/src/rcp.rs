@@ -1757,7 +1757,13 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
 
         let (iid, is_unicast) = matches[0].unwrap();
 
-        if prefix.fcf.frame_type == FrameType::Ack {
+        // Found on real ZBT-2 hardware (2026-12-05): When `H::ASYNC_TX` is true and
+        // `self.pending_ack_wait.is_none()`, an incoming stray Imm-Ack/Enh-Ack MUST NOT
+        // clear `self.active_tx_req` (otherwise an in-flight `AckReq=0` broadcast
+        // permanently loses its Spinel `LastStatus` -> 5 s `otbr-agent` `radio tx timeout`).
+        if prefix.fcf.frame_type == FrameType::Ack
+            && !(H::ASYNC_TX && self.pending_ack_wait.is_none())
+        {
             let is_addrless_imm_ack =
                 prefix.dst_pan_id.is_none() && matches!(prefix.dst_addr, Addr::None);
             // S-05: an addressless 2006 Imm-Ack MUST match the active TX's sequence number

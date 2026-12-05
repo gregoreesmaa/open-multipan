@@ -3164,6 +3164,1887 @@ pub fn verify_pcap_bytes(raw: &[u8], expected_packets: usize) {
     assert!(ack_seen, "pcap should contain captured ACK frames");
 }
 
+// ============================================================================
+// Scenario 12: Unified >200-Light Matter-over-Thread + Dual-Stack + 6LoWPAN +
+//              Mutation-Proof Coexistence Suite (AsyncSimRadioHal + OT Metadata)
+// ============================================================================
+
+/// Matter MRP retransmission schedule (us): `4 s / 4 s / 7 s`.
+const MATTER_MRP_BACKOFFS_US: [u64; 3] = [4_000_000, 4_000_000, 7_000_000];
+/// OTBR `kRadioTxTimeout` for AckReq=1 frames (`2 s`).
+const OTBR_RADIO_TX_TIMEOUT_ACK_US: u64 = 2_000_000;
+/// OTBR `kRadioTxTimeout` for AckReq=0 broadcasts (`5 s`).
+const OTBR_RADIO_TX_TIMEOUT_NO_ACK_US: u64 = 5_000_000;
+/// Peer IEEE 802.15.4 ACK wait timeout before MAC retransmission (`4 ms`).
+const PEER_MAC_ACK_TIMEOUT_US: u64 = 4_000;
+/// Peer IEEE 802.15.4 `macMaxFrameRetries` (`3`).
+const PEER_MAX_MAC_RETRIES: u8 = 3;
+
+const MATTER_OP_COLOR_TEMP: u8 = 1;
+const MATTER_OP_LEVEL_ON: u8 = 2;
+const MATTER_OP_OFF: u8 = 3;
+
+/// Detailed metrics report produced by [`run_matter_200_light_burst_with_config`].
+#[derive(Clone, Debug)]
+pub struct MatterBurstReport {
+    pub config: crate::medium::RailBugConfig,
+    pub light_on_ops: u64,
+    pub light_off_ops: u64,
+    pub matter_rpcs_sent: u64,
+    pub matter_rpcs_completed: u64,
+    pub mrp_retransmissions: u64,
+    pub mrp_retries_gt_1: u64,
+    pub radio_tx_timeouts: u64,
+    pub tx_submitted: u64,
+    pub tx_acked_tid: u64,
+    pub unmatched_tid_count: u64,
+    pub spinel_failure_count: u64,
+    pub ot_metadata_parse_errors: u64,
+    pub tx_err_cca: u64,
+    pub tx_err_no_ack: u64,
+    pub rx_total_frames: u64,
+    pub rx_duplicated: u64,
+    pub sixlowpan_packets_sent: u64,
+    pub sixlowpan_packets_reassembled: u64,
+    pub sixlowpan_fragment_aborts: u64,
+    pub mle_broadcasts_sent: u64,
+    pub mle_broadcasts_acked: u64,
+    pub zigbee_cmds_completed: u64,
+    pub sed_polls_sent: u64,
+    pub sed_acks_verified: u64,
+    pub p50_latency_us: u64,
+    pub p99_latency_us: u64,
+    pub max_latency_us: u64,
+    pub max_4bulb_spread_us: u64,
+    pub final_state_converged: bool,
+    pub total_air_frames: usize,
+    pub rf_collisions: u64,
+    pub thread_enh_acks: u64,
+    pub imm_acks: u64,
+    pub hal_stats: crate::medium::AsyncHalStats,
+}
+
+impl MatterBurstReport {
+    /// Percentage of Thread TX submissions that failed with `SPINEL_STATUS_CCA_FAILURE`.
+    pub fn tx_err_cca_pct(&self) -> f64 {
+        (self.tx_err_cca as f64 * 100.0) / (self.tx_submitted.max(1) as f64)
+    }
+
+    /// Percentage of Thread RX frames that were duplicate MAC retransmissions (`RxDuplicated`).
+    pub fn rx_duplicated_pct(&self) -> f64 {
+        (self.rx_duplicated as f64 * 100.0) / (self.rx_total_frames.max(1) as f64)
+    }
+
+    /// Evaluates all strict Scenario 12 SLAs for a healthy (`RailBugConfig::FIXED_V3_6`) run.
+    pub fn meets_slas(&self) -> bool {
+        self.light_on_ops == 200
+            && self.light_off_ops == 200
+            && self.matter_rpcs_completed == 600
+            && self.radio_tx_timeouts == 0
+            && self.tx_submitted > 0
+            && self.tx_submitted == self.tx_acked_tid
+            && self.unmatched_tid_count == 0
+            && self.spinel_failure_count == 0
+            && self.ot_metadata_parse_errors == 0
+            && self.mrp_retries_gt_1 == 0
+            && self.p99_latency_us < 500_000
+            && self.max_4bulb_spread_us < 250_000
+            && self.tx_err_cca_pct() < 0.5
+            && self.rx_duplicated_pct() < 2.0
+            && self.sixlowpan_fragment_aborts == 0
+            && self.sixlowpan_packets_sent > 0
+            && self.sixlowpan_packets_reassembled == self.sixlowpan_packets_sent
+            && self.mle_broadcasts_sent > 0
+            && self.mle_broadcasts_acked == self.mle_broadcasts_sent
+            && self.final_state_converged
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MatterRpcState {
+    rpc_id: u32,
+    bulb_idx: usize,
+    op_code: u8,
+    cycle: u16,
+    initial_sent_us: u64,
+    mrp_attempt: u8,
+    next_mrp_us: u64,
+    completed: bool,
+}
+
+#[derive(Clone, Debug)]
+struct OtbrQueuedTx {
+    psdu: Vec<u8>,
+    ack_req: bool,
+    is_mle: bool,
+}
+
+#[derive(Clone, Debug)]
+struct OtbrInFlightTx {
+    tid: u8,
+    timeout_us: u64,
+    is_mle: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PeerUplinkPending {
+    sender: NodeId,
+    sender_ext: u64,
+    seq_num: u8,
+    frame_bytes: Vec<u8>,
+    deadline_us: u64,
+    retries_left: u8,
+}
+
+#[derive(Clone, Debug)]
+struct SixLowpanReassembly {
+    total_frags: u8,
+    received_mask: u16,
+    total_bytes: usize,
+    received_bytes: usize,
+    completed: bool,
+    aborted: bool,
+}
+
+/// Runs the unified >200-light Matter-over-Thread + Dual-Stack + 6LoWPAN + Coexistence
+/// simulation with the supplied [`crate::medium::RailBugConfig`].
+///
+/// Exercises:
+/// - `AsyncSimRadioHal` (`ASYNC_TX = true`, `HW_CSMA_BACKOFF = true`) + `MultipanRcp::poll_tx_with_spinel()`
+/// - `stream_raw_ot_metadata = true` (OTBR 1.4 `ParseRadioFrame` + `t(C L)` validation) + `rcp_ack_wait = true`
+/// - 50 cycles of 4-bulb Hallway bursts (`moveToColorTemperature` -> on reply `moveToLevelWithOnOff`
+///   -> `onOff.off`: 200 ON + 200 OFF = 400 light transitions / 600 Matter RPCs + 600 Matter replies)
+/// - Interleaved multi-hop 6LoWPAN fragmented packets (`458 B` = 5 frags, `646 B` = 7 frags)
+/// - Periodic `AckReq=0` Thread MLE broadcasts
+/// - Concurrent Ch 15 Zigbee (`StormShaper`) light commands + Thread SED polls
+/// - Matter MRP retransmission timers (`4 s / 4 s / 7 s`), peer MAC retries (`RxDuplicated`),
+///   and OTBR `kRadioTxTimeout` (`2 s / 5 s`) with strict 1:1 `(iid, tid)` `LastStatus` accounting.
+pub fn run_matter_200_light_burst_with_config(
+    config: crate::medium::RailBugConfig,
+) -> MatterBurstReport {
+    use std::collections::{HashMap, VecDeque};
+
+    use ieee802154_core::aes_ccm::{Aes128, SecurityLevel};
+    use ieee802154_core::frame::{
+        build_enh_ack_with_cipher, AuxSecurityHeader, EnhAckParams, EnhAckSecurity, KeyIdentifier,
+    };
+    use ieee802154_core::spinel::{
+        decode_spinel_frame, decode_stream_raw_rx, decode_uint21, encode_stream_raw_tx,
+        StreamRawTxMeta, SPINEL_MD_FLAG_ACKED_SEC,
+    };
+    use multipan_rcp::{
+        RadioHal, SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_FAILURE, SPINEL_STATUS_NO_ACK,
+        SPINEL_STATUS_OK,
+    };
+
+    use crate::devices::{build_encrypted_thread_frame_with_cipher, decrypt_parsed_thread_frame};
+    use crate::medium::{verify_ack_timing, AsyncSimRadioHal, ACK_TURNAROUND_US, PHY_OVERHEAD_US};
+
+    let medium = Rc::new(RefCell::new(VirtualRfMedium::with_capacity(8192)));
+    let hal = AsyncSimRadioHal::new(Rc::clone(&medium), SHARED_CHANNEL, config);
+    let mut rcp = MultipanRcp::new(hal);
+    rcp.set_rcp_ack_wait(true);
+    rcp.set_stream_raw_ot_metadata(Iid::Thread, true);
+
+    let mut bridge: DualCdcBridge<4096, 4096, 512> = DualCdcBridge::new();
+    bridge.on_control_line_state(HostPort::Thread, true, true);
+    bridge.on_control_line_state(HostPort::Zigbee, true, true);
+
+    let thread_aes = Aes128::new(&THREAD_KEY);
+
+    // Initialize ZigbeeHost (IID 1) with 4 bulbs on Ch 15 (Group 0x0001).
+    let zb_cfg = ZigbeeHostConfig::new(
+        ZIGBEE_PAN_ID,
+        ZIGBEE_COORD_EXT,
+        ZIGBEE_NWK_KEY,
+        SHARED_CHANNEL,
+    );
+    let mut zigbee_host = ZigbeeHost::new(zb_cfg);
+    let mut zb_bulbs: Vec<SimZigbeeBulb> = (0x1001u16..=0x1004u16)
+        .map(|addr| SimZigbeeBulb::new(addr, ZIGBEE_PAN_ID, ZIGBEE_GROUP_ID, ZIGBEE_NWK_KEY))
+        .collect();
+    zigbee_host.register_group(ZIGBEE_GROUP_ID, 0x1001u16..=0x1004u16);
+
+    // 4 Hallway Thread/Matter bulbs (0x2001..=0x2004).
+    const HALLWAY_BULBS: usize = 4;
+    const CYCLES: u16 = 50;
+    let bulb_exts: [u64; HALLWAY_BULBS] = [
+        0x1122_3344_5566_0001,
+        0x1122_3344_5566_0002,
+        0x1122_3344_5566_0003,
+        0x1122_3344_5566_0004,
+    ];
+    let mut bulb_on = [false; HALLWAY_BULBS];
+    let mut bulb_color_temp = [2700u16; HALLWAY_BULBS];
+    let mut bulb_fc = [100u32; HALLWAY_BULBS];
+    let mut bulb_seq = [1u8; HALLWAY_BULBS];
+    let mut bulb_last_rx_fc = [0u32; HALLWAY_BULBS];
+    let mut bulb_on_transitions = [0u64; HALLWAY_BULBS];
+    let mut bulb_off_transitions = [0u64; HALLWAY_BULBS];
+
+    // Multi-hop 6LoWPAN relay router (0x2005) -> 2-hop end node (0x2006).
+    let router_ext: u64 = 0x1122_3344_5566_0005;
+    let end_node_ext: u64 = 0x1122_3344_5566_0006;
+    let mut router_fc: u32 = 100;
+    let mut router_seq: u8 = 1;
+    let mut router_last_rx_fc: u32 = 0;
+    let mut router_next_tx_us: u64 = 0;
+    let mut end_node_fc: u32 = 100;
+    let mut end_node_seen_fcs: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    // Block direct links between 2-hop end_node and RCP / Hallway bulbs / SEDs / Zigbee bulbs
+    // so 6LoWPAN packets MUST traverse the router hop with realistic 2-hop spatial isolation.
+    {
+        let mut m = medium.borrow_mut();
+        let end_nid = NodeId::ThreadNode(end_node_ext);
+        m.block_link(NodeId::Rcp, end_nid);
+        for &b_ext in &bulb_exts {
+            m.block_link(NodeId::ThreadNode(b_ext), end_nid);
+        }
+        for zb in &zb_bulbs {
+            m.block_link(zb.node_id(), end_nid);
+        }
+        m.block_link(NodeId::SleepyDevice(0x3004), end_nid);
+        m.block_link(NodeId::SleepyDevice(0x3005), end_nid);
+    }
+
+    // 2 Thread 2015 Sleepy End Devices (0x3004 FPB=1, 0x3005 FPB=0).
+    let mut seds = vec![
+        SimSleepyDevice::new(
+            0x3004,
+            0xAA00_BB00_CC00_0004,
+            THREAD_PAN_ID,
+            THREAD_COORD_SHORT,
+            THREAD_COORD_EXT,
+            true,
+            Some(THREAD_KEY),
+            THREAD_KEY_INDEX,
+            true,
+        ),
+        SimSleepyDevice::new(
+            0x3005,
+            0xAA00_BB00_CC00_0005,
+            THREAD_PAN_ID,
+            THREAD_COORD_SHORT,
+            THREAD_COORD_EXT,
+            true,
+            Some(THREAD_KEY),
+            THREAD_KEY_INDEX,
+            false,
+        ),
+    ];
+
+    // Configure RCP PANs via Spinel.
+    let mut init_thread_host = SimThreadHost::new(
+        THREAD_PAN_ID,
+        THREAD_COORD_SHORT,
+        THREAD_COORD_EXT,
+        SHARED_CHANNEL,
+        THREAD_KEY,
+        THREAD_KEY_INDEX,
+    );
+    let mut rcp_hdlc_dec: HdlcDecoder<512> = HdlcDecoder::new();
+    let mut thread_hdlc_dec: HdlcDecoder<512> = HdlcDecoder::new();
+    let mut zigbee_hdlc_dec: HdlcDecoder<512> = HdlcDecoder::new();
+
+    let send_host_spinel =
+        |bridge: &mut DualCdcBridge<4096, 4096, 512>, port: HostPort, frame: &[u8]| {
+            let mut wire = [0u8; 1040];
+            let n = HdlcEncoder::encode(frame, &mut wire).expect("HDLC encode");
+            let c = bridge.feed_host_bytes(port, &wire[..n]);
+            assert_eq!(c, 1);
+        };
+
+    for f in init_thread_host.init_spinel_frames() {
+        send_host_spinel(&mut bridge, HostPort::Thread, &f);
+    }
+    for f in zigbee_host.init_spinel_frames() {
+        send_host_spinel(&mut bridge, HostPort::Zigbee, &f);
+    }
+    let sec_key_sp = init_thread_host.set_security_key_spinel(THREAD_RCP_INITIAL_FC);
+    let src_match_sp = init_thread_host.insert_src_match_ext(0xAA00_BB00_CC00_0004);
+    send_host_spinel(&mut bridge, HostPort::Thread, &sec_key_sp);
+    send_host_spinel(&mut bridge, HostPort::Thread, &src_match_sp);
+
+    // Pump init frames into RCP and drain init replies.
+    {
+        let mut rcp_rx_buf = [0u8; 1040];
+        let mut hdlc_out = [0u8; 1040];
+        while let Ok(Some((_port, n))) = bridge.poll_radio_tx_hdlc(&mut rcp_rx_buf) {
+            for &b in &rcp_rx_buf[..n] {
+                if let Ok(Some(sp)) = rcp_hdlc_dec.feed_byte(b) {
+                    if let Ok(Some(resp)) = rcp.handle_spinel_frame(sp) {
+                        let hn = HdlcEncoder::encode(resp.as_bytes(), &mut hdlc_out).unwrap();
+                        bridge.feed_radio_bytes(&hdlc_out[..hn]);
+                    }
+                }
+            }
+        }
+        let mut tmp = [0u8; 1040];
+        while let Ok(Some(_)) = bridge.poll_host_rx_hdlc(HostPort::Thread, &mut tmp) {}
+        while let Ok(Some(_)) = bridge.poll_host_rx_hdlc(HostPort::Zigbee, &mut tmp) {}
+    }
+    // Ensure OT metadata stays enabled after init.
+    rcp.set_stream_raw_ot_metadata(Iid::Thread, true);
+    rcp.set_rcp_ack_wait(true);
+
+    // Event scheduling state.
+    let mut scheduled_device_tx: BinaryHeap<Reverse<ScheduledDeviceTx>> = BinaryHeap::new();
+    let mut next_sched_seq: u64 = 0;
+    let mut pending_rx_start: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
+    let mut bcmatch_scratch: Vec<usize> = Vec::new();
+    let mut completed_scratch: Vec<usize> = Vec::new();
+
+    // OTBR TX queue + 1:1 (iid, tid) accounting.
+    let mut otbr_tx_queue: VecDeque<OtbrQueuedTx> = VecDeque::new();
+    let mut otbr_in_flight: Option<OtbrInFlightTx> = None;
+    let mut host_tid: u8 = 1;
+    let mut host_mac_seq: u8 = 1;
+    let mut host_fc: u32 = THREAD_RCP_INITIAL_FC;
+
+    // Peer MAC pending ACKs (for 192 us Enh-Ack verification & retransmission -> RxDuplicated).
+    let mut peer_pending_acks: Vec<PeerUplinkPending> = Vec::new();
+    let mut host_last_rx_seq: HashMap<u64, u8> = HashMap::new();
+
+    // Matter RPC / MRP tracking.
+    let mut next_rpc_id: u32 = 1;
+    let mut active_rpcs: Vec<MatterRpcState> = Vec::new();
+    let mut rpc_latencies_us: Vec<u64> = Vec::with_capacity(600);
+    let mut max_4bulb_spread_us: u64 = 0;
+
+    // 6LoWPAN reassembly tracking at 2-hop end node.
+    let mut sixlowpan_rx: HashMap<u16, SixLowpanReassembly> = HashMap::new();
+    let mut next_6lp_pkt_id: u16 = 1;
+
+    // Counters.
+    let mut matter_rpcs_sent: u64 = 0;
+    let mut matter_rpcs_completed: u64 = 0;
+    let mut mrp_retransmissions: u64 = 0;
+    let mut mrp_retries_gt_1: u64 = 0;
+    let mut radio_tx_timeouts: u64 = 0;
+    let mut tx_submitted: u64 = 0;
+    let mut tx_acked_tid: u64 = 0;
+    let mut unmatched_tid_count: u64 = 0;
+    let mut spinel_failure_count: u64 = 0;
+    let mut ot_metadata_parse_errors: u64 = 0;
+    let mut tx_err_cca: u64 = 0;
+    let mut tx_err_no_ack: u64 = 0;
+    let mut rx_total_frames: u64 = 0;
+    let mut rx_duplicated: u64 = 0;
+    let mut sixlowpan_packets_sent: u64 = 0;
+    let mut sixlowpan_packets_reassembled: u64 = 0;
+    let mut sixlowpan_fragment_aborts: u64 = 0;
+    let mut mle_broadcasts_sent: u64 = 0;
+    let mut mle_broadcasts_acked: u64 = 0;
+
+    // Helper closure to enqueue an encrypted Thread frame from host.
+    let enqueue_thread_data = |rcp: &mut MultipanRcp<AsyncSimRadioHal>,
+                               otbr_tx_queue: &mut VecDeque<OtbrQueuedTx>,
+                               host_mac_seq: &mut u8,
+                               host_fc: &mut u32,
+                               dst_ext: u64,
+                               ack_req: bool,
+                               is_mle: bool,
+                               plaintext: &[u8]| {
+        if let Some(pan) = rcp.pan_config(Iid::Thread) {
+            if *host_fc < pan.frame_counter {
+                *host_fc = pan.frame_counter;
+            }
+        }
+        let seq = *host_mac_seq;
+        *host_mac_seq = host_mac_seq.wrapping_add(1);
+        let fc = *host_fc;
+        *host_fc += 1;
+        if let Some(pan) = rcp.pan_config_mut(Iid::Thread) {
+            if pan.frame_counter < *host_fc {
+                pan.frame_counter = *host_fc;
+            }
+        }
+        let psdu = build_encrypted_thread_frame_with_cipher(
+            seq,
+            dst_ext,
+            THREAD_COORD_EXT,
+            &thread_aes,
+            THREAD_KEY_INDEX,
+            fc,
+            ack_req,
+            plaintext,
+        );
+        otbr_tx_queue.push_back(OtbrQueuedTx {
+            psdu,
+            ack_req,
+            is_mle,
+        });
+    };
+
+    // Helper to enqueue a Matter RPC downlink frame.
+    let encode_matter_cmd = |op: u8, rpc_id: u32, cycle: u16, arg: u16| -> [u8; 13] {
+        let mut buf = [0u8; 13];
+        buf[0..4].copy_from_slice(b"MTR:");
+        buf[4] = op;
+        buf[5..9].copy_from_slice(&rpc_id.to_le_bytes());
+        buf[9..11].copy_from_slice(&cycle.to_le_bytes());
+        buf[11..13].copy_from_slice(&arg.to_le_bytes());
+        buf
+    };
+
+    let mut last_zb_tick_us: u64 = 0;
+    let mut rcp_poll_ready_us: u64 = 0;
+
+    // Run 50 cycles of 4-bulb Hallway bursts + interleaved 6LoWPAN + MLE + Zigbee + SEDs.
+    for cycle in 0..CYCLES {
+        let cycle_start_us = medium.borrow().now_us().max(10_000);
+        medium.borrow_mut().advance_to(cycle_start_us);
+
+        // Phase tracking for this cycle:
+        // - `color_done`: 4 bulbs finished moveToColorTemperature (triggers moveToLevelWithOnOff)
+        // - `on_done_us`: timestamp when each bulb finished moveToLevelWithOnOff (ON)
+        // - `off_started`: whether onOff.off burst has been dispatched
+        // - `off_done_us`: timestamp when each bulb finished onOff.off (OFF)
+        let mut on_done_us: [Option<u64>; HALLWAY_BULBS] = [None; HALLWAY_BULBS];
+        let mut off_started = false;
+        let mut off_done_us: [Option<u64>; HALLWAY_BULBS] = [None; HALLWAY_BULBS];
+        let mut color_done_count = 0usize;
+        let mut on_done_count = 0usize;
+        let mut off_done_count = 0usize;
+
+        // 1. Dispatch 4-bulb Hallway `moveToColorTemperature` burst simultaneously.
+        for (b_idx, &ext) in bulb_exts.iter().enumerate() {
+            let rpc_id = next_rpc_id;
+            next_rpc_id += 1;
+            let payload = encode_matter_cmd(MATTER_OP_COLOR_TEMP, rpc_id, cycle, 350);
+            enqueue_thread_data(
+                &mut rcp,
+                &mut otbr_tx_queue,
+                &mut host_mac_seq,
+                &mut host_fc,
+                ext,
+                true,
+                false,
+                &payload,
+            );
+            active_rpcs.push(MatterRpcState {
+                rpc_id,
+                bulb_idx: b_idx,
+                op_code: MATTER_OP_COLOR_TEMP,
+                cycle,
+                initial_sent_us: cycle_start_us,
+                mrp_attempt: 0,
+                next_mrp_us: cycle_start_us + MATTER_MRP_BACKOFFS_US[0],
+                completed: false,
+            });
+            matter_rpcs_sent += 1;
+        }
+
+        // 2. Interleave periodic AckReq=0 Thread MLE broadcast every cycle.
+        {
+            let mle_seq = u32::from(cycle) + 1;
+            let mut mle = [0u8; 12];
+            mle[0..8].copy_from_slice(b"MLE:ADV:");
+            mle[8..12].copy_from_slice(&mle_seq.to_le_bytes());
+            enqueue_thread_data(
+                &mut rcp,
+                &mut otbr_tx_queue,
+                &mut host_mac_seq,
+                &mut host_fc,
+                0xFFFF_FFFF_FFFF_FFFF,
+                false,
+                true,
+                &mle,
+            );
+            mle_broadcasts_sent += 1;
+        }
+
+        // 3. Every 5 cycles, interleave multi-hop 6LoWPAN 458 B (5 frags) + 646 B (7 frags) packets.
+        if cycle % 5 == 0 {
+            for &(total_len, total_frags) in &[(458usize, 5u8), (646usize, 7u8)] {
+                let pkt_id = next_6lp_pkt_id;
+                next_6lp_pkt_id += 1;
+                sixlowpan_packets_sent += 1;
+                let base_chunk = total_len / (total_frags as usize);
+                let rem = total_len % (total_frags as usize);
+                for f_idx in 0..total_frags {
+                    let chunk_len = base_chunk + usize::from((f_idx as usize) < rem);
+                    let mut frag = Vec::with_capacity(11 + chunk_len);
+                    frag.extend_from_slice(b"6LP:");
+                    frag.extend_from_slice(&pkt_id.to_le_bytes());
+                    frag.push(f_idx);
+                    frag.push(total_frags);
+                    frag.push(0); // hop 0: RCP -> Router
+                    frag.extend_from_slice(&(total_len as u16).to_le_bytes());
+                    // Keep IEEE 802.15.4 PSDU <= 127 B (19 MHR + 6 AuxSec + payload + 4 MIC + 2 FCS <= 127 => payload <= 96 B).
+                    // Carry the chunk payload size in header + representative bytes within 84 B.
+                    let wire_body = chunk_len.min(82);
+                    frag.resize(11 + wire_body, (f_idx ^ 0xA5).wrapping_add(cycle as u8));
+                    enqueue_thread_data(
+                        &mut rcp,
+                        &mut otbr_tx_queue,
+                        &mut host_mac_seq,
+                        &mut host_fc,
+                        router_ext,
+                        true,
+                        false,
+                        &frag,
+                    );
+                }
+            }
+        }
+
+        // 4. Interleave concurrent Ch 15 Zigbee StormShaper commands every 2 cycles.
+        if cycle % 2 == 0 {
+            let target_on = (cycle / 2) % 2 == 0;
+            for (i, addr) in (0x1001u16..=0x1004u16).enumerate() {
+                let _ = zigbee_host.command_light_on_off(
+                    addr,
+                    target_on,
+                    cycle_start_us + (i as u64) * 500,
+                );
+            }
+        }
+
+        // 5. Schedule concurrent Thread SED polls right inside the Hallway burst window.
+        for (s_idx, sed) in seds.iter_mut().enumerate() {
+            let (seq, frame) = sed.build_data_request();
+            let tx_t = cycle_start_us + 1_200 + (s_idx as u64) * 3_500;
+            let nid = sed.node_id();
+            scheduled_device_tx.push(Reverse(ScheduledDeviceTx {
+                tx_start_us: tx_t,
+                seq_id: next_sched_seq,
+                sender: nid,
+                bytes: frame,
+                expect_ack_seq: Some(seq),
+            }));
+            next_sched_seq += 1;
+        }
+
+        let cycle_deadline_us = cycle_start_us + 20_000_000;
+
+        // Discrete-event loop until all 4 bulbs finish ON + OFF and their final Enh-Acks clear (or cycle deadline).
+        while (off_done_count < HALLWAY_BULBS || !peer_pending_acks.is_empty())
+            && medium.borrow().now_us() < cycle_deadline_us
+        {
+            let now = medium.borrow().now_us();
+
+            // A. Submit next queued OTBR Thread TX if no Thread TX is currently in-flight.
+            if otbr_in_flight.is_none() {
+                if let Some(item) = otbr_tx_queue.pop_front() {
+                    let tid = host_tid;
+                    host_tid = (host_tid % 15) + 1;
+                    let meta = StreamRawTxMeta {
+                        channel: SHARED_CHANNEL,
+                        max_csma_backoffs: 4,
+                        max_frame_retries: if item.ack_req { 3 } else { 0 },
+                        csma_ca_enabled: true,
+                        is_header_updated: true,
+                        is_a_retransmit: false,
+                        is_security_processed: true,
+                        tx_delay_us: 0,
+                        tx_delay_base_time_us: 0,
+                    };
+                    let mut raw_payload = [0u8; 160];
+                    let plen = encode_stream_raw_tx(&item.psdu, &meta, &mut raw_payload)
+                        .expect("encode_stream_raw_tx");
+                    let sp_frame = SpinelFrame {
+                        header: SpinelHeader::new(Iid::Thread, tid),
+                        cmd: SpinelCmd::PropValueSet,
+                        prop: Some(SpinelProp::StreamRaw),
+                        payload: &raw_payload[..plen],
+                    };
+                    let mut sp_buf = [0u8; 192];
+                    let sn = encode_spinel_frame(&sp_frame, &mut sp_buf).expect("encode spinel");
+                    send_host_spinel(&mut bridge, HostPort::Thread, &sp_buf[..sn]);
+                    tx_submitted += 1;
+                    let timeout_dur = if item.ack_req {
+                        OTBR_RADIO_TX_TIMEOUT_ACK_US
+                    } else {
+                        OTBR_RADIO_TX_TIMEOUT_NO_ACK_US
+                    };
+                    otbr_in_flight = Some(OtbrInFlightTx {
+                        tid,
+                        timeout_us: now + timeout_dur,
+                        is_mle: item.is_mle,
+                    });
+                    rcp_poll_ready_us = 0;
+                }
+            }
+
+            // B. Tick ZigbeeHost periodically (every 20 ms) so StormShaper flushes onto Ch 15.
+            if now >= last_zb_tick_us.saturating_add(20_000) {
+                last_zb_tick_us = now;
+                let zb_frames = zigbee_host.tick(now);
+                for f in &zb_frames {
+                    send_host_spinel(&mut bridge, HostPort::Zigbee, f);
+                    rcp_poll_ready_us = 0;
+                }
+            }
+
+            // C. Pump bridge -> RCP.
+            {
+                let mut rcp_rx_buf = [0u8; 1040];
+                let mut hdlc_out = [0u8; 1040];
+                while let Ok(Some((_port, n))) = bridge.poll_radio_tx_hdlc(&mut rcp_rx_buf) {
+                    for &b in &rcp_rx_buf[..n] {
+                        if let Ok(Some(sp)) = rcp_hdlc_dec.feed_byte(b) {
+                            if let Ok(Some(resp)) = rcp.handle_spinel_frame(sp) {
+                                let hn =
+                                    HdlcEncoder::encode(resp.as_bytes(), &mut hdlc_out).unwrap();
+                                bridge.feed_radio_bytes(&hdlc_out[..hn]);
+                            }
+                            rcp_poll_ready_us = 0;
+                        }
+                    }
+                }
+            }
+
+            // D. Poll RCP TX + async HAL completion via `poll_tx_with_spinel()`.
+            if now >= rcp_poll_ready_us {
+                let mut out_sp = [0u8; 256];
+                let mut hdlc_out = [0u8; 560];
+                for _ in 0..8 {
+                    let (outcome, maybe_len) = rcp.poll_tx_with_spinel(&mut out_sp);
+                    if let Some(len) = maybe_len {
+                        let hn = HdlcEncoder::encode(&out_sp[..len], &mut hdlc_out).unwrap();
+                        bridge.feed_radio_bytes(&hdlc_out[..hn]);
+                    }
+                    match outcome {
+                        TxPollOutcome::Idle => break,
+                        TxPollOutcome::Busy => {
+                            rcp_poll_ready_us =
+                                rcp.hal().next_event_us().unwrap_or(now.saturating_add(160));
+                            break;
+                        }
+                        TxPollOutcome::DeferredLocal { retry_after_us, .. } => {
+                            rcp_poll_ready_us = retry_after_us;
+                            break;
+                        }
+                        TxPollOutcome::ScheduledWait { tx_time_us, .. } => {
+                            rcp_poll_ready_us = tx_time_us;
+                            break;
+                        }
+                        TxPollOutcome::CcaRetryQueued { .. } => {
+                            rcp_poll_ready_us = now.saturating_add(320);
+                            break;
+                        }
+                        TxPollOutcome::HalError {
+                            err: multipan_rcp::HalError::RadioBusy,
+                            ..
+                        } => {
+                            // Deferred due to g_rx_in_progress or CSMA preemption — retry after RX/ACK.
+                            rcp_poll_ready_us = now.saturating_add(160);
+                            break;
+                        }
+                        TxPollOutcome::Transmitted { .. }
+                        | TxPollOutcome::ChannelAccessFailure { .. }
+                        | TxPollOutcome::HalError { .. } => {
+                            // Continue draining if another packet is ready.
+                            if maybe_len.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // E. Pump RCP -> Hosts (decode Thread `LastStatus` & `StreamRaw` OT metadata, Zigbee frames).
+            {
+                let mut host_buf = [0u8; 1040];
+                while let Ok(Some(n)) = bridge.poll_host_rx_hdlc(HostPort::Thread, &mut host_buf) {
+                    for &b in &host_buf[..n] {
+                        if let Ok(Some(sp_bytes)) = thread_hdlc_dec.feed_byte(b) {
+                            let Ok(sp) = decode_spinel_frame(sp_bytes) else {
+                                ot_metadata_parse_errors += 1;
+                                continue;
+                            };
+                            if sp.cmd == SpinelCmd::PropValueIs
+                                && sp.prop == Some(SpinelProp::LastStatus)
+                            {
+                                let tid = sp.header.tid;
+                                let Ok((status_u32, status_len)) = decode_uint21(sp.payload) else {
+                                    ot_metadata_parse_errors += 1;
+                                    continue;
+                                };
+                                let status = status_u32 as u8;
+                                if status == SPINEL_STATUS_FAILURE {
+                                    spinel_failure_count += 1;
+                                }
+                                if let Some(in_fl) = otbr_in_flight.take() {
+                                    if in_fl.tid == tid {
+                                        tx_acked_tid += 1;
+                                        if status == SPINEL_STATUS_OK {
+                                            if in_fl.is_mle {
+                                                mle_broadcasts_acked += 1;
+                                            }
+                                            // Validate OTBR 1.4 `ParseRadioFrame` + `t(C L)` trailing struct.
+                                            let rest = sp.payload.get(status_len + 2..);
+                                            if let Some(ack_meta_bytes) = rest {
+                                                if decode_stream_raw_rx(ack_meta_bytes).is_err() {
+                                                    ot_metadata_parse_errors += 1;
+                                                }
+                                            } else {
+                                                ot_metadata_parse_errors += 1;
+                                            }
+                                        } else if status == SPINEL_STATUS_CCA_FAILURE {
+                                            tx_err_cca += 1;
+                                        } else if status == SPINEL_STATUS_NO_ACK {
+                                            tx_err_no_ack += 1;
+                                        }
+                                    } else {
+                                        unmatched_tid_count += 1;
+                                        otbr_in_flight = Some(in_fl);
+                                    }
+                                } else {
+                                    unmatched_tid_count += 1;
+                                }
+                            } else if sp.cmd == SpinelCmd::PropValueIs
+                                && sp.prop == Some(SpinelProp::StreamRaw)
+                            {
+                                rx_total_frames += 1;
+                                let Ok((psdu, rx_meta)) = decode_stream_raw_rx(sp.payload) else {
+                                    ot_metadata_parse_errors += 1;
+                                    continue;
+                                };
+                                // Verify OTBR 1.4 `t(C L)` struct is populated when `SPINEL_MD_FLAG_ACKED_SEC` is set.
+                                if (rx_meta.flags & SPINEL_MD_FLAG_ACKED_SEC) != 0
+                                    && rx_meta.ack_key_id == 0
+                                {
+                                    ot_metadata_parse_errors += 1;
+                                }
+                                let Ok(parsed) = parse_frame(psdu) else {
+                                    continue;
+                                };
+                                if parsed.prefix.fcf.frame_type != FrameType::Data
+                                    || !parsed.prefix.fcf.security_enabled
+                                {
+                                    continue;
+                                }
+                                let Addr::Extended(src_ext) = parsed.prefix.src_addr else {
+                                    continue;
+                                };
+                                // Duplicate MAC sequence detection (`RxDuplicated`).
+                                if let Some(seq) = parsed.prefix.seq_num {
+                                    if host_last_rx_seq.get(&src_ext) == Some(&seq) {
+                                        rx_duplicated += 1;
+                                        continue;
+                                    }
+                                    host_last_rx_seq.insert(src_ext, seq);
+                                }
+                                let Ok(pt) = decrypt_parsed_thread_frame(
+                                    psdu,
+                                    &parsed,
+                                    src_ext,
+                                    &thread_aes,
+                                ) else {
+                                    continue;
+                                };
+                                // Handle Matter InvokeResponse uplink: `b"RSP:" || op || rpc_id || cycle || on_state`.
+                                if pt.len() >= 12 && &pt[0..4] == b"RSP:" {
+                                    let op = pt[4];
+                                    let rpc_id = u32::from_le_bytes([pt[5], pt[6], pt[7], pt[8]]);
+                                    let rsp_cycle = u16::from_le_bytes([pt[9], pt[10]]);
+                                    if let Some(rpc) = active_rpcs
+                                        .iter_mut()
+                                        .find(|r| r.rpc_id == rpc_id && !r.completed)
+                                    {
+                                        rpc.completed = true;
+                                        matter_rpcs_completed += 1;
+                                        let lat = now.saturating_sub(rpc.initial_sent_us);
+                                        rpc_latencies_us.push(lat);
+                                        let b_idx = rpc.bulb_idx;
+                                        if rsp_cycle == cycle {
+                                            match op {
+                                                MATTER_OP_COLOR_TEMP => {
+                                                    color_done_count += 1;
+                                                    // Immediately chain `moveToLevelWithOnOff` (ON) on reply!
+                                                    let new_rpc_id = next_rpc_id;
+                                                    next_rpc_id += 1;
+                                                    let payload = encode_matter_cmd(
+                                                        MATTER_OP_LEVEL_ON,
+                                                        new_rpc_id,
+                                                        cycle,
+                                                        254,
+                                                    );
+                                                    enqueue_thread_data(
+                                                        &mut rcp,
+                                                        &mut otbr_tx_queue,
+                                                        &mut host_mac_seq,
+                                                        &mut host_fc,
+                                                        bulb_exts[b_idx],
+                                                        true,
+                                                        false,
+                                                        &payload,
+                                                    );
+                                                    active_rpcs.push(MatterRpcState {
+                                                        rpc_id: new_rpc_id,
+                                                        bulb_idx: b_idx,
+                                                        op_code: MATTER_OP_LEVEL_ON,
+                                                        cycle,
+                                                        initial_sent_us: now,
+                                                        mrp_attempt: 0,
+                                                        next_mrp_us: now
+                                                            + MATTER_MRP_BACKOFFS_US[0],
+                                                        completed: false,
+                                                    });
+                                                    matter_rpcs_sent += 1;
+                                                }
+                                                MATTER_OP_LEVEL_ON => {
+                                                    if on_done_us[b_idx].is_none() {
+                                                        on_done_us[b_idx] = Some(now);
+                                                        on_done_count += 1;
+                                                    }
+                                                }
+                                                MATTER_OP_OFF if off_done_us[b_idx].is_none() => {
+                                                    off_done_us[b_idx] = Some(now);
+                                                    off_done_count += 1;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                while let Ok(Some(n)) = bridge.poll_host_rx_hdlc(HostPort::Zigbee, &mut host_buf) {
+                    for &b in &host_buf[..n] {
+                        if let Ok(Some(sp_bytes)) = zigbee_hdlc_dec.feed_byte(b) {
+                            let _ = zigbee_host.handle_spinel_rx(sp_bytes, now);
+                        }
+                    }
+                }
+            }
+
+            // Trigger OFF burst once all 4 bulbs have completed `moveToLevelWithOnOff` (ON).
+            if on_done_count == HALLWAY_BULBS && !off_started {
+                off_started = true;
+                let min_on = on_done_us.iter().flatten().copied().min().unwrap_or(now);
+                let max_on = on_done_us.iter().flatten().copied().max().unwrap_or(now);
+                max_4bulb_spread_us = max_4bulb_spread_us.max(max_on.saturating_sub(min_on));
+
+                for (b_idx, &ext) in bulb_exts.iter().enumerate() {
+                    let rpc_id = next_rpc_id;
+                    next_rpc_id += 1;
+                    let payload = encode_matter_cmd(MATTER_OP_OFF, rpc_id, cycle, 0);
+                    enqueue_thread_data(
+                        &mut rcp,
+                        &mut otbr_tx_queue,
+                        &mut host_mac_seq,
+                        &mut host_fc,
+                        ext,
+                        true,
+                        false,
+                        &payload,
+                    );
+                    active_rpcs.push(MatterRpcState {
+                        rpc_id,
+                        bulb_idx: b_idx,
+                        op_code: MATTER_OP_OFF,
+                        cycle,
+                        initial_sent_us: now,
+                        mrp_attempt: 0,
+                        next_mrp_us: now + MATTER_MRP_BACKOFFS_US[0],
+                        completed: false,
+                    });
+                    matter_rpcs_sent += 1;
+                }
+                continue;
+            }
+
+            if off_done_count == HALLWAY_BULBS {
+                let min_off = off_done_us.iter().flatten().copied().min().unwrap_or(now);
+                let max_off = off_done_us.iter().flatten().copied().max().unwrap_or(now);
+                max_4bulb_spread_us = max_4bulb_spread_us.max(max_off.saturating_sub(min_off));
+                if peer_pending_acks.is_empty() && otbr_in_flight.is_none() {
+                    break;
+                }
+            }
+
+            // F. Check OTBR `kRadioTxTimeout` (2 s / 5 s).
+            if let Some(in_fl) = &otbr_in_flight {
+                if now >= in_fl.timeout_us {
+                    radio_tx_timeouts += 1;
+                    otbr_in_flight = None;
+                }
+            }
+
+            // G. Check Matter MRP retransmission timers (`4 s / 4 s / 7 s`).
+            for rpc in &mut active_rpcs {
+                if !rpc.completed && now >= rpc.next_mrp_us && (rpc.mrp_attempt as usize) < 3 {
+                    rpc.mrp_attempt += 1;
+                    mrp_retransmissions += 1;
+                    if rpc.mrp_attempt > 1 {
+                        mrp_retries_gt_1 += 1;
+                    }
+                    let next_delay = MATTER_MRP_BACKOFFS_US
+                        [(rpc.mrp_attempt as usize).min(MATTER_MRP_BACKOFFS_US.len() - 1)];
+                    rpc.next_mrp_us = now + next_delay;
+                    let arg = match rpc.op_code {
+                        MATTER_OP_COLOR_TEMP => 350,
+                        MATTER_OP_LEVEL_ON => 254,
+                        _ => 0,
+                    };
+                    let payload = encode_matter_cmd(rpc.op_code, rpc.rpc_id, rpc.cycle, arg);
+                    enqueue_thread_data(
+                        &mut rcp,
+                        &mut otbr_tx_queue,
+                        &mut host_mac_seq,
+                        &mut host_fc,
+                        bulb_exts[rpc.bulb_idx],
+                        true,
+                        false,
+                        &payload,
+                    );
+                }
+            }
+
+            // H. Check peer MAC ACK timeouts -> peer MAC retransmission (`RxDuplicated`).
+            let mut idx = 0;
+            while idx < peer_pending_acks.len() {
+                if now >= peer_pending_acks[idx].deadline_us {
+                    let mut p = peer_pending_acks.swap_remove(idx);
+                    if p.retries_left > 0 {
+                        p.retries_left -= 1;
+                        let retry_start = now + 960;
+                        scheduled_device_tx.push(Reverse(ScheduledDeviceTx {
+                            tx_start_us: retry_start,
+                            seq_id: next_sched_seq,
+                            sender: p.sender,
+                            bytes: p.frame_bytes.clone(),
+                            expect_ack_seq: Some(p.seq_num),
+                        }));
+                        next_sched_seq += 1;
+                        p.deadline_us = retry_start
+                            + crate::medium::frame_airtime_us(p.frame_bytes.len())
+                            + PEER_MAC_ACK_TIMEOUT_US;
+                        peer_pending_acks.push(p);
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+
+            // I. Compute next discrete event timestamp.
+            let mut next_t = cycle_deadline_us;
+            if let Some(Reverse(ev)) = scheduled_device_tx.peek() {
+                next_t = next_t.min(ev.tx_start_us);
+            }
+            if let Some(&Reverse((t, _))) = pending_rx_start.peek() {
+                next_t = next_t.min(t);
+            }
+            if let Some(t) = medium.borrow().next_undelivered_bcmatch_us() {
+                next_t = next_t.min(t);
+            }
+            if let Some(t) = medium.borrow().next_undelivered_end_us() {
+                next_t = next_t.min(t);
+            }
+            if let Some(t) = rcp.hal().next_event_us() {
+                next_t = next_t.min(t);
+            }
+            if rcp_poll_ready_us > now {
+                next_t = next_t.min(rcp_poll_ready_us);
+            } else if otbr_in_flight.is_none() && !otbr_tx_queue.is_empty() {
+                next_t = next_t.min(now);
+            }
+            if let Some(in_fl) = &otbr_in_flight {
+                next_t = next_t.min(in_fl.timeout_us);
+            }
+            for rpc in &active_rpcs {
+                if !rpc.completed && (rpc.mrp_attempt as usize) < 3 {
+                    next_t = next_t.min(rpc.next_mrp_us);
+                }
+            }
+            for p in &peer_pending_acks {
+                next_t = next_t.min(p.deadline_us);
+            }
+            next_t = next_t.min(last_zb_tick_us.saturating_add(20_000));
+
+            if next_t > now {
+                medium.borrow_mut().advance_to(next_t);
+            }
+            let cur_now = medium.borrow().now_us();
+
+            // J. Deliver completed on-air frames FIRST at `cur_now` so any 192 us ACKs
+            //    triggered by `tx_end_us == cur_now` are scheduled before new CSMA TXs sense CCA.
+            medium
+                .borrow_mut()
+                .pop_completed_indices(cur_now, &mut completed_scratch);
+            let mut hdlc_out = [0u8; 560];
+            for &f_idx in &completed_scratch {
+                let frame = *medium.borrow().frame(f_idx);
+                let Ok(parsed) = parse_frame(&frame.bytes) else {
+                    if frame.sender != NodeId::Rcp {
+                        let _ = rcp.hal_mut().take_rx_aborted_by_tx();
+                        rcp.hal_mut().on_rx_frame_end();
+                    }
+                    continue;
+                };
+
+                // 1. RCP reception.
+                if frame.sender != NodeId::Rcp {
+                    let rx_aborted = rcp.hal_mut().take_rx_aborted_by_tx();
+                    rcp.hal_mut().on_rx_frame_end();
+                    if rx_aborted {
+                        rcp.on_rx_abort();
+                    } else if medium
+                        .borrow()
+                        .can_node_receive(NodeId::Rcp, SHARED_CHANNEL, &frame)
+                    {
+                        let outcome = rcp.on_frame_received(&frame.bytes, frame.tx_end_us);
+                        for pkt in outcome.iter_packets() {
+                            let hn = HdlcEncoder::encode(pkt.as_bytes(), &mut hdlc_out).unwrap();
+                            bridge.feed_radio_bytes(&hdlc_out[..hn]);
+                        }
+                        rcp_poll_ready_us = 0;
+                    }
+                }
+
+                // 2. Peer Enh-Ack reception (from RCP or 2-hop end_node) -> clear `peer_pending_acks` & update SEDs.
+                if (frame.sender == NodeId::Rcp || frame.sender == NodeId::ThreadNode(end_node_ext))
+                    && parsed.prefix.fcf.frame_type == FrameType::Ack
+                    && parsed.prefix.fcf.frame_version == FrameVersion::Ieee2015
+                {
+                    if let (Addr::Extended(dst_ext), Some(seq)) =
+                        (parsed.prefix.dst_addr, parsed.prefix.seq_num)
+                    {
+                        if let Some(pos) = peer_pending_acks
+                            .iter()
+                            .position(|p| p.sender_ext == dst_ext && p.seq_num == seq)
+                        {
+                            let rx_ok = medium.borrow().can_node_receive(
+                                peer_pending_acks[pos].sender,
+                                SHARED_CHANNEL,
+                                &frame,
+                            );
+                            let expected_end =
+                                peer_pending_acks[pos].deadline_us - PEER_MAC_ACK_TIMEOUT_US;
+                            if rx_ok && verify_ack_timing(expected_end, frame.tx_start_us).is_ok() {
+                                peer_pending_acks.remove(pos);
+                            }
+                        }
+                    }
+                    for sed in &mut seds {
+                        if medium
+                            .borrow()
+                            .can_node_receive(sed.node_id(), SHARED_CHANNEL, &frame)
+                        {
+                            sed.on_air_rx_parsed(&frame, &parsed);
+                        }
+                    }
+                }
+
+                // 3. Zigbee bulbs reception.
+                if parsed.prefix.dst_pan_id == Some(ZIGBEE_PAN_ID) {
+                    for bulb in &mut zb_bulbs {
+                        if medium
+                            .borrow()
+                            .can_node_receive(bulb.node_id(), SHARED_CHANNEL, &frame)
+                        {
+                            let replies = bulb.on_air_rx_parsed(&frame, &parsed);
+                            for (tx_t, reply_bytes) in replies {
+                                scheduled_device_tx.push(Reverse(ScheduledDeviceTx {
+                                    tx_start_us: tx_t,
+                                    seq_id: next_sched_seq,
+                                    sender: bulb.node_id(),
+                                    bytes: reply_bytes,
+                                    expect_ack_seq: None,
+                                }));
+                                next_sched_seq += 1;
+                            }
+                        }
+                    }
+                }
+
+                // 4. Hallway Thread/Matter bulbs reception (decrypt, apply state, send 192 us Enh-Ack + Matter InvokeResponse uplink).
+                if parsed.prefix.fcf.frame_type == FrameType::Data
+                    && parsed.prefix.fcf.frame_version == FrameVersion::Ieee2015
+                    && parsed.prefix.fcf.security_enabled
+                {
+                    if let Addr::Extended(dst_ext) = parsed.prefix.dst_addr {
+                        if let Some(b_idx) = bulb_exts.iter().position(|&e| e == dst_ext) {
+                            let nid = NodeId::ThreadNode(dst_ext);
+                            if medium
+                                .borrow()
+                                .can_node_receive(nid, SHARED_CHANNEL, &frame)
+                            {
+                                if let Ok(pt) = decrypt_parsed_thread_frame(
+                                    &frame.bytes,
+                                    &parsed,
+                                    THREAD_COORD_EXT,
+                                    &thread_aes,
+                                ) {
+                                    let fc = parsed
+                                        .aux_security
+                                        .and_then(|a| a.frame_counter)
+                                        .unwrap_or(0);
+                                    let is_fresh = fc > bulb_last_rx_fc[b_idx];
+                                    if is_fresh {
+                                        bulb_last_rx_fc[b_idx] = fc;
+                                    }
+                                    // Always send 192 us Enh-Ack if AckReq=1.
+                                    if parsed.prefix.fcf.ack_request {
+                                        if let Some(seq) = parsed.prefix.seq_num {
+                                            let ack_fc = bulb_fc[b_idx];
+                                            bulb_fc[b_idx] += 1;
+                                            let params = EnhAckParams {
+                                                seq_num: seq,
+                                                frame_pending: false,
+                                                dst_pan_id: Some(THREAD_PAN_ID),
+                                                dst_addr: Addr::Extended(THREAD_COORD_EXT),
+                                                csl_ie: None,
+                                                security: Some(EnhAckSecurity {
+                                                    key: THREAD_KEY,
+                                                    source_ext_addr: dst_ext,
+                                                    aux_security: AuxSecurityHeader {
+                                                        sec_level: SecurityLevel::EncMic32,
+                                                        key_id: KeyIdentifier::KeyIndex(
+                                                            THREAD_KEY_INDEX,
+                                                        ),
+                                                        frame_counter: Some(ack_fc),
+                                                        asn_in_nonce: false,
+                                                    },
+                                                }),
+                                                payload: &[],
+                                            };
+                                            let mut ack_buf = [0u8; MAX_PSDU_LEN];
+                                            if let Ok(n) = build_enh_ack_with_cipher(
+                                                &params,
+                                                Some(&thread_aes),
+                                                &mut ack_buf,
+                                            ) {
+                                                scheduled_device_tx.push(Reverse(
+                                                    ScheduledDeviceTx {
+                                                        tx_start_us: frame
+                                                            .tx_end_us
+                                                            .saturating_add(ACK_TURNAROUND_US),
+                                                        seq_id: next_sched_seq,
+                                                        sender: nid,
+                                                        bytes: ack_buf[..n].to_vec(),
+                                                        expect_ack_seq: None,
+                                                    },
+                                                ));
+                                                next_sched_seq += 1;
+                                            }
+                                        }
+                                    }
+
+                                    // Execute Matter command & schedule Matter InvokeResponse uplink.
+                                    if is_fresh && pt.len() >= 13 && &pt[0..4] == b"MTR:" {
+                                        let op = pt[4];
+                                        let rpc_id =
+                                            u32::from_le_bytes([pt[5], pt[6], pt[7], pt[8]]);
+                                        let cmd_cycle = u16::from_le_bytes([pt[9], pt[10]]);
+                                        let arg = u16::from_le_bytes([pt[11], pt[12]]);
+                                        match op {
+                                            MATTER_OP_COLOR_TEMP => {
+                                                bulb_color_temp[b_idx] = arg;
+                                            }
+                                            MATTER_OP_LEVEL_ON => {
+                                                if !bulb_on[b_idx] {
+                                                    bulb_on[b_idx] = true;
+                                                    bulb_on_transitions[b_idx] += 1;
+                                                }
+                                            }
+                                            MATTER_OP_OFF if bulb_on[b_idx] => {
+                                                bulb_on[b_idx] = false;
+                                                bulb_off_transitions[b_idx] += 1;
+                                            }
+                                            _ => {}
+                                        }
+
+                                        let mut rsp = [0u8; 12];
+                                        rsp[0..4].copy_from_slice(b"RSP:");
+                                        rsp[4] = op;
+                                        rsp[5..9].copy_from_slice(&rpc_id.to_le_bytes());
+                                        rsp[9..11].copy_from_slice(&cmd_cycle.to_le_bytes());
+                                        rsp[11] = u8::from(bulb_on[b_idx]);
+
+                                        let up_seq = bulb_seq[b_idx];
+                                        bulb_seq[b_idx] = bulb_seq[b_idx].wrapping_add(1);
+                                        let up_fc = bulb_fc[b_idx];
+                                        bulb_fc[b_idx] += 1;
+                                        let up_frame = build_encrypted_thread_frame_with_cipher(
+                                            up_seq,
+                                            THREAD_COORD_EXT,
+                                            dst_ext,
+                                            &thread_aes,
+                                            THREAD_KEY_INDEX,
+                                            up_fc,
+                                            true,
+                                            &rsp,
+                                        );
+                                        // Bulb sends InvokeResponse ~1.4 ms after receiving command
+                                        // (right while host is bursting the next bulbs!).
+                                        let rsp_tx_us =
+                                            frame.tx_end_us + 1_400 + (b_idx as u64) * 320;
+                                        scheduled_device_tx.push(Reverse(ScheduledDeviceTx {
+                                            tx_start_us: rsp_tx_us,
+                                            seq_id: next_sched_seq,
+                                            sender: nid,
+                                            bytes: up_frame,
+                                            expect_ack_seq: Some(up_seq),
+                                        }));
+                                        next_sched_seq += 1;
+                                    }
+                                }
+                            }
+                        } else if dst_ext == router_ext {
+                            // 5. Multi-hop 6LoWPAN Router relay (Hop 0 -> Hop 1).
+                            let nid = NodeId::ThreadNode(router_ext);
+                            if medium
+                                .borrow()
+                                .can_node_receive(nid, SHARED_CHANNEL, &frame)
+                            {
+                                if let Ok(mut pt) = decrypt_parsed_thread_frame(
+                                    &frame.bytes,
+                                    &parsed,
+                                    THREAD_COORD_EXT,
+                                    &thread_aes,
+                                ) {
+                                    let fc = parsed
+                                        .aux_security
+                                        .and_then(|a| a.frame_counter)
+                                        .unwrap_or(0);
+                                    let is_fresh = fc > router_last_rx_fc;
+                                    if is_fresh {
+                                        router_last_rx_fc = fc;
+                                    }
+                                    if parsed.prefix.fcf.ack_request {
+                                        if let Some(seq) = parsed.prefix.seq_num {
+                                            let ack_fc = router_fc;
+                                            router_fc += 1;
+                                            let params = EnhAckParams {
+                                                seq_num: seq,
+                                                frame_pending: false,
+                                                dst_pan_id: Some(THREAD_PAN_ID),
+                                                dst_addr: Addr::Extended(THREAD_COORD_EXT),
+                                                csl_ie: None,
+                                                security: Some(EnhAckSecurity {
+                                                    key: THREAD_KEY,
+                                                    source_ext_addr: router_ext,
+                                                    aux_security: AuxSecurityHeader {
+                                                        sec_level: SecurityLevel::EncMic32,
+                                                        key_id: KeyIdentifier::KeyIndex(
+                                                            THREAD_KEY_INDEX,
+                                                        ),
+                                                        frame_counter: Some(ack_fc),
+                                                        asn_in_nonce: false,
+                                                    },
+                                                }),
+                                                payload: &[],
+                                            };
+                                            let mut ack_buf = [0u8; MAX_PSDU_LEN];
+                                            if let Ok(n) = build_enh_ack_with_cipher(
+                                                &params,
+                                                Some(&thread_aes),
+                                                &mut ack_buf,
+                                            ) {
+                                                scheduled_device_tx.push(Reverse(
+                                                    ScheduledDeviceTx {
+                                                        tx_start_us: frame
+                                                            .tx_end_us
+                                                            .saturating_add(ACK_TURNAROUND_US),
+                                                        seq_id: next_sched_seq,
+                                                        sender: nid,
+                                                        bytes: ack_buf[..n].to_vec(),
+                                                        expect_ack_seq: None,
+                                                    },
+                                                ));
+                                                next_sched_seq += 1;
+                                            }
+                                        }
+                                    }
+                                    if is_fresh && pt.len() >= 11 && &pt[0..4] == b"6LP:" {
+                                        pt[8] = 1; // hop 1: Router -> End Node
+                                        let r_seq = router_seq;
+                                        router_seq = router_seq.wrapping_add(1);
+                                        let r_fc = router_fc;
+                                        router_fc += 1;
+                                        let relay_frame = build_encrypted_thread_frame_with_cipher(
+                                            r_seq,
+                                            end_node_ext,
+                                            router_ext,
+                                            &thread_aes,
+                                            THREAD_KEY_INDEX,
+                                            r_fc,
+                                            false,
+                                            &pt,
+                                        );
+                                        let hop1_tx_us =
+                                            (frame.tx_end_us + 2_200).max(router_next_tx_us);
+                                        router_next_tx_us = hop1_tx_us + 5_000;
+                                        scheduled_device_tx.push(Reverse(ScheduledDeviceTx {
+                                            tx_start_us: hop1_tx_us,
+                                            seq_id: next_sched_seq,
+                                            sender: nid,
+                                            bytes: relay_frame,
+                                            expect_ack_seq: None,
+                                        }));
+                                        next_sched_seq += 1;
+                                    }
+                                }
+                            }
+                        } else if dst_ext == end_node_ext {
+                            // 6. 2-hop 6LoWPAN destination reassembly (5-frag 458 B & 7-frag 646 B).
+                            let nid = NodeId::ThreadNode(end_node_ext);
+                            if medium
+                                .borrow()
+                                .can_node_receive(nid, SHARED_CHANNEL, &frame)
+                            {
+                                if let Ok(pt) = decrypt_parsed_thread_frame(
+                                    &frame.bytes,
+                                    &parsed,
+                                    router_ext,
+                                    &thread_aes,
+                                ) {
+                                    let fc = parsed
+                                        .aux_security
+                                        .and_then(|a| a.frame_counter)
+                                        .unwrap_or(0);
+                                    if end_node_seen_fcs.insert(fc)
+                                        && pt.len() >= 11
+                                        && &pt[0..4] == b"6LP:"
+                                    {
+                                        let pkt_id = u16::from_le_bytes([pt[4], pt[5]]);
+                                        let f_idx = pt[6];
+                                        let total_frags = pt[7];
+                                        let total_len =
+                                            u16::from_le_bytes([pt[9], pt[10]]) as usize;
+                                        let entry = sixlowpan_rx.entry(pkt_id).or_insert(
+                                            SixLowpanReassembly {
+                                                total_frags,
+                                                received_mask: 0,
+                                                total_bytes: total_len,
+                                                received_bytes: 0,
+                                                completed: false,
+                                                aborted: false,
+                                            },
+                                        );
+                                        if !entry.completed && !entry.aborted {
+                                            let bit = 1u16 << (f_idx as u32);
+                                            if (entry.received_mask & bit) == 0 {
+                                                entry.received_mask |= bit;
+                                                let base_chunk = total_len / (total_frags as usize);
+                                                let rem = total_len % (total_frags as usize);
+                                                let chunk_len = base_chunk
+                                                    + usize::from((f_idx as usize) < rem);
+                                                entry.received_bytes += chunk_len;
+                                                let full_mask =
+                                                    (1u16 << (entry.total_frags as u32)) - 1;
+                                                if entry.received_mask == full_mask
+                                                    && entry.received_bytes == entry.total_bytes
+                                                {
+                                                    entry.completed = true;
+                                                    sixlowpan_packets_reassembled += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if parsed.prefix.fcf.ack_request {
+                                        if let Some(seq) = parsed.prefix.seq_num {
+                                            let ack_fc = end_node_fc;
+                                            end_node_fc += 1;
+                                            let params = EnhAckParams {
+                                                seq_num: seq,
+                                                frame_pending: false,
+                                                dst_pan_id: Some(THREAD_PAN_ID),
+                                                dst_addr: Addr::Extended(router_ext),
+                                                csl_ie: None,
+                                                security: Some(EnhAckSecurity {
+                                                    key: THREAD_KEY,
+                                                    source_ext_addr: end_node_ext,
+                                                    aux_security: AuxSecurityHeader {
+                                                        sec_level: SecurityLevel::EncMic32,
+                                                        key_id: KeyIdentifier::KeyIndex(
+                                                            THREAD_KEY_INDEX,
+                                                        ),
+                                                        frame_counter: Some(ack_fc),
+                                                        asn_in_nonce: false,
+                                                    },
+                                                }),
+                                                payload: &[],
+                                            };
+                                            let mut ack_buf = [0u8; MAX_PSDU_LEN];
+                                            if let Ok(n) = build_enh_ack_with_cipher(
+                                                &params,
+                                                Some(&thread_aes),
+                                                &mut ack_buf,
+                                            ) {
+                                                scheduled_device_tx.push(Reverse(
+                                                    ScheduledDeviceTx {
+                                                        tx_start_us: frame
+                                                            .tx_end_us
+                                                            .saturating_add(ACK_TURNAROUND_US),
+                                                        seq_id: next_sched_seq,
+                                                        sender: nid,
+                                                        bytes: ack_buf[..n].to_vec(),
+                                                        expect_ack_seq: None,
+                                                    },
+                                                ));
+                                                next_sched_seq += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // K. Fire due `on_rx_frame_start()` (SFD/PHR detected at RCP -> `g_rx_in_progress = true`).
+            while let Some(&Reverse((t, f_idx))) = pending_rx_start.peek() {
+                if t > cur_now {
+                    break;
+                }
+                pending_rx_start.pop();
+                let can_hear = {
+                    let m = medium.borrow();
+                    let f = m.frame(f_idx);
+                    m.can_node_receive_header(NodeId::Rcp, SHARED_CHANNEL, f, t)
+                };
+                if can_hear {
+                    rcp.hal_mut().on_rx_frame_start();
+                }
+            }
+
+            // L. Fire due `BCMATCH` mid-frame header events at RCP.
+            medium
+                .borrow_mut()
+                .pop_due_bcmatch_indices(cur_now, &mut bcmatch_scratch);
+            for &f_idx in &bcmatch_scratch {
+                let (frame, bcmatch_t) = {
+                    let m = medium.borrow();
+                    let f = *m.frame(f_idx);
+                    (f, f.bcmatch_us.unwrap_or(cur_now))
+                };
+                if frame.sender != NodeId::Rcp
+                    && rcp.hal().is_rx_in_progress()
+                    && medium.borrow().can_node_receive_header(
+                        NodeId::Rcp,
+                        SHARED_CHANNEL,
+                        &frame,
+                        bcmatch_t,
+                    )
+                {
+                    let prefix_end = frame.bcmatch_prefix_len.min(frame.bytes.len());
+                    let _ = rcp.on_header_prefix(
+                        &frame.bytes[..prefix_end],
+                        frame.tx_start_us,
+                        Some(frame.bytes.len()),
+                    );
+                }
+            }
+
+            // M. Fire due scheduled device transmissions (with peer CCA check for non-ACK frames).
+            while let Some(Reverse(ev)) = scheduled_device_tx.peek() {
+                if ev.tx_start_us > cur_now {
+                    break;
+                }
+                let ev = scheduled_device_tx.pop().unwrap().0;
+                let is_ack_frame =
+                    parse_header_prefix(&ev.bytes[..ev.bytes.len().saturating_sub(2)])
+                        .is_ok_and(|p| p.fcf.frame_type == FrameType::Ack);
+                let cca_busy = if is_ack_frame {
+                    false
+                } else {
+                    let frame_end =
+                        cur_now.saturating_add(crate::medium::frame_airtime_us(ev.bytes.len()));
+                    let m = medium.borrow();
+                    let medium_busy = !m.is_channel_clear_for(ev.sender, SHARED_CHANNEL, cur_now)
+                        || !m.is_channel_clear_for(
+                            ev.sender,
+                            SHARED_CHANNEL,
+                            cur_now.saturating_add(ACK_TURNAROUND_US),
+                        )
+                        || !m.is_channel_clear_for(
+                            ev.sender,
+                            SHARED_CHANNEL,
+                            frame_end.saturating_sub(1),
+                        )
+                        || m.is_node_transmitting(NodeId::Rcp, cur_now, frame_end);
+                    let imminent_ack = scheduled_device_tx.iter().any(|Reverse(other)| {
+                        other.tx_start_us < frame_end
+                            && parse_header_prefix(
+                                &other.bytes[..other.bytes.len().saturating_sub(2)],
+                            )
+                            .is_ok_and(|p| p.fcf.frame_type == FrameType::Ack)
+                            && m.can_hear(other.sender, ev.sender)
+                    });
+                    medium_busy || imminent_ack
+                };
+                if cca_busy {
+                    // Peer CSMA backoff (640..1920 us deterministic jitter; FIFO-preserving 640 us for router).
+                    let backoff = if ev.sender == NodeId::ThreadNode(router_ext) {
+                        640
+                    } else {
+                        640 + (ev.seq_id % 5) * 320
+                    };
+                    scheduled_device_tx.push(Reverse(ScheduledDeviceTx {
+                        tx_start_us: cur_now + backoff,
+                        seq_id: next_sched_seq,
+                        sender: ev.sender,
+                        bytes: ev.bytes,
+                        expect_ack_seq: ev.expect_ack_seq,
+                    }));
+                    next_sched_seq += 1;
+                    continue;
+                }
+
+                let frame_idx = medium.borrow().total_frames();
+                let tx_end_us = medium.borrow_mut().transmit_end_us(
+                    ev.sender,
+                    SHARED_CHANNEL,
+                    cur_now,
+                    &ev.bytes,
+                );
+                if ev.sender != NodeId::Rcp {
+                    let rx_start_us = cur_now.saturating_add(PHY_OVERHEAD_US);
+                    pending_rx_start.push(Reverse((rx_start_us, frame_idx)));
+                }
+                if let Some(seq) = ev.expect_ack_seq {
+                    match ev.sender {
+                        NodeId::SleepyDevice(short) => {
+                            if let Some(sed) = seds.iter_mut().find(|s| s.short_addr == short) {
+                                sed.expect_ack(seq, tx_end_us);
+                                if let Some(existing) = peer_pending_acks
+                                    .iter_mut()
+                                    .find(|p| p.sender == ev.sender && p.seq_num == seq)
+                                {
+                                    existing.deadline_us = tx_end_us + PEER_MAC_ACK_TIMEOUT_US;
+                                } else {
+                                    peer_pending_acks.push(PeerUplinkPending {
+                                        sender: ev.sender,
+                                        sender_ext: sed.ext_addr,
+                                        seq_num: seq,
+                                        frame_bytes: ev.bytes,
+                                        deadline_us: tx_end_us + PEER_MAC_ACK_TIMEOUT_US,
+                                        retries_left: PEER_MAX_MAC_RETRIES,
+                                    });
+                                }
+                            }
+                        }
+                        NodeId::ThreadNode(ext) => {
+                            if let Some(existing) = peer_pending_acks
+                                .iter_mut()
+                                .find(|p| p.sender == ev.sender && p.seq_num == seq)
+                            {
+                                existing.deadline_us = tx_end_us + PEER_MAC_ACK_TIMEOUT_US;
+                            } else {
+                                peer_pending_acks.push(PeerUplinkPending {
+                                    sender: ev.sender,
+                                    sender_ext: ext,
+                                    seq_num: seq,
+                                    frame_bytes: ev.bytes,
+                                    deadline_us: tx_end_us + PEER_MAC_ACK_TIMEOUT_US,
+                                    retries_left: PEER_MAX_MAC_RETRIES,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // If a cycle timed out before all 4 bulbs completed ON/OFF, record worst-case spread.
+        let end_now = medium.borrow().now_us();
+        if color_done_count < HALLWAY_BULBS || off_done_count < HALLWAY_BULBS {
+            max_4bulb_spread_us = max_4bulb_spread_us.max(end_now.saturating_sub(cycle_start_us));
+        }
+        // Small inter-cycle spacing (10 ms).
+        medium.borrow_mut().advance_to(end_now + 10_000);
+    }
+
+    // Drain any trailing in-flight frames (e.g. final 6LoWPAN relay hops / Zigbee ACKs) for 150 ms.
+    let drain_until = medium.borrow().now_us() + 300_000;
+    while medium.borrow().now_us() < drain_until {
+        let now = medium.borrow().now_us();
+        if now >= last_zb_tick_us.saturating_add(20_000) {
+            last_zb_tick_us = now;
+            let zb_frames = zigbee_host.tick(now);
+            for f in &zb_frames {
+                send_host_spinel(&mut bridge, HostPort::Zigbee, f);
+            }
+        }
+        {
+            let mut rcp_rx_buf = [0u8; 1040];
+            let mut hdlc_out = [0u8; 1040];
+            while let Ok(Some((_port, n))) = bridge.poll_radio_tx_hdlc(&mut rcp_rx_buf) {
+                for &b in &rcp_rx_buf[..n] {
+                    if let Ok(Some(sp)) = rcp_hdlc_dec.feed_byte(b) {
+                        if let Ok(Some(resp)) = rcp.handle_spinel_frame(sp) {
+                            let hn = HdlcEncoder::encode(resp.as_bytes(), &mut hdlc_out).unwrap();
+                            bridge.feed_radio_bytes(&hdlc_out[..hn]);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out_sp = [0u8; 256];
+        let mut hdlc_out = [0u8; 560];
+        let (_, maybe_len) = rcp.poll_tx_with_spinel(&mut out_sp);
+        if let Some(len) = maybe_len {
+            let hn = HdlcEncoder::encode(&out_sp[..len], &mut hdlc_out).unwrap();
+            bridge.feed_radio_bytes(&hdlc_out[..hn]);
+        }
+        {
+            let mut host_buf = [0u8; 1040];
+            while let Ok(Some(n)) = bridge.poll_host_rx_hdlc(HostPort::Thread, &mut host_buf) {
+                for &b in &host_buf[..n] {
+                    if let Ok(Some(sp_bytes)) = thread_hdlc_dec.feed_byte(b) {
+                        if let Ok(sp) = decode_spinel_frame(sp_bytes) {
+                            if sp.cmd == SpinelCmd::PropValueIs
+                                && sp.prop == Some(SpinelProp::LastStatus)
+                            {
+                                if let Ok((status_u32, _)) = decode_uint21(sp.payload) {
+                                    let status = status_u32 as u8;
+                                    if status == SPINEL_STATUS_FAILURE {
+                                        spinel_failure_count += 1;
+                                    }
+                                    if let Some(in_fl) = otbr_in_flight.take() {
+                                        if in_fl.tid == sp.header.tid {
+                                            tx_acked_tid += 1;
+                                            if status == SPINEL_STATUS_OK && in_fl.is_mle {
+                                                mle_broadcasts_acked += 1;
+                                            }
+                                        } else {
+                                            unmatched_tid_count += 1;
+                                            otbr_in_flight = Some(in_fl);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            while let Ok(Some(n)) = bridge.poll_host_rx_hdlc(HostPort::Zigbee, &mut host_buf) {
+                for &b in &host_buf[..n] {
+                    if let Ok(Some(sp_bytes)) = zigbee_hdlc_dec.feed_byte(b) {
+                        let _ = zigbee_host.handle_spinel_rx(sp_bytes, now);
+                    }
+                }
+            }
+        }
+
+        let mut next_t = drain_until;
+        if let Some(Reverse(ev)) = scheduled_device_tx.peek() {
+            next_t = next_t.min(ev.tx_start_us);
+        }
+        if let Some(t) = medium.borrow().next_undelivered_end_us() {
+            next_t = next_t.min(t);
+        }
+        if let Some(t) = rcp.hal().next_event_us() {
+            next_t = next_t.min(t);
+        }
+        if next_t > now {
+            medium.borrow_mut().advance_to(next_t);
+        } else {
+            medium.borrow_mut().advance_to(now + 1_000);
+        }
+        let cur_now = medium.borrow().now_us();
+
+        while let Some(Reverse(ev)) = scheduled_device_tx.peek() {
+            if ev.tx_start_us > cur_now {
+                break;
+            }
+            let ev = scheduled_device_tx.pop().unwrap().0;
+            let _ =
+                medium
+                    .borrow_mut()
+                    .transmit_end_us(ev.sender, SHARED_CHANNEL, cur_now, &ev.bytes);
+        }
+        medium
+            .borrow_mut()
+            .pop_completed_indices(cur_now, &mut completed_scratch);
+        for &f_idx in &completed_scratch {
+            let frame = *medium.borrow().frame(f_idx);
+            let Ok(parsed) = parse_frame(&frame.bytes) else {
+                continue;
+            };
+            if frame.sender != NodeId::Rcp
+                && medium
+                    .borrow()
+                    .can_node_receive(NodeId::Rcp, SHARED_CHANNEL, &frame)
+            {
+                let outcome = rcp.on_frame_received(&frame.bytes, frame.tx_end_us);
+                for pkt in outcome.iter_packets() {
+                    let hn = HdlcEncoder::encode(pkt.as_bytes(), &mut hdlc_out).unwrap();
+                    bridge.feed_radio_bytes(&hdlc_out[..hn]);
+                }
+            }
+            if parsed.prefix.dst_pan_id == Some(ZIGBEE_PAN_ID) {
+                for bulb in &mut zb_bulbs {
+                    if medium
+                        .borrow()
+                        .can_node_receive(bulb.node_id(), SHARED_CHANNEL, &frame)
+                    {
+                        let _ = bulb.on_air_rx_parsed(&frame, &parsed);
+                    }
+                }
+            }
+            if parsed.prefix.fcf.frame_type == FrameType::Data
+                && parsed.prefix.dst_addr == Addr::Extended(end_node_ext)
+            {
+                let nid = NodeId::ThreadNode(end_node_ext);
+                if medium
+                    .borrow()
+                    .can_node_receive(nid, SHARED_CHANNEL, &frame)
+                {
+                    if let Ok(pt) =
+                        decrypt_parsed_thread_frame(&frame.bytes, &parsed, router_ext, &thread_aes)
+                    {
+                        if pt.len() >= 11 && &pt[0..4] == b"6LP:" {
+                            let pkt_id = u16::from_le_bytes([pt[4], pt[5]]);
+                            let f_idx = pt[6];
+                            let total_frags = pt[7];
+                            let total_len = u16::from_le_bytes([pt[9], pt[10]]) as usize;
+                            let entry = sixlowpan_rx.entry(pkt_id).or_insert(SixLowpanReassembly {
+                                total_frags,
+                                received_mask: 0,
+                                total_bytes: total_len,
+                                received_bytes: 0,
+                                completed: false,
+                                aborted: false,
+                            });
+                            if !entry.completed && !entry.aborted {
+                                let bit = 1u16 << (f_idx as u32);
+                                if (entry.received_mask & bit) == 0 {
+                                    entry.received_mask |= bit;
+                                    let base_chunk = total_len / (total_frags as usize);
+                                    let rem = total_len % (total_frags as usize);
+                                    let chunk_len =
+                                        base_chunk + usize::from((f_idx as usize) < rem);
+                                    entry.received_bytes += chunk_len;
+                                    let full_mask = (1u16 << (entry.total_frags as u32)) - 1;
+                                    if entry.received_mask == full_mask
+                                        && entry.received_bytes == entry.total_bytes
+                                    {
+                                        entry.completed = true;
+                                        sixlowpan_packets_reassembled += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Any incomplete 6LoWPAN reassembly counts as a fragment abort.
+    for entry in sixlowpan_rx.values() {
+        if !entry.completed {
+            sixlowpan_fragment_aborts += 1;
+        }
+    }
+    if sixlowpan_packets_reassembled < sixlowpan_packets_sent {
+        sixlowpan_fragment_aborts =
+            sixlowpan_fragment_aborts.max(sixlowpan_packets_sent - sixlowpan_packets_reassembled);
+    }
+
+    let zigbee_cmds_completed: u64 = zb_bulbs.iter().map(|b| b.rx_frames).sum();
+    let sed_polls_sent: u64 = seds.iter().map(|s| s.polls_sent).sum();
+    let sed_acks_verified: u64 = seds.iter().map(|s| s.acks_verified).sum();
+
+    let light_on_ops: u64 = bulb_on_transitions.iter().sum();
+    let light_off_ops: u64 = bulb_off_transitions.iter().sum();
+    // Final state convergence: all 4 Hallway bulbs must end OFF after 50 ON/OFF cycles,
+    // and all 4 Zigbee bulbs must converge to the last Zigbee command state (cycle 48 -> target_on = true).
+    let final_state_converged = bulb_on.iter().all(|&on| !on)
+        && zb_bulbs.iter().all(|b| b.on)
+        && light_on_ops == 200
+        && light_off_ops == 200;
+
+    rpc_latencies_us.sort_unstable();
+    let p50_latency_us = if rpc_latencies_us.is_empty() {
+        0
+    } else {
+        rpc_latencies_us[rpc_latencies_us.len() / 2]
+    };
+    let p99_latency_us = if rpc_latencies_us.is_empty() {
+        0
+    } else {
+        let idx = ((rpc_latencies_us.len() * 99) / 100).min(rpc_latencies_us.len() - 1);
+        rpc_latencies_us[idx]
+    };
+    let max_latency_us = rpc_latencies_us.last().copied().unwrap_or(0);
+
+    let m = medium.borrow();
+    MatterBurstReport {
+        config,
+        light_on_ops,
+        light_off_ops,
+        matter_rpcs_sent,
+        matter_rpcs_completed,
+        mrp_retransmissions,
+        mrp_retries_gt_1,
+        radio_tx_timeouts,
+        tx_submitted,
+        tx_acked_tid,
+        unmatched_tid_count,
+        spinel_failure_count,
+        ot_metadata_parse_errors,
+        tx_err_cca,
+        tx_err_no_ack,
+        rx_total_frames,
+        rx_duplicated,
+        sixlowpan_packets_sent,
+        sixlowpan_packets_reassembled,
+        sixlowpan_fragment_aborts,
+        mle_broadcasts_sent,
+        mle_broadcasts_acked,
+        zigbee_cmds_completed,
+        sed_polls_sent,
+        sed_acks_verified,
+        p50_latency_us,
+        p99_latency_us,
+        max_latency_us,
+        max_4bulb_spread_us,
+        final_state_converged,
+        total_air_frames: m.total_frames(),
+        rf_collisions: m.collision_count(),
+        thread_enh_acks: rcp.telemetry().enh_acks_sent,
+        imm_acks: rcp.telemetry().imm_acks_sent,
+        hal_stats: rcp.hal().stats(),
+    }
+}
+
+/// Scenario 12: Unified >200-light Matter-over-Thread + Dual-Stack + 6LoWPAN + Coexistence
+/// stress test running on `AsyncSimRadioHal` (`RailBugConfig::FIXED_V3_6`) with OTBR 1.4
+/// Spinel metadata (`stream_raw_ot_metadata = true`) and `rcp_ack_wait = true`.
+pub fn scenario_matter_200_light_burst_mrp_coexistence() -> ScenarioMetrics {
+    let report = run_matter_200_light_burst_with_config(crate::medium::RailBugConfig::FIXED_V3_6);
+    let passed = report.meets_slas();
+
+    ScenarioMetrics {
+        name: "12_matter_200_light_mrp_coex",
+        passed,
+        total_air_frames: report.total_air_frames,
+        rf_collisions: report.rf_collisions,
+        thread_enh_acks: report.thread_enh_acks,
+        imm_acks: report.imm_acks,
+        csl_deferrals: 0,
+        soft_resets: 0,
+        detail: format!(
+            "ON={} OFF={} RPCs={}/{} p99={:.1}ms spread={:.1}ms MRP={} CCA={:.2}% Dup={:.2}% 6LP={}/{} MLE={}/{} ZB={}",
+            report.light_on_ops,
+            report.light_off_ops,
+            report.matter_rpcs_completed,
+            report.matter_rpcs_sent,
+            report.p99_latency_us as f64 / 1_000.0,
+            report.max_4bulb_spread_us as f64 / 1_000.0,
+            report.mrp_retransmissions,
+            report.tx_err_cca_pct(),
+            report.rx_duplicated_pct(),
+            report.sixlowpan_packets_reassembled,
+            report.sixlowpan_packets_sent,
+            report.mle_broadcasts_acked,
+            report.mle_broadcasts_sent,
+            report.zigbee_cmds_completed,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -26,9 +26,7 @@
 #include "rail_ieee802154.h"
 #include "sl_rail_util_compatible_pa.h"
 #include "sli_protocol_crypto.h"
-#ifndef RAIL_HAL_HOST_TEST
 #include "sl_interrupt_manager.h"
-#endif
 #endif
 
 /** Default IEEE 802.15.4 2.4 GHz CCA energy-detect threshold (-75 dBm). */
@@ -472,43 +470,30 @@ rail_hal_status_t rail_hal_init(
      * while the radio is still IDLE so cold-boot frames are calibrated immediately. */
     (void)RAIL_Calibrate(g_rail_handle, NULL, RAIL_CAL_ALL_PENDING);
 
-    /* Found on real ZBT-2 hardware (2026-12-05): Enable SIGNAL_AND_RSSI CCA mode so
-     * adjacent 2.4 GHz Wi-Fi energy bursts do not falsely trigger CCA busy. */
-    (void)RAIL_IEEE802154_ConfigCcaMode(
-        g_rail_handle,
-        RAIL_IEEE802154_CCA_MODE_SIGNAL_AND_RSSI);
-
+    /* Found on real ZBT-2 hardware (2026-12-05): Keep default RAIL RSSI CCA mode
+     * (matching Silicon Labs ot-efr32) and STORE_CRC-only RX options (no FAST_RX2RX)
+     * and NEVER flatten RAIL's internal NVIC priority hierarchy (FRC_PRI_IRQn must
+     * remain higher priority than FRC_IRQn/MODEM_IRQn so RAIL's internal timers and
+     * CSMA state machine are never starved by RX callbacks). */
     if (RAIL_ConfigTxPower(g_rail_handle, sl_rail_util_pa_get_tx_power_config_2p4ghz())
         != RAIL_STATUS_NO_ERROR) {
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
     (void)RAIL_IEEE802154_SetPromiscuousMode(g_rail_handle, true);
 
-    /* Keep raw FCS bytes in RX FIFO and enable FAST_RX2RX for back-to-back Thread/Zigbee frames. */
+    /* Keep raw FCS bytes in RX FIFO so MultipanRcp::on_frame_received verifies FCS-16. */
     if (RAIL_ConfigRxOptions(
             g_rail_handle,
-            RAIL_RX_OPTION_STORE_CRC | RAIL_RX_OPTION_FAST_RX2RX,
-            RAIL_RX_OPTION_STORE_CRC | RAIL_RX_OPTION_FAST_RX2RX) != RAIL_STATUS_NO_ERROR) {
+            RAIL_RX_OPTION_STORE_CRC,
+            RAIL_RX_OPTION_STORE_CRC) != RAIL_STATUS_NO_ERROR) {
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
 
-#ifndef RAIL_HAL_HOST_TEST
-    /* Found on real ZBT-2 hardware (2026-12-05): Explicit NVIC priority hierarchy
-     * ensures RAIL radio ISRs (priority 1) preempt EUSART0/LDMA (priority 4) so
-     * 2 Mbps UART traffic never delays the 192 us Enh-Ack ISR. */
-    sl_interrupt_manager_set_irq_priority(FRC_PRI_IRQn, 1u);
-    sl_interrupt_manager_set_irq_priority(FRC_IRQn, 1u);
-    sl_interrupt_manager_set_irq_priority(MODEM_IRQn, 1u);
-    sl_interrupt_manager_set_irq_priority(RAC_SEQ_IRQn, 1u);
-    sl_interrupt_manager_set_irq_priority(RAC_RSM_IRQn, 1u);
-    sl_interrupt_manager_set_irq_priority(BUFC_IRQn, 1u);
-    sl_interrupt_manager_set_irq_priority(PROTIMER_IRQn, 1u);
-    sl_interrupt_manager_set_irq_priority(SYNTH_IRQn, 1u);
-    sl_interrupt_manager_set_irq_priority(AGC_IRQn, 1u);
+    /* Keep UART/LDMA IRQs at lower priority (4) than RAIL's native NVIC hierarchy
+     * without flattening RAIL's internal IRQ priorities against each other. */
     sl_interrupt_manager_set_irq_priority(LDMA_IRQn, 4u);
     sl_interrupt_manager_set_irq_priority(EUSART0_RX_IRQn, 4u);
     sl_interrupt_manager_set_irq_priority(EUSART0_TX_IRQn, 4u);
-#endif
 
     /* Arm BCMATCH pre-EOF threshold (1 byte PHR + 18 bytes header prefix = 19 B). */
     (void)RAIL_SetRxFifoThreshold(g_rail_handle, RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u);
@@ -770,39 +755,14 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
         CORE_EXIT_ATOMIC();
         return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
     }
-    RAIL_RadioState_t rstate = RAIL_GetRadioState(g_rail_handle);
-    bool tx_active = (rstate & RAIL_RF_STATE_TX_ACTIVE) == RAIL_RF_STATE_TX_ACTIVE;
-    if (is_ack_tx) {
-        if (g_ack_tx_in_flight
-            || (g_host_tx_in_flight && tx_active)
-            || (!g_host_tx_in_flight && (rstate & RAIL_RF_STATE_TX) != 0u)) {
-            CORE_EXIT_ATOMIC();
-            return RAIL_HAL_ERR_RADIO_BUSY;
-        }
-        if (g_host_tx_in_flight) {
-            (void)RAIL_StopTx(
-                g_rail_handle,
-                RAIL_STOP_MODE_ACTIVE | RAIL_STOP_MODE_PENDING);
-            g_host_tx_in_flight = false;
-            g_tx_poll_state = RAIL_HAL_TX_COMPLETE_PREEMPTED;
-            g_ignore_next_tx_abort = true;
-            if ((RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX) != 0u) {
-                g_ignore_next_tx_abort = false;
-                CORE_EXIT_ATOMIC();
-                return RAIL_HAL_ERR_RADIO_BUSY;
-            }
-        }
-    } else if (g_ack_tx_in_flight
-               || g_host_tx_in_flight
-               || (rstate & RAIL_RF_STATE_TX) != 0u) {
+    if (g_ack_tx_in_flight
+        || g_host_tx_in_flight
+        || (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX) != 0u) {
         CORE_EXIT_ATOMIC();
         return RAIL_HAL_ERR_RADIO_BUSY;
     }
     rail_hal_status_t st = load_tx_fifo(frame, len);
     if (st != RAIL_HAL_OK) {
-        if (is_ack_tx) {
-            g_ignore_next_tx_abort = false;
-        }
         CORE_EXIT_ATOMIC();
         return st;
     }
@@ -822,8 +782,6 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
             g_host_tx_deadline_us = tx_time_us + RAIL_HAL_HOST_TX_WATCHDOG_US;
             g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
         }
-    } else if (is_ack_tx) {
-        g_ignore_next_tx_abort = false;
     }
     CORE_EXIT_ATOMIC();
     if (rst == RAIL_STATUS_SCHED_ERROR) {

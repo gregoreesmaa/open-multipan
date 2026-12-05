@@ -21,22 +21,24 @@ pub use devices::{
     SimThreadNode, SimZigbeeBulb, ThreadHostEvent, MAC_CMD_DATA_REQUEST,
 };
 pub use medium::{
-    frame_airtime_us, verify_ack_timing, AckTimingError, NodeId, OnAirFrame, PsduBuf, SimRadioHal,
-    VirtualRfMedium, ACK_TURNAROUND_TOLERANCE_US, ACK_TURNAROUND_US, BYTE_AIRTIME_US,
-    MAX_COLLIDING_SENDERS, PHY_OVERHEAD_BYTES, PHY_OVERHEAD_US,
+    frame_airtime_us, verify_ack_timing, AckTimingError, AsyncHalStats, AsyncSimRadioHal, NodeId,
+    OnAirFrame, PsduBuf, RailBugConfig, SimRadioHal, VirtualRfMedium, ACK_TURNAROUND_TOLERANCE_US,
+    ACK_TURNAROUND_US, BYTE_AIRTIME_US, MAX_COLLIDING_SENDERS, PHY_OVERHEAD_BYTES, PHY_OVERHEAD_US,
 };
 pub use pcap::{
     PcapWriter, LINKTYPE_IEEE802_15_4_WITHFCS, PCAP_MAGIC_USEC, PCAP_VERSION_MAJOR,
     PCAP_VERSION_MINOR,
 };
 pub use scenarios::{
-    export_oracle_pcap, scenario_adversarial_kitchen_sink,
+    export_oracle_pcap, run_matter_200_light_burst_with_config, scenario_adversarial_kitchen_sink,
     scenario_apartment_door_26_bulb_burst_and_verification_sweep,
     scenario_asymmetric_rf_and_cross_protocol_hidden_node,
     scenario_coordinator_reboot_nv_frame_counter_persistence,
     scenario_csl_window_protection_and_pcap_export,
-    scenario_dirigera_closed_door_stubborn_desk_lamp, scenario_megascale_200_zigbee_200_thread,
+    scenario_dirigera_closed_door_stubborn_desk_lamp,
+    scenario_matter_200_light_burst_mrp_coexistence, scenario_megascale_200_zigbee_200_thread,
     scenario_multihop_router_relay_and_hidden_node, scenario_sed_poll_storm_and_192us_enh_ack,
     scenario_siri_20_bulb_plus_10_thread_burst, scenario_zigbee_crash_hot_restart_zero_thread_loss,
-    verify_pcap_bytes, ScenarioMetrics, SimHarness, THREAD_KEY, THREAD_KEY_INDEX, ZIGBEE_NWK_KEY,
+    verify_pcap_bytes, MatterBurstReport, ScenarioMetrics, SimHarness, THREAD_KEY,
+    THREAD_KEY_INDEX, ZIGBEE_NWK_KEY,
 };

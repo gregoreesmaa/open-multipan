@@ -998,3 +998,130 @@ fn rw38_cross_pan_short_addr_collision_0x1001_isolation() {
     );
     assert_eq!(h.medium.borrow().collision_count(), 0, "0 RF collisions");
 }
+
+/// Scenario 12 (SIM-01 / SIM-03 / SIM-06 / SIM-07 / SIM-10):
+/// Unified >200-light Matter-over-Thread + Dual-Stack + 6LoWPAN + Mutation-Proof suite.
+///
+/// Verifies:
+/// 1. Healthy v3.6 config (`RailBugConfig::FIXED_V3_6`) passes every strict SLA:
+///    - 200 ON + 200 OFF = 400 light transitions / 600 Matter RPCs completed
+///    - `radio_tx_timeouts == 0`, 100% 1:1 `(iid, tid)` accounting, 0 `SPINEL_STATUS_FAILURE`
+///    - 0 OTBR 1.4 `ParseRadioFrame` / `t(C L)` parse errors
+///    - `mrp_retries_gt_1 == 0`, `p99 < 500 ms`, `max_4bulb_spread < 250 ms`
+///    - `TxErrCca < 0.5%`, `RxDuplicated < 2.0%`, 0 6LoWPAN fragment aborts
+///    - 100% final light state convergence
+/// 2. Mutation M1 (`defer_tx_during_rx = false`, v3.4 bug) deterministically reproduces the
+///    real ZBT-2 failure mode and violates the healthy SLAs.
+/// 3. Mutation M2 (`preempt_paused_csma_for_ack = false`, v3.5 bug) deterministically reproduces
+///    the real ZBT-2 failure mode and violates the healthy SLAs.
+#[test]
+fn matter_200_light_burst_passes_and_v34_v35_mutations_deterministically_fail() {
+    use virtual_rf_sim::{run_matter_200_light_burst_with_config, RailBugConfig};
+
+    // 1. Healthy v3.6 configuration must pass all strict SLAs.
+    let healthy = run_matter_200_light_burst_with_config(RailBugConfig::FIXED_V3_6);
+    assert_eq!(healthy.light_on_ops, 200, "200 ON ops");
+    assert_eq!(healthy.light_off_ops, 200, "200 OFF ops");
+    assert_eq!(healthy.matter_rpcs_completed, 600, "600 Matter RPCs");
+    assert_eq!(healthy.radio_tx_timeouts, 0, "0 radio_tx_timeouts");
+    assert_eq!(
+        healthy.tx_submitted, healthy.tx_acked_tid,
+        "100% 1:1 (iid, tid) LastStatus accounting"
+    );
+    assert_eq!(healthy.unmatched_tid_count, 0, "0 unmatched tids");
+    assert_eq!(
+        healthy.spinel_failure_count, 0,
+        "0 SPINEL_STATUS_FAILURE (SIGABRT hazard)"
+    );
+    assert_eq!(
+        healthy.ot_metadata_parse_errors, 0,
+        "0 OTBR 1.4 ParseRadioFrame t(C L) errors"
+    );
+    assert_eq!(healthy.mrp_retries_gt_1, 0, "mrp_retries_gt_1 == 0");
+    assert!(
+        healthy.p99_latency_us < 500_000,
+        "p99 latency {} us must be < 500 ms; healthy={healthy:#?}",
+        healthy.p99_latency_us
+    );
+    assert!(
+        healthy.max_4bulb_spread_us < 250_000,
+        "max 4-bulb spread {} us must be < 250 ms",
+        healthy.max_4bulb_spread_us
+    );
+    assert!(
+        healthy.tx_err_cca_pct() < 0.5,
+        "TxErrCca {:.2}% must be < 0.5%",
+        healthy.tx_err_cca_pct()
+    );
+    assert!(
+        healthy.rx_duplicated_pct() < 2.0,
+        "RxDuplicated {:.2}% must be < 2.0%; healthy={healthy:#?}",
+        healthy.rx_duplicated_pct()
+    );
+    assert_eq!(
+        healthy.sixlowpan_fragment_aborts, 0,
+        "0 6LoWPAN fragment aborts"
+    );
+    assert_eq!(
+        healthy.sixlowpan_packets_reassembled, healthy.sixlowpan_packets_sent,
+        "all 6LoWPAN 5-frag (458 B) and 7-frag (646 B) packets must reassemble"
+    );
+    assert_eq!(
+        healthy.mle_broadcasts_acked, healthy.mle_broadcasts_sent,
+        "all AckReq=0 MLE broadcasts must receive LastStatus(OK)"
+    );
+    assert!(
+        healthy.final_state_converged,
+        "100% final light state convergence"
+    );
+    assert!(
+        healthy.meets_slas(),
+        "FIXED_V3_6 must satisfy all Scenario 12 SLAs: {healthy:#?}"
+    );
+
+    // 2. Mutation M1 (v3.4 bug: defer_tx_during_rx = false) must deterministically fail.
+    let m1 = run_matter_200_light_burst_with_config(RailBugConfig {
+        defer_tx_during_rx: false,
+        ..RailBugConfig::FIXED_V3_6
+    });
+    assert!(
+        !m1.meets_slas(),
+        "Mutation M1 (defer_tx_during_rx = false) must FAIL healthy SLAs"
+    );
+    let m1_reproduced = m1.mrp_retransmissions > 0
+        || m1.rx_duplicated_pct() >= 5.0
+        || m1.tx_err_cca_pct() >= 2.0
+        || m1.max_4bulb_spread_us >= 4_000_000;
+    assert!(
+        m1_reproduced,
+        "Mutation M1 must reproduce real ZBT-2 failure mode (MRP={}, RxDup={:.2}%, TxErrCca={:.2}%, spread={}ms, rx_aborted={})",
+        m1.mrp_retransmissions,
+        m1.rx_duplicated_pct(),
+        m1.tx_err_cca_pct(),
+        m1.max_4bulb_spread_us / 1_000,
+        m1.hal_stats.rx_aborted_by_tx
+    );
+
+    // 3. Mutation M2 (v3.5 bug: preempt_paused_csma_for_ack = false) must deterministically fail.
+    let m2 = run_matter_200_light_burst_with_config(RailBugConfig {
+        preempt_paused_csma_for_ack: false,
+        ..RailBugConfig::FIXED_V3_6
+    });
+    assert!(
+        !m2.meets_slas(),
+        "Mutation M2 (preempt_paused_csma_for_ack = false) must FAIL healthy SLAs"
+    );
+    let m2_reproduced = m2.mrp_retransmissions > 0
+        || m2.rx_duplicated_pct() >= 5.0
+        || m2.tx_err_cca_pct() >= 2.0
+        || m2.max_4bulb_spread_us >= 4_000_000;
+    assert!(
+        m2_reproduced,
+        "Mutation M2 must reproduce real ZBT-2 failure mode (MRP={}, RxDup={:.2}%, TxErrCca={:.2}%, spread={}ms, ack_dropped={})",
+        m2.mrp_retransmissions,
+        m2.rx_duplicated_pct(),
+        m2.tx_err_cca_pct(),
+        m2.max_4bulb_spread_us / 1_000,
+        m2.hal_stats.ack_dropped_by_csma
+    );
+}

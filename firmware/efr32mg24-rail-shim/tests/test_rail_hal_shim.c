@@ -123,6 +123,83 @@ static size_t cb_rx_last_len = 0u;
 static uint64_t cb_rx_last_end_us = 0u;
 static int cb_rx_abort_calls = 0;
 
+/* SIM-02: NVIC priority tracking + opt-in CSMA/PROTIMER preemption simulation.
+ * Disabled by default (`mock_csma_sim_enabled = false`) so existing tests run
+ * identically without behavioral changes. */
+static uint32_t mock_irq_priority[MOCK_IRQ_COUNT];
+static int mock_irq_set_count[MOCK_IRQ_COUNT];
+static int mock_irq_set_total_calls = 0;
+
+static bool mock_csma_sim_enabled = false;
+static bool mock_csma_pending = false;
+static uint64_t mock_csma_complete_us = 0ULL;
+static uint32_t mock_csma_backoff_us = 1280u;
+static bool mock_csma_starved_by_nvic = false;
+static int mock_csma_completed_ok = 0;
+
+static void reset_nvic_and_csma_mocks(void)
+{
+    /* Native EFR32MG24 RAIL NVIC hierarchy (lower value = higher preemption priority):
+     * FRC_PRI_IRQn / PROTIMER_IRQn / RAC_SEQ_IRQn / SYNTH_IRQn sit at priority 1,
+     * strictly above FRC_IRQn / MODEM_IRQn / RAC_RSM_IRQn / BUFC_IRQn / AGC_IRQn (priority 2).
+     * Peripheral UART/LDMA IRQs start at default reset priority 0 before rail_hal_init()
+     * lowers them to priority 4. */
+    mock_irq_priority[FRC_PRI_IRQn] = 1u;
+    mock_irq_priority[FRC_IRQn] = 2u;
+    mock_irq_priority[MODEM_IRQn] = 2u;
+    mock_irq_priority[RAC_SEQ_IRQn] = 1u;
+    mock_irq_priority[RAC_RSM_IRQn] = 2u;
+    mock_irq_priority[BUFC_IRQn] = 2u;
+    mock_irq_priority[PROTIMER_IRQn] = 1u;
+    mock_irq_priority[SYNTH_IRQn] = 1u;
+    mock_irq_priority[AGC_IRQn] = 2u;
+    mock_irq_priority[LDMA_IRQn] = 0u;
+    mock_irq_priority[EUSART0_RX_IRQn] = 0u;
+    mock_irq_priority[EUSART0_TX_IRQn] = 0u;
+
+    memset(mock_irq_set_count, 0, sizeof(mock_irq_set_count));
+    mock_irq_set_total_calls = 0;
+
+    mock_csma_sim_enabled = false;
+    mock_csma_pending = false;
+    mock_csma_complete_us = 0ULL;
+    mock_csma_backoff_us = 1280u;
+    mock_csma_starved_by_nvic = false;
+    mock_csma_completed_ok = 0;
+}
+
+static bool mock_nvic_rail_hierarchy_intact(void)
+{
+    return (mock_irq_priority[FRC_PRI_IRQn] < mock_irq_priority[FRC_IRQn])
+        && (mock_irq_priority[FRC_PRI_IRQn] < mock_irq_priority[MODEM_IRQn])
+        && (mock_irq_priority[PROTIMER_IRQn] < mock_irq_priority[FRC_IRQn])
+        && (mock_irq_priority[PROTIMER_IRQn] < mock_irq_priority[MODEM_IRQn])
+        && (mock_irq_priority[LDMA_IRQn] > mock_irq_priority[FRC_IRQn])
+        && (mock_irq_priority[EUSART0_RX_IRQn] > mock_irq_priority[FRC_IRQn])
+        && (mock_irq_priority[EUSART0_TX_IRQn] > mock_irq_priority[FRC_IRQn]);
+}
+
+static void mock_sim_advance_and_deliver(uint32_t delta_us, bool rx_burst_active)
+{
+    mock_time_us += delta_us;
+    if (!mock_csma_sim_enabled || !mock_csma_pending) {
+        return;
+    }
+    if (rx_burst_active && !mock_nvic_rail_hierarchy_intact()) {
+        /* Flattened RAIL IRQs prevent PROTIMER_IRQn / FRC_PRI_IRQn from preempting
+         * FRC_IRQn / MODEM_IRQn during RX bursts, starving CSMA completion. */
+        mock_csma_starved_by_nvic = true;
+        return;
+    }
+    if ((uint64_t)mock_time_us >= mock_csma_complete_us) {
+        mock_csma_pending = false;
+        mock_csma_completed_ok++;
+        if (mock_registered_cb != NULL) {
+            mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+        }
+    }
+}
+
 static void reset_mocks(void)
 {
     mock_atomic_depth = 0;
@@ -218,11 +295,21 @@ static void reset_mocks(void)
     cb_rx_last_len = 0u;
     cb_rx_last_end_us = 0u;
     cb_rx_abort_calls = 0;
+
+    reset_nvic_and_csma_mocks();
 }
 
 /* ---------------------------------------------------------------------------
- * Mock RAIL / PA / SE implementations
+ * Mock RAIL / PA / SE / NVIC implementations
  * --------------------------------------------------------------------------- */
+
+void sl_interrupt_manager_set_irq_priority(IRQn_Type irqn, uint32_t priority)
+{
+    assert((int)irqn >= 0 && (int)irqn < (int)MOCK_IRQ_COUNT);
+    mock_irq_priority[irqn] = priority;
+    mock_irq_set_count[irqn]++;
+    mock_irq_set_total_calls++;
+}
 
 RAIL_Handle_t RAIL_Init(RAIL_Config_t *railCfg, void *cb)
 {
@@ -301,6 +388,9 @@ RAIL_Status_t RAIL_StopTx(RAIL_Handle_t handle, RAIL_StopMode_t mode)
     mock_last_stop_tx_mode = mode;
     if ((mode & RAIL_STOP_MODE_ACTIVE) != 0u && (mock_radio_state & RAIL_RF_STATE_TX) != 0u) {
         mock_radio_state = RAIL_RF_STATE_RX;
+    }
+    if (mock_csma_sim_enabled && (mode & (RAIL_STOP_MODE_ACTIVE | RAIL_STOP_MODE_PENDING)) != 0u) {
+        mock_csma_pending = false;
     }
     return RAIL_STATUS_NO_ERROR;
 }
@@ -438,6 +528,11 @@ RAIL_Status_t RAIL_StartCcaCsmaTx(
         mock_last_csma_cfg = *csmaConfig;
     }
     mock_start_csma_tx_calls++;
+    if (mock_csma_sim_enabled) {
+        mock_csma_pending = true;
+        mock_csma_complete_us = (uint64_t)mock_time_us + mock_csma_backoff_us;
+        mock_csma_starved_by_nvic = false;
+    }
     return RAIL_STATUS_NO_ERROR;
 }
 
@@ -674,12 +769,13 @@ static void test_a_init_configures_pa_and_tx_power(void)
     assert(mock_config_tx_power_last_cfg == &g_mock_pa_cfg);
     assert(mock_set_tx_power_dbm_calls == 1);
     assert(mock_set_tx_power_dbm_last == 80); /* 8 dBm = 80 deci-dBm */
-    assert(mock_config_cca_mode_calls == 1
-           && mock_last_cca_mode == RAIL_IEEE802154_CCA_MODE_SIGNAL_AND_RSSI);
+    /* Found on real ZBT-2 hardware (2026-12-05): Keep default RSSI CCA mode
+     * and STORE_CRC-only RX options (no FAST_RX2RX) for rock-solid CSMA/TX. */
+    assert(mock_config_cca_mode_calls == 0);
     assert(mock_calibrate_calls == 1 && mock_calibrate_last_force == RAIL_CAL_ALL_PENDING);
     assert(mock_config_rx_options_calls == 1
-           && mock_last_rx_options_mask == (RAIL_RX_OPTION_STORE_CRC | RAIL_RX_OPTION_FAST_RX2RX)
-           && mock_last_rx_options_val == (RAIL_RX_OPTION_STORE_CRC | RAIL_RX_OPTION_FAST_RX2RX));
+           && mock_last_rx_options_mask == RAIL_RX_OPTION_STORE_CRC
+           && mock_last_rx_options_val == RAIL_RX_OPTION_STORE_CRC);
     assert(mock_atomic_depth == 0);
 
     /* Failure in RAIL_ConfigTxPower must fail init. */
@@ -1420,30 +1516,12 @@ static void test_s_ack_abort_tx_and_csma_preemption(void)
     assert(g_host_tx_in_flight == true);
     mock_radio_state = RAIL_RF_STATE_TX;
 
-    /* 2. Found on real ZBT-2 hardware (2026-12-05): When a 192 us Enh-Ack fires
-     *    while host CSMA is paused in backoff (NOT TX_ACTIVE), preempt via
-     *    RAIL_StopTx(ACTIVE | PENDING) (never PENDING alone, never RAIL_Idle),
-     *    report RAIL_HAL_TX_COMPLETE_PREEMPTED, and swallow deferred TX_ABORTED. */
+    /* 2. Found on real ZBT-2 hardware (2026-12-05): Return RADIO_BUSY cleanly
+     *    when g_host_tx_in_flight is true instead of calling RAIL_StopTx inside
+     *    the RX EOF ISR (keeps host TX FIFO intact and avoids RX/TX state races). */
     int idle_before = mock_idle_calls;
-    int stop_before = mock_stop_tx_calls;
-    assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_OK);
+    assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_ERR_RADIO_BUSY);
     assert(mock_idle_calls == idle_before);
-    assert(mock_stop_tx_calls == stop_before + 1);
-    assert(mock_last_stop_tx_mode == (RAIL_STOP_MODE_ACTIVE | RAIL_STOP_MODE_PENDING));
-    assert(g_host_tx_in_flight == false);
-    assert(g_ack_tx_in_flight == true);
-    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_PREEMPTED);
-    /* Deferred TX_ABORTED from StopTx must NOT clear g_ack_tx_in_flight. */
-    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_ABORTED);
-    assert(g_ack_tx_in_flight == true);
-    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
-    assert(g_ack_tx_in_flight == false);
-
-    /* 2a. If host TX is actively transmitting on air (TX_ACTIVE), ACK returns RADIO_BUSY. */
-    mock_radio_state = RAIL_RF_STATE_RX;
-    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
-    mock_radio_state = RAIL_RF_STATE_TX_ACTIVE;
-    assert(rail_hal_transmit_at(now + 300u, frame, sizeof(frame)) == RAIL_HAL_ERR_RADIO_BUSY);
     assert(g_host_tx_in_flight == true);
     assert(g_ack_tx_in_flight == false);
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
@@ -1543,6 +1621,314 @@ static void test_u_radioaes_mask_warmup_and_single_tx_fifo_write(void)
     printf("[PASS] test_u_radioaes_mask_warmup_and_single_tx_fifo_write\n");
 }
 
+static void test_v_nvic_flattening_starves_csma_until_65ms_watchdog_fault(void)
+{
+    /* SIM-02: Prove rail_hal_init() never flattens RAIL internal IRQs (FRC_PRI..AGC),
+     * only sets LDMA/EUSART0=4; and fault-injecting flattened RAIL IRQs starves
+     * CSMA/PROTIMER during RX bursts until the 65 ms host TX watchdog fires COMPLETE_FAULT. */
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 8) == RAIL_HAL_OK);
+
+    /* 1. Verify rail_hal_init() never touched any RAIL internal IRQ (FRC_PRI_IRQn..AGC_IRQn). */
+    for (int irq = (int)FRC_PRI_IRQn; irq <= (int)AGC_IRQn; irq++) {
+        assert(mock_irq_set_count[irq] == 0);
+    }
+    assert(mock_irq_set_total_calls == 3);
+    assert(mock_irq_set_count[LDMA_IRQn] == 1 && mock_irq_priority[LDMA_IRQn] == 4u);
+    assert(mock_irq_set_count[EUSART0_RX_IRQn] == 1 && mock_irq_priority[EUSART0_RX_IRQn] == 4u);
+    assert(mock_irq_set_count[EUSART0_TX_IRQn] == 1 && mock_irq_priority[EUSART0_TX_IRQn] == 4u);
+    assert(mock_nvic_rail_hierarchy_intact() == true);
+
+    /* 2. Fault-inject flattened RAIL IRQs (all set to priority 2 -> no preemption). */
+    for (int irq = (int)FRC_PRI_IRQn; irq <= (int)AGC_IRQn; irq++) {
+        sl_interrupt_manager_set_irq_priority((IRQn_Type)irq, 2u);
+    }
+    assert(mock_nvic_rail_hierarchy_intact() == false);
+
+    mock_csma_sim_enabled = true;
+    mock_csma_backoff_us = 1280u;
+    mock_rx_pkt_buf[0] = 5u;
+    mock_rx_pkt_buf[1] = 0x02u;
+    mock_rx_pkt_buf[2] = 0x00u;
+    mock_rx_pkt_buf[3] = 0x11u;
+    mock_rx_pkt_buf[4] = 0xAAu;
+    mock_rx_pkt_buf[5] = 0xBBu;
+    mock_rx_pkt_len = 6u;
+
+    const uint8_t frame[5] = { 0x61u, 0x88u, 0x01u, 0x11u, 0x22u };
+    const rail_hal_csma_t csma = { .max_backoffs = 4u, .min_be = 3u, .max_be = 5u, .cca_enabled = true };
+
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    assert(g_host_tx_in_flight == true);
+    assert(mock_csma_pending == true);
+
+    /* Simulate 65 ms of continuous RX bursts starving CSMA/PROTIMER. */
+    for (int ms = 0; ms < 65; ms++) {
+        mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+        mock_sim_advance_and_deliver(500u, true);
+        mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+        mock_sim_advance_and_deliver(500u, true);
+        /* Even at exact 65000 us boundary (ms == 64), now == deadline (not >), still IN_FLIGHT. */
+        assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    }
+    assert(mock_csma_starved_by_nvic == true);
+    assert(mock_csma_completed_ok == 0);
+    assert(g_host_tx_in_flight == true);
+
+    /* Advancing 1 us past 65000 us triggers the 65 ms host TX watchdog -> COMPLETE_FAULT. */
+    mock_sim_advance_and_deliver(1u, true);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_FAULT);
+    assert(g_host_tx_in_flight == false);
+    assert(mock_csma_pending == false);
+    assert(mock_stop_tx_calls == 1);
+    assert(mock_last_stop_tx_mode == (RAIL_STOP_MODE_ACTIVE | RAIL_STOP_MODE_PENDING));
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_v_nvic_flattening_starves_csma_until_65ms_watchdog_fault\n");
+}
+
+static void test_w_250_back_to_back_tx_rx_bursts_zero_watchdog_zero_flattening(void)
+{
+    /* SIM-02: 250 back-to-back CSMA TX + overlapping RX bursts + scheduled ACKs with
+     * intact NVIC hierarchy -> 250/250 OK, 0 watchdog faults, 0 RAIL IRQ flattening. */
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 8) == RAIL_HAL_OK);
+    assert(mock_nvic_rail_hierarchy_intact() == true);
+    assert(mock_irq_set_total_calls == 3);
+
+    mock_csma_sim_enabled = true;
+    mock_rx_pkt_buf[0] = 5u;
+    mock_rx_pkt_buf[1] = 0x02u;
+    mock_rx_pkt_buf[2] = 0x00u;
+    mock_rx_pkt_buf[3] = 0x55u;
+    mock_rx_pkt_buf[4] = 0xAAu;
+    mock_rx_pkt_buf[5] = 0xBBu;
+    mock_rx_pkt_len = 6u;
+
+    const uint8_t frame[5] = { 0x61u, 0x88u, 0x02u, 0x33u, 0x44u };
+    const uint8_t ack[5] = { 0x02u, 0x00u, 0x55u, 0x00u, 0x00u };
+    const rail_hal_csma_t csma = { .max_backoffs = 4u, .min_be = 3u, .max_be = 5u, .cca_enabled = true };
+
+    int ok_count = 0;
+    int watchdog_faults = 0;
+
+    for (int i = 0; i < 250; i++) {
+        /* Vary CSMA backoff across 640..3200 us while overlapping RX bursts run. */
+        mock_csma_backoff_us = (uint32_t)(640u + ((uint32_t)(i % 9) * 320u));
+        mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
+        assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+        assert(g_host_tx_in_flight == true);
+
+        /* Overlapping RX burst while CSMA TX is in backoff. */
+        mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+        mock_sim_advance_and_deliver(320u, true);
+        mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+
+        /* Advance past CSMA backoff; intact NVIC allows PROTIMER/FRC_PRI preemption. */
+        mock_sim_advance_and_deliver(mock_csma_backoff_us, true);
+        rail_hal_tx_poll_t poll = rail_hal_poll_tx_complete();
+        if (poll == RAIL_HAL_TX_COMPLETE_OK) {
+            ok_count++;
+        } else if (poll == RAIL_HAL_TX_COMPLETE_FAULT) {
+            watchdog_faults++;
+        } else {
+            assert(0 && "Unexpected TX poll state during 250-burst stress loop");
+        }
+        assert(g_host_tx_in_flight == false);
+
+        /* Follow with an RX frame + 192 us scheduled ACK TX. */
+        mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+        mock_sim_advance_and_deliver(200u, false);
+        mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+        uint64_t now = rail_hal_now_us();
+        assert(rail_hal_transmit_at(now + 192u, ack, sizeof(ack)) == RAIL_HAL_OK);
+        assert(g_ack_tx_in_flight == true);
+        mock_sim_advance_and_deliver(220u, false);
+        mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+        assert(g_ack_tx_in_flight == false);
+    }
+
+    assert(ok_count == 250);
+    assert(mock_csma_completed_ok == 250);
+    assert(watchdog_faults == 0);
+    assert(mock_stop_tx_calls == 0);
+    assert(mock_nvic_rail_hierarchy_intact() == true);
+    assert(mock_irq_set_total_calls == 3);
+    for (int irq = (int)FRC_PRI_IRQn; irq <= (int)AGC_IRQn; irq++) {
+        assert(mock_irq_set_count[irq] == 0);
+    }
+    assert(g_host_tx_in_flight == false);
+    assert(g_ack_tx_in_flight == false);
+    assert(g_rx_in_progress == false);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_w_250_back_to_back_tx_rx_bursts_zero_watchdog_zero_flattening\n");
+}
+
+static void test_x_cca_rssi_rx_deferral_5ms_and_256_cycles(void)
+{
+    /* SIM-08: Verify default RSSI CCA mode, STORE_CRC-only (no FAST_RX2RX) across
+     * channel hops, exact 5 ms g_rx_in_progress watchdog boundary (5000 vs 5001 us),
+     * all 4 RX termination events, exact 65 ms host TX watchdog boundary (< 80 ms
+     * ASYNC_TX_PRE_CSMA_DEADLINE_US), and 256 mixed RX/TX cycles with zero stuck flags
+     * or config drift. */
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 8) == RAIL_HAL_OK);
+
+    /* 1. Default RSSI CCA mode (never overridden) & STORE_CRC-only (no FAST_RX2RX). */
+    assert(mock_config_cca_mode_calls == 0);
+    assert(mock_config_rx_options_calls == 1);
+    assert(mock_last_rx_options_mask == RAIL_RX_OPTION_STORE_CRC);
+    assert(mock_last_rx_options_val == RAIL_RX_OPTION_STORE_CRC);
+    assert((mock_last_rx_options_val & RAIL_RX_OPTION_FAST_RX2RX) == 0u);
+
+    /* Hop across all 16 IEEE 802.15.4 channels (11..26) -> zero config drift. */
+    for (uint8_t ch = 11u; ch <= 26u; ch++) {
+        rail_hal_set_channel(ch);
+    }
+    assert(mock_config_cca_mode_calls == 0);
+    assert(mock_config_rx_options_calls == 1);
+    assert(mock_last_rx_options_val == RAIL_RX_OPTION_STORE_CRC);
+
+    const uint8_t frame[5] = { 0x61u, 0x88u, 0x03u, 0x55u, 0x66u };
+    const uint8_t ack[5] = { 0x02u, 0x00u, 0x03u, 0x00u, 0x00u };
+    const rail_hal_csma_t csma = { .max_backoffs = 4u, .min_be = 3u, .max_be = 5u, .cca_enabled = true };
+
+    mock_rx_pkt_buf[0] = 5u;
+    mock_rx_pkt_buf[1] = 0x02u;
+    mock_rx_pkt_buf[2] = 0x00u;
+    mock_rx_pkt_buf[3] = 0x03u;
+    mock_rx_pkt_buf[4] = 0xAAu;
+    mock_rx_pkt_buf[5] = 0xBBu;
+    mock_rx_pkt_len = 6u;
+
+    /* 2. Exact 5 ms g_rx_in_progress watchdog boundary: 5000 us stays BUSY, 5001 us auto-clears. */
+    assert(RAIL_HAL_RX_IN_PROGRESS_WATCHDOG_US == 5000ULL);
+
+    /* 2a. Unscheduled CSMA TX boundary check. */
+    mock_time_us = 20000u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    assert(g_rx_in_progress == true);
+    assert(g_rx_start_us == 19840ULL);
+
+    mock_time_us = (RAIL_Time_t)(g_rx_start_us + 5000ULL);
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_ERR_RADIO_BUSY);
+    assert(g_rx_in_progress == true);
+
+    mock_time_us = (RAIL_Time_t)(g_rx_start_us + 5001ULL);
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    assert(g_rx_in_progress == false);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_OK);
+
+    /* 2b. Immediate TX boundary check (5000 vs 5001 us). */
+    mock_time_us = 40000u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    assert(g_rx_in_progress == true);
+
+    mock_time_us = (RAIL_Time_t)(g_rx_start_us + 5000ULL);
+    assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_ERR_RADIO_BUSY);
+    assert(g_rx_in_progress == true);
+
+    mock_time_us = (RAIL_Time_t)(g_rx_start_us + 5001ULL);
+    assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_OK);
+    assert(g_rx_in_progress == false);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_OK);
+
+    /* 3. All 4 RX termination events clear g_rx_in_progress and unblock deferred TX. */
+    const RAIL_Events_t rx_term_events[4] = {
+        RAIL_EVENT_RX_PACKET_RECEIVED,
+        RAIL_EVENT_RX_PACKET_ABORTED,
+        RAIL_EVENT_RX_FRAME_ERROR,
+        RAIL_EVENT_RX_FIFO_OVERFLOW,
+    };
+    for (int e = 0; e < 4; e++) {
+        mock_time_us += 1000u;
+        mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+        assert(g_rx_in_progress == true);
+        assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_ERR_RADIO_BUSY);
+        mock_registered_cb(g_rail_handle, rx_term_events[e]);
+        assert(g_rx_in_progress == false);
+        assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+        mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+        assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_OK);
+    }
+
+    /* 4. Exact 65 ms host TX watchdog boundary (< 80 ms ASYNC_TX_PRE_CSMA_DEADLINE_US). */
+    assert(RAIL_HAL_HOST_TX_WATCHDOG_US == 65000ULL);
+    assert(RAIL_HAL_HOST_TX_WATCHDOG_US < 80000ULL);
+    mock_time_us = 100000u;
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    assert(g_host_tx_in_flight == true);
+    mock_time_us = 100000u + 65000u;
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    assert(g_host_tx_in_flight == true);
+    mock_time_us = 100000u + 65001u;
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_FAULT);
+    assert(g_host_tx_in_flight == false);
+
+    /* 5. 256 mixed RX/TX cycles across channels with zero stuck flags or config drift. */
+    for (int i = 0; i < 256; i++) {
+        rail_hal_set_channel((uint8_t)(11u + (uint8_t)(i % 16)));
+        mock_time_us += 500u;
+        mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
+
+        mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+        assert(g_rx_in_progress == true);
+        /* Unscheduled TX must defer while RX is in progress. */
+        assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_ERR_RADIO_BUSY);
+
+        if ((i % 17) == 0) {
+            /* Exercise 5 ms stuck-RX watchdog recovery mid-stream. */
+            mock_time_us = (RAIL_Time_t)(g_rx_start_us + 5001ULL);
+        } else {
+            mock_time_us += 250u;
+            mock_registered_cb(g_rail_handle, rx_term_events[i % 4]);
+            assert(g_rx_in_progress == false);
+        }
+
+        if ((i % 3) == 0) {
+            assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+            assert(g_rx_in_progress == false);
+            mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+            assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_OK);
+        } else if ((i % 3) == 1) {
+            assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_OK);
+            assert(g_rx_in_progress == false);
+            mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+            assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_OK);
+        } else {
+            /* Ensure g_rx_in_progress cleared if we took the watchdog path before ACK TX. */
+            if (g_rx_in_progress) {
+                assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_OK);
+                mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+                assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_OK);
+            }
+            uint64_t now = rail_hal_now_us();
+            assert(rail_hal_transmit_at(now + 192u, ack, sizeof(ack)) == RAIL_HAL_OK);
+            mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+            assert(g_ack_tx_in_flight == false);
+        }
+    }
+
+    assert(g_rx_in_progress == false);
+    assert(g_host_tx_in_flight == false);
+    assert(g_ack_tx_in_flight == false);
+    assert(g_bcmatch_fired == false);
+    assert(g_bcmatch_stage == 0u);
+    assert(mock_config_cca_mode_calls == 0);
+    assert(mock_config_rx_options_calls == 1);
+    assert(mock_last_rx_options_val == RAIL_RX_OPTION_STORE_CRC);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_x_cca_rssi_rx_deferral_5ms_and_256_cycles\n");
+}
+
 int main(void)
 {
     test_a_init_configures_pa_and_tx_power();
@@ -1566,6 +1952,9 @@ int main(void)
     test_s_ack_abort_tx_and_csma_preemption();
     test_t_single_cca_scheduled_tx_rssi_and_abort_tx();
     test_u_radioaes_mask_warmup_and_single_tx_fifo_write();
-    printf("ALL 21 C99 REGRESSION TESTS PASSED\n");
+    test_v_nvic_flattening_starves_csma_until_65ms_watchdog_fault();
+    test_w_250_back_to_back_tx_rx_bursts_zero_watchdog_zero_flattening();
+    test_x_cca_rssi_rx_deferral_5ms_and_256_cycles();
+    printf("ALL 24 C99 REGRESSION TESTS PASSED\n");
     return 0;
 }

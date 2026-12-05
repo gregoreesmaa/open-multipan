@@ -2,7 +2,11 @@
 #define SL_IOSTREAM_EUSART_VCOM_CONFIG_H
 
 #define SL_IOSTREAM_EUSART_VCOM_ENABLE_HIGH_FREQUENCY        1
-#define SL_IOSTREAM_EUSART_VCOM_BAUDRATE                     2000000
+/* Found on real ZBT-2 hardware (2026-12-05): With FLOW_CTRL_NONE, 2000000 bps
+ * fills EUSART0's 16 B HW RX FIFO in 80 us (< 100-150 us RAIL ISR), causing
+ * intermittent RXOF -> Handle radio frame failed: Parse & 5 s radio tx timeout.
+ * 460800 bps gives 347 us FIFO margin (>2.3x headroom, 0 overruns). */
+#define SL_IOSTREAM_EUSART_VCOM_BAUDRATE                     460800
 #define SL_IOSTREAM_EUSART_VCOM_PARITY                       SL_IOSTREAM_EUSART_UART_NO_PARITY
 #define SL_IOSTREAM_EUSART_VCOM_STOP_BITS                    SL_IOSTREAM_EUSART_UART_STOP_BITS_1
 #define SL_IOSTREAM_EUSART_VCOM_FLOW_CONTROL_TYPE            SL_IOSTREAM_EUSART_UART_FLOW_CTRL_NONE

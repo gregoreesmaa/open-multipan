@@ -23,6 +23,25 @@ typedef struct {
 extern DEVINFO_TypeDef g_mock_devinfo;
 #define DEVINFO (&g_mock_devinfo)
 
+/* ---- sl_interrupt_manager.h (NVIC IRQ numbers & priority config) ---- */
+typedef enum {
+    FRC_PRI_IRQn = 0,
+    FRC_IRQn = 1,
+    MODEM_IRQn = 2,
+    RAC_SEQ_IRQn = 3,
+    RAC_RSM_IRQn = 4,
+    BUFC_IRQn = 5,
+    PROTIMER_IRQn = 6,
+    SYNTH_IRQn = 7,
+    AGC_IRQn = 8,
+    LDMA_IRQn = 9,
+    EUSART0_RX_IRQn = 10,
+    EUSART0_TX_IRQn = 11,
+    MOCK_IRQ_COUNT = 12,
+} IRQn_Type;
+
+void sl_interrupt_manager_set_irq_priority(IRQn_Type irqn, uint32_t priority);
+
 /* ---- rail.h / rail_types.h ---- */
 typedef void *RAIL_Handle_t;
 typedef uint32_t RAIL_Time_t;

@@ -191,7 +191,7 @@ require_cfg("SL_STACK_SIZE", "\"8192\"")
 require_cfg("SL_HEAP_SIZE", "\"0\"")
 require_cfg("SL_CLOCK_MANAGER_HFXO_FREQ", "\"39000000\"")
 require_cfg("SL_CLOCK_MANAGER_HFXO_CTUNE", "\"108\"")
-require_cfg("SL_IOSTREAM_EUSART_VCOM_BAUDRATE", "\"2000000\"")
+require_cfg("SL_IOSTREAM_EUSART_VCOM_BAUDRATE", "\"460800\"")
 require_cfg("SL_IOSTREAM_EUSART_VCOM_RX_BUFFER_SIZE", "\"2048\"")
 require_cfg("CORE_ATOMIC_BASE_PRIORITY_LEVEL", "\"1\"")
 require_cfg("SL_IOSTREAM_EUSART_VCOM_FLOW_CONTROL_TYPE", "SL_IOSTREAM_EUSART_UART_FLOW_CTRL_NONE")
@@ -210,7 +210,7 @@ if not sdk_m or not gbl_m or sdk_m.group(1) != gbl_m.group(1):
     raise SystemExit(f"SDK version mismatch between SLCP ({sdk_m and sdk_m.group(1)}) and build_gbl.sh ({gbl_m and gbl_m.group(1)})")
 
 for macro, val in [
-    ("SL_IOSTREAM_EUSART_VCOM_BAUDRATE", "2000000"),
+    ("SL_IOSTREAM_EUSART_VCOM_BAUDRATE", "460800"),
     ("SL_IOSTREAM_EUSART_VCOM_RX_BUFFER_SIZE", "2048"),
     ("SL_IOSTREAM_EUSART_VCOM_FLOW_CONTROL_TYPE", "SL_IOSTREAM_EUSART_UART_FLOW_CTRL_NONE"),
     ("SL_IOSTREAM_EUSART_VCOM_CONVERT_BY_DEFAULT_LF_TO_CRLF", "0"),

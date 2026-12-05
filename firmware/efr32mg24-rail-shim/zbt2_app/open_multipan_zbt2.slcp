@@ -68,7 +68,7 @@ configuration:
   - name: SL_HEAP_SIZE
     value: "0"
   - name: SL_IOSTREAM_EUSART_VCOM_BAUDRATE
-    value: "2000000"
+    value: "460800"
   - name: SL_IOSTREAM_EUSART_VCOM_FLOW_CONTROL_TYPE
     value: SL_IOSTREAM_EUSART_UART_FLOW_CTRL_NONE
   - name: SL_IOSTREAM_EUSART_VCOM_RX_BUFFER_SIZE
