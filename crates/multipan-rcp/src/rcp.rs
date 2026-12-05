@@ -5720,4 +5720,106 @@ mod tests {
         assert!(s2.is_some());
         assert_eq!(rcp2.hal().tx_attempts, 2);
     }
+
+    #[test]
+    fn radio_busy_requeue_front_full_emits_cca_failure_never_silently_drops() {
+        // Found on real ZBT-2 hardware (2026-12-05): When an async HAL returns
+        // `HalError::RadioBusy` while the arbiter queue is already full, silently
+        // discarding `req` (`let _ = requeue_front(req)`) omits Spinel `LastStatus`
+        // and stalls `otbr-agent` into a 2 s `radio tx timeout` -> `RCP recovery`.
+        // Verify `SPINEL_STATUS_CCA_FAILURE` is emitted immediately instead.
+        struct AsyncRadioBusyHal {
+            now_us: u64,
+            pending_err: Option<Result<(), HalError>>,
+        }
+        impl RadioHal for AsyncRadioBusyHal {
+            const ASYNC_TX: bool = true;
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _ch: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _f: &[u8]) -> Result<(), HalError> {
+                self.pending_err = Some(Err(HalError::RadioBusy));
+                Ok(())
+            }
+            fn transmit_at(&mut self, _t: u64, _f: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn poll_tx_complete(&mut self) -> Option<Result<(), HalError>> {
+                self.pending_err.take()
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(AsyncRadioBusyHal {
+            now_us: 10_000,
+            pending_err: None,
+        });
+        let raw_psdu = [0x41u8, 0x88, 0x05, 0x34, 0x12, 0xFF, 0xFF, 0xAA, 0xBB];
+        // Enqueue first frame (tid 9) and launch it into async TX.
+        rcp.arbiter_mut()
+            .enqueue_raw_with_meta_and_retries(
+                Iid::Thread,
+                TxPriority::Normal,
+                &raw_psdu,
+                None,
+                9,
+                true,
+                4,
+                0,
+                false,
+                0,
+                0,
+            )
+            .unwrap();
+        let mut out = [0u8; MAX_SPINEL_PACKET_LEN];
+        let (o1, s1) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(
+            o1,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 9
+            }
+        ));
+        assert!(s1.is_none());
+
+        // Saturate `thread_normal` completely so `requeue_front` will return Err.
+        for tid in 1u8..=(DEFAULT_QUEUE_CAP as u8) {
+            rcp.arbiter_mut()
+                .enqueue_raw_with_meta_and_retries(
+                    Iid::Thread,
+                    TxPriority::Normal,
+                    &raw_psdu,
+                    None,
+                    tid & 0x0F,
+                    true,
+                    4,
+                    0,
+                    false,
+                    0,
+                    0,
+                )
+                .unwrap();
+        }
+
+        // Now async `poll_tx_complete()` reports `HalError::RadioBusy`. Because the
+        // queue is full, `requeue_front` fails and must emit `SPINEL_STATUS_CCA_FAILURE`
+        // for tid 9 (never silently dropping it).
+        let (o2, s2) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(
+            o2,
+            TxPollOutcome::ChannelAccessFailure {
+                iid: Iid::Thread,
+                tid: 9
+            }
+        ));
+        let n2 = s2.expect("full-queue RadioBusy must emit Spinel TX-done status");
+        let dec = decode_spinel_frame(&out[..n2]).unwrap();
+        assert_eq!(dec.header.iid, Iid::Thread);
+        assert_eq!(dec.header.tid, 9);
+        assert_eq!(dec.payload[0], SPINEL_STATUS_CCA_FAILURE);
+    }
 }
