@@ -520,11 +520,17 @@ unsafe extern "C" fn trampoline_rx_abort(ctx: *mut c_void) {
 // Static EFR32MG24 RCP runtime & C ABI entry points for `main_zbt2.c`
 // ---------------------------------------------------------------------------
 
-/// Capacity of the high-priority control/TX-done/reset UART TX ring (bytes).
-const UART_CTRL_TX_RING_CAP: usize = 2048;
+/// Total capacity of the single UART TX ring (bytes).
+/// Found on real ZBT-2 hardware (2026-12-05): Splitting into two independent
+/// `ByteRing`s caused `open_multipan_rcp_poll_uart_tx` to interleave control
+/// bytes into the middle of partially-drained HDLC RX frames! A single ring
+/// with a 2048 B reserved control watermark guarantees 0 HDLC interleaving
+/// while protecting control/TX-done frames from RX storms.
+const UART_TX_RING_CAP: usize = 8192;
 
-/// Capacity of the lower-priority `StreamRaw` RX notification UART TX ring (bytes).
-const UART_RX_TX_RING_CAP: usize = 6144;
+/// Maximum occupancy allowed when pushing unsolicited `StreamRaw` RX frames
+/// (leaves 2048 B strictly reserved for control replies and TX-done `LastStatus`).
+const UART_RX_TX_WATERMARK: usize = 6144;
 
 /// Default Spinel `SPINEL_STATUS_RESET_POWER_ON` (`112`) for legacy `open_multipan_rcp_init()`.
 const SPINEL_STATUS_RESET_POWER_ON: u8 = 112;
@@ -669,9 +675,7 @@ static RCP_STATE: SyncCell<MaybeUninit<MultipanRcp<Efr32RailHal, Efr32CryptoAccA
     SyncCell::new(MaybeUninit::uninit());
 static HDLC_RX_DECODER: SyncCell<MaybeUninit<HdlcDecoder<512>>> =
     SyncCell::new(MaybeUninit::uninit());
-static UART_CTRL_TX_RING: SyncCell<ByteRing<UART_CTRL_TX_RING_CAP>> =
-    SyncCell::new(ByteRing::new());
-static UART_RX_TX_RING: SyncCell<ByteRing<UART_RX_TX_RING_CAP>> = SyncCell::new(ByteRing::new());
+static UART_TX_RING: SyncCell<ByteRing<UART_TX_RING_CAP>> = SyncCell::new(ByteRing::new());
 static UART_TX_NON_EMPTY: AtomicBool = AtomicBool::new(false);
 
 /// Executes `f` inside a nested-safe Cortex-M33 PRIMASK interrupt critical section.
@@ -711,8 +715,17 @@ fn with_critical_section<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// HDLC-Lite encodes `spinel_frame` directly into `tx_ring` without a stack scratch buffer.
+/// When `is_rx_stream` is true, enforces `UART_RX_TX_WATERMARK` so unsolicited RX frames
+/// never exhaust the 2048 B control/TX-done reserve.
 #[inline]
-fn enqueue_spinel_hdlc<const N: usize>(tx_ring: &mut ByteRing<N>, spinel_frame: &[u8]) {
+fn enqueue_spinel_hdlc<const N: usize>(
+    tx_ring: &mut ByteRing<N>,
+    spinel_frame: &[u8],
+    is_rx_stream: bool,
+) {
+    if is_rx_stream && tx_ring.len >= UART_RX_TX_WATERMARK {
+        return;
+    }
     if tx_ring.push_hdlc_frame(spinel_frame) {
         UART_TX_NON_EMPTY.store(true, Ordering::Release);
     }
@@ -727,8 +740,7 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
         // SAFETY: Exclusive access is guaranteed by the PRIMASK critical section.
         unsafe {
             (*HDLC_RX_DECODER.get()).write(HdlcDecoder::new());
-            (*UART_CTRL_TX_RING.get()).clear();
-            (*UART_RX_TX_RING.get()).clear();
+            (*UART_TX_RING.get()).clear();
             UART_TX_NON_EMPTY.store(false, Ordering::Release);
 
             let rcp_slot = RCP_STATE.get();
@@ -746,7 +758,7 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
 
             // Proactive dual-IID `LAST_STATUS(RESET_*)` so otbr-agent / zigpy immediately
             // observe hardware reset cause on cold boot or watchdog recovery.
-            let ctrl_ring = &mut *UART_CTRL_TX_RING.get();
+            let tx_ring = &mut *UART_TX_RING.get();
             let mut reset_buf = [0u8; 16];
             if let Some(n) =
                 MultipanRcp::<Efr32RailHal, Efr32CryptoAccAes>::encode_reset_status_frame(
@@ -755,7 +767,7 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
                     &mut reset_buf,
                 )
             {
-                enqueue_spinel_hdlc(ctrl_ring, &reset_buf[..n]);
+                enqueue_spinel_hdlc(tx_ring, &reset_buf[..n], false);
             }
             if let Some(n) =
                 MultipanRcp::<Efr32RailHal, Efr32CryptoAccAes>::encode_reset_status_frame(
@@ -764,7 +776,7 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
                     &mut reset_buf,
                 )
             {
-                enqueue_spinel_hdlc(ctrl_ring, &reset_buf[..n]);
+                enqueue_spinel_hdlc(tx_ring, &reset_buf[..n], false);
             }
 
             RCP_INITIALIZED.store(true, Ordering::Release);
@@ -831,8 +843,8 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
                 Some(SpinelDispatchOutcome::Immediate(resp)) => resp,
                 Some(SpinelDispatchOutcome::NeedsTxSecurity(mut prepared)) => {
                     // Run ISR-preemptible RADIOAES CCM* with Cortex-M33 IRQs ENABLED.
-                    let enc_ok =
-                        prepared.encrypt_and_finalize_fcs::<Efr32CryptoAccAes>(Efr32RailHal::HW_FCS);
+                    let enc_ok = prepared
+                        .encrypt_and_finalize_fcs::<Efr32CryptoAccAes>(Efr32RailHal::HW_FCS);
                     with_critical_section(|| {
                         if !RCP_INITIALIZED.load(Ordering::Acquire) {
                             return None;
@@ -852,9 +864,9 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
             };
             if let Some(resp) = resp {
                 with_critical_section(|| {
-                    // SAFETY: PRIMASK critical section serializes `UART_CTRL_TX_RING` access.
-                    let ctrl_ring = unsafe { &mut *UART_CTRL_TX_RING.get() };
-                    enqueue_spinel_hdlc(ctrl_ring, resp.as_bytes());
+                    // SAFETY: PRIMASK critical section serializes `UART_TX_RING` access.
+                    let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+                    enqueue_spinel_hdlc(tx_ring, resp.as_bytes(), false);
                 });
             }
         }
@@ -881,14 +893,10 @@ pub extern "C" fn open_multipan_rcp_poll_uart_tx(out: *mut u8, max_len: usize) -
     // SAFETY: Caller guarantees `out` is valid for writes of `max_len` bytes.
     let dst = unsafe { slice::from_raw_parts_mut(out, max_len) };
     with_critical_section(|| {
-        // SAFETY: PRIMASK critical section serializes access to both TX rings.
-        let ctrl_ring = unsafe { &mut *UART_CTRL_TX_RING.get() };
-        let rx_ring = unsafe { &mut *UART_RX_TX_RING.get() };
-        let mut written = ctrl_ring.pop_slice(dst);
-        if written < dst.len() {
-            written += rx_ring.pop_slice(&mut dst[written..]);
-        }
-        UART_TX_NON_EMPTY.store(ctrl_ring.len > 0 || rx_ring.len > 0, Ordering::Release);
+        // SAFETY: PRIMASK critical section serializes access to `UART_TX_RING`.
+        let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+        let written = tx_ring.pop_slice(dst);
+        UART_TX_NON_EMPTY.store(tx_ring.len > 0, Ordering::Release);
         written
     })
 }
@@ -934,9 +942,9 @@ pub extern "C" fn open_multipan_rcp_tick() {
     });
     if let Some(n) = maybe_len {
         with_critical_section(|| {
-            // SAFETY: PRIMASK critical section serializes `UART_CTRL_TX_RING` access.
-            let ctrl_ring = unsafe { &mut *UART_CTRL_TX_RING.get() };
-            enqueue_spinel_hdlc(ctrl_ring, &spinel_buf[..n]);
+            // SAFETY: PRIMASK critical section serializes `UART_TX_RING` access.
+            let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+            enqueue_spinel_hdlc(tx_ring, &spinel_buf[..n], false);
         });
     }
 }
@@ -1028,11 +1036,11 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
     // SAFETY: `RCP_INITIALIZED` is true; RAIL IRQs are non-reentrant and
     // thread-mode callers hold PRIMASK while accessing `RCP_STATE`/`UART_RX_TX_RING`.
     let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-    let rx_ring = unsafe { &mut *UART_RX_TX_RING.get() };
+    let tx_ring = unsafe { &mut *UART_TX_RING.get() };
     let outcome = rcp.on_frame_received_with_rssi(bytes, rx_end_us, rssi_dbm, lqi);
     rcp.hal_mut().on_rx_frame_end();
     for pkt in outcome.iter_packets() {
-        enqueue_spinel_hdlc(rx_ring, pkt.as_bytes());
+        enqueue_spinel_hdlc(tx_ring, pkt.as_bytes(), true);
     }
     compiler_fence(Ordering::SeqCst);
 }

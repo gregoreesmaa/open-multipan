@@ -462,24 +462,6 @@ impl SpinelPacket {
         }
     }
 
-    #[inline]
-    fn from_raw_bytes(raw: &[u8]) -> Result<Self, SpinelError> {
-        if raw.len() > MAX_SPINEL_PACKET_LEN {
-            return Err(SpinelError::BufferTooSmall);
-        }
-        let mut pkt = Self::uninit();
-        // SAFETY: `raw.len() <= MAX_SPINEL_PACKET_LEN`, non-overlapping.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                raw.as_ptr(),
-                pkt.buf.as_mut_ptr().cast::<u8>(),
-                raw.len(),
-            );
-        }
-        pkt.len = raw.len() as u16;
-        Ok(pkt)
-    }
-
     /// Returns the encoded Spinel frame bytes.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
@@ -2080,52 +2062,6 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 .first()
                 .and_then(|&b| SpinelHeader::from_byte(b).ok())
                 .map_or((Iid::Thread, 0), |h| (h.iid, h.tid));
-
-            // Pipeline next queued TX launch on async hardware (`H::ASYNC_TX`) while the
-            // caller serializes `out_spinel` over UART DMA, overlapping hardware CCA+TX
-            // with UART framing. Any immediate sync error is staged into the now-empty
-            // `self.pending_tx_done` slot so `out_spinel` is never overwritten.
-            if H::ASYNC_TX && self.pending_ack_wait.is_none() && self.active_tx_req.is_none() {
-                let next_outcome = self.poll_tx_inner(self.rcp_ack_wait);
-                match next_outcome {
-                    TxPollOutcome::ChannelAccessFailure {
-                        iid: next_iid,
-                        tid: next_tid,
-                    } => {
-                        self.active_tx_req = None;
-                        let mut err_buf = [0u8; MAX_SPINEL_PACKET_LEN];
-                        if let Some(n) = self.write_tx_done_status(
-                            next_iid,
-                            next_tid,
-                            SPINEL_STATUS_CCA_FAILURE,
-                            &mut err_buf,
-                        ) {
-                            self.pending_tx_done = SpinelPacket::from_raw_bytes(&err_buf[..n]).ok();
-                        }
-                    }
-                    TxPollOutcome::HalError {
-                        iid: next_iid,
-                        tid: next_tid,
-                        err,
-                    } if !matches!(err, HalError::RadioBusy) => {
-                        self.active_tx_req = None;
-                        // Found on real ZBT-2 hardware (2026-12-05): OpenThread
-                        // `SubMac::HandleTransmitDone()` (`sub_mac.cpp:639`) calls
-                        // `OT_ASSERT(false)` (SIGABRT) on `SPINEL_STATUS_FAILURE`
-                        // (`OT_ERROR_FAILED`). Map all terminal TX HAL errors to
-                        // `SPINEL_STATUS_CCA_FAILURE` (`OT_ERROR_CHANNEL_ACCESS_FAILURE`).
-                        let status = SPINEL_STATUS_CCA_FAILURE;
-                        let mut err_buf = [0u8; MAX_SPINEL_PACKET_LEN];
-                        if let Some(n) =
-                            self.write_tx_done_status(next_iid, next_tid, status, &mut err_buf)
-                        {
-                            self.pending_tx_done = SpinelPacket::from_raw_bytes(&err_buf[..n]).ok();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
             return (TxPollOutcome::Transmitted { iid, tid }, Some(len));
         }
 
@@ -2228,7 +2164,26 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                                 }
                             }
                         } else if matches!(err, HalError::RadioBusy) {
-                            let _ = self.arbiter.requeue_front(req);
+                            // Found on real ZBT-2 hardware (2026-12-05): never silently
+                            // drop `req` if `requeue_front` fails (queue full); emit
+                            // `SPINEL_STATUS_CCA_FAILURE` so OTBR never hits a 2 s
+                            // `radio tx timeout` -> `RCP recovery`.
+                            if self.arbiter.requeue_front(req).is_err() {
+                                self.record_tx_header_metadata(&req);
+                                let written = self.write_tx_done_status(
+                                    req.iid,
+                                    req.tid,
+                                    SPINEL_STATUS_CCA_FAILURE,
+                                    out_spinel,
+                                );
+                                return (
+                                    TxPollOutcome::ChannelAccessFailure {
+                                        iid: req.iid,
+                                        tid: req.tid,
+                                    },
+                                    written,
+                                );
+                            }
                             return (
                                 TxPollOutcome::HalError {
                                     iid: req.iid,
