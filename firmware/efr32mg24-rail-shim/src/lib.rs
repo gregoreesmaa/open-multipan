@@ -28,7 +28,10 @@ use ieee802154_core::crc::{hdlc_fcs_update, HDLC_FCS_INIT};
 use ieee802154_core::spinel::{
     needs_escape, HdlcDecoder, Iid, HDLC_ESCAPE, HDLC_ESCAPE_XOR, HDLC_FLAG,
 };
-use multipan_rcp::{CsmaParams, HalError, MultipanRcp, RadioHal, RxOutcome, MAX_SPINEL_PACKET_LEN};
+use multipan_rcp::{
+    CsmaParams, HalError, MultipanRcp, RadioHal, RxOutcome, SpinelDispatchOutcome,
+    MAX_SPINEL_PACKET_LEN, SPINEL_STATUS_FAILURE,
+};
 
 #[cfg(not(test))]
 #[panic_handler]
@@ -810,15 +813,43 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
         offset += consumed;
 
         if let Some(Ok(spinel_frame)) = result {
-            let resp = with_critical_section(|| {
+            // Found on real ZBT-2 hardware (2026-12-05): Split secured PROP_STREAM_RAW TX
+            // so hardware RADIOAES CCM* (`sli_ccm_zigbee`) runs OUTSIDE `PRIMASK` (`cpsid i`).
+            // `sli_radioaes_acquire()` is ISR-preemptible via `sli_radioaes_save_state` /
+            // `sli_radioaes_restore_state`, keeping IRQ blackout <5 us so 192 us SIFS
+            // Enh-Ack ISRs are never delayed by host TX encryption.
+            let dispatch = with_critical_section(|| {
                 if !RCP_INITIALIZED.load(Ordering::Acquire) {
                     return None;
                 }
                 // SAFETY: `RCP_INITIALIZED` is true and PRIMASK critical section
                 // serializes access against RAIL radio ISRs.
                 let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-                rcp.handle_spinel_frame(spinel_frame).ok().flatten()
+                rcp.handle_spinel_frame_split(spinel_frame).ok()
             });
+            let resp = match dispatch {
+                Some(SpinelDispatchOutcome::Immediate(resp)) => resp,
+                Some(SpinelDispatchOutcome::NeedsTxSecurity(mut prepared)) => {
+                    // Run ISR-preemptible RADIOAES CCM* with Cortex-M33 IRQs ENABLED.
+                    let enc_ok =
+                        prepared.encrypt_and_finalize_fcs::<Efr32CryptoAccAes>(Efr32RailHal::HW_FCS);
+                    with_critical_section(|| {
+                        if !RCP_INITIALIZED.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        // SAFETY: `RCP_INITIALIZED` is true and PRIMASK critical section
+                        // serializes access against RAIL radio ISRs.
+                        let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
+                        if enc_ok {
+                            rcp.commit_prepared_stream_raw_tx(prepared).ok().flatten()
+                        } else {
+                            let (iid, tid) = prepared.iid_tid();
+                            rcp.build_status_reply(iid, tid, SPINEL_STATUS_FAILURE).ok()
+                        }
+                    })
+                }
+                None => None,
+            };
             if let Some(resp) = resp {
                 with_critical_section(|| {
                     // SAFETY: PRIMASK critical section serializes `UART_CTRL_TX_RING` access.
@@ -940,6 +971,7 @@ pub unsafe extern "C" fn open_multipan_on_rx_frame_start(_ctx: *mut c_void) {
 /// accessing `RCP_STATE`, so no `cpsid i` is needed here (avoiding global IRQ
 /// blackout on EUSART0 LDMA).
 #[no_mangle]
+#[cfg_attr(target_arch = "arm", link_section = "text_application_ram")]
 pub unsafe extern "C" fn open_multipan_on_header_prefix(
     _ctx: *mut c_void,
     prefix: *const u8,
@@ -975,6 +1007,7 @@ pub unsafe extern "C" fn open_multipan_on_header_prefix(
 /// accessing `RCP_STATE` and `UART_TX_RING`, so no `cpsid i` is needed here
 /// (avoiding 50-150 us global IRQ blackout on EUSART0 LDMA).
 #[no_mangle]
+#[cfg_attr(target_arch = "arm", link_section = "text_application_ram")]
 pub unsafe extern "C" fn open_multipan_on_frame_received(
     _ctx: *mut c_void,
     psdu: *const u8,

@@ -2725,6 +2725,197 @@ pub fn scenario_megascale_200_zigbee_200_thread() -> ScenarioMetrics {
     }
 }
 
+/// Scenario 11 (`OPT-18`): Adversarial Kitchen-Sink Coexistence Stress Test.
+///
+/// Combines concurrently on shared Channel 15:
+/// - A 10-fragment 1280 B Matter 6LoWPAN uplink burst (10 full-MTU IEEE 802.15.4-2015 frames)
+/// - A 20-bulb Zigbee scene OFF (with 2 wall-switch-offline bulbs + post-Groupcast verification sweep)
+/// - 5 Thread/Zigbee Sleepy End Device (SED) indirect polls
+/// - A protected Thread CSL window coinciding with the Zigbee Groupcast flush
+///
+/// Asserts 0 missed Enh-Acks, 0 CSL violations, 0 RF collisions, 100% online bulb delivery
+/// (18/18 online bulbs OFF), and clean bounded retry exhaustion for the 2 offline bulbs.
+pub fn scenario_adversarial_kitchen_sink() -> ScenarioMetrics {
+    let mut h = SimHarness::new();
+    h.zigbee_host.set_verification_sweep(true, 150_000, 25_000);
+
+    // 2 of the 20 Zigbee bulbs are wall-switch offline (0x1013, 0x1014).
+    h.bulbs[18].powered_off = true;
+    h.bulbs[19].powered_off = true;
+
+    h.step_to(10_000);
+
+    // 1. Fire 20-bulb Zigbee scene OFF inside the 100 ms coalescing window (t = 10..48 ms).
+    for (i, addr) in (0x1001u16..=0x1014u16).enumerate() {
+        let cmd_t = 10_000 + (i as u64) * 2_000;
+        assert!(
+            h.zigbee_host.command_light_on_off(addr, false, cmd_t),
+            "Zigbee bulb {addr:#06x} command must be accepted"
+        );
+    }
+
+    // 2. Schedule 10-fragment 1280 B Matter 6LoWPAN burst from Thread node 0 (t = 15..69 ms).
+    //    RFC 4944 FRAG1 (0xC5, 0x00 = 1280 B) + FRAGN (0xE5, 0x00) across 10 encrypted 2015 frames.
+    let frag_sender = h.thread_nodes[0].node_id();
+    let mut frag_t = 15_000u64;
+    for frag_idx in 0u8..10u8 {
+        let mut payload = [0u8; 88];
+        if frag_idx == 0 {
+            // FRAG1: dispatch=0b11000, datagram_size=1280 (0x0500), tag=0x1234
+            payload[0] = 0xC5;
+            payload[1] = 0x00;
+            payload[2] = 0x12;
+            payload[3] = 0x34;
+        } else {
+            // FRAGN: dispatch=0b11100, datagram_size=1280 (0x0500), tag=0x1234, offset
+            payload[0] = 0xE5;
+            payload[1] = 0x00;
+            payload[2] = 0x12;
+            payload[3] = 0x34;
+            payload[4] = frag_idx * 16;
+        }
+        for (j, b) in payload[5..].iter_mut().enumerate() {
+            *b = frag_idx.wrapping_mul(31).wrapping_add(j as u8);
+        }
+        let (seq, frame) = h.thread_nodes[0].build_uplink_frame(&payload);
+        h.schedule_device_tx(frag_t, frag_sender, frame, Some(seq));
+        frag_t += 6_000;
+    }
+
+    // 3. Schedule 5 Thread/Zigbee SED polls interleaved right after the 6LoWPAN burst (t = 75..95 ms).
+    let mut poll_t = 75_000u64;
+    for idx in 0..h.sleepy_devices.len() {
+        let sender = h.sleepy_devices[idx].node_id();
+        let (seq, frame) = h.sleepy_devices[idx].build_data_request();
+        h.schedule_device_tx(poll_t, sender, frame, Some(seq));
+        poll_t += 5_000;
+    }
+
+    // Advance through the 10-fragment 6LoWPAN burst and all 5 SED polls.
+    h.step_to(110_000);
+
+    // 4. Reserve a Thread CSL window [111_000, 121_000) right as the Zigbee coalescer flushes
+    //    at t = 110_000 so the Zigbee Groupcast defers cleanly behind the CSL window!
+    let csl_win_sp = h.thread_host.reserve_csl_window_spinel(111_000, 121_000);
+    h.send_host_spinel(HostPort::Thread, &csl_win_sp);
+    h.pump_bridge_to_rcp();
+    h.pump_bridge_to_hosts();
+
+    let zb_flush = h.zigbee_host.tick(110_000);
+    assert_eq!(
+        zb_flush.len(),
+        1,
+        "20-bulb scene must collapse into 1 APS Groupcast"
+    );
+    for f in &zb_flush {
+        h.send_host_spinel(HostPort::Zigbee, f);
+    }
+    h.pump_bridge_to_rcp();
+
+    // Schedule high-priority Thread CSL frame inside [111_000, 121_000) at t = 113_000.
+    let csl_target_ext = h.thread_nodes[1].ext_addr;
+    h.send_thread_scheduled_light_command(csl_target_ext, false, 113_000, true);
+    h.pump_bridge_to_rcp();
+    h.pump_bridge_to_hosts();
+
+    // 5. Step through CSL window, deferred Zigbee Groupcast, staggered verification probes,
+    //    and bounded APS retry exhaustion for the 2 offline bulbs (~7.5 s).
+    let mut t = 130_000u64;
+    while t <= 7_500_000 {
+        let frames = h.zigbee_host.tick(t);
+        for f in &frames {
+            h.send_host_spinel(HostPort::Zigbee, f);
+        }
+        h.step_to(t + 25_000);
+        t += 25_000;
+    }
+
+    // Assertions:
+    // (a) 0 missed Enh-Acks across 10-fragment 1280 B Matter 6LoWPAN burst + CSL downlink + SEDs.
+    assert_eq!(
+        h.thread_nodes[0].enh_acks_verified, 10,
+        "all 10 Matter 6LoWPAN fragments must receive 192 us Enh-Ack"
+    );
+    assert_eq!(
+        h.thread_nodes[0].csl_ies_parsed, 10,
+        "all 10 fragment Enh-Acks must carry valid CSL IE"
+    );
+    assert_eq!(
+        h.thread_nodes[0].ack_timing_errors, 0,
+        "0 Enh-Ack 192 us timing violations"
+    );
+    assert_eq!(
+        h.thread_nodes[0].crypto_errors, 0,
+        "0 Thread CCM* crypto errors"
+    );
+    assert_eq!(
+        h.thread_host.rx_data_count, 15,
+        "Thread host must receive all 10 6LoWPAN fragments + 5 SED polls"
+    );
+    assert_eq!(
+        h.thread_host.rx_enh_ack_count, 1,
+        "CSL downlink frame must receive Enh-Ack"
+    );
+    assert!(
+        !h.thread_nodes[1].on,
+        "Thread CSL-scheduled node 1 must turn OFF"
+    );
+
+    for sed in &h.sleepy_devices {
+        assert_eq!(
+            sed.acks_verified, 1,
+            "SED {:#06x} must receive verified ACK",
+            sed.short_addr
+        );
+        assert_eq!(sed.timing_errors, 0, "SED 192 us timing error");
+        assert_eq!(sed.fpb_mismatches, 0, "SED FPB mismatch");
+        assert_eq!(sed.crypto_errors, 0, "SED CCM* error");
+    }
+
+    // (b) 0 CSL violations & 0 RF collisions.
+    let csl_deferrals = h.rcp.telemetry().csl_deferrals;
+    let collisions = h.medium.borrow().collision_count();
+    assert!(
+        csl_deferrals >= 1,
+        "Zigbee Groupcast must defer locally for protected Thread CSL window"
+    );
+    assert_eq!(collisions, 0, "0 RF collisions (0 CSL violations)");
+
+    // (c) 100% online bulb delivery (18/18 OFF) + clean bounded retry exhaustion on 2 offline bulbs.
+    let online_off = h.bulbs[0..18].iter().filter(|b| !b.on).count();
+    assert_eq!(online_off, 18, "18/18 online Zigbee bulbs must turn OFF");
+    assert_eq!(h.bulbs[18].rx_frames, 0);
+    assert_eq!(h.bulbs[19].rx_frames, 0);
+    let stats = h.zigbee_host.shaper_stats();
+    assert_eq!(stats.coalesced_groupcasts, 1);
+    assert_eq!(
+        stats.aps_tx_failures, 2,
+        "2 offline bulbs must exhaust bounded APS retries cleanly"
+    );
+    assert_eq!(stats.aps_retries_sent, 6, "2 offline bulbs * 3 retries = 6");
+    assert_eq!(
+        h.zigbee_host.in_flight_count(),
+        0,
+        "0 wedged in-flight entries"
+    );
+
+    let total_air_frames = h.medium.borrow().total_frames();
+    let thread_enh_acks = h.rcp.telemetry().enh_acks_sent + h.thread_host.rx_enh_ack_count;
+    ScenarioMetrics {
+        name: "11. Adversarial Kitchen-Sink",
+        passed: true,
+        total_air_frames,
+        rf_collisions: collisions,
+        thread_enh_acks,
+        imm_acks: h.rcp.telemetry().imm_acks_sent,
+        csl_deferrals,
+        soft_resets: h.rcp.telemetry().soft_resets,
+        detail: format!(
+            "10/10 6LoWPAN frags, 18/18 online ZB OFF (2 offline bounded), 5/5 SED polls, CSL def={csl_deferrals}, 0 colls"
+        ),
+    }
+}
+
 /// Exports a deterministic Wireshark `tshark` oracle `.pcap` (`LINKTYPE_IEEE802_15_4_WITHFCS = 195`)
 /// exercising every IEEE 802.15.4 / Thread / Zigbee PRO wire format produced by Open-MultiPAN:
 /// 1. 802.15.4-2006 Data (encrypted Zigbee PRO NWK + APS + ZCL Unicast `OnOff::Off`)
@@ -3056,6 +3247,14 @@ mod tests {
         assert!(m.passed);
         assert_eq!(m.rf_collisions, 0);
         assert_eq!(m.thread_enh_acks, 200);
+    }
+
+    #[test]
+    fn test_scenario_adversarial_kitchen_sink() {
+        let m = scenario_adversarial_kitchen_sink();
+        assert!(m.passed);
+        assert_eq!(m.rf_collisions, 0);
+        assert!(m.csl_deferrals >= 1);
     }
 
     #[test]

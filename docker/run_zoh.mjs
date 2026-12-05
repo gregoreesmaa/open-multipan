@@ -12,6 +12,8 @@ const controller = new Controller({
     transport: {
         path: process.env.ZOH_SERIAL_PATH || 'tcp://127.0.0.1:19999',
         adapter: 'zoh',
+        baudRate: 460800,
+        rtscts: false,
     },
     databasePath: '/tmp/zoh.db',
     databaseBackupPath: '/tmp/zoh.db.backup',

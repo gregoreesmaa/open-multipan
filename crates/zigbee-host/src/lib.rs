@@ -38,28 +38,32 @@ pub use aps_zcl::{
     ZDO_NODE_DESC_RSP, ZDO_STATUS_SUCCESS, ZIGBEE_ALLIANCE_09_KEY,
 };
 pub use host::{
-    HostError, HostEvent, ZigbeeHost, ZigbeeHostConfig, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED,
-    MAC_ASSOC_STATUS_PAN_AT_CAPACITY, MAC_ASSOC_STATUS_SUCCESS, MAC_CMD_ASSOCIATION_REQUEST,
-    MAC_CMD_ASSOCIATION_RESPONSE, MAC_CMD_DATA_REQUEST, MAC_TRANSACTION_PERSISTENCE_TIME_US,
+    HostError, HostEvent, ZigbeeHost, ZigbeeHostConfig, BEACON_COOLDOWN_CLOSED_US,
+    BEACON_COOLDOWN_OPEN_US, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED, MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
+    MAC_ASSOC_STATUS_SUCCESS, MAC_CMD_ASSOCIATION_REQUEST, MAC_CMD_ASSOCIATION_RESPONSE,
+    MAC_CMD_DATA_REQUEST, MAC_TRANSACTION_PERSISTENCE_TIME_US,
 };
 pub use nwk::{
     build_leave_cmd, build_link_status_cmd, build_mtorr_cmd, build_network_status_cmd,
-    build_route_reply_cmd, build_route_request_cmd, build_zigbee_nonce, decrypt_nwk_frame,
-    decrypt_nwk_frame_into, decrypt_nwk_frame_with_cipher, encode_zigbee_beacon_payload,
-    encrypt_nwk_frame, encrypt_nwk_frame_into, encrypt_nwk_frame_with_cipher, parse_leave_cmd,
-    parse_link_status_cmd, parse_network_status_cmd, parse_route_reply_cmd,
-    parse_route_request_cmd, parse_zigbee_beacon_payload, DeviceType, LeaveCmd, LinkStatusEntry,
-    NeighborEntry, NeighborTable, NetworkStatusCmd, NwkAuxSecHeader, NwkDiscoverRoute, NwkError,
-    NwkFrameControl, NwkFrameType, NwkHeader, RouteReplyCmd, RouteRequestCmd, SourceRouteCache,
-    SourceRouteSubframe, ZigbeeBeaconPayload, ZigbeeKeyType, MAX_END_DEVICE_CHILDREN,
-    NWK_CMD_LEAVE, NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_ROUTE_RECORD,
-    NWK_CMD_ROUTE_REPLY, NWK_CMD_ROUTE_REQUEST, NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE,
-    NWK_STATUS_NO_ROUTE_AVAILABLE, NWK_STATUS_SOURCE_ROUTE_FAILURE,
+    build_rejoin_request_cmd, build_rejoin_response_cmd, build_route_reply_cmd,
+    build_route_request_cmd, build_zigbee_nonce, decrypt_nwk_frame, decrypt_nwk_frame_into,
+    decrypt_nwk_frame_with_cipher, encode_zigbee_beacon_payload, encrypt_nwk_frame,
+    encrypt_nwk_frame_into, encrypt_nwk_frame_with_cipher, parse_leave_cmd, parse_link_status_cmd,
+    parse_network_status_cmd, parse_rejoin_request_cmd, parse_rejoin_response_cmd,
+    parse_route_reply_cmd, parse_route_request_cmd, parse_zigbee_beacon_payload, DeviceType,
+    LeaveCmd, LinkStatusEntry, NeighborEntry, NeighborTable, NetworkStatusCmd, NwkAuxSecHeader,
+    NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType, NwkHeader, RejoinRequestCmd,
+    RejoinResponseCmd, RouteReplyCmd, RouteRequestCmd, SourceRouteCache, SourceRouteSubframe,
+    ZigbeeBeaconPayload, ZigbeeKeyType, MAX_END_DEVICE_CHILDREN, NWK_CMD_LEAVE,
+    NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST, NWK_CMD_REJOIN_RESPONSE,
+    NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REPLY, NWK_CMD_ROUTE_REQUEST,
+    NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE, NWK_STATUS_NO_ROUTE_AVAILABLE,
+    NWK_STATUS_SOURCE_ROUTE_FAILURE,
 };
 pub use storm_shaper::{
     BroadcastTokenBucket, BroadcastTx, ScheduledTx, StormShaper, StormShaperConfig,
     StormShaperStats, UnicastTx, DEFAULT_STATE_TTL_US, DEFAULT_VERIFICATION_DELAY_US,
-    DEFAULT_VERIFICATION_STAGGER_US,
+    DEFAULT_VERIFICATION_STAGGER_US, DEFAULT_VERIFICATION_TIMEOUT_US,
 };
 
 #[cfg(test)]
@@ -5322,18 +5326,17 @@ mod tests {
             }
         );
 
-        // 2. Re-associating rfd1 at a new short address evicts its old short address 0x1000.
+        // 2. Re-associating rfd1 reuses its existing valid short address 0x1000 without burning a new slot.
         assert_eq!(
             host.handle_spinel_rx(&build_assoc_req(rfd1, 0b1000_0000), 2_300)
                 .unwrap(),
             HostEvent::AssociationResponded {
                 device_ieee: rfd1,
-                assigned_short: 0x1002,
+                assigned_short: 0x1000,
                 status: MAC_ASSOC_STATUS_SUCCESS,
             }
         );
-        assert_eq!(host.short_to_ieee(0x1000), None);
-        assert_eq!(host.short_to_ieee(0x1002), Some(rfd1));
+        assert_eq!(host.short_to_ieee(0x1000), Some(rfd1));
 
         // 3. rfd1 leaves via NWK_CMD_LEAVE -> decrements end-device child count, freeing capacity for rfd3.
         let leave_wire = build_leave_cmd(&LeaveCmd {
@@ -5343,7 +5346,7 @@ mod tests {
         });
         let leave_rx = wrap_device_spinel_data(
             0x1A62,
-            0x1002,
+            0x1000,
             rfd1,
             &TEST_NWK_KEY,
             1,
@@ -5353,7 +5356,7 @@ mod tests {
         assert_eq!(
             host.handle_spinel_rx(&leave_rx, 2_400).unwrap(),
             HostEvent::DeviceLeft {
-                short_addr: 0x1002,
+                short_addr: 0x1000,
                 ieee: rfd1,
             }
         );
@@ -5362,11 +5365,11 @@ mod tests {
                 .unwrap(),
             HostEvent::AssociationResponded {
                 device_ieee: rfd3,
-                assigned_short: 0x1003,
+                assigned_short: 0x1002,
                 status: MAC_ASSOC_STATUS_SUCCESS,
             }
         );
-        assert_eq!(host.short_to_ieee(0x1003), Some(rfd3));
+        assert_eq!(host.short_to_ieee(0x1002), Some(rfd3));
     }
 
     #[test]
@@ -5528,13 +5531,14 @@ mod tests {
             );
 
             // Case 3: Direct RFD child (rfd1) re-associates as FFD (bit 1 = 1) ->
-            // end-device child count decrements cleanly so rfd3 can now associate.
+            // reuses its existing short address 0x1000 and decrements end-device child count
+            // so rfd3 can now associate.
             assert_eq!(
                 host.handle_spinel_rx(&build_assoc_req(rfd1, 0b1000_0010), 2_500)
                     .unwrap(),
                 HostEvent::AssociationResponded {
                     device_ieee: rfd1,
-                    assigned_short: 0x1002,
+                    assigned_short: 0x1000,
                     status: MAC_ASSOC_STATUS_SUCCESS,
                 }
             );
@@ -5543,7 +5547,7 @@ mod tests {
                     .unwrap(),
                 HostEvent::AssociationResponded {
                     device_ieee: rfd3,
-                    assigned_short: 0x1003,
+                    assigned_short: 0x1002,
                     status: MAC_ASSOC_STATUS_SUCCESS,
                 }
             );
@@ -8217,5 +8221,323 @@ mod tests {
             ScheduledTx::Unicast(u) => assert_eq!(u.dst_addr, 0x9999),
             other => panic!("expected immediate unicast for 0x9999, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn nwk_fast_rejoin_reuses_known_short_and_enforces_rfd_capacity() {
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        // 1. Seed a known router 0x2222 <-> router_ieee via Device_annce.
+        let router_ieee = 0x0015_8D00_AAAA_0001u64;
+        let annce = DeviceAnnce {
+            tsn: 1,
+            nwk_addr: 0x2222,
+            ieee_addr: router_ieee,
+            capability: 0b1000_1110, // FFD + mains + rx_on + alloc_addr
+        };
+        let mut zdo_aps =
+            ApsHeader::zdo(ApsDeliveryMode::Broadcast, ZDO_DEVICE_ANNCE, 1, false).encode();
+        zdo_aps.extend_from_slice(&annce.encode());
+        let annce_rx = wrap_device_spinel_data(
+            0x1A62,
+            0x2222,
+            router_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Data,
+            &zdo_aps,
+        );
+        host.handle_spinel_rx(&annce_rx, 10_000).unwrap();
+
+        // 2. Router sends secured NWK Rejoin Request (0x06) even while Permit-Join is closed ->
+        //    fast-rejoins immediately reusing 0x2222 with NWK Rejoin Response (0x07).
+        let rejoin_req = build_rejoin_request_cmd(&RejoinRequestCmd {
+            capability: 0b1000_1110, // FFD
+        });
+        assert_eq!(
+            parse_rejoin_request_cmd(&rejoin_req).unwrap(),
+            RejoinRequestCmd {
+                capability: 0b1000_1110
+            }
+        );
+        let rejoin_rx = wrap_device_spinel_data(
+            0x1A62,
+            0x2222,
+            router_ieee,
+            &TEST_NWK_KEY,
+            2,
+            NwkFrameType::Command,
+            &rejoin_req,
+        );
+        let ev = host.handle_spinel_rx(&rejoin_rx, 20_000).unwrap();
+        assert_eq!(
+            ev,
+            HostEvent::RejoinResponded {
+                device_ieee: router_ieee,
+                assigned_short: 0x2222,
+                status: MAC_ASSOC_STATUS_SUCCESS,
+            }
+        );
+
+        let tx = host.tick(20_000);
+        assert_eq!(tx.len(), 1);
+        let sp = decode_spinel_frame(&tx[0]).unwrap();
+        let mac = parse_frame(sp.payload).unwrap();
+        let dec = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
+        assert_eq!(dec.header.frame_ctrl.frame_type, NwkFrameType::Command);
+        assert_eq!(dec.header.radius, 1);
+        assert_eq!(dec.header.dst_ieee, Some(router_ieee));
+        let rsp = parse_rejoin_response_cmd(&dec.payload).unwrap();
+        assert_eq!(
+            rsp,
+            RejoinResponseCmd {
+                network_addr: 0x2222,
+                status: MAC_ASSOC_STATUS_SUCCESS,
+            }
+        );
+
+        // 3. RFD Rejoin Request with max_end_device_children = 0 -> PAN_AT_CAPACITY (0x01).
+        let rfd_ieee = 0x0015_8D00_BBBB_0002u64;
+        let rfd_rejoin = build_rejoin_request_cmd(&RejoinRequestCmd {
+            capability: 0b1000_0000, // RFD
+        });
+        let rfd_rx = wrap_device_spinel_data(
+            0x1A62,
+            0x3333,
+            rfd_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Command,
+            &rfd_rejoin,
+        );
+        let ev_rfd = host.handle_spinel_rx(&rfd_rx, 30_000).unwrap();
+        assert_eq!(
+            ev_rfd,
+            HostEvent::RejoinResponded {
+                device_ieee: rfd_ieee,
+                assigned_short: 0xFFFF,
+                status: MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
+            }
+        );
+        let tx_rfd = host.tick(30_000);
+        assert_eq!(tx_rfd.len(), 1);
+        let sp_rfd = decode_spinel_frame(&tx_rfd[0]).unwrap();
+        let mac_rfd = parse_frame(sp_rfd.payload).unwrap();
+        let dec_rfd = decrypt_nwk_frame(mac_rfd.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
+        let rsp_rfd = parse_rejoin_response_cmd(&dec_rfd.payload).unwrap();
+        assert_eq!(rsp_rfd.status, MAC_ASSOC_STATUS_PAN_AT_CAPACITY);
+        assert_eq!(rsp_rfd.network_addr, 0xFFFF);
+    }
+
+    #[test]
+    fn mac_association_reuses_existing_valid_short_address() {
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+        host.permit_join(60, 1_000);
+
+        let build_assoc = |ieee: u64| -> Vec<u8> {
+            let payload = [MAC_CMD_ASSOCIATION_REQUEST, 0b1000_1110]; // FFD
+            let builder = FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::MacCommand,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: false,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2003,
+                    src_addr_mode: AddrMode::Extended,
+                },
+                seq_num: Some(1),
+                dst_pan_id: Some(0x1A62),
+                dst_addr: Addr::Short(COORDINATOR_SHORT_ADDR),
+                src_pan_id: Some(0xFFFF),
+                src_addr: Addr::Extended(ieee),
+                aux_security: None,
+                header_ies: &[],
+                payload: &payload,
+            };
+            let mut psdu = [0u8; MAX_PSDU_LEN];
+            let len = build_frame(&builder, &mut psdu).unwrap();
+            let sp = SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &psdu[..len],
+            };
+            let mut raw = vec![0u8; len + 16];
+            let sp_len = encode_spinel_frame(&sp, &mut raw).unwrap();
+            raw.truncate(sp_len);
+            raw
+        };
+
+        let ffd_ieee = 0x0015_8D00_7777_0001u64;
+        let first = host
+            .handle_spinel_rx(&build_assoc(ffd_ieee), 2_000)
+            .unwrap();
+        assert_eq!(
+            first,
+            HostEvent::AssociationResponded {
+                device_ieee: ffd_ieee,
+                assigned_short: 0x1000,
+                status: MAC_ASSOC_STATUS_SUCCESS,
+            }
+        );
+        // Re-associating the same FFD reuses 0x1000 rather than allocating 0x1001.
+        let second = host
+            .handle_spinel_rx(&build_assoc(ffd_ieee), 3_000)
+            .unwrap();
+        assert_eq!(
+            second,
+            HostEvent::AssociationResponded {
+                device_ieee: ffd_ieee,
+                assigned_short: 0x1000,
+                status: MAC_ASSOC_STATUS_SUCCESS,
+            }
+        );
+        assert_eq!(host.short_to_ieee(0x1000), Some(ffd_ieee));
+        assert_eq!(host.short_to_ieee(0x1001), None);
+    }
+
+    #[test]
+    fn beacon_response_rate_limit_cooldown_closed_100ms_and_open_50ms() {
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        let build_beacon_req = |seq: u8| -> Vec<u8> {
+            let builder = FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::MacCommand,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: false,
+                    pan_id_compression: false,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2003,
+                    src_addr_mode: AddrMode::None,
+                },
+                seq_num: Some(seq),
+                dst_pan_id: Some(0xFFFF),
+                dst_addr: Addr::Short(0xFFFF),
+                src_pan_id: None,
+                src_addr: Addr::None,
+                aux_security: None,
+                header_ies: &[],
+                payload: &[MAC_CMD_BEACON_REQUEST],
+            };
+            let mut psdu = [0u8; MAX_PSDU_LEN];
+            let len = build_frame(&builder, &mut psdu).unwrap();
+            let sp = SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &psdu[..len],
+            };
+            let mut raw = vec![0u8; len + 16];
+            let sp_len = encode_spinel_frame(&sp, &mut raw).unwrap();
+            raw.truncate(sp_len);
+            raw
+        };
+
+        // Permit-join CLOSED -> 100 ms cooldown.
+        assert!(matches!(
+            host.handle_spinel_rx(&build_beacon_req(1), 10_000).unwrap(),
+            HostEvent::BeaconRequestReplied { .. }
+        ));
+        assert_eq!(host.tick(10_000).len(), 1);
+
+        // At +99_999 us (< 100 ms): throttled, no TX emitted.
+        assert_eq!(
+            host.handle_spinel_rx(&build_beacon_req(2), 109_999)
+                .unwrap(),
+            HostEvent::BeaconRequestThrottled
+        );
+        assert!(host.tick(109_999).is_empty());
+
+        // At +100_000 us (== 100 ms): allowed.
+        assert!(matches!(
+            host.handle_spinel_rx(&build_beacon_req(3), 110_000)
+                .unwrap(),
+            HostEvent::BeaconRequestReplied { .. }
+        ));
+        assert_eq!(host.tick(110_000).len(), 1);
+
+        // Permit-join OPEN -> 50 ms cooldown.
+        host.permit_join(60, 110_000);
+        // At +49_999 us (< 50 ms): throttled.
+        assert_eq!(
+            host.handle_spinel_rx(&build_beacon_req(4), 159_999)
+                .unwrap(),
+            HostEvent::BeaconRequestThrottled
+        );
+        // At +50_000 us (== 50 ms): allowed!
+        assert!(matches!(
+            host.handle_spinel_rx(&build_beacon_req(5), 160_000)
+                .unwrap(),
+            HostEvent::BeaconRequestReplied { .. }
+        ));
+        assert_eq!(host.tick(160_000).len(), 1);
+    }
+
+    #[test]
+    fn pending_verification_expires_after_two_seconds_unblocking_group_coalescing() {
+        let mut shaper = StormShaper::new(StormShaperConfig::default());
+        shaper.set_verification_sweep(true, 150_000, 25_000);
+        shaper.register_group(0x1055, [0x8101, 0x8102, 0x8103]);
+
+        // 1. Groupcast ON for all 3 bulbs at t = 100_000 -> 3 pending verifications.
+        for addr in [0x8101, 0x8102, 0x8103] {
+            assert!(shaper.enqueue_light_on_off(addr, true, 0));
+        }
+        assert_eq!(shaper.tick(100_000).len(), 1);
+        assert_eq!(shaper.pending_verifications(), 3);
+
+        // Confirm 0x8102 and 0x8103; leave 0x8101 to be probed.
+        shaper.confirm_light_state(0x8102, true, 110_000);
+        shaper.confirm_light_state(0x8103, true, 110_000);
+        assert_eq!(shaper.pending_verifications(), 1);
+
+        // 2. At t = 250_000, verification probe for 0x8101 is emitted.
+        let probes = shaper.tick(250_000);
+        assert_eq!(probes.len(), 1);
+        let probe_cnt = match &probes[0] {
+            ScheduledTx::Unicast(u) => {
+                assert_eq!(u.dst_addr, 0x8101);
+                u.aps_counter
+            }
+            other => panic!("expected verification probe unicast, got {:?}", other),
+        };
+
+        // 3. Device sends APS ACK, but ZCL ReadAttributesResponse is lost over the air!
+        assert!(shaper.on_aps_ack(0x8101, probe_cnt));
+        assert_eq!(shaper.in_flight_count(), 0);
+        assert_eq!(shaper.pending_verifications(), 1);
+
+        // Before 2 s timeout (t = 2_249_999): entry is still present.
+        assert!(shaper.tick(2_249_999).is_empty());
+        assert_eq!(shaper.pending_verifications(), 1);
+
+        // At 2 s timeout (t = 2_250_000): stale PendingVerification expires automatically!
+        assert!(shaper.tick(2_250_000).is_empty());
+        assert_eq!(shaper.pending_verifications(), 0);
+
+        // Now a partial-group OFF command for 0x8102 + 0x8103 (with 0x8101 freshly known OFF)
+        // is no longer blocked by the stale expected_on=true verification and coalesces into a Groupcast!
+        shaper.update_light_state_at(0x8101, false, 2_260_000);
+        assert!(shaper.enqueue_light_on_off(0x8102, false, 2_260_000));
+        assert!(shaper.enqueue_light_on_off(0x8103, false, 2_260_000));
+        let coalesced = shaper.tick(2_360_000);
+        assert_eq!(
+            coalesced,
+            vec![ScheduledTx::GroupcastOnOff {
+                group_id: 0x1055,
+                on: false,
+            }]
+        );
     }
 }

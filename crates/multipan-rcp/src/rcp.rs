@@ -7,10 +7,10 @@ use ieee802154_core::aes_ccm::{
 };
 use ieee802154_core::crc::{ieee802154_fcs, verify_ieee802154_fcs};
 use ieee802154_core::frame::{
-    build_enh_ack_with_backend_opt_fcs, build_imm_ack, build_imm_ack_no_fcs,
-    parse_frame_without_fcs_check, parse_header_prefix, Addr, AuxSecurityHeader, CslIe,
-    EnhAckParams, EnhAckSecurity, FrameType, FrameVersion, HeaderPrefix, KeyIdentifier,
-    MAX_PSDU_LEN,
+    build_enh_ack_with_cached_cipher_opt_fcs, build_imm_ack, build_imm_ack_no_fcs,
+    parse_frame_without_fcs_check, parse_header_prefix, Addr, AuxSecurityHeader,
+    CachedEnhAckParams, CslIe, EnhAckCachedSecurity, FrameType, FrameVersion, HeaderPrefix,
+    KeyIdentifier, MAX_PSDU_LEN,
 };
 use ieee802154_core::spinel::{
     decode_eui64_be, decode_spinel_frame, decode_stream_raw_tx, encode_eui64_be,
@@ -462,6 +462,24 @@ impl SpinelPacket {
         }
     }
 
+    #[inline]
+    fn from_raw_bytes(raw: &[u8]) -> Result<Self, SpinelError> {
+        if raw.len() > MAX_SPINEL_PACKET_LEN {
+            return Err(SpinelError::BufferTooSmall);
+        }
+        let mut pkt = Self::uninit();
+        // SAFETY: `raw.len() <= MAX_SPINEL_PACKET_LEN`, non-overlapping.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                raw.as_ptr(),
+                pkt.buf.as_mut_ptr().cast::<u8>(),
+                raw.len(),
+            );
+        }
+        pkt.len = raw.len() as u16;
+        Ok(pkt)
+    }
+
     /// Returns the encoded Spinel frame bytes.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
@@ -519,7 +537,8 @@ impl SpinelPacket {
         }
         let mut err_buf = [0u8; 3];
         let err_len = encode_uint21(u32::from(meta.rx_error), &mut err_buf)?;
-        let tail_len = 18 + err_len + 7;
+        let include_ack_sec = (meta.flags & SPINEL_MD_FLAG_ACKED_SEC) != 0;
+        let tail_len = 18 + err_len + if include_ack_sec { 7 } else { 0 };
         let payload_len = (2 + tail_len)
             .checked_add(raw_frame.len())
             .ok_or(SpinelError::BufferTooSmall)?;
@@ -557,17 +576,19 @@ impl SpinelPacket {
             vlen[1],
         ]);
         tail[18..18 + err_len].copy_from_slice(&err_buf[..err_len]);
-        let ack_fc = meta.ack_frame_counter.to_le_bytes();
-        // OpenThread 1.4 `t(C L)` trailing struct (ack_key_id: u8, ack_frame_counter: u32 LE).
-        tail[18 + err_len..tail_len].copy_from_slice(&[
-            5,
-            0,
-            meta.ack_key_id,
-            ack_fc[0],
-            ack_fc[1],
-            ack_fc[2],
-            ack_fc[3],
-        ]);
+        if include_ack_sec {
+            let ack_fc = meta.ack_frame_counter.to_le_bytes();
+            // OpenThread 1.4 `t(C L)` trailing struct (ack_key_id: u8, ack_frame_counter: u32 LE).
+            tail[18 + err_len..tail_len].copy_from_slice(&[
+                5,
+                0,
+                meta.ack_key_id,
+                ack_fc[0],
+                ack_fc[1],
+                ack_fc[2],
+                ack_fc[3],
+            ]);
+        }
 
         let mut pkt = Self::uninit();
         let ptr = pkt.buf.as_mut_ptr().cast::<u8>();
@@ -795,6 +816,94 @@ struct PendingAckWait {
     tx_key_id: u8,
     tx_frame_counter: u32,
     tx_req: TxRequest,
+}
+
+/// Host TX security work prepared under a short critical section so AES-128-CCM*
+/// can run in thread mode with IRQs enabled (eliminating `PRIMASK` blackout on EFR32MG24).
+struct TxSecurityWork {
+    key: [u8; 16],
+    nonce: [u8; 13],
+    aad_len: u8,
+    payload_end: u8,
+    sec_level: SecurityLevel,
+}
+
+impl Drop for TxSecurityWork {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+/// Validated, frame-counter-stamped `PROP_STREAM_RAW` TX frame ready for lock-free
+/// AES-128-CCM* encryption outside a `PRIMASK` critical section, followed by
+/// [`MultipanRcp::commit_prepared_stream_raw_tx`].
+pub struct PreparedStreamRawTx {
+    iid: Iid,
+    tid: u8,
+    priority: TxPriority,
+    channel: u8,
+    scheduled: Option<u64>,
+    csma_ca_enabled: bool,
+    max_csma_backoffs: u8,
+    max_frame_retries: u8,
+    header_updated: bool,
+    stamped_key_id: u8,
+    stamped_fc: u32,
+    tx_buf: [u8; MAX_PSDU_LEN],
+    len: usize,
+    security: Option<TxSecurityWork>,
+}
+
+impl PreparedStreamRawTx {
+    /// Executes AES-128-CCM* encryption (if required) and stamps the IEEE 802.15.4 FCS
+    /// (or `[0, 0]` when `hw_fcs` is true). Safe to run with Cortex-M33 IRQs enabled when
+    /// `C` uses an ISR-preemptible hardware backend (e.g., EFR32MG24 `sli_ccm_zigbee`).
+    pub fn encrypt_and_finalize_fcs<C: KeyedAes128Cipher>(&mut self, hw_fcs: bool) -> bool {
+        if let Some(work) = self.security.take() {
+            let aad_len = work.aad_len as usize;
+            let payload_end = work.payload_end as usize;
+            let (aad, rest) = self.tx_buf[..self.len - 2].split_at_mut(aad_len);
+            let (payload_slice, mic_out) = rest.split_at_mut(payload_end - aad_len);
+            let cipher = C::from_key(&work.key);
+            if ccm_star_encrypt_with_backend(
+                &cipher,
+                &work.nonce,
+                aad,
+                payload_slice,
+                work.sec_level,
+                mic_out,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            // `work` drops here and zeroizes `work.key`.
+        }
+        if hw_fcs {
+            self.tx_buf[self.len - 2] = 0;
+            self.tx_buf[self.len - 1] = 0;
+        } else {
+            let fcs = ieee802154_fcs(&self.tx_buf[..self.len - 2]);
+            self.tx_buf[self.len - 2..self.len].copy_from_slice(&fcs.to_le_bytes());
+        }
+        true
+    }
+
+    /// Returns `(iid, tid)` for emitting a failure status if encryption fails.
+    #[inline]
+    pub const fn iid_tid(&self) -> (Iid, u8) {
+        (self.iid, self.tid)
+    }
+}
+
+/// Result of [`MultipanRcp::handle_spinel_frame_split`].
+#[allow(clippy::large_enum_variant)]
+pub enum SpinelDispatchOutcome {
+    /// Command completed immediately inside the short critical section.
+    Immediate(Option<SpinelPacket>),
+    /// Secured `PROP_STREAM_RAW` TX frame prepared for lock-free CCM* encryption
+    /// outside the critical section, followed by [`MultipanRcp::commit_prepared_stream_raw_tx`].
+    NeedsTxSecurity(PreparedStreamRawTx),
 }
 
 /// Multi-PAN IEEE 802.15.4 Radio Co-Processor state machine.
@@ -1965,6 +2074,51 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 .first()
                 .and_then(|&b| SpinelHeader::from_byte(b).ok())
                 .map_or((Iid::Thread, 0), |h| (h.iid, h.tid));
+
+            // Pipeline next queued TX launch on async hardware (`H::ASYNC_TX`) while the
+            // caller serializes `out_spinel` over UART DMA, overlapping hardware CCA+TX
+            // with UART framing. Any immediate sync error is staged into the now-empty
+            // `self.pending_tx_done` slot so `out_spinel` is never overwritten.
+            if H::ASYNC_TX && self.pending_ack_wait.is_none() && self.active_tx_req.is_none() {
+                let next_outcome = self.poll_tx_inner(self.rcp_ack_wait);
+                match next_outcome {
+                    TxPollOutcome::ChannelAccessFailure {
+                        iid: next_iid,
+                        tid: next_tid,
+                    } => {
+                        self.active_tx_req = None;
+                        let mut err_buf = [0u8; MAX_SPINEL_PACKET_LEN];
+                        if let Some(n) = self.write_tx_done_status(
+                            next_iid,
+                            next_tid,
+                            SPINEL_STATUS_CCA_FAILURE,
+                            &mut err_buf,
+                        ) {
+                            self.pending_tx_done = SpinelPacket::from_raw_bytes(&err_buf[..n]).ok();
+                        }
+                    }
+                    TxPollOutcome::HalError {
+                        iid: next_iid,
+                        tid: next_tid,
+                        err,
+                    } if !matches!(err, HalError::RadioBusy) => {
+                        self.active_tx_req = None;
+                        let status = if matches!(err, HalError::ChannelBusy) {
+                            SPINEL_STATUS_CCA_FAILURE
+                        } else {
+                            SPINEL_STATUS_FAILURE
+                        };
+                        let mut err_buf = [0u8; MAX_SPINEL_PACKET_LEN];
+                        if let Some(n) =
+                            self.write_tx_done_status(next_iid, next_tid, status, &mut err_buf)
+                        {
+                            self.pending_tx_done = SpinelPacket::from_raw_bytes(&err_buf[..n]).ok();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
             return (TxPollOutcome::Transmitted { iid, tid }, Some(len));
         }
 
@@ -2019,7 +2173,14 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     if let Some(req) = failed_req {
                         let now = self.hal.now_us();
                         if matches!(err, HalError::ChannelBusy) {
-                            if H::HW_CSMA_BACKOFF {
+                            // Found on real ZBT-2 hardware (2026-12-05): With HW_CSMA_BACKOFF = true,
+                            // allow 1 software CSMA retry (max 2 hardware CSMA bursts = 10 CCA tries,
+                            // capped ~25 ms) before emitting SPINEL_STATUS_CCA_FAILURE, eliminating
+                            // both 130 ms stalls and spurious TxErrCca on transient Wi-Fi bursts.
+                            if H::HW_CSMA_BACKOFF
+                                && (req.csma_retries >= 1
+                                    || req.csma_retries >= req.max_csma_retries)
+                            {
                                 self.record_tx_header_metadata(&req);
                                 let written = self.write_tx_done_status(
                                     req.iid,
@@ -2300,7 +2461,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         }
                     }
                     Err(HalError::ChannelBusy) => {
-                        if H::HW_CSMA_BACKOFF {
+                        // Found on real ZBT-2 hardware (2026-12-05): Allow 1 software CSMA retry
+                        // when HW_CSMA_BACKOFF is true (2 hardware CSMA bursts max) before failing.
+                        if H::HW_CSMA_BACKOFF
+                            && (req.csma_retries >= 1 || req.csma_retries >= req.max_csma_retries)
+                        {
                             self.record_tx_header_metadata(&req);
                             TxPollOutcome::ChannelAccessFailure {
                                 iid: req.iid,
@@ -2347,6 +2512,26 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         &mut self,
         raw_spinel: &[u8],
     ) -> Result<Option<SpinelPacket>, SpinelError> {
+        match self.handle_spinel_frame_split(raw_spinel)? {
+            SpinelDispatchOutcome::Immediate(resp) => Ok(resp),
+            SpinelDispatchOutcome::NeedsTxSecurity(mut prepared) => {
+                if !prepared.encrypt_and_finalize_fcs::<C>(H::HW_FCS) {
+                    let (iid, tid) = prepared.iid_tid();
+                    return self.reply_status(iid, tid, SPINEL_STATUS_FAILURE).map(Some);
+                }
+                self.commit_prepared_stream_raw_tx(prepared)
+            }
+        }
+    }
+
+    /// Splits Spinel frame dispatch so secured `PROP_STREAM_RAW` TX frames can run
+    /// AES-128-CCM* encryption OUTSIDE a `PRIMASK` critical section on Cortex-M33
+    /// hardware (keeping IRQ blackout <5 us so 192 us SIFS Enh-Ack ISRs are never
+    /// delayed by host TX crypto).
+    pub fn handle_spinel_frame_split(
+        &mut self,
+        raw_spinel: &[u8],
+    ) -> Result<SpinelDispatchOutcome, SpinelError> {
         let frame = decode_spinel_frame(raw_spinel)?;
         let iid = frame.header.iid;
         let tid = frame.header.tid;
@@ -2356,31 +2541,89 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 if !frame.payload.is_empty() && frame.payload[0] != iid as u8 {
                     return self
                         .reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
-                        .map(Some);
+                        .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
                 }
                 self.soft_reset_iid(iid);
                 self.reply_status(iid, tid, SPINEL_STATUS_RESET_SOFTWARE)
-                    .map(Some)
+                    .map(|p| SpinelDispatchOutcome::Immediate(Some(p)))
             }
             SpinelCmd::Reset => {
                 // Always stack-isolated: never allow one IID to reset its sibling.
                 self.soft_reset_iid(iid);
                 self.reply_status(iid, tid, SPINEL_STATUS_RESET_SOFTWARE)
-                    .map(Some)
+                    .map(|p| SpinelDispatchOutcome::Immediate(Some(p)))
             }
-            SpinelCmd::PropValueGet => self.handle_prop_get(iid, tid, frame.prop).map(Some),
-            SpinelCmd::PropValueSet => self.handle_prop_set(iid, tid, frame.prop, frame.payload),
+            SpinelCmd::PropValueGet => self
+                .handle_prop_get(iid, tid, frame.prop)
+                .map(|p| SpinelDispatchOutcome::Immediate(Some(p))),
+            SpinelCmd::PropValueSet => {
+                if frame.prop == Some(SpinelProp::StreamRaw) {
+                    return self.prepare_prop_set_stream_raw(iid, tid, frame.payload);
+                }
+                self.handle_prop_set_sync(iid, tid, frame.prop, frame.payload)
+                    .map(|p| SpinelDispatchOutcome::Immediate(Some(p)))
+            }
             SpinelCmd::PropValueInsert => self
                 .handle_prop_insert(iid, tid, frame.prop, frame.payload)
-                .map(Some),
+                .map(|p| SpinelDispatchOutcome::Immediate(Some(p))),
             SpinelCmd::PropValueRemove => self
                 .handle_prop_remove(iid, tid, frame.prop, frame.payload)
-                .map(Some),
+                .map(|p| SpinelDispatchOutcome::Immediate(Some(p))),
             SpinelCmd::PropValueIs | SpinelCmd::PropValueInserted | SpinelCmd::PropValueRemoved => {
                 self.reply_status(iid, tid, SPINEL_STATUS_UNIMPLEMENTED)
-                    .map(Some)
+                    .map(|p| SpinelDispatchOutcome::Immediate(Some(p)))
             }
         }
+    }
+
+    /// Commits a [`PreparedStreamRawTx`] after [`PreparedStreamRawTx::encrypt_and_finalize_fcs`]
+    /// has completed outside the critical section.
+    pub fn commit_prepared_stream_raw_tx(
+        &mut self,
+        prepared: PreparedStreamRawTx,
+    ) -> Result<Option<SpinelPacket>, SpinelError> {
+        if prepared.channel != 0 && prepared.channel != self.channel {
+            self.channel = prepared.channel;
+            self.hal.set_channel(prepared.channel);
+            self.clear_pending_ack();
+        }
+
+        match self.arbiter.enqueue_raw_with_meta_and_retries(
+            prepared.iid,
+            prepared.priority,
+            &prepared.tx_buf[..prepared.len],
+            prepared.scheduled,
+            prepared.tid,
+            prepared.csma_ca_enabled,
+            prepared.max_csma_backoffs,
+            prepared.max_frame_retries,
+            prepared.header_updated,
+            prepared.stamped_key_id,
+            prepared.stamped_fc,
+        ) {
+            Ok(()) => Ok(None),
+            Err(
+                ArbiterError::EmptyFrame
+                | ArbiterError::InvalidFrameLen
+                | ArbiterError::UnsupportedIid,
+            ) => self
+                .reply_status(prepared.iid, prepared.tid, SPINEL_STATUS_INVALID_ARGUMENT)
+                .map(Some),
+            Err(_) => self
+                .reply_status(prepared.iid, prepared.tid, SPINEL_STATUS_NOMEM)
+                .map(Some),
+        }
+    }
+
+    /// Builds a `PropValueIs(LastStatus, status)` response packet for `(iid, tid)`.
+    #[inline]
+    pub fn build_status_reply(
+        &self,
+        iid: Iid,
+        tid: u8,
+        status: u8,
+    ) -> Result<SpinelPacket, SpinelError> {
+        self.reply_status(iid, tid, status)
     }
 
     fn handle_prop_get(
@@ -2667,19 +2910,6 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             }
             _ => self.reply_status(iid, tid, SPINEL_STATUS_UNIMPLEMENTED),
         }
-    }
-
-    fn handle_prop_set(
-        &mut self,
-        iid: Iid,
-        tid: u8,
-        prop: Option<SpinelProp>,
-        payload: &[u8],
-    ) -> Result<Option<SpinelPacket>, SpinelError> {
-        if prop == Some(SpinelProp::StreamRaw) {
-            return self.handle_prop_set_stream_raw(iid, tid, payload);
-        }
-        self.handle_prop_set_sync(iid, tid, prop, payload).map(Some)
     }
 
     fn handle_prop_set_sync(
@@ -3155,16 +3385,18 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 };
                 if iid == Iid::Thread && csl_period > 0 {
                     let now = self.hal.now_us();
-                    let period_us = u64::from(csl_period) * 160;
+                    let period_us_u32 = u32::from(csl_period) * 160;
+                    let period_us = u64::from(period_us_u32);
                     let start_us = if csl_phase_ref_us > 0 {
                         if csl_phase_ref_us >= now {
-                            now.saturating_add((csl_phase_ref_us - now) % period_us)
+                            let rem = rem_u64_by_u32_csl(csl_phase_ref_us - now, period_us_u32);
+                            now.saturating_add(u64::from(rem))
                         } else {
-                            let rem = (now - csl_phase_ref_us) % period_us;
+                            let rem = rem_u64_by_u32_csl(now - csl_phase_ref_us, period_us_u32);
                             if rem == 0 {
                                 now
                             } else {
-                                now.saturating_add(period_us - rem)
+                                now.saturating_add(u64::from(period_us_u32 - rem))
                             }
                         }
                     } else {
@@ -3372,12 +3604,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         }
     }
 
-    fn handle_prop_set_stream_raw(
+    fn prepare_prop_set_stream_raw(
         &mut self,
         iid: Iid,
         tid: u8,
         payload: &[u8],
-    ) -> Result<Option<SpinelPacket>, SpinelError> {
+    ) -> Result<SpinelDispatchOutcome, SpinelError> {
         let ot_meta = self
             .pan_config(iid)
             .is_some_and(|p| p.stream_raw_ot_metadata);
@@ -3394,35 +3626,39 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 0,
                 0,
             ) {
-                Ok(()) => self.reply_status(iid, tid, SPINEL_STATUS_OK).map(Some),
+                Ok(()) => self
+                    .reply_status(iid, tid, SPINEL_STATUS_OK)
+                    .map(|p| SpinelDispatchOutcome::Immediate(Some(p))),
                 Err(
                     ArbiterError::EmptyFrame
                     | ArbiterError::InvalidFrameLen
                     | ArbiterError::UnsupportedIid,
                 ) => self
                     .reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
-                    .map(Some),
-                Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_NOMEM).map(Some),
+                    .map(|p| SpinelDispatchOutcome::Immediate(Some(p))),
+                Err(_) => self
+                    .reply_status(iid, tid, SPINEL_STATUS_NOMEM)
+                    .map(|p| SpinelDispatchOutcome::Immediate(Some(p))),
             };
         }
 
         let Ok((frame, meta)) = decode_stream_raw_tx(payload) else {
             return self
                 .reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
-                .map(Some);
+                .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
         };
         let len = frame.len();
         if !(5..=MAX_PSDU_LEN).contains(&len) {
             return self
                 .reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
-                .map(Some);
+                .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
         }
 
         if meta.channel != 0 {
             if !(11..=26).contains(&meta.channel) {
                 return self
                     .reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
-                    .map(Some);
+                    .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
             }
             if meta.channel != self.channel {
                 let sibling_active = match iid {
@@ -3433,7 +3669,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 if sibling_active {
                     return self
                         .reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
-                        .map(Some);
+                        .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
                 }
             }
         }
@@ -3455,7 +3691,9 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
 
         // Check arbiter capacity BEFORE allocating a frame counter or running AES-CCM*.
         if !self.arbiter.has_space(iid, priority) {
-            return self.reply_status(iid, tid, SPINEL_STATUS_NOMEM).map(Some);
+            return self
+                .reply_status(iid, tid, SPINEL_STATUS_NOMEM)
+                .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
         }
 
         let mut tx_buf = [0u8; MAX_PSDU_LEN];
@@ -3463,6 +3701,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         let mut header_updated = false;
         let mut stamped_key_id = 0u8;
         let mut stamped_fc = 0u32;
+        let mut security_work: Option<TxSecurityWork> = None;
 
         // Perform IEEE 802.15.4-2015 TX security when Security Enabled bit is set
         // in FCF and the host has not already processed security (`RADIO_CAPS_TRANSMIT_SEC`).
@@ -3473,7 +3712,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 _ => {
                     return self
                         .reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
-                        .map(Some)
+                        .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
                 }
             };
             // Parse MHR, AuxSec, and Header IEs without verifying the host's
@@ -3482,12 +3721,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 let Ok(parsed) = parse_frame_without_fcs_check(&tx_buf[..len]) else {
                     return self
                         .reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
-                        .map(Some);
+                        .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
                 };
                 let Some(aux) = parsed.aux_security else {
                     return self
                         .reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
-                        .map(Some);
+                        .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
                 };
                 let is_legacy_mac_cmd = parsed.prefix.fcf.frame_type == FrameType::MacCommand
                     && parsed.prefix.fcf.frame_version != FrameVersion::Ieee2015;
@@ -3505,7 +3744,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             {
                 return self
                     .reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
-                    .map(Some);
+                    .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
             }
 
             let needs_key_id_stamp =
@@ -3527,7 +3766,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             {
                 return self
                     .reply_status(iid, tid, SPINEL_STATUS_INVALID_STATE)
-                    .map(Some);
+                    .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
             }
 
             if needs_key_id_stamp {
@@ -3542,7 +3781,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 let Some(allocated_fc) = self.allocate_tx_frame_counter(iid) else {
                     return self
                         .reply_status(iid, tid, SPINEL_STATUS_INVALID_STATE)
-                        .map(Some);
+                        .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
                 };
                 tx_buf[prefix_len + 1..prefix_len + 5].copy_from_slice(&allocated_fc.to_le_bytes());
                 header_updated = true;
@@ -3557,7 +3796,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 let Some(key) = self.pans[idx].key_for_id(effective_key_id) else {
                     return self
                         .reply_status(iid, tid, SPINEL_STATUS_INVALID_STATE)
-                        .map(Some);
+                        .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
                 };
                 let nonce = build_nonce(self.pans[idx].ext_addr, fc, aux.sec_level);
                 let payload_end = len - 2 - mic_len;
@@ -3569,39 +3808,38 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 } else {
                     mhr_len
                 };
-                let (aad, rest) = tx_buf[..len - 2].split_at_mut(aad_len);
-                let (payload_slice, mic_out) = rest.split_at_mut(payload_end - aad_len);
-
-                let enc_res = if let Some(cached) =
-                    self.cached_aes[idx].as_ref().filter(|c| c.matches_key(key))
-                {
-                    ccm_star_encrypt_with_backend(
-                        &cached.cipher,
-                        &nonce,
-                        aad,
-                        payload_slice,
-                        aux.sec_level,
-                        mic_out,
-                    )
-                } else {
-                    let cipher = C::from_key(key);
-                    ccm_star_encrypt_with_backend(
-                        &cipher,
-                        &nonce,
-                        aad,
-                        payload_slice,
-                        aux.sec_level,
-                        mic_out,
-                    )
-                };
-                if enc_res.is_err() {
-                    return self.reply_status(iid, tid, SPINEL_STATUS_FAILURE).map(Some);
-                }
+                security_work = Some(TxSecurityWork {
+                    key: *key,
+                    nonce,
+                    aad_len: aad_len as u8,
+                    payload_end: payload_end as u8,
+                    sec_level: aux.sec_level,
+                });
             }
         }
 
-        // Stamp a valid trailing IEEE 802.15.4 FCS, or 2 zero placeholder bytes when
-        // hardware auto-generates FCS (`H::HW_FCS == true`).
+        if security_work.is_some() {
+            return Ok(SpinelDispatchOutcome::NeedsTxSecurity(
+                PreparedStreamRawTx {
+                    iid,
+                    tid,
+                    priority,
+                    channel: meta.channel,
+                    scheduled,
+                    csma_ca_enabled: meta.csma_ca_enabled,
+                    max_csma_backoffs: meta.max_csma_backoffs,
+                    max_frame_retries: meta.max_frame_retries,
+                    header_updated,
+                    stamped_key_id,
+                    stamped_fc,
+                    tx_buf,
+                    len,
+                    security: security_work,
+                },
+            ));
+        }
+
+        // Unsecured or pre-secured frame: finalize FCS and enqueue immediately.
         if H::HW_FCS {
             tx_buf[len - 2] = 0;
             tx_buf[len - 1] = 0;
@@ -3629,19 +3867,17 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             stamped_key_id,
             stamped_fc,
         ) {
-            Ok(()) => {
-                // Upstream `ncp_base_radio.cpp:624-631`: suppress immediate `LastStatus(OK)`
-                // so `poll_tx_with_spinel` emits the single async TX-done `LastStatus` reply.
-                Ok(None)
-            }
+            Ok(()) => Ok(SpinelDispatchOutcome::Immediate(None)),
             Err(
                 ArbiterError::EmptyFrame
                 | ArbiterError::InvalidFrameLen
                 | ArbiterError::UnsupportedIid,
             ) => self
                 .reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
-                .map(Some),
-            Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_NOMEM).map(Some),
+                .map(|p| SpinelDispatchOutcome::Immediate(Some(p))),
+            Err(_) => self
+                .reply_status(iid, tid, SPINEL_STATUS_NOMEM)
+                .map(|p| SpinelDispatchOutcome::Immediate(Some(p))),
         }
     }
 
@@ -3969,6 +4205,14 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             if !cfg.enabled {
                 continue;
             }
+            // Found on real ZBT-2 hardware (2026-12-05): Zigbee 3.0 never uses IEEE 802.15.4
+            // MAC-layer security (`fcf.security_enabled == true`), whereas Thread MLE / discovery
+            // broadcasts use `0xFFFF` wildcard PAN with MAC security enabled. Do not leak
+            // MAC-secured broadcasts into non-promiscuous `Iid::Zigbee` (avoids Z2M/zoh
+            // `Unsupported MAC frame: security enabled` errors).
+            if iid == Iid::Zigbee && prefix.fcf.security_enabled {
+                continue;
+            }
             if is_beacon
                 || (is_bcast_or_none
                     && (prefix.dst_pan_id == Some(cfg.pan_id) || prefix.dst_pan_id == Some(0xFFFF)))
@@ -4032,10 +4276,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 (None, None)
             };
 
-            let (security, sec_level, ack_key_id, cached_cipher, used_fc) = if prefix
-                .fcf
-                .security_enabled
-            {
+            let dst_pan_id = prefix.src_pan_id.or(prefix.dst_pan_id);
+            let (build_res, sec_level, ack_key_id, used_fc) = if prefix.fcf.security_enabled {
                 // Never silently downgrade a secured frame to an unsecured Enh-Ack.
                 if !speculative_aux && (incoming_sec_level.is_none() || incoming_key_id.is_none()) {
                     return false;
@@ -4063,74 +4305,82 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 if level.mic_len() == 0 {
                     return false;
                 }
+                let aux_security = AuxSecurityHeader {
+                    sec_level: level,
+                    key_id: KeyIdentifier::KeyIndex(effective_key_id),
+                    frame_counter: Some(fc),
+                    asn_in_nonce: false,
+                };
+                let source_ext_addr = self.pans[idx].ext_addr;
                 let cached = self.cached_aes[idx]
                     .as_ref()
                     .filter(|c| c.matches_key(key))
                     .map(|c| &c.cipher);
-                (
-                    Some(EnhAckSecurity {
-                        key: *key,
-                        source_ext_addr: self.pans[idx].ext_addr,
-                        aux_security: AuxSecurityHeader {
-                            sec_level: level,
-                            key_id: KeyIdentifier::KeyIndex(effective_key_id),
-                            frame_counter: Some(fc),
-                            asn_in_nonce: false,
-                        },
-                    }),
-                    Some(level),
-                    Some(effective_key_id),
-                    cached,
-                    Some(fc),
-                )
+                let slot = &mut self.pending_ack;
+                let res = if let Some(cipher) = cached {
+                    // Zero 16 B key copy & zero Drop-zeroize on the 192 us SIFS ISR stack.
+                    let params = CachedEnhAckParams {
+                        seq_num: prefix.seq_num,
+                        frame_pending,
+                        dst_pan_id,
+                        dst_addr: prefix.src_addr,
+                        csl_ie,
+                        security: Some(EnhAckCachedSecurity {
+                            cipher,
+                            source_ext_addr,
+                            aux_security,
+                        }),
+                        payload: &[],
+                    };
+                    build_enh_ack_with_cached_cipher_opt_fcs(
+                        &params,
+                        H::HW_FCS,
+                        &mut slot.ack_frame,
+                    )
+                } else {
+                    let temp_cipher = C::from_key(key);
+                    let params = CachedEnhAckParams {
+                        seq_num: prefix.seq_num,
+                        frame_pending,
+                        dst_pan_id,
+                        dst_addr: prefix.src_addr,
+                        csl_ie,
+                        security: Some(EnhAckCachedSecurity {
+                            cipher: &temp_cipher,
+                            source_ext_addr,
+                            aux_security,
+                        }),
+                        payload: &[],
+                    };
+                    build_enh_ack_with_cached_cipher_opt_fcs(
+                        &params,
+                        H::HW_FCS,
+                        &mut slot.ack_frame,
+                    )
+                };
+                (res, Some(level), Some(effective_key_id), Some(fc))
             } else {
-                (None, None, None, None, None)
-            };
-
-            let mut params = EnhAckParams {
-                seq_num: prefix.seq_num,
-                frame_pending,
-                // Mirror incoming PAN ID presence per OpenThread `mac_frame.cpp:1028-1035`.
-                dst_pan_id: prefix.src_pan_id.or(prefix.dst_pan_id),
-                dst_addr: prefix.src_addr,
-                csl_ie,
-                security,
-                payload: &[],
+                let slot = &mut self.pending_ack;
+                let params = CachedEnhAckParams::<C, _> {
+                    seq_num: prefix.seq_num,
+                    frame_pending,
+                    dst_pan_id,
+                    dst_addr: prefix.src_addr,
+                    csl_ie,
+                    security: None,
+                    payload: &[],
+                };
+                let res = build_enh_ack_with_cached_cipher_opt_fcs(
+                    &params,
+                    H::HW_FCS,
+                    &mut slot.ack_frame,
+                );
+                (res, None, None, None)
             };
 
             let slot = &mut self.pending_ack;
-            let prev_len = slot.ack_len as usize;
-            let build_res = if let Some(cipher) = cached_cipher {
-                build_enh_ack_with_backend_opt_fcs(
-                    &params,
-                    Some(cipher),
-                    H::HW_FCS,
-                    &mut slot.ack_frame,
-                )
-            } else if let Some(ref sec) = params.security {
-                let temp_cipher = C::from_key(&sec.key);
-                build_enh_ack_with_backend_opt_fcs(
-                    &params,
-                    Some(&temp_cipher),
-                    H::HW_FCS,
-                    &mut slot.ack_frame,
-                )
-            } else {
-                build_enh_ack_with_backend_opt_fcs::<_, C>(
-                    &params,
-                    None,
-                    H::HW_FCS,
-                    &mut slot.ack_frame,
-                )
-            };
-            if let Some(ref mut sec) = params.security {
-                sec.key.zeroize();
-            }
             match build_res {
                 Ok(ack_len) => {
-                    if prev_len > ack_len {
-                        slot.ack_frame[ack_len..prev_len].fill(0);
-                    }
                     slot.iid = iid;
                     slot.seq_num = prefix.seq_num;
                     slot.src_addr = prefix.src_addr;
@@ -4140,7 +4390,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     slot.key_id = ack_key_id;
                     slot.frame_pending = frame_pending;
                     slot.is_enh_ack = true;
-                    slot.ack_dst_pan_id = params.dst_pan_id;
+                    slot.ack_dst_pan_id = dst_pan_id;
                     slot.used_fc = used_fc;
                     slot.ack_len = ack_len as u8;
                     slot.ack_tx_time_us = ack_tx_time_us;
@@ -4150,7 +4400,6 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     true
                 }
                 Err(_) => {
-                    slot.ack_frame.fill(0);
                     slot.ack_len = 0;
                     self.pending_ack_valid = false;
                     false
@@ -4164,11 +4413,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 build_imm_ack(seq, frame_pending)
             };
             let slot = &mut self.pending_ack;
-            let prev_len = slot.ack_len as usize;
             slot.ack_frame[..5].copy_from_slice(&imm);
-            if prev_len > 5 {
-                slot.ack_frame[5..prev_len].fill(0);
-            }
             slot.iid = iid;
             slot.seq_num = prefix.seq_num;
             slot.src_addr = prefix.src_addr;
@@ -4237,26 +4482,35 @@ pub const fn resolve_tx_delay_time_us(now_us: u64, base_time_u32: u32, delay_us:
     }
 }
 
+/// Computes `n % d` for any `u64` dividend and any CSL period divisor `0 < d < 2^24`
+/// (max `65535 * 160 = 10_485_600`) using strictly 32-bit hardware `UDIV`, eliminating
+/// the 866-byte software `__aeabi_uldivmod` / `u64_div_rem` routine from Cortex-M33 Flash.
+#[inline]
+const fn rem_u64_by_u32_csl(n: u64, d: u32) -> u32 {
+    if n <= u32::MAX as u64 {
+        (n as u32) % d
+    } else {
+        // `d <= 10_485_600 < 2^24`, so `rem < 2^24` and `(rem << 8) | byte < 2^32`
+        // (guaranteed overflow-free in 32-bit arithmetic).
+        let mut rem = ((n >> 32) as u32) % d;
+        let lo = n as u32;
+        rem = ((rem << 8) | ((lo >> 24) & 0xFF)) % d;
+        rem = ((rem << 8) | ((lo >> 16) & 0xFF)) % d;
+        rem = ((rem << 8) | ((lo >> 8) & 0xFF)) % d;
+        ((rem << 8) | (lo & 0xFF)) % d
+    }
+}
+
 /// Computes the IEEE 802.15.4-2015 CSL Phase (in 160 us units) from `ack_mhr_tx_us` to the
-/// next CSL sample point, using a 32-bit `UDIV` fast path when the timestamp delta fits in `u32`.
+/// next CSL sample point, using strictly 32-bit `UDIV` arithmetic (never software `u64_div_rem`).
 #[inline]
 fn compute_csl_phase(pan: &PanConfig, ack_mhr_tx_us: u64) -> u16 {
     let period_us = (pan.csl_period as u32) * 160;
     let ref_us = pan.csl_phase_ref_us;
     let delta_us: u32 = if ref_us >= ack_mhr_tx_us {
-        let diff = ref_us - ack_mhr_tx_us;
-        if diff <= u32::MAX as u64 {
-            (diff as u32) % period_us
-        } else {
-            (diff % (period_us as u64)) as u32
-        }
+        rem_u64_by_u32_csl(ref_us - ack_mhr_tx_us, period_us)
     } else {
-        let diff = ack_mhr_tx_us - ref_us;
-        let elapsed = if diff <= u32::MAX as u64 {
-            (diff as u32) % period_us
-        } else {
-            (diff % (period_us as u64)) as u32
-        };
+        let elapsed = rem_u64_by_u32_csl(ack_mhr_tx_us - ref_us, period_us);
         if elapsed == 0 {
             0
         } else {
@@ -5244,5 +5498,261 @@ mod tests {
         assert_eq!(resolve_tx_delay_time_us(100, 0xFFFF_FF00, 256), 0);
         // Edge case: base_64 = -256, + delay 257 = 1.
         assert_eq!(resolve_tx_delay_time_us(100, 0xFFFF_FF00, 257), 1);
+    }
+
+    #[test]
+    fn rem_u64_by_u32_csl_matches_u64_modulo_across_64bit_range() {
+        let dividends = [
+            0u64,
+            1,
+            159,
+            160,
+            u32::MAX as u64,
+            (u32::MAX as u64) + 1,
+            0x0001_2345_6789_ABCD,
+            0x8000_0000_0000_0000,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let periods = [1u16, 10, 100, 3125, 4096, u16::MAX];
+        for &p in &periods {
+            let d = u32::from(p) * 160;
+            for &n in &dividends {
+                assert_eq!(rem_u64_by_u32_csl(n, d), (n % u64::from(d)) as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn from_stream_raw_with_rx_meta_omits_ack_sec_when_flag_unset() {
+        use ieee802154_core::spinel::{
+            decode_stream_raw_rx, encode_stream_raw_rx_compact,
+            STREAM_RAW_RX_META_OVERHEAD_NO_ACK_SEC,
+        };
+        let payload = [0x61u8, 0x88, 0x55, 0x34, 0x12, 0x00, 0x00, 0xCD, 0xAB];
+        let meta = StreamRawRxMeta {
+            rssi: -60,
+            noise_floor: -95,
+            flags: SPINEL_MD_FLAG_ACKED_FP, // NO SPINEL_MD_FLAG_ACKED_SEC
+            channel: 15,
+            lqi: 240,
+            timestamp_us: 123_456,
+            rx_error: 0,
+            ack_key_id: 0,
+            ack_frame_counter: 0,
+        };
+        let pkt = SpinelPacket::from_stream_raw_with_rx_meta(Iid::Zigbee, &payload, &meta).unwrap();
+        assert_eq!(
+            pkt.len(),
+            3 + payload.len() + STREAM_RAW_RX_META_OVERHEAD_NO_ACK_SEC
+        );
+        let mut expected = [0u8; MAX_SPINEL_PACKET_LEN];
+        let n = encode_stream_raw_rx_compact(&payload, &meta, &mut expected).unwrap();
+        assert_eq!(&pkt.as_bytes()[3..], &expected[..n]);
+        let (dec_psdu, dec_meta) = decode_stream_raw_rx(&pkt.as_bytes()[3..]).unwrap();
+        assert_eq!(dec_psdu, &payload);
+        assert_eq!(dec_meta, meta);
+    }
+
+    #[test]
+    fn zigbee_does_not_receive_mac_secured_broadcasts() {
+        // Found on real ZBT-2 hardware (2026-12-05): Thread MLE/discovery broadcasts
+        // use 0xFFFF wildcard PAN with MAC security enabled (`fcf.security_enabled == true`).
+        // Non-promiscuous Zigbee 3.0 never uses IEEE 802.15.4 MAC-layer security and must
+        // not receive these frames (prevents Z2M/zoh `Unsupported MAC frame: security enabled`).
+        use ieee802154_core::frame::{build_frame, AddrMode, FrameBuilder, FrameControl};
+
+        struct StubHal;
+        impl RadioHal for StubHal {
+            fn now_us(&self) -> u64 {
+                10_000
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(StubHal);
+        rcp.pan_config_mut(Iid::Thread).unwrap().enabled = true;
+        rcp.pan_config_mut(Iid::Thread).unwrap().phy_enabled = true;
+        rcp.pan_config_mut(Iid::Thread).unwrap().pan_id = 0x1234;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().enabled = true;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().phy_enabled = true;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().pan_id = 0x5678;
+
+        // Build a MAC-secured 2015 broadcast to wildcard PAN 0xFFFF / dst 0xFFFF.
+        let mut frame = [0u8; MAX_PSDU_LEN];
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(0x11),
+            dst_pan_id: Some(0xFFFF),
+            dst_addr: Addr::Short(0xFFFF),
+            src_pan_id: None,
+            src_addr: Addr::Extended(0x1122_3344_5566_7788),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(1),
+                frame_counter: Some(42),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: &[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+        };
+        let n = build_frame(&fb, &mut frame).unwrap();
+
+        let outcome = rcp.on_frame_received(&frame[..n], 12_000);
+        match outcome {
+            RxOutcome::Received { count, packets, .. } => {
+                assert_eq!(count, 1, "only Thread should receive MAC-secured broadcast");
+                let hdr =
+                    SpinelHeader::from_byte(packets[0].as_ref().unwrap().as_bytes()[0]).unwrap();
+                assert_eq!(hdr.iid, Iid::Thread);
+            }
+            other => panic!("expected Received for Thread only, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hw_csma_backoff_allows_one_sw_retry_before_cca_failure() {
+        // Found on real ZBT-2 hardware (2026-12-05): With HW_CSMA_BACKOFF = true,
+        // a single ChannelBusy must trigger 1 software CSMA retry before failing with
+        // SPINEL_STATUS_CCA_FAILURE.
+        struct HwCsmaHal {
+            now_us: u64,
+            busy_count: u8,
+            tx_attempts: u8,
+        }
+        impl RadioHal for HwCsmaHal {
+            const HW_CSMA_BACKOFF: bool = true;
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_with_cca(
+                &mut self,
+                _tx_time_us: Option<u64>,
+                _frame: &[u8],
+                _csma: CsmaParams,
+            ) -> Result<(), HalError> {
+                self.tx_attempts += 1;
+                if self.busy_count > 0 {
+                    self.busy_count -= 1;
+                    Err(HalError::ChannelBusy)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        // Case 1: 1 busy burst -> retries once and succeeds on attempt 2.
+        let mut rcp = MultipanRcp::new(HwCsmaHal {
+            now_us: 10_000,
+            busy_count: 1,
+            tx_attempts: 0,
+        });
+        let raw_psdu = [
+            0x41u8, 0x88, 0x01, 0x34, 0x12, 0xFF, 0xFF, 0x01, 0x00, 0xAA, 0xBB,
+        ];
+        rcp.arbiter_mut()
+            .enqueue_raw_with_meta_and_retries(
+                Iid::Thread,
+                TxPriority::Normal,
+                &raw_psdu,
+                None,
+                5,
+                true,
+                4,
+                0,
+                false,
+                0,
+                0,
+            )
+            .unwrap();
+        let mut out = [0u8; MAX_SPINEL_PACKET_LEN];
+        let (o1, s1) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(
+            o1,
+            TxPollOutcome::CcaRetryQueued { retries: 1, .. }
+        ));
+        assert!(s1.is_none());
+
+        rcp.hal_mut().now_us += 20_000;
+        let (o2, s2) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(
+            o2,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 5
+            }
+        ));
+        assert!(s2.is_some());
+        assert_eq!(rcp.hal().tx_attempts, 2);
+
+        // Case 2: 2 consecutive busy bursts -> fails with ChannelAccessFailure on attempt 2.
+        let mut rcp2 = MultipanRcp::new(HwCsmaHal {
+            now_us: 10_000,
+            busy_count: 2,
+            tx_attempts: 0,
+        });
+        rcp2.arbiter_mut()
+            .enqueue_raw_with_meta_and_retries(
+                Iid::Thread,
+                TxPriority::Normal,
+                &raw_psdu,
+                None,
+                6,
+                true,
+                4,
+                0,
+                false,
+                0,
+                0,
+            )
+            .unwrap();
+        let (o1, _) = rcp2.poll_tx_with_spinel(&mut out);
+        assert!(matches!(
+            o1,
+            TxPollOutcome::CcaRetryQueued { retries: 1, .. }
+        ));
+        rcp2.hal_mut().now_us += 20_000;
+        let (o2, s2) = rcp2.poll_tx_with_spinel(&mut out);
+        assert!(matches!(
+            o2,
+            TxPollOutcome::ChannelAccessFailure {
+                iid: Iid::Thread,
+                tid: 6
+            }
+        ));
+        assert!(s2.is_some());
+        assert_eq!(rcp2.hal().tx_attempts, 2);
     }
 }

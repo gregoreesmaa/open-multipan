@@ -1,6 +1,6 @@
 //! Runnable CLI runner for the Open-MultiPAN Virtual RF Stress-Test Suite.
 //!
-//! Executes all 10 end-to-end stress scenarios, prints a summary metrics table,
+//! Executes all 11 end-to-end stress scenarios, prints a summary metrics table,
 //! and exports `target/sim_capture.pcap` (`LINKTYPE_IEEE802_15_4_WITHFCS = 195`).
 //!
 //! Supported CLI flags:
@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use virtual_rf_sim::{
-    export_oracle_pcap, scenario_apartment_door_26_bulb_burst_and_verification_sweep,
+    export_oracle_pcap, scenario_adversarial_kitchen_sink,
+    scenario_apartment_door_26_bulb_burst_and_verification_sweep,
     scenario_asymmetric_rf_and_cross_protocol_hidden_node,
     scenario_coordinator_reboot_nv_frame_counter_persistence,
     scenario_csl_window_protection_and_pcap_export,
@@ -77,6 +78,7 @@ fn main() -> ExitCode {
         scenario_asymmetric_rf_and_cross_protocol_hidden_node(),
         scenario_dirigera_closed_door_stubborn_desk_lamp(),
         scenario_megascale_200_zigbee_200_thread(),
+        scenario_adversarial_kitchen_sink(),
     ];
 
     println!("========================================================================================================================");

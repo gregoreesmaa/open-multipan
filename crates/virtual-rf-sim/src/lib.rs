@@ -30,7 +30,8 @@ pub use pcap::{
     PCAP_VERSION_MINOR,
 };
 pub use scenarios::{
-    export_oracle_pcap, scenario_apartment_door_26_bulb_burst_and_verification_sweep,
+    export_oracle_pcap, scenario_adversarial_kitchen_sink,
+    scenario_apartment_door_26_bulb_burst_and_verification_sweep,
     scenario_asymmetric_rf_and_cross_protocol_hidden_node,
     scenario_coordinator_reboot_nv_frame_counter_persistence,
     scenario_csl_window_protection_and_pcap_export,

@@ -18,6 +18,9 @@ pub const DEFAULT_STATE_TTL_US: u64 = 30_000_000;
 pub const DEFAULT_VERIFICATION_DELAY_US: u64 = 150_000;
 /// Default stagger interval between consecutive member verification probes (`25_000` us = 25 ms).
 pub const DEFAULT_VERIFICATION_STAGGER_US: u64 = 25_000;
+/// Maximum time to wait for a ZCL `ReadAttributesResponse` after a verification probe's APS ACK
+/// before expiring the stale `PendingVerification` entry (`2_000_000` us = 2 s).
+pub const DEFAULT_VERIFICATION_TIMEOUT_US: u64 = 2_000_000;
 
 /// Configuration for [`StormShaper`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,6 +279,7 @@ struct PendingVerification {
     expected_on: bool,
     due_at_us: u64,
     probe_sent: bool,
+    probe_sent_at_us: u64,
     probe_aps_counter: Option<u8>,
 }
 
@@ -983,6 +987,7 @@ impl StormShaper {
                 for v in &mut self.pending_verifications {
                     if v.dst_addr == src_addr && v.probe_aps_counter == Some(aps_counter) {
                         v.probe_aps_counter = None;
+                        v.probe_sent_at_us = self.last_tick_us;
                     }
                 }
             }
@@ -1014,6 +1019,17 @@ impl StormShaper {
 
     fn tick_core<S: ScheduledSink>(&mut self, now_us: u64, out: &mut S) {
         self.last_tick_us = now_us;
+
+        // 0. Expire stale post-Groupcast PendingVerification entries whose APS ACK arrived
+        //    but whose ZCL ReadAttributesResponse was lost over the air (> 2 s), so they never
+        //    permanently block `group_safe_two_pointer`.
+        if !self.pending_verifications.is_empty() {
+            self.pending_verifications.retain(|v| {
+                !(v.probe_sent
+                    && v.probe_aps_counter.is_none()
+                    && now_us.saturating_sub(v.probe_sent_at_us) >= DEFAULT_VERIFICATION_TIMEOUT_US)
+            });
+        }
 
         // 1. Flush multi-bulb coalescing window if elapsed (before retry timeout checks so
         //    any superseded CLUSTER_ON_OFF in-flight unicast is cancelled before retrying).
@@ -1130,6 +1146,7 @@ impl StormShaper {
                         let tsn = self.alloc_zcl_tsn();
                         let aps_counter = self.alloc_aps_counter();
                         self.pending_verifications[idx].probe_sent = true;
+                        self.pending_verifications[idx].probe_sent_at_us = now_us;
                         self.pending_verifications[idx].probe_aps_counter = Some(aps_counter);
                         self.unsent_verifications = self.unsent_verifications.saturating_sub(1);
                         if self.unsent_verifications == 0 {
@@ -1196,6 +1213,7 @@ impl StormShaper {
                 existing.expected_on = expected_on;
                 existing.due_at_us = due_at_us;
                 existing.probe_sent = false;
+                existing.probe_sent_at_us = 0;
                 existing.probe_aps_counter = None;
                 self.next_verification_due_us = self.next_verification_due_us.min(due_at_us);
             } else {
@@ -1204,6 +1222,7 @@ impl StormShaper {
                     expected_on,
                     due_at_us,
                     probe_sent: false,
+                    probe_sent_at_us: 0,
                     probe_aps_counter: None,
                 });
                 self.unsent_verifications += 1;

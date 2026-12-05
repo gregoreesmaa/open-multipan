@@ -9,8 +9,10 @@
 #ifdef ESP_PLATFORM
 #include "esp_attr.h"
 #define SPINEL_DRAM_ATTR DRAM_ATTR
+#define SPINEL_IRAM_ATTR IRAM_ATTR
 #else
 #define SPINEL_DRAM_ATTR
+#define SPINEL_IRAM_ATTR
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -31,7 +33,7 @@ static inline bool hdlc_needs_escape(uint8_t b)
     return (k_hdlc_escape_bitmap[b >> 3] & (uint8_t)(1U << (b & 7U))) != 0U;
 }
 
-static bool hdlc_append_escaped(uint8_t *out, size_t out_cap, size_t *pos, uint8_t b)
+static SPINEL_IRAM_ATTR bool hdlc_append_escaped(uint8_t *out, size_t out_cap, size_t *pos, uint8_t b)
 {
     if (SPINEL_UNLIKELY(hdlc_needs_escape(b))) {
         if (*pos + 2U > out_cap) {
@@ -83,7 +85,7 @@ static const SPINEL_DRAM_ATTR uint16_t k_crc16_lut[256] = {
     0x7BC7U, 0x6A4EU, 0x58D5U, 0x495CU, 0x3DE3U, 0x2C6AU, 0x1EF1U, 0x0F78U
 };
 
-uint16_t spinel_hdlc_crc16_update(uint16_t crc, uint8_t byte)
+SPINEL_IRAM_ATTR uint16_t spinel_hdlc_crc16_update(uint16_t crc, uint8_t byte)
 {
     return (uint16_t)((crc >> 8) ^ k_crc16_lut[(crc ^ byte) & 0xFFU]);
 }
@@ -102,14 +104,14 @@ void spinel_hdlc_decoder_init(spinel_hdlc_decoder_t *dec)
     dec->overflow_count = 0U;
 }
 
-static void decoder_reset_frame(spinel_hdlc_decoder_t *dec)
+static SPINEL_IRAM_ATTR void decoder_reset_frame(spinel_hdlc_decoder_t *dec)
 {
     dec->len = 0U;
     dec->fcs = SPINEL_HDLC_CRC_INIT;
     dec->state = SPINEL_HDLC_STATE_DATA;
 }
 
-spinel_hdlc_result_t spinel_hdlc_decoder_feed(
+SPINEL_IRAM_ATTR spinel_hdlc_result_t spinel_hdlc_decoder_feed(
     spinel_hdlc_decoder_t *dec,
     uint8_t byte,
     uint8_t *out_frame,
@@ -200,7 +202,7 @@ spinel_hdlc_result_t spinel_hdlc_decoder_feed(
     return SPINEL_HDLC_RESULT_INCOMPLETE;
 }
 
-void spinel_hdlc_decoder_feed_buf(
+SPINEL_IRAM_ATTR void spinel_hdlc_decoder_feed_buf(
     spinel_hdlc_decoder_t *dec,
     const uint8_t *data,
     size_t data_len,
@@ -314,7 +316,7 @@ void spinel_hdlc_decoder_feed_buf(
     dec->state = state;
 }
 
-size_t spinel_hdlc_encode(
+SPINEL_IRAM_ATTR size_t spinel_hdlc_encode(
     const uint8_t *payload,
     size_t len,
     uint8_t *out,

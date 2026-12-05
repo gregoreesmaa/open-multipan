@@ -70,6 +70,7 @@ typedef enum {
     RAIL_IDLE = 0,
     RAIL_IDLE_ABORT = 1,
     RAIL_IDLE_FORCE_SHUTDOWN = 2,
+    RAIL_IDLE_FORCE_SHUTDOWN_CLEAR_FLAGS = 3,
 } RAIL_IdleMode_t;
 
 typedef uint8_t RAIL_StopMode_t;

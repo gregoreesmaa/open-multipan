@@ -445,11 +445,41 @@ pub const STREAM_RAW_RX_STRUCT_LEN: usize = 10;
 /// (`2 + 1 + 1 + 2 + (2 + 10) + (2 + 1) + (2 + 5) = 28`: `d c c S t(C C X) t(i) t(C L)`).
 pub const STREAM_RAW_RX_META_OVERHEAD: usize = 2 + 1 + 1 + 2 + 2 + STREAM_RAW_RX_STRUCT_LEN + 3 + 7;
 
-/// Encode an OpenThread Spinel `PROP_STREAM_RAW` RX payload (`d c c S t(C C X) t(i) t(C L)`) into `out`.
+/// Compact wire byte length of [`StreamRawRxMeta`] when `SPINEL_MD_FLAG_ACKED_SEC` is NOT set
+/// (omitting the trailing 7-byte `t(C L)` ACK-security struct: `28 - 7 = 21` bytes).
+pub const STREAM_RAW_RX_META_OVERHEAD_NO_ACK_SEC: usize = STREAM_RAW_RX_META_OVERHEAD - 7;
+
+/// Encode an OpenThread Spinel `PROP_STREAM_RAW` RX payload (`d c c S t(C C X) t(i) t(C L)`) into `out`,
+/// always emitting the trailing 7-byte `t(C L)` ACK-security struct (required by `HandleTransmitDone`).
 #[inline]
 pub fn encode_stream_raw_rx(
     psdu: &[u8],
     meta: &StreamRawRxMeta,
+    out: &mut [u8],
+) -> Result<usize, SpinelError> {
+    encode_stream_raw_rx_inner(psdu, meta, true, out)
+}
+
+/// Encode an OpenThread Spinel `PROP_STREAM_RAW` RX payload into `out`, omitting the trailing
+/// 7-byte `t(C L)` ACK-security struct when `(meta.flags & SPINEL_MD_FLAG_ACKED_SEC) == 0`.
+///
+/// Saves 7 bytes on 100% of Zigbee RX frames and all non-secured-Enh-Ack Thread RX frames
+/// while remaining 100% wire-compatible with OpenThread's Spinel RX parser.
+#[inline]
+pub fn encode_stream_raw_rx_compact(
+    psdu: &[u8],
+    meta: &StreamRawRxMeta,
+    out: &mut [u8],
+) -> Result<usize, SpinelError> {
+    let include_ack_sec = (meta.flags & SPINEL_MD_FLAG_ACKED_SEC) != 0;
+    encode_stream_raw_rx_inner(psdu, meta, include_ack_sec, out)
+}
+
+#[inline]
+fn encode_stream_raw_rx_inner(
+    psdu: &[u8],
+    meta: &StreamRawRxMeta,
+    include_ack_sec: bool,
     out: &mut [u8],
 ) -> Result<usize, SpinelError> {
     if psdu.len() > u16::MAX as usize {
@@ -457,7 +487,8 @@ pub fn encode_stream_raw_rx(
     }
     let mut err_buf = [0u8; 3];
     let err_len = encode_uint21(u32::from(meta.rx_error), &mut err_buf)?;
-    let overhead = 2 + 1 + 1 + 2 + 2 + STREAM_RAW_RX_STRUCT_LEN + 2 + err_len + 7;
+    let ack_sec_len = if include_ack_sec { 7 } else { 0 };
+    let overhead = 2 + 1 + 1 + 2 + 2 + STREAM_RAW_RX_STRUCT_LEN + 2 + err_len + ack_sec_len;
     let total = overhead
         .checked_add(psdu.len())
         .ok_or(SpinelError::BufferTooSmall)?;
@@ -493,17 +524,19 @@ pub fn encode_stream_raw_rx(
         vlen[1],
     ]);
     tail[18..18 + err_len].copy_from_slice(&err_buf[..err_len]);
-    let ack_fc = meta.ack_frame_counter.to_le_bytes();
-    // OpenThread 1.4 `t(C L)` trailing struct (ack_key_id: u8, ack_frame_counter: u32 LE).
-    tail[18 + err_len..18 + err_len + 7].copy_from_slice(&[
-        5,
-        0,
-        meta.ack_key_id,
-        ack_fc[0],
-        ack_fc[1],
-        ack_fc[2],
-        ack_fc[3],
-    ]);
+    if include_ack_sec {
+        let ack_fc = meta.ack_frame_counter.to_le_bytes();
+        // OpenThread 1.4 `t(C L)` trailing struct (ack_key_id: u8, ack_frame_counter: u32 LE).
+        tail[18 + err_len..18 + err_len + 7].copy_from_slice(&[
+            5,
+            0,
+            meta.ack_key_id,
+            ack_fc[0],
+            ack_fc[1],
+            ack_fc[2],
+            ack_fc[3],
+        ]);
+    }
     Ok(total)
 }
 

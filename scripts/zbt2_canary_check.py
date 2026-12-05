@@ -30,6 +30,10 @@ DEFAULT_MAX_RSS_SLOPE_KB_PER_HR = 64.0
 DEFAULT_MAX_FD_DELTA = 2
 DEFAULT_MAX_P99_RTT_MS = 150.0
 DEFAULT_MIN_DURATION_S = 0.0
+# Optional hardware-telemetry Go/No-Go thresholds (evaluated when columns are present)
+DEFAULT_MAX_RX_ERR_FCS = 0
+DEFAULT_MAX_RX_ERR_SEC = 0
+DEFAULT_MAX_TX_ERR_CCA_PCT = 5.0
 
 HEALTHY_THREAD_STATES = frozenset({"leader", "router", "child"})
 HEALTHY_PING_OK_VALUES = frozenset({"1", "true", "yes", "ok", "pass", "up"})
@@ -97,6 +101,23 @@ PING_LOSS_COLUMNS = (
     "packet_loss_pct",
     "ping_loss",
 )
+# Optional hardware-telemetry columns (backward-compatible: skipped if absent)
+RX_ERR_FCS_COLUMNS = (
+    "rx_err_fcs",
+    "mac_rx_err_fcs",
+    "fcs_errors",
+)
+RX_ERR_SEC_COLUMNS = (
+    "rx_err_sec",
+    "mac_rx_err_sec",
+    "sec_errors",
+    "ccm_errors",
+)
+TX_ERR_CCA_PCT_COLUMNS = (
+    "tx_err_cca_pct",
+    "cca_fail_pct",
+    "tx_cca_err_pct",
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -106,6 +127,9 @@ class Thresholds:
     max_fd_delta: int = DEFAULT_MAX_FD_DELTA
     max_p99_rtt_ms: float = DEFAULT_MAX_P99_RTT_MS
     min_duration_s: float = DEFAULT_MIN_DURATION_S
+    max_rx_err_fcs: int = DEFAULT_MAX_RX_ERR_FCS
+    max_rx_err_sec: int = DEFAULT_MAX_RX_ERR_SEC
+    max_tx_err_cca_pct: float = DEFAULT_MAX_TX_ERR_CCA_PCT
 
 
 @dataclasses.dataclass(frozen=True)
@@ -143,6 +167,13 @@ class EvaluationResult:
     # Overall
     go: bool
     reasons: List[str]
+    # Optional hardware-telemetry gates (None when column absent from CSV)
+    rx_err_fcs: Optional[int] = None
+    rx_err_fcs_pass: bool = True
+    rx_err_sec: Optional[int] = None
+    rx_err_sec_pass: bool = True
+    tx_err_cca_pct: Optional[float] = None
+    tx_err_cca_pct_pass: bool = True
 
 
 def _find_column(fieldnames: Sequence[str], candidates: Sequence[str]) -> Optional[str]:
@@ -320,12 +351,18 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
         state_col = _find_column(reader.fieldnames, THREAD_STATE_COLUMNS)
         ping_ok_col = _find_column(reader.fieldnames, PING_OK_COLUMNS)
         ping_loss_col = _find_column(reader.fieldnames, PING_LOSS_COLUMNS)
+        rx_err_fcs_col = _find_column(reader.fieldnames, RX_ERR_FCS_COLUMNS)
+        rx_err_sec_col = _find_column(reader.fieldnames, RX_ERR_SEC_COLUMNS)
+        tx_err_cca_pct_col = _find_column(reader.fieldnames, TX_ERR_CCA_PCT_COLUMNS)
 
         timestamps: List[float] = []
         rss_pairs: List[Tuple[float, float]] = []
         fd_values: List[int] = []
         rtt_values: List[float] = []
         explicit_dropouts: List[int] = []
+        rx_err_fcs_values: List[int] = []
+        rx_err_sec_values: List[int] = []
+        tx_err_cca_pct_values: List[float] = []
         unhealthy_state_rows = 0
         ping_fail_rows = 0
         negative_rtt_failures = 0
@@ -419,6 +456,51 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
 
             if row_ping_failed:
                 ping_fail_rows += 1
+
+            if rx_err_fcs_col is not None:
+                fcs_raw = row.get(rx_err_fcs_col)
+                fcs_val = _parse_optional_int(fcs_raw)
+                if _is_malformed_numeric(fcs_raw, fcs_val):
+                    reasons.append(
+                        f"Row {row_idx}: malformed numeric value {fcs_raw!r} in `{rx_err_fcs_col}`"
+                    )
+                elif fcs_val is not None:
+                    if fcs_val < 0:
+                        reasons.append(
+                            f"Row {row_idx}: negative FCS error count {fcs_val} in `{rx_err_fcs_col}`"
+                        )
+                    else:
+                        rx_err_fcs_values.append(fcs_val)
+
+            if rx_err_sec_col is not None:
+                sec_raw = row.get(rx_err_sec_col)
+                sec_val = _parse_optional_int(sec_raw)
+                if _is_malformed_numeric(sec_raw, sec_val):
+                    reasons.append(
+                        f"Row {row_idx}: malformed numeric value {sec_raw!r} in `{rx_err_sec_col}`"
+                    )
+                elif sec_val is not None:
+                    if sec_val < 0:
+                        reasons.append(
+                            f"Row {row_idx}: negative security error count {sec_val} in `{rx_err_sec_col}`"
+                        )
+                    else:
+                        rx_err_sec_values.append(sec_val)
+
+            if tx_err_cca_pct_col is not None:
+                cca_raw = row.get(tx_err_cca_pct_col)
+                cca_val = _parse_optional_float(cca_raw)
+                if _is_malformed_numeric(cca_raw, cca_val):
+                    reasons.append(
+                        f"Row {row_idx}: malformed numeric value {cca_raw!r} in `{tx_err_cca_pct_col}`"
+                    )
+                elif cca_val is not None:
+                    if cca_val < 0.0 or cca_val > 100.0:
+                        reasons.append(
+                            f"Row {row_idx}: out-of-range CCA error percentage {cca_val} in `{tx_err_cca_pct_col}`"
+                        )
+                    else:
+                        tx_err_cca_pct_values.append(cca_val)
 
     if sample_count < 2:
         reasons.append(f"Insufficient samples ({sample_count}; at least 2 required)")
@@ -538,6 +620,45 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
         if not rtt_pass:
             reasons.append(f"p99 RTT {rtt_p99:.2f} ms >= {thresholds.max_p99_rtt_ms:.2f} ms")
 
+    # 5. Optional hardware-telemetry gates (evaluated only when columns are present)
+    rx_err_fcs: Optional[int] = None
+    rx_err_fcs_pass = True
+    if rx_err_fcs_col is not None and rx_err_fcs_values:
+        is_mono_fcs = all(
+            rx_err_fcs_values[i] <= rx_err_fcs_values[i + 1]
+            for i in range(len(rx_err_fcs_values) - 1)
+        )
+        rx_err_fcs = rx_err_fcs_values[-1] if is_mono_fcs else sum(rx_err_fcs_values)
+        rx_err_fcs_pass = rx_err_fcs <= thresholds.max_rx_err_fcs
+        if not rx_err_fcs_pass:
+            reasons.append(
+                f"Hardware RX FCS errors {rx_err_fcs} > {thresholds.max_rx_err_fcs} (`{rx_err_fcs_col}`)"
+            )
+
+    rx_err_sec: Optional[int] = None
+    rx_err_sec_pass = True
+    if rx_err_sec_col is not None and rx_err_sec_values:
+        is_mono_sec = all(
+            rx_err_sec_values[i] <= rx_err_sec_values[i + 1]
+            for i in range(len(rx_err_sec_values) - 1)
+        )
+        rx_err_sec = rx_err_sec_values[-1] if is_mono_sec else sum(rx_err_sec_values)
+        rx_err_sec_pass = rx_err_sec <= thresholds.max_rx_err_sec
+        if not rx_err_sec_pass:
+            reasons.append(
+                f"Hardware RX security errors {rx_err_sec} > {thresholds.max_rx_err_sec} (`{rx_err_sec_col}`)"
+            )
+
+    tx_err_cca_pct: Optional[float] = None
+    tx_err_cca_pct_pass = True
+    if tx_err_cca_pct_col is not None and tx_err_cca_pct_values:
+        tx_err_cca_pct = max(tx_err_cca_pct_values)
+        tx_err_cca_pct_pass = tx_err_cca_pct < thresholds.max_tx_err_cca_pct
+        if not tx_err_cca_pct_pass:
+            reasons.append(
+                f"Hardware TX CCA error rate {tx_err_cca_pct:.2f}% >= {thresholds.max_tx_err_cca_pct:.2f}% (`{tx_err_cca_pct_col}`)"
+            )
+
     go = (
         sample_count >= 2
         and duration_pass
@@ -545,6 +666,9 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
         and rss_pass
         and fd_pass
         and rtt_pass
+        and rx_err_fcs_pass
+        and rx_err_sec_pass
+        and tx_err_cca_pct_pass
         and not reasons
     )
 
@@ -577,6 +701,12 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
         rtt_pass=rtt_pass,
         go=go,
         reasons=reasons,
+        rx_err_fcs=rx_err_fcs,
+        rx_err_fcs_pass=rx_err_fcs_pass,
+        rx_err_sec=rx_err_sec,
+        rx_err_sec_pass=rx_err_sec_pass,
+        tx_err_cca_pct=tx_err_cca_pct,
+        tx_err_cca_pct_pass=tx_err_cca_pct_pass,
     )
 
 
@@ -615,6 +745,18 @@ def format_markdown_report(result: EvaluationResult, thresholds: Thresholds = Th
     if thresholds.min_duration_s > 0.0:
         lines.append(
             f"| Min duration | `{result.duration_seconds:.1f} s` | `>= {thresholds.min_duration_s:.1f} s` | **{_status(result.duration_pass)}** |"
+        )
+    if result.rx_err_fcs is not None:
+        lines.append(
+            f"| HW RX FCS errors | `{result.rx_err_fcs}` | `<= {thresholds.max_rx_err_fcs}` | **{_status(result.rx_err_fcs_pass)}** |"
+        )
+    if result.rx_err_sec is not None:
+        lines.append(
+            f"| HW RX security errors | `{result.rx_err_sec}` | `<= {thresholds.max_rx_err_sec}` | **{_status(result.rx_err_sec_pass)}** |"
+        )
+    if result.tx_err_cca_pct is not None:
+        lines.append(
+            f"| HW TX CCA error % | `{result.tx_err_cca_pct:.2f}%` | `< {thresholds.max_tx_err_cca_pct:.1f}%` | **{_status(result.tx_err_cca_pct_pass)}** |"
         )
     lines.extend([
         "",
@@ -996,6 +1138,69 @@ def run_self_test() -> int:
             f"ok_go={res_min_ok.go}, fail_go={res_min_fail.go}, rc_ok={rc_min_ok}, rc_fail={rc_min_fail}",
         )
 
+        # 22. Optional hardware-telemetry columns: all healthy -> GO
+        hw_header = header + ["rx_err_fcs", "rx_err_sec", "tx_err_cca_pct"]
+        hw_rows = [list(r) + [0, 0, "1.8"] for r in rows]
+        hw_ok_csv = root / "soak_hw_ok.csv"
+        _write_csv(hw_ok_csv, hw_header, hw_rows)
+        res_hw_ok = evaluate_csv(hw_ok_csv)
+        hw_report = format_markdown_report(res_hw_ok)
+        check(
+            "go_optional_hw_telemetry_all_pass",
+            res_hw_ok.go is True
+            and res_hw_ok.rx_err_fcs == 0
+            and res_hw_ok.rx_err_fcs_pass is True
+            and res_hw_ok.rx_err_sec == 0
+            and res_hw_ok.rx_err_sec_pass is True
+            and res_hw_ok.tx_err_cca_pct == 1.8
+            and res_hw_ok.tx_err_cca_pct_pass is True
+            and "HW RX FCS errors" in hw_report
+            and "HW TX CCA error %" in hw_report,
+            f"go={res_hw_ok.go}, reasons={res_hw_ok.reasons}",
+        )
+
+        # 23. Optional hardware-telemetry gate: rx_err_fcs > 0 -> NO-GO
+        hw_fcs_csv = root / "soak_hw_fcs.csv"
+        hw_fcs_rows = [list(r) for r in hw_rows]
+        hw_fcs_rows[-1][8] = 1
+        _write_csv(hw_fcs_csv, hw_header, hw_fcs_rows)
+        res_hw_fcs = evaluate_csv(hw_fcs_csv)
+        check(
+            "nogo_hw_rx_err_fcs_nonzero",
+            res_hw_fcs.go is False
+            and res_hw_fcs.rx_err_fcs == 1
+            and res_hw_fcs.rx_err_fcs_pass is False,
+            f"rx_err_fcs={res_hw_fcs.rx_err_fcs}, reasons={res_hw_fcs.reasons}",
+        )
+
+        # 24. Optional hardware-telemetry gate: rx_err_sec > 0 -> NO-GO
+        hw_sec_csv = root / "soak_hw_sec.csv"
+        hw_sec_rows = [list(r) for r in hw_rows]
+        hw_sec_rows[-1][9] = 2
+        _write_csv(hw_sec_csv, hw_header, hw_sec_rows)
+        res_hw_sec = evaluate_csv(hw_sec_csv)
+        check(
+            "nogo_hw_rx_err_sec_nonzero",
+            res_hw_sec.go is False
+            and res_hw_sec.rx_err_sec == 2
+            and res_hw_sec.rx_err_sec_pass is False,
+            f"rx_err_sec={res_hw_sec.rx_err_sec}, reasons={res_hw_sec.reasons}",
+        )
+
+        # 25. Optional hardware-telemetry gate: tx_err_cca_pct >= 5.0 (exact boundary) -> NO-GO
+        hw_cca_csv = root / "soak_hw_cca.csv"
+        hw_cca_rows = [list(r) for r in hw_rows]
+        hw_cca_rows[-1][10] = "5.0"
+        _write_csv(hw_cca_csv, hw_header, hw_cca_rows)
+        res_hw_cca = evaluate_csv(hw_cca_csv)
+        check(
+            "nogo_hw_tx_err_cca_pct_boundary_5",
+            res_hw_cca.go is False
+            and res_hw_cca.tx_err_cca_pct == 5.0
+            and res_hw_cca.tx_err_cca_pct_pass is False,
+            f"tx_err_cca_pct={res_hw_cca.tx_err_cca_pct}, reasons={res_hw_cca.reasons}",
+        )
+
     if failures:
         print(f"\nSelf-test FAILED ({len(failures)} failure(s)).", file=sys.stderr)
         return 1
@@ -1054,6 +1259,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--max-rx-err-fcs",
+        type=int,
+        default=DEFAULT_MAX_RX_ERR_FCS,
+        help=f"Maximum allowed hardware RX FCS errors when column present (default: {DEFAULT_MAX_RX_ERR_FCS}).",
+    )
+    parser.add_argument(
+        "--max-rx-err-sec",
+        type=int,
+        default=DEFAULT_MAX_RX_ERR_SEC,
+        help=f"Maximum allowed hardware RX security errors when column present (default: {DEFAULT_MAX_RX_ERR_SEC}).",
+    )
+    parser.add_argument(
+        "--max-tx-err-cca-pct",
+        type=float,
+        default=DEFAULT_MAX_TX_ERR_CCA_PCT,
+        help=f"Strict upper bound for hardware TX CCA error %% when column present (default: {DEFAULT_MAX_TX_ERR_CCA_PCT}).",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run built-in self-tests against synthetic GO/NO-GO CSV logs and exit.",
@@ -1079,6 +1302,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_fd_delta=args.max_fd_delta,
         max_p99_rtt_ms=args.max_p99_rtt,
         min_duration_s=args.min_duration_s,
+        max_rx_err_fcs=args.max_rx_err_fcs,
+        max_rx_err_sec=args.max_rx_err_sec,
+        max_tx_err_cca_pct=args.max_tx_err_cca_pct,
     )
     result = evaluate_csv(args.csv_file, thresholds)
     report = format_markdown_report(result, thresholds)

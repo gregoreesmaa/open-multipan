@@ -203,12 +203,20 @@ const fn needs_escape(byte: u8) -> bool {
     ((NEEDS_ESCAPE_BITS[(byte >> 6) as usize] >> (byte & 63)) & 1) != 0
 }
 
-/// SWAR check: returns `true` if any of the 8 bytes in `word` must be HDLC-escaped.
+/// Borrow-free exact per-lane zero-byte mask (bit 7 of lane `k` is 1 iff lane `k` == 0).
 #[cfg(target_pointer_width = "64")]
 #[inline]
-const fn has_escaped_byte_u64(word: u64) -> bool {
-    const LO: u64 = 0x0101_0101_0101_0101;
+const fn zero_lane_mask_u64(x: u64) -> u64 {
+    const MASK7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
     const HI: u64 = 0x8080_8080_8080_8080;
+    !(((x & MASK7) + MASK7) | x) & HI
+}
+
+/// SWAR mask: bit 7 of each byte lane is set iff that byte in `word` must be HDLC-escaped.
+#[cfg(target_pointer_width = "64")]
+#[inline]
+const fn escaped_byte_mask_u64(word: u64) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
     const M_FLAG: u64 = LO * (HDLC_FLAG as u64);
     const M_ESC: u64 = LO * (HDLC_ESCAPE as u64);
     const M_02: u64 = LO * 0x02;
@@ -221,19 +229,33 @@ const fn has_escaped_byte_u64(word: u64) -> bool {
     // (b | 0x02) ^ 0x13 == 0 iff b is 0x11 or 0x13 (zero false positives/negatives across 0..=255).
     let x2 = (word | M_02) ^ M_XOFF;
     let x3 = word ^ M_SPEC;
-    let hits = (x0.wrapping_sub(LO) & !x0)
-        | (x1.wrapping_sub(LO) & !x1)
-        | (x2.wrapping_sub(LO) & !x2)
-        | (x3.wrapping_sub(LO) & !x3);
-    (hits & HI) != 0
+    zero_lane_mask_u64(x0)
+        | zero_lane_mask_u64(x1)
+        | zero_lane_mask_u64(x2)
+        | zero_lane_mask_u64(x3)
 }
 
-/// SWAR check: returns `true` if any of the 4 bytes in `word` must be HDLC-escaped.
+/// SWAR check: returns `true` if any of the 8 bytes in `word` must be HDLC-escaped.
+#[cfg(all(test, target_pointer_width = "64"))]
+#[inline]
+const fn has_escaped_byte_u64(word: u64) -> bool {
+    escaped_byte_mask_u64(word) != 0
+}
+
+/// Borrow-free exact per-lane zero-byte mask (bit 7 of lane `k` is 1 iff lane `k` == 0).
 #[cfg(any(test, not(target_pointer_width = "64")))]
 #[inline]
-const fn has_escaped_byte_u32(word: u32) -> bool {
-    const LO: u32 = 0x0101_0101;
+const fn zero_lane_mask_u32(x: u32) -> u32 {
+    const MASK7: u32 = 0x7F7F_7F7F;
     const HI: u32 = 0x8080_8080;
+    !(((x & MASK7) + MASK7) | x) & HI
+}
+
+/// SWAR mask: bit 7 of each byte lane is set iff that byte in `word` must be HDLC-escaped.
+#[cfg(any(test, not(target_pointer_width = "64")))]
+#[inline]
+const fn escaped_byte_mask_u32(word: u32) -> u32 {
+    const LO: u32 = 0x0101_0101;
     const M_FLAG: u32 = LO * (HDLC_FLAG as u32);
     const M_ESC: u32 = LO * (HDLC_ESCAPE as u32);
     const M_02: u32 = LO * 0x02;
@@ -246,11 +268,17 @@ const fn has_escaped_byte_u32(word: u32) -> bool {
     // (b | 0x02) ^ 0x13 == 0 iff b is 0x11 or 0x13 (zero false positives/negatives across 0..=255).
     let x2 = (word | M_02) ^ M_XOFF;
     let x3 = word ^ M_SPEC;
-    let hits = (x0.wrapping_sub(LO) & !x0)
-        | (x1.wrapping_sub(LO) & !x1)
-        | (x2.wrapping_sub(LO) & !x2)
-        | (x3.wrapping_sub(LO) & !x3);
-    (hits & HI) != 0
+    zero_lane_mask_u32(x0)
+        | zero_lane_mask_u32(x1)
+        | zero_lane_mask_u32(x2)
+        | zero_lane_mask_u32(x3)
+}
+
+/// SWAR check: returns `true` if any of the 4 bytes in `word` must be HDLC-escaped.
+#[cfg(test)]
+#[inline]
+const fn has_escaped_byte_u32(word: u32) -> bool {
+    escaped_byte_mask_u32(word) != 0
 }
 
 /// SWAR scan: returns the index of the first `HDLC_FLAG` (`0x7E`) or `HDLC_ESCAPE` (`0x7D`)
@@ -442,13 +470,34 @@ impl HdlcEncoder {
         // the remaining capacity invariant `2 * (len - i)` at every step.
         unsafe {
             while i + 8 <= len {
-                let word = core::ptr::read_unaligned(src.as_ptr().add(i).cast::<u64>());
-                if !has_escaped_byte_u64(word) {
+                let chunk_ptr = src.as_ptr().add(i);
+                let word = core::ptr::read_unaligned(chunk_ptr.cast::<u64>());
+                let mut hits = escaped_byte_mask_u64(u64::from_le(word));
+                if hits == 0 {
                     core::ptr::write_unaligned(dst.cast::<u64>(), word);
                     dst = dst.add(8);
                 } else {
-                    for &b in &src[i..i + 8] {
-                        dst = Self::push_escaped_unchecked(dst, b);
+                    // Jump directly to each escaped lane via `trailing_zeros() >> 3`
+                    // without scalar-rechecking unescaped bytes.
+                    let mut cur = 0usize;
+                    while hits != 0 {
+                        let pos = (hits.trailing_zeros() as usize) >> 3;
+                        let run = pos - cur;
+                        if run > 0 {
+                            core::ptr::copy_nonoverlapping(chunk_ptr.add(cur), dst, run);
+                            dst = dst.add(run);
+                        }
+                        let b = *chunk_ptr.add(pos);
+                        dst.write(HDLC_ESCAPE);
+                        dst.add(1).write(b ^ HDLC_ESCAPE_XOR);
+                        dst = dst.add(2);
+                        cur = pos + 1;
+                        hits &= hits - 1;
+                    }
+                    let tail = 8 - cur;
+                    if tail > 0 {
+                        core::ptr::copy_nonoverlapping(chunk_ptr.add(cur), dst, tail);
+                        dst = dst.add(tail);
                     }
                 }
                 i += 8;
@@ -476,13 +525,34 @@ impl HdlcEncoder {
         // the remaining capacity invariant `2 * (len - i)` at every step.
         unsafe {
             while i + 4 <= len {
-                let word = core::ptr::read_unaligned(src.as_ptr().add(i).cast::<u32>());
-                if !has_escaped_byte_u32(word) {
+                let chunk_ptr = src.as_ptr().add(i);
+                let word = core::ptr::read_unaligned(chunk_ptr.cast::<u32>());
+                let mut hits = escaped_byte_mask_u32(u32::from_le(word));
+                if hits == 0 {
                     core::ptr::write_unaligned(dst.cast::<u32>(), word);
                     dst = dst.add(4);
                 } else {
-                    for &b in &src[i..i + 4] {
-                        dst = Self::push_escaped_unchecked(dst, b);
+                    // Jump directly to each escaped lane via `trailing_zeros() >> 3`
+                    // without scalar-rechecking unescaped bytes.
+                    let mut cur = 0usize;
+                    while hits != 0 {
+                        let pos = (hits.trailing_zeros() as usize) >> 3;
+                        let run = pos - cur;
+                        if run > 0 {
+                            core::ptr::copy_nonoverlapping(chunk_ptr.add(cur), dst, run);
+                            dst = dst.add(run);
+                        }
+                        let b = *chunk_ptr.add(pos);
+                        dst.write(HDLC_ESCAPE);
+                        dst.add(1).write(b ^ HDLC_ESCAPE_XOR);
+                        dst = dst.add(2);
+                        cur = pos + 1;
+                        hits &= hits - 1;
+                    }
+                    let tail = 4 - cur;
+                    if tail > 0 {
+                        core::ptr::copy_nonoverlapping(chunk_ptr.add(cur), dst, tail);
+                        dst = dst.add(tail);
                     }
                 }
                 i += 4;

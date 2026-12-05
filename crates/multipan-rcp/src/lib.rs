@@ -28,10 +28,11 @@ pub use arbiter::{
 pub use hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US, MAX_ACK_GEN_BUDGET_US};
 pub use rcp::{
     encode_reset_status_frame, next_mac_key_id, prev_mac_key_id, resolve_tx_delay_time_us,
-    MultipanRcp, PanConfig, PendingAckPlan, RcpTelemetry, RxOutcome, SpinelPacket, TxPollOutcome,
-    CSL_DEFAULT_SAMPLE_WINDOW_US, DEFAULT_ACK_TIMEOUT_US, MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN,
-    NCP_VERSION_STRING, PHY_CHANNELS_24GHZ, RCP_API_VERSION, RCP_MIN_HOST_API_VERSION,
-    RCP_RADIO_CAPS, SPINEL_CAP_802_15_4_2450MHZ_OQPSK, SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW,
+    MultipanRcp, PanConfig, PendingAckPlan, PreparedStreamRawTx, RcpTelemetry, RxOutcome,
+    SpinelDispatchOutcome, SpinelPacket, TxPollOutcome, CSL_DEFAULT_SAMPLE_WINDOW_US,
+    DEFAULT_ACK_TIMEOUT_US, MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN, NCP_VERSION_STRING,
+    PHY_CHANNELS_24GHZ, RCP_API_VERSION, RCP_MIN_HOST_API_VERSION, RCP_RADIO_CAPS,
+    SPINEL_CAP_802_15_4_2450MHZ_OQPSK, SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW,
     SPINEL_CAP_RCP_API_VERSION, SPINEL_CAP_RCP_MIN_HOST_API_VERSION,
     SPINEL_INTERFACE_TYPE_802_15_4, SPINEL_RCP_API_VERSION, SPINEL_RESET_STACK,
     SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_FAILURE, SPINEL_STATUS_INVALID_ARGUMENT,
@@ -9031,7 +9032,21 @@ mod tests {
             .unwrap()
             .is_none());
 
+        // Found on real ZBT-2 hardware (2026-12-05): With HW_CSMA_BACKOFF = true, allow
+        // at most 1 software CSMA retry (2 hardware CSMA bursts = 10 CCA tries max, ~25 ms)
+        // instead of 5x (130 ms) or 0x (spurious TxErrCca on transient Wi-Fi bursts).
         let mut tx_done = [0u8; MAX_SPINEL_PACKET_LEN];
+        let (out1, written1) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            out1,
+            TxPollOutcome::CcaRetryQueued {
+                iid: Iid::Thread,
+                retries: 1,
+            }
+        );
+        assert!(written1.is_none());
+
+        rcp.hal_mut().now_us += 20_000;
         let (out, written) = rcp.poll_tx_with_spinel(&mut tx_done);
         assert_eq!(
             out,
@@ -9040,13 +9055,13 @@ mod tests {
                 tid: 4,
             }
         );
-        let n = written.expect("terminal CCA failure must emit LastStatus immediately");
+        let n = written.expect("terminal CCA failure must emit LastStatus after 1 SW retry");
         let f = decode_spinel_frame(&tx_done[..n]).unwrap();
         assert_eq!(f.payload.first().copied(), Some(SPINEL_STATUS_CCA_FAILURE));
         assert_eq!(
             rcp.hal().tx_attempts,
-            1,
-            "HW_CSMA_BACKOFF must invoke hardware once, not 5x in software"
+            2,
+            "HW_CSMA_BACKOFF must invoke hardware at most twice (1 SW retry), not 5x"
         );
         assert_eq!(rcp.arbiter().pending_count(Iid::Thread), 0);
     }

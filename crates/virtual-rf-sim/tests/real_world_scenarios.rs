@@ -635,7 +635,8 @@ fn rw17_high_gain_gravity_well_beacon_end_device_capacity_false() {
         h.schedule_device_tx(t, NodeId::Custom(100 + i as u32), psdu[..n].to_vec(), None);
         h.step_to(t + 3_000);
         tick_zigbee_and_step(&mut h, t + 3_000, t + 10_000);
-        t += 12_000;
+        // Space Beacon Requests >= BEACON_COOLDOWN_OPEN_US (50 ms) so each sensor receives a reply.
+        t += 50_000;
     }
 
     // Phase 2: All 20 sleepy sensors send RFD Association Requests (`capability = 0x80`:

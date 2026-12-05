@@ -1143,6 +1143,29 @@ impl core::fmt::Debug for EnhAckSecurity {
     }
 }
 
+/// Security metadata for an IEEE 802.15.4-2015 Enhanced Acknowledgment using a
+/// pre-cached [`crate::aes_ccm::Aes128BlockCipher`] without copying or zeroizing the 16-byte key on
+/// the 192 us SIFS ISR stack.
+#[derive(Clone, Copy, Debug)]
+pub struct EnhAckCachedSecurity<'a, C> {
+    pub cipher: &'a C,
+    pub source_ext_addr: u64,
+    pub aux_security: AuxSecurityHeader,
+}
+
+/// Parameters for building an IEEE 802.15.4-2015 Enhanced Acknowledgment (Enh-Ack)
+/// with a pre-cached cipher reference (zero 16-byte key copy or drop-zeroize).
+#[derive(Clone, Copy, Debug)]
+pub struct CachedEnhAckParams<'a, C, S = Option<u8>> {
+    pub seq_num: S,
+    pub frame_pending: bool,
+    pub dst_pan_id: Option<u16>,
+    pub dst_addr: Addr,
+    pub csl_ie: Option<CslIe>,
+    pub security: Option<EnhAckCachedSecurity<'a, C>>,
+    pub payload: &'a [u8],
+}
+
 /// Parameters for building an IEEE 802.15.4-2015 Enhanced Acknowledgment (Enh-Ack).
 ///
 /// `seq_num` defaults to `Option<u8>` (`None` sets `fcf.seq_num_suppression = true` and omits
@@ -1214,6 +1237,36 @@ pub fn build_enh_ack_with_backend<S: Copy + Into<Option<u8>>, C: KeyedAes128Ciph
     build_enh_ack_with_backend_opt_fcs(params, aes, false, out)
 }
 
+/// Build an IEEE 802.15.4-2015 Enhanced Acknowledgment (Enh-Ack) frame into `out`
+/// using a pre-cached [`KeyedAes128Cipher`] reference, avoiding the 16-byte key copy
+/// and double-zeroization of [`EnhAckSecurity`] on the 192 us SIFS ISR stack.
+pub fn build_enh_ack_with_cached_cipher_opt_fcs<
+    S: Copy + Into<Option<u8>>,
+    C: KeyedAes128Cipher,
+>(
+    params: &CachedEnhAckParams<'_, C, S>,
+    skip_fcs: bool,
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
+    let sec_info = params
+        .security
+        .as_ref()
+        .map(|s| (s.source_ext_addr, &s.aux_security, None::<&[u8; 16]>));
+    let aes = params.security.as_ref().map(|s| s.cipher);
+    build_enh_ack_core::<S, C>(
+        params.seq_num,
+        params.frame_pending,
+        params.dst_pan_id,
+        params.dst_addr,
+        params.csl_ie,
+        sec_info,
+        aes,
+        params.payload,
+        skip_fcs,
+        out,
+    )
+}
+
 /// Build an IEEE 802.15.4-2015 Enhanced Acknowledgment (Enh-Ack) frame into `out`,
 /// optionally using any generic [`KeyedAes128Cipher`] backend and optionally skipping
 /// software FCS computation (`skip_fcs = true` writes `[0x00, 0x00]` for hardware FCS).
@@ -1223,53 +1276,80 @@ pub fn build_enh_ack_with_backend_opt_fcs<S: Copy + Into<Option<u8>>, C: KeyedAe
     skip_fcs: bool,
     out: &mut [u8],
 ) -> Result<usize, FrameError> {
-    let seq_num: Option<u8> = params.seq_num.into();
+    let sec_info = params
+        .security
+        .as_ref()
+        .map(|s| (s.source_ext_addr, &s.aux_security, Some(&s.key)));
+    build_enh_ack_core::<S, C>(
+        params.seq_num,
+        params.frame_pending,
+        params.dst_pan_id,
+        params.dst_addr,
+        params.csl_ie,
+        sec_info,
+        aes,
+        params.payload,
+        skip_fcs,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_enh_ack_core<S: Copy + Into<Option<u8>>, C: KeyedAes128Cipher>(
+    seq_num_in: S,
+    frame_pending: bool,
+    dst_pan_id: Option<u16>,
+    dst_addr: Addr,
+    csl_ie: Option<CslIe>,
+    security: Option<(u64, &AuxSecurityHeader, Option<&[u8; 16]>)>,
+    aes: Option<&C>,
+    payload: &[u8],
+    skip_fcs: bool,
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
+    let seq_num: Option<u8> = seq_num_in.into();
     let seq_num_suppression = seq_num.is_none();
 
-    let sec_fc = if let Some(ref sec) = params.security {
-        if sec.aux_security.asn_in_nonce {
+    let sec_fc = if let Some((_, aux, _)) = security {
+        if aux.asn_in_nonce {
             return Err(FrameError::InvalidSecurityHeader);
         }
-        Some(
-            sec.aux_security
-                .frame_counter
-                .ok_or(FrameError::InvalidSecurityHeader)?,
-        )
+        Some(aux.frame_counter.ok_or(FrameError::InvalidSecurityHeader)?)
     } else {
         None
     };
 
     let pan_id_compression = compute_pan_id_compression(
         FrameVersion::Ieee2015,
-        params.dst_addr.mode(),
+        dst_addr.mode(),
         AddrMode::None,
-        params.dst_pan_id.is_some(),
+        dst_pan_id.is_some(),
         false,
     )?;
 
-    let ie_present = params.csl_ie.is_some();
+    let ie_present = csl_ie.is_some();
     let fcf = FrameControl {
         frame_type: FrameType::Ack,
-        security_enabled: params.security.is_some(),
-        frame_pending: params.frame_pending,
+        security_enabled: security.is_some(),
+        frame_pending,
         ack_request: false,
         pan_id_compression,
         seq_num_suppression,
         ie_present,
-        dst_addr_mode: params.dst_addr.mode(),
+        dst_addr_mode: dst_addr.mode(),
         frame_version: FrameVersion::Ieee2015,
         src_addr_mode: AddrMode::None,
     };
 
     let seq_len = if seq_num_suppression { 0 } else { 1 };
-    let dst_pan_len = if params.dst_pan_id.is_some() { 2 } else { 0 };
-    let dst_addr_len = match params.dst_addr {
+    let dst_pan_len = if dst_pan_id.is_some() { 2 } else { 0 };
+    let dst_addr_len = match dst_addr {
         Addr::None => 0,
         Addr::Short(_) => 2,
         Addr::Extended(_) => 8,
     };
-    let aux_len = if let Some(ref sec) = params.security {
-        let key_len = match sec.aux_security.key_id {
+    let aux_len = if let Some((_, aux, _)) = security {
+        let key_len = match aux.key_id {
             KeyIdentifier::Implicit => 0,
             KeyIdentifier::KeyIndex(_) => 1,
             KeyIdentifier::KeySource4Index { .. } => 5,
@@ -1279,18 +1359,15 @@ pub fn build_enh_ack_with_backend_opt_fcs<S: Copy + Into<Option<u8>>, C: KeyedAe
     } else {
         0
     };
-    let ie_len = if params.csl_ie.is_some() {
-        6 + if !params.payload.is_empty() { 2 } else { 0 }
+    let ie_len = if csl_ie.is_some() {
+        6 + if !payload.is_empty() { 2 } else { 0 }
     } else {
         0
     };
     let mhr_len: usize = 2 + seq_len + dst_pan_len + dst_addr_len + aux_len + ie_len;
-    let mic_len = params
-        .security
-        .as_ref()
-        .map_or(0, |s| s.aux_security.sec_level.mic_len());
+    let mic_len = security.map_or(0, |(_, aux, _)| aux.sec_level.mic_len());
     let total_len = mhr_len
-        .checked_add(params.payload.len())
+        .checked_add(payload.len())
         .and_then(|n| n.checked_add(mic_len + 2))
         .ok_or(FrameError::TooLong)?;
     if total_len > MAX_PSDU_LEN {
@@ -1311,12 +1388,12 @@ pub fn build_enh_ack_with_backend_opt_fcs<S: Copy + Into<Option<u8>>, C: KeyedAe
         pos += 1;
     }
 
-    if let Some(pan) = params.dst_pan_id {
+    if let Some(pan) = dst_pan_id {
         out[pos..pos + 2].copy_from_slice(&pan.to_le_bytes());
         pos += 2;
     }
 
-    match params.dst_addr {
+    match dst_addr {
         Addr::None => {}
         Addr::Short(a) => {
             out[pos..pos + 2].copy_from_slice(&a.to_le_bytes());
@@ -1328,44 +1405,46 @@ pub fn build_enh_ack_with_backend_opt_fcs<S: Copy + Into<Option<u8>>, C: KeyedAe
         }
     }
 
-    if let Some(ref sec) = params.security {
-        pos += sec.aux_security.encode(&mut out[pos..])?;
+    if let Some((_, aux, _)) = security {
+        pos += aux.encode(&mut out[pos..])?;
     }
 
-    if let Some(csl) = params.csl_ie {
+    if let Some(csl) = csl_ie {
         pos += encode_header_ie(HeaderIe::Csl(csl), &mut out[pos..])?;
-        if !params.payload.is_empty() {
+        if !payload.is_empty() {
             pos += encode_header_ie(HeaderIe::HeaderTermination2, &mut out[pos..])?;
         }
     }
 
-    if !params.payload.is_empty() {
-        out[pos..pos + params.payload.len()].copy_from_slice(params.payload);
-        pos += params.payload.len();
+    if !payload.is_empty() {
+        out[pos..pos + payload.len()].copy_from_slice(payload);
+        pos += payload.len();
     }
 
-    if let (Some(sec), Some(fc)) = (params.security.as_ref(), sec_fc) {
-        let nonce = build_nonce(sec.source_ext_addr, fc, sec.aux_security.sec_level);
+    if let (Some((source_ext_addr, aux, key_opt)), Some(fc)) = (security, sec_fc) {
+        let nonce = build_nonce(source_ext_addr, fc, aux.sec_level);
         let (aad_slice, rest) = out.split_at_mut(mhr_len);
-        let (payload_slice, after_payload) = rest.split_at_mut(params.payload.len());
+        let (payload_slice, after_payload) = rest.split_at_mut(payload.len());
         let written_mic = if let Some(cipher) = aes {
             ccm_star_encrypt_with_backend(
                 cipher,
                 &nonce,
                 aad_slice,
                 payload_slice,
-                sec.aux_security.sec_level,
+                aux.sec_level,
                 &mut after_payload[..mic_len],
             )?
-        } else {
+        } else if let Some(key) = key_opt {
             ccm_star_encrypt_from_key_cold::<C>(
-                &sec.key,
+                key,
                 &nonce,
                 aad_slice,
                 payload_slice,
-                sec.aux_security.sec_level,
+                aux.sec_level,
                 &mut after_payload[..mic_len],
             )?
+        } else {
+            return Err(FrameError::InvalidSecurityHeader);
         };
         pos += written_mic;
     }

@@ -54,7 +54,11 @@ pub enum BackpressureState {
 
 /// Cache-line-aligned wrapper preventing dual-core false sharing between
 /// producer-written and consumer-written atomic cursors.
-#[repr(align(64))]
+///
+/// Uses 32-byte alignment on 32-bit MCUs (matching ESP32-S3 Xtensa LX7 32 B D-cache
+/// lines) and 64-byte alignment on 64-bit SMP hosts.
+#[cfg_attr(target_pointer_width = "64", repr(align(64)))]
+#[cfg_attr(not(target_pointer_width = "64"), repr(align(32)))]
 struct CachePadded<T>(T);
 
 /// Producer-owned atomic cursors placed together on a dedicated cache line.
@@ -817,7 +821,7 @@ impl<const N: usize> SpscProducer<'_, N> {
     #[inline]
     pub fn push_byte(&mut self, byte: u8) -> Result<(), RingError> {
         let tail = self.ring.producer.0.tail.load(Ordering::Relaxed);
-        let Some(used) = self.ensure_free(tail, 1) else {
+        let Some((used, head_refreshed)) = self.ensure_free(tail, 1) else {
             return Err(RingError::Full);
         };
 
@@ -828,7 +832,7 @@ impl<const N: usize> SpscProducer<'_, N> {
             .0
             .tail
             .store(next_tail, Ordering::Release);
-        self.record_producer_peak(used + 1, next_tail);
+        self.record_producer_peak(if head_refreshed { used + 1 } else { 1 });
         Ok(())
     }
 
@@ -839,7 +843,7 @@ impl<const N: usize> SpscProducer<'_, N> {
             return Ok(());
         }
         let tail = self.ring.producer.0.tail.load(Ordering::Relaxed);
-        let Some(used) = self.ensure_free(tail, data.len()) else {
+        let Some((used, head_refreshed)) = self.ensure_free(tail, data.len()) else {
             return Err(RingError::Full);
         };
 
@@ -850,7 +854,11 @@ impl<const N: usize> SpscProducer<'_, N> {
             .0
             .tail
             .store(next_tail, Ordering::Release);
-        self.record_producer_peak(used + data.len(), next_tail);
+        self.record_producer_peak(if head_refreshed {
+            used + data.len()
+        } else {
+            data.len()
+        });
         Ok(())
     }
 
@@ -864,7 +872,7 @@ impl<const N: usize> SpscProducer<'_, N> {
             return Err(RingError::FrameTooLarge);
         };
         let tail = self.ring.producer.0.tail.load(Ordering::Relaxed);
-        let Some(used) = self.ensure_free(tail, needed) else {
+        let Some((used, head_refreshed)) = self.ensure_free(tail, needed) else {
             return Err(RingError::Full);
         };
 
@@ -876,32 +884,35 @@ impl<const N: usize> SpscProducer<'_, N> {
             .0
             .tail
             .store(next_tail, Ordering::Release);
-        self.record_producer_peak(used + needed, next_tail);
+        self.record_producer_peak(if head_refreshed {
+            used + needed
+        } else {
+            needed
+        });
         Ok(())
     }
 
+    /// Records producer-side peak occupancy without ever issuing an extra cross-core
+    /// `Acquire` load on `head` (preserving `cached_head` cache-line isolation on steady-state
+    /// pushes; exact occupancy is recorded whenever `ensure_free` refreshes `cached_head`).
     #[inline]
-    fn record_producer_peak(&mut self, candidate: usize, tail: usize) {
-        let prev_peak = self.ring.producer.0.peak_used.load(Ordering::Relaxed);
-        if candidate > prev_peak {
-            let real_head = self.ring.head.0.load(Ordering::Acquire);
-            self.cached_head = real_head;
-            let real_used = SpscRing::<N>::distance(real_head, tail).min(N);
-            self.ring.record_peak(real_used);
-        }
+    fn record_producer_peak(&mut self, observed_used: usize) {
+        self.ring.record_peak(observed_used.min(N));
     }
 
     #[inline]
-    fn ensure_free(&mut self, tail: usize, needed: usize) -> Option<usize> {
+    fn ensure_free(&mut self, tail: usize, needed: usize) -> Option<(usize, bool)> {
         let mut used = SpscRing::<N>::distance(self.cached_head, tail);
+        let mut refreshed = false;
         if N.saturating_sub(used) < needed {
             self.cached_head = self.ring.head.0.load(Ordering::Acquire);
             used = SpscRing::<N>::distance(self.cached_head, tail);
+            refreshed = true;
             if N.saturating_sub(used) < needed {
                 return None;
             }
         }
-        Some(used)
+        Some((used, refreshed))
     }
 }
 

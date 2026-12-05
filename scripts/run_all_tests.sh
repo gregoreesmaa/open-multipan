@@ -5,7 +5,7 @@
 #   bash scripts/run_all_tests.sh            # Fast local verification (Tiers 1 + 3, plus Tier 2 if cc present)
 #   bash scripts/run_all_tests.sh --fast     # Same as default
 #   bash scripts/run_all_tests.sh --firmware # Include Tier 4 real hardware builds (EFR32MG24 .gbl + ESP32-S3 .bin)
-#   bash scripts/run_all_tests.sh --docker   # Include Tier 5 7-suite live Docker E2E
+#   bash scripts/run_all_tests.sh --docker   # Include Tier 5 9-suite live Docker E2E
 #   bash scripts/run_all_tests.sh --all      # Run all 5 tiers end-to-end
 
 set -euo pipefail
@@ -310,9 +310,9 @@ tier5_docker_e2e() {
 
 run_gate "Tier 1: Rust Workspace, no_std, small-crc & Sim" tier1_rust
 if [[ "${RUN_TIER2_C99}" -eq 1 ]]; then
-    run_gate "Tier 2: C99 RAIL (17) + ESP32 (21) + UART460k (4) + ABI" tier2_c99_host
+    run_gate "Tier 2: C99 RAIL (21) + ESP32 (22) + UART460k (4) + ABI (18)" tier2_c99_host
 fi
-run_gate "Tier 3: Z2M (28), Canary (25), Backups (11), ELF/OSS Gate" tier3_tooling
+run_gate "Tier 3: Z2M (30), Canary (29), Backups (11), ELF/OSS Gate" tier3_tooling
 if [[ "${RUN_TIER4_FIRMWARE}" -eq 1 ]]; then
     run_gate "Tier 4: Real Hardware .gbl + ESP32-S3 .bin + ELF Gates" tier4_firmware
 fi

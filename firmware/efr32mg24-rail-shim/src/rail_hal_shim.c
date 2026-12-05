@@ -54,6 +54,14 @@
 #endif
 #endif
 
+/* Place hot 192 us SIFS ISR functions in 0-wait-state SRAM (`text_application_ram`)
+ * on Cortex-M33 hardware to eliminate 2-wait-state Flash / 16 B ICACHE miss jitter. */
+#if defined(EFR32MG24_GSDK_PRESENT) && !defined(RAIL_HAL_HOST_TEST) && (defined(__GNUC__) || defined(__clang__))
+#define RAIL_HAL_RAMFUNC __attribute__((section("text_application_ram")))
+#else
+#define RAIL_HAL_RAMFUNC
+#endif
+
 static rail_hal_rx_callbacks_t g_callbacks;
 static uint8_t g_active_channel = 15u;
 static int8_t g_active_tx_power_dbm = 0;
@@ -78,18 +86,31 @@ static volatile uint64_t g_rx_start_us = 0u;
 static volatile bool g_cal_needed = false;
 
 /**
+ * Internal locked 64-bit monotonic timestamp helper (caller must hold CORE_ENTER_ATOMIC).
+ */
+static inline RAIL_HAL_RAMFUNC uint64_t rail_hal_now_us_locked(void)
+{
+    uint32_t now32 = RAIL_GetTime();
+    if (now32 < g_last_rail_time_32) {
+        g_time_high_32 += (1ULL << 32);
+    }
+    g_last_rail_time_32 = now32;
+    return g_time_high_32 | (uint64_t)now32;
+}
+
+/**
  * Extend a historical 32-bit RAIL hardware timestamp (e.g. RX packet-end time)
  * into 64-bit monotonic microseconds relative to the current `rail_hal_now_us()`
  * without mutating the monotonic wraparound state.
  */
-static uint64_t extend_historical_rail_time_us(uint32_t hw_ts32)
+static RAIL_HAL_RAMFUNC uint64_t extend_historical_rail_time_us(uint32_t hw_ts32)
 {
     uint64_t now64 = rail_hal_now_us();
     int32_t delta = (int32_t)(hw_ts32 - (uint32_t)now64);
     return (uint64_t)((int64_t)now64 + (int64_t)delta);
 }
 
-static rail_hal_status_t map_rail_status(RAIL_Status_t st)
+static RAIL_HAL_RAMFUNC rail_hal_status_t map_rail_status(RAIL_Status_t st)
 {
     switch (st) {
         case RAIL_STATUS_NO_ERROR:
@@ -104,15 +125,15 @@ static rail_hal_status_t map_rail_status(RAIL_Status_t st)
 }
 
 /**
- * Write IEEE 802.15.4 PHR + PSDU into RAIL's TX FIFO.
+ * Write IEEE 802.15.4 PHR + PSDU into RAIL's TX FIFO in a single `RAIL_WriteTxFifo` call.
  *
  * `RadioHal` frames include the trailing 2-byte IEEE 802.15.4 FCS-16.
  * RAIL appends hardware CRC-16-CCITT when `RAIL_TX_OPTION_NONE` is used, so we
- * strip the software FCS (writing `len - 2` payload bytes with PHR = `len`).
- * If your RAIL PHY config disables hardware CRC (`RAIL_TX_OPTION_REMOVE_CRC`),
- * write all `len` bytes verbatim instead.
+ * strip the software FCS (writing `1 + (len - 2) = len - 1` bytes with PHR = `len`).
+ * Merging PHR + body into a single stack buffer cuts RAIL TX FIFO call overhead in half
+ * inside the 192 us SIFS Enh-Ack window.
  */
-static rail_hal_status_t load_tx_fifo(const uint8_t *frame, size_t len)
+static RAIL_HAL_RAMFUNC rail_hal_status_t load_tx_fifo(const uint8_t *frame, size_t len)
 {
     if (frame == NULL || len < 3u) {
         return RAIL_HAL_ERR_HARDWARE_FAULT;
@@ -121,22 +142,22 @@ static rail_hal_status_t load_tx_fifo(const uint8_t *frame, size_t len)
         return RAIL_HAL_ERR_FRAME_TOO_LONG;
     }
 
-    uint8_t phr = (uint8_t)len; /* IEEE 802.15.4 PHR = PSDU length incl. 2B FCS */
     size_t body_len = len - 2u; /* Hardware appends matching IEEE 802.15.4 FCS */
+    uint8_t tx_buf[RAIL_HAL_MAX_PSDU_LEN]; /* 1 B PHR + <=125 B body = <=126 B */
+    tx_buf[0] = (uint8_t)len; /* IEEE 802.15.4 PHR = PSDU length incl. 2B FCS */
+    memcpy(&tx_buf[1], frame, body_len);
 
-    if (RAIL_WriteTxFifo(g_rail_handle, &phr, 1u, true) != 1u) {
-        return RAIL_HAL_ERR_HARDWARE_FAULT;
-    }
-    if (RAIL_WriteTxFifo(g_rail_handle, frame, (uint16_t)body_len, false) != body_len) {
+    uint16_t total_len = (uint16_t)(body_len + 1u);
+    if (RAIL_WriteTxFifo(g_rail_handle, tx_buf, total_len, true) != total_len) {
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
     return RAIL_HAL_OK;
 }
 
 /**
- * Primary RAIL radio interrupt callback (runs at high NVIC priority).
+ * Primary RAIL radio interrupt callback (runs at high NVIC priority in 0-wait-state SRAM).
  */
-static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
+static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
 {
     /* 1. Asynchronous DMA TX completion events (handled BEFORE RX callbacks so
      *    a completed host TX is latched before an RX ISR can schedule an ACK TX,
@@ -487,6 +508,19 @@ rail_hal_status_t rail_hal_init(
         != RAIL_STATUS_NO_ERROR) {
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
+    /* Found on real ZBT-2 hardware (2026-12-05): Warm up RADIOAES masking seed once
+     * in thread mode BEFORE enabling RX interrupts. `sli_radioaes_acquire()` seeds
+     * `sli_radioaes_mask` via `sl_se_get_random()` on the first thread-mode acquire
+     * and asserts `EFM_ASSERT(sli_radioaes_mask != 0)` if entered from ISR context
+     * first. Running a single dummy ECB op here guarantees `sli_radioaes_mask != 0`
+     * before any Enh-Ack ISR can fire and keeps `sl_se_get_random()` completely out
+     * of the 192 us SIFS window. */
+    {
+        static const uint8_t k_warmup_key[16] = { 0u };
+        uint8_t warmup_blk[16] = { 0u };
+        (void)sli_aes_crypt_ecb_radio(true, k_warmup_key, 128u, warmup_blk, warmup_blk);
+    }
+
     if (RAIL_StartRx(g_rail_handle, g_active_channel, NULL) != RAIL_STATUS_NO_ERROR) {
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
@@ -505,7 +539,7 @@ uint64_t rail_hal_get_eui64(void)
 #endif
 }
 
-uint64_t rail_hal_now_us(void)
+RAIL_HAL_RAMFUNC uint64_t rail_hal_now_us(void)
 {
 #ifdef EFR32MG24_GSDK_PRESENT
     if (g_rail_handle == NULL) {
@@ -513,12 +547,7 @@ uint64_t rail_hal_now_us(void)
     }
     CORE_DECLARE_IRQ_STATE;
     CORE_ENTER_ATOMIC();
-    uint32_t now32 = RAIL_GetTime();
-    if (now32 < g_last_rail_time_32) {
-        g_time_high_32 += (1ULL << 32);
-    }
-    g_last_rail_time_32 = now32;
-    uint64_t full = g_time_high_32 | (uint64_t)now32;
+    uint64_t full = rail_hal_now_us_locked();
     CORE_EXIT_ATOMIC();
     return full;
 #else
@@ -656,7 +685,7 @@ rail_hal_status_t rail_hal_transmit_immediate(const uint8_t *frame, size_t len)
 #endif
 }
 
-static rail_hal_status_t start_scheduled_tx(
+static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
     uint64_t tx_time_us,
     const uint8_t *frame,
     size_t len,
@@ -672,36 +701,49 @@ static rail_hal_status_t start_scheduled_tx(
         return RAIL_HAL_ERR_FRAME_TOO_LONG;
     }
 
-    uint64_t now = rail_hal_now_us();
-    if (tx_time_us <= now
-        || (tx_time_us - now) < RAIL_HAL_MIN_SCHEDULE_LEAD_US
-        || (tx_time_us - now) >= 0x80000000ULL) {
-        return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
-    }
-
 #ifdef EFR32MG24_GSDK_PRESENT
-    /* Found on real ZBT-2 hardware (2026-12-05): Never use POSTPONE_TX for 192 us
-     * Imm-Ack / Enh-Ack replies (a rogue RX during turnaround would delay the ACK
-     * past the turnaround window). Use ABORT_TX for ACKs and idle RX search / abort
-     * any non-active CSMA-backoff host TX before loading and scheduling the ACK. */
+    /* Found on real ZBT-2 hardware (2026-12-05):
+     * 1. NEVER use RAIL_SCHEDULED_TX_DURING_RX_ABORT_TX on 192 us Imm-Ack / Enh-Ack
+     *    replies: any stray neighbor preamble starting during the 192 us turnaround
+     *    gap would abort our own ACK TX (causing 14-45% RxDuplicated).
+     * 2. For is_ack_tx == true, synchronously call RAIL_Idle(...,
+     *    RAIL_IDLE_FORCE_SHUTDOWN_CLEAR_FLAGS, true) BEFORE loading TX FIFO and
+     *    scheduling the ACK. This both clears any stale TX_ABORTED event from a
+     *    preempted CSMA-backoff host TX (preventing g_ack_tx_in_flight desync ->
+     *    2 s OTBR radio tx timeout) AND keeps the radio cleanly in IDLE during the
+     *    remaining ~100 us turnaround gap so no stray RX can interfere with the ACK.
+     *    After ACK TX finishes, txTransitions.success/error auto-returns to RX. */
     RAIL_ScheduleTxConfig_t sched = {
         .when = (RAIL_Time_t)(tx_time_us & 0xFFFFFFFFULL),
         .mode = RAIL_TIME_ABSOLUTE,
-        .txDuringRx = is_ack_tx
-            ? RAIL_SCHEDULED_TX_DURING_RX_ABORT_TX
-            : RAIL_SCHEDULED_TX_DURING_RX_POSTPONE_TX,
+        .txDuringRx = RAIL_SCHEDULED_TX_DURING_RX_POSTPONE_TX,
     };
     CORE_DECLARE_IRQ_STATE;
     CORE_ENTER_ATOMIC();
+    uint64_t now = rail_hal_now_us_locked();
+    if (tx_time_us <= now
+        || (tx_time_us - now) < RAIL_HAL_MIN_SCHEDULE_LEAD_US
+        || (tx_time_us - now) >= 0x80000000ULL) {
+        CORE_EXIT_ATOMIC();
+        return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
+    }
     RAIL_RadioState_t rstate = RAIL_GetRadioState(g_rail_handle);
     bool tx_active = (rstate & RAIL_RF_STATE_TX_ACTIVE) == RAIL_RF_STATE_TX_ACTIVE;
     bool idled_for_ack = false;
-    if (is_ack_tx && g_host_tx_in_flight && !tx_active) {
-        /* Found on real ZBT-2 hardware (2026-12-05): Preempt a pending CSMA-backoff
-         * host TX so a time-critical 192 us ACK is never dropped as RADIO_BUSY. */
-        RAIL_Idle(g_rail_handle, RAIL_IDLE_ABORT, false);
-        g_host_tx_in_flight = false;
-        g_tx_poll_state = RAIL_HAL_TX_COMPLETE_PREEMPTED;
+    if (is_ack_tx) {
+        if (g_ack_tx_in_flight
+            || (g_host_tx_in_flight && tx_active)
+            || (!g_host_tx_in_flight && (rstate & RAIL_RF_STATE_TX) != 0u)) {
+            CORE_EXIT_ATOMIC();
+            return RAIL_HAL_ERR_RADIO_BUSY;
+        }
+        if (g_host_tx_in_flight) {
+            /* Preempt pending CSMA-backoff host TX; FORCE_SHUTDOWN_CLEAR_FLAGS
+             * guarantees no deferred TX_ABORTED leaks into g_ack_tx_in_flight. */
+            g_host_tx_in_flight = false;
+            g_tx_poll_state = RAIL_HAL_TX_COMPLETE_PREEMPTED;
+        }
+        RAIL_Idle(g_rail_handle, RAIL_IDLE_FORCE_SHUTDOWN_CLEAR_FLAGS, true);
         idled_for_ack = true;
     } else if (g_ack_tx_in_flight
                || g_host_tx_in_flight
@@ -740,6 +782,12 @@ static rail_hal_status_t start_scheduled_tx(
     }
     return map_rail_status(rst);
 #else
+    uint64_t now = rail_hal_now_us();
+    if (tx_time_us <= now
+        || (tx_time_us - now) < RAIL_HAL_MIN_SCHEDULE_LEAD_US
+        || (tx_time_us - now) >= 0x80000000ULL) {
+        return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
+    }
     (void)frame;
     if (is_ack_tx) {
         g_ack_tx_in_flight = false;
@@ -752,7 +800,7 @@ static rail_hal_status_t start_scheduled_tx(
 #endif
 }
 
-rail_hal_status_t rail_hal_transmit_at(uint64_t tx_time_us, const uint8_t *frame, size_t len)
+RAIL_HAL_RAMFUNC rail_hal_status_t rail_hal_transmit_at(uint64_t tx_time_us, const uint8_t *frame, size_t len)
 {
     return start_scheduled_tx(tx_time_us, frame, len, true);
 }
@@ -971,7 +1019,7 @@ rail_hal_status_t efr32_cryptoacc_aes128_ecb_encrypt_blocks(
 #endif
 }
 
-int32_t efr32_radioaes_ccm_star_encrypt(
+RAIL_HAL_RAMFUNC int32_t efr32_radioaes_ccm_star_encrypt(
     const uint8_t key[16],
     const uint8_t nonce[13],
     const uint8_t *aad,

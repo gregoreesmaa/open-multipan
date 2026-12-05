@@ -40,6 +40,10 @@ pub const NWK_CMD_NETWORK_STATUS: u8 = 0x03;
 pub const NWK_CMD_LEAVE: u8 = 0x04;
 /// NWK Command ID: Route Record (for Many-to-One source routing).
 pub const NWK_CMD_ROUTE_RECORD: u8 = 0x05;
+/// NWK Command ID: Rejoin Request (Zigbee PRO r22 §3.4.6).
+pub const NWK_CMD_REJOIN_REQUEST: u8 = 0x06;
+/// NWK Command ID: Rejoin Response (Zigbee PRO r22 §3.4.7).
+pub const NWK_CMD_REJOIN_RESPONSE: u8 = 0x07;
 /// NWK Command ID: Link Status.
 pub const NWK_CMD_LINK_STATUS: u8 = 0x08;
 
@@ -1469,5 +1473,64 @@ pub fn parse_leave_cmd(bytes: &[u8]) -> Result<LeaveCmd, NwkError> {
         rejoin: (opts & (1 << 5)) != 0,
         request: (opts & (1 << 6)) != 0,
         remove_children: (opts & (1 << 7)) != 0,
+    })
+}
+
+/// Decoded Zigbee NWK `Rejoin Request` (`0x06`) command payload (Zigbee PRO r22 §3.4.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RejoinRequestCmd {
+    /// IEEE 802.15.4 MAC capability information byte (bit 1 = FFD/Router).
+    pub capability: u8,
+}
+
+impl RejoinRequestCmd {
+    /// Return `true` if the rejoining device advertises FFD / Router capability (bit 1).
+    pub const fn is_ffd(&self) -> bool {
+        (self.capability & (1 << 1)) != 0
+    }
+}
+
+/// Build a 2-byte Zigbee NWK `Rejoin Request` (`0x06`) command payload.
+pub fn build_rejoin_request_cmd(cmd: &RejoinRequestCmd) -> [u8; 2] {
+    [NWK_CMD_REJOIN_REQUEST, cmd.capability]
+}
+
+/// Parse a 2-byte Zigbee NWK `Rejoin Request` (`0x06`) command payload.
+pub fn parse_rejoin_request_cmd(bytes: &[u8]) -> Result<RejoinRequestCmd, NwkError> {
+    if bytes.len() < 2 {
+        return Err(NwkError::TooShort);
+    }
+    if bytes[0] != NWK_CMD_REJOIN_REQUEST {
+        return Err(NwkError::InvalidCommand(bytes[0]));
+    }
+    Ok(RejoinRequestCmd {
+        capability: bytes[1],
+    })
+}
+
+/// Decoded Zigbee NWK `Rejoin Response` (`0x07`) command payload (Zigbee PRO r22 §3.4.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RejoinResponseCmd {
+    pub network_addr: u16,
+    pub status: u8,
+}
+
+/// Build a 4-byte Zigbee NWK `Rejoin Response` (`0x07`) command payload.
+pub fn build_rejoin_response_cmd(cmd: &RejoinResponseCmd) -> [u8; 4] {
+    let addr = cmd.network_addr.to_le_bytes();
+    [NWK_CMD_REJOIN_RESPONSE, addr[0], addr[1], cmd.status]
+}
+
+/// Parse a 4-byte Zigbee NWK `Rejoin Response` (`0x07`) command payload.
+pub fn parse_rejoin_response_cmd(bytes: &[u8]) -> Result<RejoinResponseCmd, NwkError> {
+    if bytes.len() < 4 {
+        return Err(NwkError::TooShort);
+    }
+    if bytes[0] != NWK_CMD_REJOIN_RESPONSE {
+        return Err(NwkError::InvalidCommand(bytes[0]));
+    }
+    Ok(RejoinResponseCmd {
+        network_addr: u16::from_le_bytes([bytes[1], bytes[2]]),
+        status: bytes[3],
     })
 }

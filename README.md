@@ -136,9 +136,9 @@ docker run --rm --privileged --name open-multipan-otbr --entrypoint bash open-mu
 docker run --rm --network=container:open-multipan-otbr open-multipan-zoh-client
 ```
 
-### 10 End-to-End Virtual-RF Stress Scenarios (Channel 15)
+### 11 End-to-End Virtual-RF Stress Scenarios (Channel 15)
 
-`virtual-rf-sim` wires `ZigbeeHost (IID 1)` + `SimThreadHost (IID 0)` → `DualCdcBridge` → `MultipanRcp<SimRadioHal>` → `VirtualRfMedium` across **10 deterministic scenarios** (from 35-device apartment topologies up to 400-node scale):
+`virtual-rf-sim` wires `ZigbeeHost (IID 1)` + `SimThreadHost (IID 0)` → `DualCdcBridge` → `MultipanRcp<SimRadioHal>` → `VirtualRfMedium` across **11 deterministic scenarios** (from 35-device apartment topologies up to 400-node scale):
 
 1. **Siri 20-Bulb + 10-Thread Burst:** Fires 20 Zigbee `Off` commands and 10 encrypted Thread `Off` commands simultaneously. All **20/20 Zigbee bulbs** collapse into **1 APS Groupcast**; **10/10 Thread nodes** turn off with **10/10 Enh-Acks** and **0 RF collisions**.
 2. **Zigbee Crash & Hot-Restart:** Drops Zigbee USB CDC DTR/RTS mid-Thread traffic. `DualCdcBridge` injects `SoftResetIid`, wiping only Zigbee queues and source-match entries; **Thread loses 0/8 frames** and Zigbee hot-restarts cleanly with monotonic frame counters.
@@ -150,6 +150,7 @@ docker run --rm --network=container:open-multipan-otbr open-multipan-zoh-client
 8. **Asymmetric RF Matrix & Cross-Protocol Hidden-Node Collisions:** Validates directional RF asymmetry and cross-protocol (Thread ↔ Zigbee) hidden-node collisions at the shared RCP.
 9. **Closed-Apartment-Door DIRIGERA Regression ("Stubborn Desk Lamp"):** End-to-end regression of the original apartment-door desk lamp bug confirming bounded corrective unicasts prevent optimistic-ACK state drift.
 10. **MegaScale-400 (200 Zigbee Bulbs + 200 Encrypted Thread Nodes):** Stress-tests 10 Zigbee room groups (200 bulbs) concurrently with 200 encrypted Thread nodes under 192 µs Enh-Ack and CSL scheduling.
+11. **Adversarial Kitchen-Sink Coexistence:** Combines a concurrent 10-fragment 1280 B Matter 6LoWPAN uplink burst, a 20-bulb Zigbee scene (with 2 wall-switch-offline bulbs + verification sweep), 5 Thread SED polls, and a protected Thread CSL window on shared Channel 15 — asserting **0 missed Enh-Acks**, **0 CSL violations**, **0 RF collisions**, and **100% online bulb delivery** (18/18 OFF) with bounded retry exhaustion for the 2 offline bulbs.
 
 ### Release-Mode Micro-Benchmarks
 
@@ -175,7 +176,7 @@ No hype, no vaporware — Open-MultiPAN is a **clean-room firmware architecture 
 ### Proven Today
 - **Strict `#![no_std]`, warning-free workspace:** All 5 crates compile cleanly, pass `clippy --all-targets -- -D warnings` and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` on both Linux and Windows CI, and the 3 firmware crates pass strict `--no-default-features` (`#![no_std]`, zero heap allocation) checks.
 - **Live stock host interoperability harnesses (`docker/`):** `otbr_stdio_bridge` wires real upstream `otbr-agent` (`spinel+hdlc+forkpty`) into `DualCdcBridge` + `MultipanRcp` + `VirtualRfMedium`, with both `--zigbee-chaos` (`docker/Dockerfile.otbr-test`) and `--zigbee-tcp 127.0.0.1:19999` (`docker/Dockerfile.otbr-test` + `docker/Dockerfile.zoh-client`) for concurrent stock `otbr-agent` (IID 0) + stock `zigbee-herdsman` (`adapter: zoh`, IID 1) crash/restart survival testing.
-- **Deterministic reference stack & `StormShaper` policy (`crates/zigbee-host`):** Permit-Join timer enforcement, official BDB §10.1 Install-Code CRC-16 + AES-MMO-128 link-key derivation, full TCLK exchange (`Request-Key`/`Transport-Key`/`Verify-Key`/`Confirm-Key`), router-mediated `Update-Device` handling, NV `incoming_frame_counters` export/restore, ZDO (`Node_Desc_rsp`, `Active_EP_rsp`, `Match_Desc_rsp`), full ZCL data types, and `StormShaper` Groupcast coalescing.
+- **Deterministic reference stack & `StormShaper` policy (`crates/zigbee-host`):** Permit-Join timer enforcement, official BDB §10.1 Install-Code CRC-16 + AES-MMO-128 link-key derivation, full TCLK exchange (`Request-Key`/`Transport-Key`/`Verify-Key`/`Confirm-Key`), router-mediated `Update-Device` handling, NWK `Rejoin Request`/`Rejoin Response` fast-rejoin with short-address reuse, coordinator beacon response cooldown (`100 ms` closed / `50 ms` open), NV `incoming_frame_counters` export/restore, ZDO (`Node_Desc_rsp`, `Active_EP_rsp`, `Match_Desc_rsp`), full ZCL data types, and `StormShaper` Groupcast coalescing with 2 s stale verification expiry.
 - **True dual-core bridge & hardware-grade radio arbitration:** `DualCdcBridge::split()` yields independent `UsbCoreHalf` and `RadioCoreHalf` (`Send`, `!Sync`, zero mutexes) with USB OUT NAK backpressure (`should_nak_usb_out`). `multipan-rcp` uses atomic `RadioHal::transmit_with_cca`, an internal CSMA-CA exponential backoff timer (`xorshift32`), and configurable `csma_guard_us` CSL window protection.
 - **Audited constant-time crypto, timing & protocol verification:** AES-128-CCM\* backed by `#![no_std]` RustCrypto `aes` (`Aes128Enc`) + `zeroize` + `subtle` (FIPS-197 & IEEE 802.15.4 Annex C vectors) + tamper/replay rejection, `BCMATCH` Enh-Ack + CSL IE generation well inside the 192 µs turnaround budget, `SourceMatchTable` IID isolation, and end-to-end 35-device scenarios in `virtual-rf-sim`.
 

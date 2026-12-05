@@ -69,6 +69,7 @@ static int mock_config_cca_mode_calls = 0;
 static RAIL_IEEE802154_CcaMode_t mock_last_cca_mode = RAIL_IEEE802154_CCA_MODE_RSSI;
 static int mock_idle_calls = 0;
 static RAIL_IdleMode_t mock_last_idle_mode = RAIL_IDLE;
+static bool mock_last_idle_wait = false;
 static int mock_stop_tx_calls = 0;
 static RAIL_StopMode_t mock_last_stop_tx_mode = 0u;
 static int16_t mock_rssi_qdbm = -360; /* -90 dBm in quarter-dBm */
@@ -164,6 +165,7 @@ static void reset_mocks(void)
     mock_last_cca_mode = RAIL_IEEE802154_CCA_MODE_RSSI;
     mock_idle_calls = 0;
     mock_last_idle_mode = RAIL_IDLE;
+    mock_last_idle_wait = false;
     mock_stop_tx_calls = 0;
     mock_last_stop_tx_mode = 0u;
     mock_rssi_qdbm = -360;
@@ -287,9 +289,9 @@ RAIL_Status_t RAIL_IEEE802154_SetPromiscuousMode(RAIL_Handle_t handle, bool enab
 void RAIL_Idle(RAIL_Handle_t handle, RAIL_IdleMode_t mode, bool wait)
 {
     (void)handle;
-    (void)wait;
     mock_idle_calls++;
     mock_last_idle_mode = mode;
+    mock_last_idle_wait = wait;
 }
 
 RAIL_Status_t RAIL_StopTx(RAIL_Handle_t handle, RAIL_StopMode_t mode)
@@ -1405,16 +1407,34 @@ static void test_s_ack_abort_tx_and_csma_preemption(void)
     assert(g_host_tx_in_flight == true);
     mock_radio_state = RAIL_RF_STATE_TX;
 
-    /* 2. Time-critical ACK TX preempts pending CSMA-backoff host TX! */
+    /* 2. Found on real ZBT-2 hardware (2026-12-05): Time-critical ACK TX preempts
+     *    pending CSMA-backoff host TX using synchronous FORCE_SHUTDOWN_CLEAR_FLAGS
+     *    (clearing stale TX_ABORTED flags so g_ack_tx_in_flight never desyncs) and
+     *    uses POSTPONE_TX (never ABORT_TX) while radio is cleanly IDLE until ACK TX. */
     int idle_before = mock_idle_calls;
     assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_OK);
-    assert(mock_idle_calls == idle_before + 1 && mock_last_idle_mode == RAIL_IDLE_ABORT);
-    assert(mock_last_sched_tx_cfg.txDuringRx == RAIL_SCHEDULED_TX_DURING_RX_ABORT_TX);
+    assert(mock_idle_calls == idle_before + 1);
+    assert(mock_last_idle_mode == RAIL_IDLE_FORCE_SHUTDOWN_CLEAR_FLAGS);
+    assert(mock_last_idle_wait == true);
+    assert(mock_last_sched_tx_cfg.txDuringRx == RAIL_SCHEDULED_TX_DURING_RX_POSTPONE_TX);
     assert(g_ack_tx_in_flight == true);
     assert(g_host_tx_in_flight == false);
     assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_PREEMPTED);
 
     /* Complete ACK TX. */
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(g_ack_tx_in_flight == false);
+
+    /* 2b. ACK TX when radio is in RX (no host TX pending) ALSO idles synchronously
+     *     with FORCE_SHUTDOWN_CLEAR_FLAGS so stray neighbor preambles cannot enter RX
+     *     and abort/postpone our 192 us ACK. */
+    mock_radio_state = RAIL_RF_STATE_RX;
+    idle_before = mock_idle_calls;
+    assert(rail_hal_transmit_at(now + 400u, frame, sizeof(frame)) == RAIL_HAL_OK);
+    assert(mock_idle_calls == idle_before + 1);
+    assert(mock_last_idle_mode == RAIL_IDLE_FORCE_SHUTDOWN_CLEAR_FLAGS);
+    assert(mock_last_idle_wait == true);
+    assert(mock_last_sched_tx_cfg.txDuringRx == RAIL_SCHEDULED_TX_DURING_RX_POSTPONE_TX);
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
     assert(g_ack_tx_in_flight == false);
 
@@ -1469,6 +1489,29 @@ static void test_t_single_cca_scheduled_tx_rssi_and_abort_tx(void)
     printf("[PASS] test_t_single_cca_scheduled_tx_rssi_and_abort_tx\n");
 }
 
+static void test_u_radioaes_mask_warmup_and_single_tx_fifo_write(void)
+{
+    /* Found on real ZBT-2 hardware (2026-12-05):
+     * 1. rail_hal_init() must warm up RADIOAES once in thread mode via
+     *    sli_aes_crypt_ecb_radio so sli_radioaes_mask != 0 before any ISR fires.
+     * 2. load_tx_fifo() must merge PHR + body into a single RAIL_WriteTxFifo call. */
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
+    assert(mock_aes_ecb_radio_calls == 1);
+    assert(mock_aes_ecb_radio_last_encrypt == true);
+    assert(mock_aes_ecb_radio_last_keybits == 128u);
+
+    const uint8_t ack[5] = { 0x02u, 0x00u, 0x42u, 0x00u, 0x00u };
+    int before_writes = mock_write_tx_fifo_calls;
+    uint64_t now = rail_hal_now_us();
+    assert(rail_hal_transmit_at(now + 192u, ack, sizeof(ack)) == RAIL_HAL_OK);
+    assert(mock_write_tx_fifo_calls == before_writes + 1);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_u_radioaes_mask_warmup_and_single_tx_fifo_write\n");
+}
+
 int main(void)
 {
     test_a_init_configures_pa_and_tx_power();
@@ -1491,6 +1534,7 @@ int main(void)
     test_r_bcmatch_incoming_wrapped_and_2stage_extended();
     test_s_ack_abort_tx_and_csma_preemption();
     test_t_single_cca_scheduled_tx_rssi_and_abort_tx();
-    printf("ALL 20 C99 REGRESSION TESTS PASSED\n");
+    test_u_radioaes_mask_warmup_and_single_tx_fifo_write();
+    printf("ALL 21 C99 REGRESSION TESTS PASSED\n");
     return 0;
 }
