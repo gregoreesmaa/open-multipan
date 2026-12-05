@@ -6,6 +6,13 @@
  * Bridges EUSART0 (PA08 TX, PA07 RX, PA05 CTS, PA00 RTS @ 460800 bps) to the
  * pure-Rust `libefr32mg24_rail_shim.a` staticlib (`open_multipan_rcp_*`).
  *
+ * RX buffering is driven in hardware by Simplicity SDK `sl_iostream_eusart`
+ * using a 2,048-byte LDMA ring (`rx_buffer_vcom[SL_IOSTREAM_EUSART_VCOM_RX_BUFFER_SIZE]`,
+ * `SL_DMA_SIGNAL_EUSART0_RXFL`, `LDMA_CH_CTRL_DONEIEN` disabled during active
+ * streaming, `LDMA_IRQn` at priority 4 below RAIL) providing 44.4 ms of RX
+ * headroom at 460,800 bps. Hardware `EUSART_IF_RXOF` is polled and counted
+ * monotonically in `g_eusart_rxof_count` for overflow observability.
+ *
  * TX draining uses bounded-wait writes to EUSART0->TXDATA when TXFL is set so
  * a stalled CTS line can never deadlock the main loop or starve RAIL/RX ticks.
  */
@@ -39,6 +46,21 @@ static uint8_t g_tx_pending[ZBT2_UART_TX_CHUNK_BYTES];
 static size_t g_tx_pending_pos = 0u;
 static size_t g_tx_pending_len = 0u;
 static uint32_t g_last_wdog_feed_us = 0u;
+static volatile uint32_t g_eusart_rxof_count = 0u;
+
+uint32_t zbt2_get_eusart_rxof_count(void)
+{
+    return g_eusart_rxof_count;
+}
+
+static inline void zbt2_check_eusart_rxof(void)
+{
+    EUSART_TypeDef *eusart = SL_IOSTREAM_EUSART_VCOM_PERIPHERAL;
+    if ((eusart->IF & EUSART_IF_RXOF) != 0u) {
+        g_eusart_rxof_count++;
+        eusart->IF_CLR = EUSART_IF_RXOF;
+    }
+}
 
 /**
  * Drain pending HDLC-Lite TX bytes into EUSART0 with bounded wait so a
@@ -152,7 +174,9 @@ void app_process_action(void)
     /* 0. Rate-limited hardware WDOG0 feed (every 250 ms via RAIL_GetTime()). */
     zbt2_wdog_feed();
 
-    /* 1. Non-blocking EUSART0 RX -> Rust HDLC/Spinel decoder (drain up to 512 B/tick). */
+    /* 1. Track any hardware EUSART0 RX FIFO overflow and drain up to 512 B/tick
+     *    from the 2,048-byte LDMA-backed sl_iostream_eusart VCOM RX ring. */
+    zbt2_check_eusart_rxof();
     size_t total_rx = 0u;
     while (total_rx < ZBT2_UART_RX_MAX_PER_TICK) {
         size_t bytes_read = 0u;

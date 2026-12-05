@@ -202,6 +202,23 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete(void);
 rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal);
 
 /**
+ * Lightweight monotonic RAIL diagnostic counters for field observability
+ * (preempted host TX on Enh-Ack, late Enh-Ack immediate fallback, and
+ * stuck-RX watchdog resets).
+ */
+typedef struct {
+    uint32_t enh_ack_preempt_count;
+    uint32_t enh_ack_late_fallback_count;
+    uint32_t rx_watchdog_reset_count;
+} rail_hal_diag_counters_t;
+
+/**
+ * Snapshot the current RAIL HAL diagnostic counters atomically into `out`.
+ * Safe no-op if `out == NULL`.
+ */
+void rail_hal_get_diag_counters(rail_hal_diag_counters_t *out);
+
+/**
  * Hardware AES-128-ECB encryption of `num_blocks` contiguous 16-byte blocks
  * in place using the EFR32MG24 direct-MMIO RADIOAES (`sli_aes_crypt_ecb_radio`).
  *

@@ -72,6 +72,11 @@ static volatile uint64_t g_ack_tx_started_us = 0ULL;
 static volatile uint64_t g_host_tx_deadline_us = 0ULL;
 static volatile bool g_initialized = false;
 
+/* Lightweight monotonic diagnostic counters (incremented inside atomic sections). */
+static volatile uint32_t g_diag_enh_ack_preempt_count = 0u;
+static volatile uint32_t g_diag_enh_ack_late_fallback_count = 0u;
+static volatile uint32_t g_diag_rx_watchdog_reset_count = 0u;
+
 #define RAIL_HAL_ACK_TX_WATCHDOG_US  3000ULL
 /* Found on real ZBT-2 hardware (2026-12-05): Keep host TX watchdog (65 ms)
  * strictly below MultipanRcp's ASYNC_TX_PRE_CSMA_DEADLINE_US (80 ms) while
@@ -407,6 +412,9 @@ rail_hal_status_t rail_hal_init(
     g_ignore_next_tx_abort = false;
     g_last_rail_time_32 = 0u;
     g_time_high_32 = 0u;
+    g_diag_enh_ack_preempt_count = 0u;
+    g_diag_enh_ack_late_fallback_count = 0u;
+    g_diag_rx_watchdog_reset_count = 0u;
 
 #ifdef EFR32MG24_GSDK_PRESENT
     g_cal_needed = false;
@@ -673,6 +681,7 @@ rail_hal_status_t rail_hal_transmit_immediate(const uint8_t *frame, size_t len)
     uint64_t now = rail_hal_now_us_locked();
     if (g_rx_in_progress && (now - g_rx_start_us) > RAIL_HAL_RX_IN_PROGRESS_WATCHDOG_US) {
         g_rx_in_progress = false;
+        g_diag_rx_watchdog_reset_count++;
     }
     RAIL_RadioState_t rstate = RAIL_GetRadioState(g_rail_handle);
     /* Found on real ZBT-2 hardware (2026-12-05): Defer unscheduled host TX
@@ -774,6 +783,7 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
             g_host_tx_in_flight = false;
             g_tx_poll_state = RAIL_HAL_TX_COMPLETE_PREEMPTED;
             g_ignore_next_tx_abort = (stop_st == RAIL_STATUS_NO_ERROR);
+            g_diag_enh_ack_preempt_count++;
             rstate = RAIL_GetRadioState(g_rail_handle);
             if ((rstate & RAIL_RF_STATE_TX) != 0u) {
                 g_ignore_next_tx_abort = false;
@@ -795,6 +805,7 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
     }
     RAIL_Status_t rst;
     if (ack_immediate_fallback) {
+        g_diag_enh_ack_late_fallback_count++;
         rst = RAIL_StartTx(
             g_rail_handle,
             g_active_channel,
@@ -808,6 +819,7 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
             &sched,
             NULL);
         if (rst == RAIL_STATUS_SCHED_ERROR && is_ack_tx && now < tx_time_us + 300ULL) {
+            g_diag_enh_ack_late_fallback_count++;
             rst = RAIL_StartTx(
                 g_rail_handle,
                 g_active_channel,
@@ -928,6 +940,7 @@ rail_hal_status_t rail_hal_transmit_with_cca(
     uint64_t now = rail_hal_now_us_locked();
     if (g_rx_in_progress && (now - g_rx_start_us) > RAIL_HAL_RX_IN_PROGRESS_WATCHDOG_US) {
         g_rx_in_progress = false;
+        g_diag_rx_watchdog_reset_count++;
     }
     RAIL_RadioState_t rstate = RAIL_GetRadioState(g_rail_handle);
     /* Found on real ZBT-2 hardware (2026-12-05): Defer unscheduled CSMA host TX
@@ -1017,6 +1030,7 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
      * Never let a missed/swallowed RAIL TX event stall OTBR into a 2 s radio tx timeout. */
     if (g_rx_in_progress && (now - g_rx_start_us) > RAIL_HAL_RX_IN_PROGRESS_WATCHDOG_US) {
         g_rx_in_progress = false;
+        g_diag_rx_watchdog_reset_count++;
     }
     if (g_ack_tx_in_flight && (now - g_ack_tx_started_us) > RAIL_HAL_ACK_TX_WATCHDOG_US) {
         g_ack_tx_in_flight = false;
@@ -1073,6 +1087,25 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
 rail_hal_tx_poll_t rail_hal_poll_tx_complete(void)
 {
     return rail_hal_poll_tx_complete_ex(true);
+}
+
+void rail_hal_get_diag_counters(rail_hal_diag_counters_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+#ifdef EFR32MG24_GSDK_PRESENT
+    CORE_DECLARE_IRQ_STATE;
+    CORE_ENTER_ATOMIC();
+    out->enh_ack_preempt_count = g_diag_enh_ack_preempt_count;
+    out->enh_ack_late_fallback_count = g_diag_enh_ack_late_fallback_count;
+    out->rx_watchdog_reset_count = g_diag_rx_watchdog_reset_count;
+    CORE_EXIT_ATOMIC();
+#else
+    out->enh_ack_preempt_count = g_diag_enh_ack_preempt_count;
+    out->enh_ack_late_fallback_count = g_diag_enh_ack_late_fallback_count;
+    out->rx_watchdog_reset_count = g_diag_rx_watchdog_reset_count;
+#endif
 }
 
 rail_hal_status_t efr32_cryptoacc_aes128_ecb_encrypt_blocks(

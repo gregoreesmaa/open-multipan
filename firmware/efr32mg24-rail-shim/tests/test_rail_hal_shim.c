@@ -2022,6 +2022,103 @@ static void test_x_cca_rssi_rx_deferral_5ms_and_256_cycles(void)
     printf("[PASS] test_x_cca_rssi_rx_deferral_5ms_and_256_cycles\n");
 }
 
+static void test_y_diag_counters_preempt_late_fallback_and_rx_watchdog(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 8) == RAIL_HAL_OK);
+
+    /* NULL pointer safety + zeroed initial snapshot. */
+    rail_hal_get_diag_counters(NULL);
+    rail_hal_diag_counters_t diag = { 99u, 99u, 99u };
+    rail_hal_get_diag_counters(&diag);
+    assert(diag.enh_ack_preempt_count == 0u);
+    assert(diag.enh_ack_late_fallback_count == 0u);
+    assert(diag.rx_watchdog_reset_count == 0u);
+
+    const uint8_t frame[12] = { 0x61, 0x88, 0x01, 0x34, 0x12, 0xFF, 0xFF, 0x01, 0x02, 0x00, 0x00, 0x00 };
+    const uint8_t ack[5] = { 0x02, 0x00, 0x01, 0x00, 0x00 };
+    const rail_hal_csma_t csma = { .max_backoffs = 4u, .min_be = 3u, .max_be = 5u, .cca_enabled = true };
+
+    /* 1. Enh-Ack preempting a paused CSMA host TX increments enh_ack_preempt_count. */
+    mock_time_us = 20000u;
+    mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    assert(g_host_tx_in_flight == true);
+    /* Radio is in RX_ACTIVE (TX_ACTIVE == false) while CSMA is paused -> preemptable. */
+    assert(rail_hal_transmit_at(20000u + 192u, ack, sizeof(ack)) == RAIL_HAL_OK);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_ABORTED);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_PREEMPTED);
+
+    rail_hal_get_diag_counters(&diag);
+    assert(diag.enh_ack_preempt_count == 1u);
+    assert(diag.enh_ack_late_fallback_count == 0u);
+    assert(diag.rx_watchdog_reset_count == 0u);
+
+    /* 2a. Enh-Ack late immediate fallback via lead-time guard (< 30 us, within 300 us). */
+    mock_time_us = 30000u;
+    assert(rail_hal_transmit_at(30000u + 10u, ack, sizeof(ack)) == RAIL_HAL_OK);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    rail_hal_get_diag_counters(&diag);
+    assert(diag.enh_ack_late_fallback_count == 1u);
+
+    /* 2b. Enh-Ack late immediate fallback via RAIL_STATUS_SCHED_ERROR (within 300 us). */
+    mock_time_us = 40000u;
+    mock_start_sched_tx_ret = RAIL_STATUS_SCHED_ERROR;
+    assert(rail_hal_transmit_at(40000u + 192u, ack, sizeof(ack)) == RAIL_HAL_OK);
+    mock_start_sched_tx_ret = RAIL_STATUS_NO_ERROR;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    rail_hal_get_diag_counters(&diag);
+    assert(diag.enh_ack_late_fallback_count == 2u);
+
+    /* 3a. Stuck-RX watchdog reset in rail_hal_transmit_immediate. */
+    mock_time_us = 50000u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    assert(g_rx_in_progress == true);
+    mock_time_us = (RAIL_Time_t)(g_rx_start_us + 5001ULL);
+    assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_OK);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_OK);
+
+    /* 3b. Stuck-RX watchdog reset in rail_hal_transmit_with_cca. */
+    mock_time_us = 60000u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    assert(g_rx_in_progress == true);
+    mock_time_us = (RAIL_Time_t)(g_rx_start_us + 5001ULL);
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_OK);
+
+    /* 3c. Stuck-RX watchdog reset in rail_hal_poll_tx_complete_ex. */
+    mock_time_us = 70000u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    assert(g_rx_in_progress == true);
+    /* Set g_cal_needed so poll_tx_complete_ex enters the atomic watchdog path. */
+    g_cal_needed = true;
+    mock_time_us = (RAIL_Time_t)(g_rx_start_us + 5001ULL);
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_IN_FLIGHT);
+    assert(g_rx_in_progress == false);
+    g_cal_needed = false;
+
+    rail_hal_get_diag_counters(&diag);
+    assert(diag.enh_ack_preempt_count == 1u);
+    assert(diag.enh_ack_late_fallback_count == 2u);
+    assert(diag.rx_watchdog_reset_count == 3u);
+
+    /* 4. Re-initializing RAIL resets all diagnostic counters cleanly. */
+    assert(rail_hal_init(&cbs, 15u, 8) == RAIL_HAL_OK);
+    rail_hal_get_diag_counters(&diag);
+    assert(diag.enh_ack_preempt_count == 0u);
+    assert(diag.enh_ack_late_fallback_count == 0u);
+    assert(diag.rx_watchdog_reset_count == 0u);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_y_diag_counters_preempt_late_fallback_and_rx_watchdog\n");
+}
+
 int main(void)
 {
     test_a_init_configures_pa_and_tx_power();
@@ -2048,6 +2145,7 @@ int main(void)
     test_v_nvic_flattening_starves_csma_until_65ms_watchdog_fault();
     test_w_250_back_to_back_tx_rx_bursts_zero_watchdog_zero_flattening();
     test_x_cca_rssi_rx_deferral_5ms_and_256_cycles();
-    printf("ALL 24 C99 REGRESSION TESTS PASSED\n");
+    test_y_diag_counters_preempt_late_fallback_and_rx_watchdog();
+    printf("ALL 25 C99 REGRESSION TESTS PASSED\n");
     return 0;
 }

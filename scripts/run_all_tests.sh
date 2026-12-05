@@ -94,7 +94,7 @@ tier2_c99_host() {
             cc -std=c99 -Wall -Wextra -Werror -Wpedantic -Wstrict-prototypes -Wmissing-prototypes \
                 -I/workspace/firmware/efr32mg24-rail-shim/include \
                 -c /workspace/firmware/efr32mg24-rail-shim/src/rail_hal_shim.c -o /tmp/rail_hal_shim.o
-            test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c " T ")" -eq 18
+            test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c " T ")" -eq 19
             cc -std=c99 -Wall -Wextra -Werror -DEFR32MG24_GSDK_PRESENT -DRAIL_HAL_HOST_TEST \
                 -I/workspace/firmware/efr32mg24-rail-shim/include \
                 -I/workspace/firmware/efr32mg24-rail-shim/tests/mocks \
@@ -123,7 +123,7 @@ tier2_c99_host() {
     "${cc_bin}" -std=c99 -Wall -Wextra -Werror -Wpedantic -Wstrict-prototypes -Wmissing-prototypes \
         -Ifirmware/efr32mg24-rail-shim/include \
         -c firmware/efr32mg24-rail-shim/src/rail_hal_shim.c -o "${tmp_dir}/rail_hal_shim.o"
-    test "$(nm -g --defined-only "${tmp_dir}/rail_hal_shim.o" | grep -c ' T ')" -eq 18
+    test "$(nm -g --defined-only "${tmp_dir}/rail_hal_shim.o" | grep -c ' T ')" -eq 19
 
     "${cc_bin}" -std=c99 -Wall -Wextra -Werror -DEFR32MG24_GSDK_PRESENT -DRAIL_HAL_HOST_TEST \
         -Ifirmware/efr32mg24-rail-shim/include \
@@ -194,7 +194,7 @@ tier5_docker_e2e() {
 
 run_gate "Tier 1: Rust Workspace, no_std, small-crc & Sim" tier1_rust
 if [[ "${RUN_TIER2_C99}" -eq 1 ]]; then
-    run_gate "Tier 2: C99 RAIL (24) + ESP32 (24) + UART460k (4) + ABI (18)" tier2_c99_host
+    run_gate "Tier 2: C99 RAIL (25) + ESP32 (24) + UART460k (4) + ABI (19)" tier2_c99_host
 fi
 run_gate "Tier 3: Z2M (30), Canary (29), Backups (11), ELF/OSS Gate" tier3_tooling
 if [[ "${RUN_TIER4_FIRMWARE}" -eq 1 ]]; then
