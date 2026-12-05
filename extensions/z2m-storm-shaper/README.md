@@ -1,5 +1,7 @@
 # StormShaper — Zigbee2MQTT External Extension
 
+> **Standalone repository:** StormShaper is now published independently at **[gregoreesmaa/z2m-storm-shaper](https://github.com/gregoreesmaa/z2m-storm-shaper)** for all Zigbee2MQTT 2.x users (`ember`, `zstack`, `deconz`, `zoh`). This in-repo copy is kept for `open-multipan`'s unified Tier 3 regression suite.
+
 Zero-dependency Zigbee2MQTT external extension that eliminates Zigbee unicast storms (e.g. Home Assistant turning off 20 room lights at once on `adapter: zoh`) by coalescing same-group `ON`/`OFF` bursts into a single Groupcast (`disableDefaultResponse: true`), followed by a staggered `genOnOff.onOff` verification sweep with bounded corrective unicasts and instant supersede on newer user commands.
 
 ## Install (Home Assistant + Zigbee2MQTT)
