@@ -537,7 +537,13 @@ impl SpinelPacket {
         }
         let mut err_buf = [0u8; 3];
         let err_len = encode_uint21(u32::from(meta.rx_error), &mut err_buf)?;
-        let include_ack_sec = (meta.flags & SPINEL_MD_FLAG_ACKED_SEC) != 0;
+        // Found on real ZBT-2 hardware (2026-12-05): HA OTBR 3.5.0 (OpenThread 1.4
+        // `RadioSpinel::ParseRadioFrame()`) unconditionally unpacks the trailing
+        // `t(C L)` ACK-security struct on `PROP_STREAM_RAW` RX even when
+        // `SPINEL_MD_FLAG_ACKED_SEC` is unset. Omitting it causes
+        // `Handle radio frame failed: Parse` and drops 100% of Thread RX frames.
+        // At 2,000,000 bps internal UART, those 7 bytes cost only 35 us.
+        let include_ack_sec = true;
         let tail_len = 18 + err_len + if include_ack_sec { 7 } else { 0 };
         let payload_len = (2 + tail_len)
             .checked_add(raw_frame.len())
@@ -5524,10 +5530,13 @@ mod tests {
     }
 
     #[test]
-    fn from_stream_raw_with_rx_meta_omits_ack_sec_when_flag_unset() {
+    fn from_stream_raw_with_rx_meta_always_includes_ack_sec_struct_for_otbr() {
+        // Found on real ZBT-2 hardware (2026-12-05): HA OTBR 3.5.0
+        // `RadioSpinel::ParseRadioFrame()` unconditionally unpacks the trailing
+        // `t(C L)` struct on `PROP_STREAM_RAW` RX even when `SPINEL_MD_FLAG_ACKED_SEC`
+        // is unset; omitting it causes `Handle radio frame failed: Parse`.
         use ieee802154_core::spinel::{
-            decode_stream_raw_rx, encode_stream_raw_rx_compact,
-            STREAM_RAW_RX_META_OVERHEAD_NO_ACK_SEC,
+            decode_stream_raw_rx, encode_stream_raw_rx, STREAM_RAW_RX_META_OVERHEAD,
         };
         let payload = [0x61u8, 0x88, 0x55, 0x34, 0x12, 0x00, 0x00, 0xCD, 0xAB];
         let meta = StreamRawRxMeta {
@@ -5541,13 +5550,10 @@ mod tests {
             ack_key_id: 0,
             ack_frame_counter: 0,
         };
-        let pkt = SpinelPacket::from_stream_raw_with_rx_meta(Iid::Zigbee, &payload, &meta).unwrap();
-        assert_eq!(
-            pkt.len(),
-            3 + payload.len() + STREAM_RAW_RX_META_OVERHEAD_NO_ACK_SEC
-        );
+        let pkt = SpinelPacket::from_stream_raw_with_rx_meta(Iid::Thread, &payload, &meta).unwrap();
+        assert_eq!(pkt.len(), 3 + payload.len() + STREAM_RAW_RX_META_OVERHEAD);
         let mut expected = [0u8; MAX_SPINEL_PACKET_LEN];
-        let n = encode_stream_raw_rx_compact(&payload, &meta, &mut expected).unwrap();
+        let n = encode_stream_raw_rx(&payload, &meta, &mut expected).unwrap();
         assert_eq!(&pkt.as_bytes()[3..], &expected[..n]);
         let (dec_psdu, dec_meta) = decode_stream_raw_rx(&pkt.as_bytes()[3..]).unwrap();
         assert_eq!(dec_psdu, &payload);
