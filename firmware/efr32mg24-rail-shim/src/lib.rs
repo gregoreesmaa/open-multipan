@@ -922,30 +922,40 @@ pub extern "C" fn open_multipan_rcp_tick() {
     // Service deferred radio TX-completion state and pending RAIL calibrations
     // (`RAIL_EVENT_CAL_NEEDED`) in thread mode with IRQs enabled (never inside
     // the radio ISR or PRIMASK critical section), gated on `!has_pending_ack_wait()`.
-    // SAFETY: `RCP_INITIALIZED` is true and `rail_hal_poll_tx_complete_ex` is
-    // designed for thread-mode polling.
-    let polled = unsafe { rail_hal_poll_tx_complete_ex(allow_cal) };
-    if polled != RailHalTxPoll::InFlight {
-        LAST_TX_POLL.store(polled as u8, Ordering::Release);
+    // Found on real ZBT-2 hardware (2026-12-05): Only load a new completion into
+    // `LAST_TX_POLL` if the previous slot was already consumed (`InFlight`), and
+    // run up to 2 `poll_tx_with_spinel` passes so an early `pending_tx_done` drain
+    // never leaves `LAST_TX_POLL` stale across ticks.
+    if LAST_TX_POLL.load(Ordering::Acquire) == RailHalTxPoll::InFlight as u8 {
+        // SAFETY: `RCP_INITIALIZED` is true and `rail_hal_poll_tx_complete_ex` is
+        // designed for thread-mode polling.
+        let polled = unsafe { rail_hal_poll_tx_complete_ex(allow_cal) };
+        if polled != RailHalTxPoll::InFlight {
+            LAST_TX_POLL.store(polled as u8, Ordering::Release);
+        }
     }
 
     let mut spinel_buf = [0u8; MAX_SPINEL_PACKET_LEN];
-    let maybe_len = with_critical_section(|| {
-        if !RCP_INITIALIZED.load(Ordering::Acquire) {
-            return None;
-        }
-        // SAFETY: `RCP_INITIALIZED` is true and PRIMASK critical section
-        // serializes access against RAIL radio ISRs.
-        let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-        let (_outcome, maybe_len) = rcp.poll_tx_with_spinel(&mut spinel_buf);
-        maybe_len
-    });
-    if let Some(n) = maybe_len {
-        with_critical_section(|| {
-            // SAFETY: PRIMASK critical section serializes `UART_TX_RING` access.
-            let tx_ring = unsafe { &mut *UART_TX_RING.get() };
-            enqueue_spinel_hdlc(tx_ring, &spinel_buf[..n], false);
+    for _ in 0..2 {
+        let maybe_len = with_critical_section(|| {
+            if !RCP_INITIALIZED.load(Ordering::Acquire) {
+                return None;
+            }
+            // SAFETY: `RCP_INITIALIZED` is true and PRIMASK critical section
+            // serializes access against RAIL radio ISRs.
+            let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
+            let (_outcome, maybe_len) = rcp.poll_tx_with_spinel(&mut spinel_buf);
+            maybe_len
         });
+        if let Some(n) = maybe_len {
+            with_critical_section(|| {
+                // SAFETY: PRIMASK critical section serializes `UART_TX_RING` access.
+                let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+                enqueue_spinel_hdlc(tx_ring, &spinel_buf[..n], false);
+            });
+        } else {
+            break;
+        }
     }
 }
 

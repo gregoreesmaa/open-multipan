@@ -36,7 +36,11 @@ pub const MAX_SPINEL_PACKET_LEN: usize = 192;
 
 /// Pre-TX CSMA safety deadline (us) used when [`RadioHal::ASYNC_TX`] is `true` while
 /// waiting for hardware CSMA-CA + packet transmission to complete (`TX_PACKET_SENT`).
-const ASYNC_TX_PRE_CSMA_DEADLINE_US: u64 = 35_000;
+/// Found on real ZBT-2 hardware (2026-12-05): Keep async pre-CSMA deadline (80 ms)
+/// strictly above `RAIL_HAL_HOST_TX_WATCHDOG_US` (65 ms) and worst-case 5-try
+/// IEEE 802.15.4 CSMA (~42 ms) so RAIL always resolves/clears `g_host_tx_in_flight`
+/// before `pending_ack_wait` expires and can never orphan an in-flight TX.
+const ASYNC_TX_PRE_CSMA_DEADLINE_US: u64 = 80_000;
 
 /// Maximum IEEE 802.15.4 ACK PSDU length (5-byte Imm-Ack or secured Enh-Ack with CSL IE).
 pub const MAX_ACK_LEN: usize = 64;
@@ -2236,7 +2240,27 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 retry_req.has_tx_time = false;
                 retry_req.tx_time_us = 0;
                 retry_req.backoff_until_us = 0;
-                let _ = self.arbiter.requeue_front(retry_req);
+                // Found on real ZBT-2 hardware (2026-12-05): Never silently drop
+                // `retry_req` if the queue is full — emit `SPINEL_STATUS_NO_ACK`
+                // so OTBR never stalls into a 2 s `radio tx timeout` -> `RCP recovery`.
+                if self.arbiter.requeue_front(retry_req).is_err() {
+                    self.last_tx_header_updated = wait.header_updated;
+                    self.last_tx_key_id = wait.tx_key_id;
+                    self.last_tx_frame_counter = wait.tx_frame_counter;
+                    let written = self.write_tx_done_status(
+                        wait.iid,
+                        wait.tid,
+                        SPINEL_STATUS_NO_ACK,
+                        out_spinel,
+                    );
+                    return (
+                        TxPollOutcome::Transmitted {
+                            iid: wait.iid,
+                            tid: wait.tid,
+                        },
+                        written,
+                    );
+                }
             } else {
                 self.last_tx_header_updated = wait.header_updated;
                 self.last_tx_key_id = wait.tx_key_id;
@@ -2251,6 +2275,15 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     written,
                 );
             }
+        }
+
+        // Found on real ZBT-2 hardware (2026-12-05): For async HALs (EFR32MG24 RAIL),
+        // NEVER launch a second host TX while `active_tx_req` is still in flight
+        // (e.g., an AckReq=0 broadcast whose CSMA exceeded arbiter `active_tx.until_us`).
+        // Overwriting `active_tx_req` permanently drops the first frame's Spinel
+        // `LastStatus`, stalling `otbr-agent` into a 2 s `radio tx timeout` -> `RCP recovery`.
+        if H::ASYNC_TX && self.active_tx_req.is_some() {
+            return (TxPollOutcome::Busy, None);
         }
 
         let outcome = self.poll_tx_inner(self.rcp_ack_wait);
@@ -2455,7 +2488,13 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         let iid = req.iid;
                         let tid = req.tid;
                         if matches!(err, HalError::RadioBusy) {
-                            let _ = self.arbiter.requeue_front(req);
+                            // Found on real ZBT-2 hardware (2026-12-05): Never silently
+                            // drop `req` if `requeue_front` fails (queue full); emit
+                            // `ChannelAccessFailure` so OTBR never hits a 2 s `radio tx timeout`.
+                            if self.arbiter.requeue_front(req).is_err() {
+                                self.record_tx_header_metadata(&req);
+                                return TxPollOutcome::ChannelAccessFailure { iid, tid };
+                            }
                         } else {
                             self.record_tx_header_metadata(&req);
                         }
@@ -5821,5 +5860,128 @@ mod tests {
         assert_eq!(dec.header.iid, Iid::Thread);
         assert_eq!(dec.header.tid, 9);
         assert_eq!(dec.payload[0], SPINEL_STATUS_CCA_FAILURE);
+    }
+
+    #[test]
+    fn async_broadcast_tx_never_overwritten_when_arbiter_window_expires() {
+        // Found on real ZBT-2 hardware (2026-12-05): For AckReq=0 broadcasts on
+        // async HALs (`ASYNC_TX = true`), `pending_ack_wait` is None. If CSMA
+        // takes longer than `arbiter.active_tx.until_us`, calling `poll_tx_inner()`
+        // while `active_tx_req` is still Some would launch frame #2 and overwrite
+        // `active_tx_req`, permanently dropping frame #1's Spinel `LastStatus`
+        // (causing a 2 s `radio tx timeout` -> `RCP recovery` in `otbr-agent`).
+        struct SlowAsyncBroadcastHal {
+            now_us: u64,
+            tx_launches: usize,
+            pending_done: Option<Result<(), HalError>>,
+        }
+        impl RadioHal for SlowAsyncBroadcastHal {
+            const ASYNC_TX: bool = true;
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _ch: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _f: &[u8]) -> Result<(), HalError> {
+                self.tx_launches += 1;
+                Ok(())
+            }
+            fn transmit_at(&mut self, _t: u64, _f: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn poll_tx_complete(&mut self) -> Option<Result<(), HalError>> {
+                self.pending_done.take()
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(SlowAsyncBroadcastHal {
+            now_us: 10_000,
+            tx_launches: 0,
+            pending_done: None,
+        });
+        // AckReq == 0 broadcast frame (FCF 0x8841 -> no ACK requested).
+        let bcast = [0x41u8, 0x88, 0x07, 0x34, 0x12, 0xFF, 0xFF, 0xAA, 0xBB];
+        rcp.arbiter_mut()
+            .enqueue_raw_with_meta_and_retries(
+                Iid::Thread,
+                TxPriority::Normal,
+                &bcast,
+                None,
+                5,
+                true,
+                4,
+                0,
+                false,
+                0,
+                0,
+            )
+            .unwrap();
+        rcp.arbiter_mut()
+            .enqueue_raw_with_meta_and_retries(
+                Iid::Thread,
+                TxPriority::Normal,
+                &bcast,
+                None,
+                6,
+                true,
+                4,
+                0,
+                false,
+                0,
+                0,
+            )
+            .unwrap();
+
+        let mut out = [0u8; MAX_SPINEL_PACKET_LEN];
+        // Launch frame #1 (tid 5).
+        let (o1, s1) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(
+            o1,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 5
+            }
+        ));
+        assert!(s1.is_none());
+        assert_eq!(rcp.hal().tx_launches, 1);
+
+        // Advance time well past `ASYNC_TX_PRE_CSMA_DEADLINE_US` so arbiter `active_tx`
+        // expires while HAL still hasn't reported completion for tid 5.
+        rcp.hal_mut().now_us += ASYNC_TX_PRE_CSMA_DEADLINE_US + 50_000;
+        let (o2, s2) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(o2, TxPollOutcome::Busy));
+        assert!(s2.is_none());
+        // Must NOT have launched tid 6 yet!
+        assert_eq!(rcp.hal().tx_launches, 1);
+
+        // Now HAL completes tid 5 -> must emit SPINEL_STATUS_OK for tid 5!
+        rcp.hal_mut().pending_done = Some(Ok(()));
+        let (o3, s3) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(
+            o3,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 5
+            }
+        ));
+        let n3 = s3.expect("tid 5 must emit Spinel LastStatus");
+        let dec3 = decode_spinel_frame(&out[..n3]).unwrap();
+        assert_eq!(dec3.header.tid, 5);
+        assert_eq!(dec3.payload[0], SPINEL_STATUS_OK);
+
+        // Only now may tid 6 launch!
+        let (o4, s4) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(
+            o4,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 6
+            }
+        ));
+        assert!(s4.is_none());
+        assert_eq!(rcp.hal().tx_launches, 2);
     }
 }

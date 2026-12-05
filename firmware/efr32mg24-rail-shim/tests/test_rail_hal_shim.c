@@ -299,6 +299,9 @@ RAIL_Status_t RAIL_StopTx(RAIL_Handle_t handle, RAIL_StopMode_t mode)
     (void)handle;
     mock_stop_tx_calls++;
     mock_last_stop_tx_mode = mode;
+    if ((mode & RAIL_STOP_MODE_ACTIVE) != 0u && (mock_radio_state & RAIL_RF_STATE_TX) != 0u) {
+        mock_radio_state = RAIL_RF_STATE_RX;
+    }
     return RAIL_STATUS_NO_ERROR;
 }
 
@@ -1401,22 +1404,48 @@ static void test_s_ack_abort_tx_and_csma_preemption(void)
     const rail_hal_csma_t csma = { .max_backoffs = 4u, .min_be = 3u, .max_be = 5u, .cca_enabled = true };
     uint64_t now = rail_hal_now_us();
 
-    /* 1. Start a host CSMA TX (radio in RAIL_RF_STATE_TX = backoff, NOT TX_ACTIVE). */
+    /* 1. Found on real ZBT-2 hardware (2026-12-05): Defer unscheduled CSMA host TX
+     *    while an incoming packet is actively on air (SYNC1..EOF) so we never fail
+     *    CCA against an incoming frame or block its 192 us Enh-Ack. */
+    mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_ERR_RADIO_BUSY);
+    assert(g_host_tx_in_flight == false);
+    /* Once RX completes (or aborts), unscheduled CSMA TX proceeds normally. */
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_ABORTED);
+
+    /* 1b. Start a host CSMA TX once RX finishes (radio in RAIL_RF_STATE_TX = backoff, NOT TX_ACTIVE). */
     mock_radio_state = RAIL_RF_STATE_RX;
     assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
     assert(g_host_tx_in_flight == true);
     mock_radio_state = RAIL_RF_STATE_TX;
 
-    /* 2. Found on real ZBT-2 hardware (2026-12-05): Do NOT preempt an active
-     *    unscheduled CSMA host TX with StopTx(PENDING) (corrupts live host TX FIFO
-     *    in RAIL 2.x -> 113x ChannelAccessFailure). Return RADIO_BUSY cleanly. */
+    /* 2. Found on real ZBT-2 hardware (2026-12-05): When a 192 us Enh-Ack fires
+     *    while host CSMA is paused in backoff (NOT TX_ACTIVE), preempt via
+     *    RAIL_StopTx(ACTIVE | PENDING) (never PENDING alone, never RAIL_Idle),
+     *    report RAIL_HAL_TX_COMPLETE_PREEMPTED, and swallow deferred TX_ABORTED. */
     int idle_before = mock_idle_calls;
-    assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_ERR_RADIO_BUSY);
+    int stop_before = mock_stop_tx_calls;
+    assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_OK);
     assert(mock_idle_calls == idle_before);
-    assert(g_host_tx_in_flight == true);
+    assert(mock_stop_tx_calls == stop_before + 1);
+    assert(mock_last_stop_tx_mode == (RAIL_STOP_MODE_ACTIVE | RAIL_STOP_MODE_PENDING));
+    assert(g_host_tx_in_flight == false);
+    assert(g_ack_tx_in_flight == true);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_PREEMPTED);
+    /* Deferred TX_ABORTED from StopTx must NOT clear g_ack_tx_in_flight. */
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_ABORTED);
+    assert(g_ack_tx_in_flight == true);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
     assert(g_ack_tx_in_flight == false);
 
-    /* Complete host TX cleanly. */
+    /* 2a. If host TX is actively transmitting on air (TX_ACTIVE), ACK returns RADIO_BUSY. */
+    mock_radio_state = RAIL_RF_STATE_RX;
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    mock_radio_state = RAIL_RF_STATE_TX_ACTIVE;
+    assert(rail_hal_transmit_at(now + 300u, frame, sizeof(frame)) == RAIL_HAL_ERR_RADIO_BUSY);
+    assert(g_host_tx_in_flight == true);
+    assert(g_ack_tx_in_flight == false);
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
     assert(g_host_tx_in_flight == false);
     assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_OK);
@@ -1431,11 +1460,11 @@ static void test_s_ack_abort_tx_and_csma_preemption(void)
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
     assert(g_ack_tx_in_flight == false);
 
-    /* 2c. Anti-wedge 100 ms host TX watchdog recovers cleanly instead of 2 s OTBR timeout. */
+    /* 2c. Anti-wedge 65 ms host TX watchdog recovers cleanly before 80 ms RCP deadline. */
     mock_radio_state = RAIL_RF_STATE_RX;
     assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
     assert(g_host_tx_in_flight == true);
-    mock_time_us += 105000u;
+    mock_time_us += 66000u;
     assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_FAULT);
     assert(g_host_tx_in_flight == false);
 
