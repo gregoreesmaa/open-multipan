@@ -650,14 +650,36 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         x
     }
 
+    /// Returns the effective enqueue capacity for `iid`, reserving 1 headroom slot
+    /// while an outbound `active_tx` is in flight for `iid` so [`requeue_front`](Self::requeue_front)
+    /// and [`on_cca_failure_at`](Self::on_cca_failure_at) can always reclaim that slot
+    /// without dropping a retry on a full queue.
+    #[inline]
+    const fn effective_enqueue_cap(&self, iid: Iid) -> usize {
+        let has_active_for_iid = match self.active_tx {
+            Some(a) => matches!(
+                (a.iid, iid),
+                (Iid::Thread, Iid::Thread) | (Iid::Zigbee, Iid::Zigbee)
+            ),
+            None => false,
+        };
+        if has_active_for_iid {
+            QCAP.saturating_sub(1)
+        } else {
+            QCAP
+        }
+    }
+
     /// Returns `true` if the target bounded TX queue for `(iid, priority)` has capacity
-    /// for at least one more frame.
+    /// for at least one more frame (reserving 1 headroom slot while an `active_tx` is
+    /// in flight for `iid`).
     #[inline]
     pub const fn has_space(&self, iid: Iid, priority: TxPriority) -> bool {
+        let cap = self.effective_enqueue_cap(iid);
         match (iid, priority) {
-            (Iid::Thread, TxPriority::High) => self.thread_high.len() < QCAP,
-            (Iid::Thread, TxPriority::Normal) => self.thread_normal.len() < QCAP,
-            (Iid::Zigbee, _) => self.zigbee_normal.len() < QCAP,
+            (Iid::Thread, TxPriority::High) => self.thread_high.len() < cap,
+            (Iid::Thread, TxPriority::Normal) => self.thread_normal.len() < cap,
+            (Iid::Zigbee, _) => self.zigbee_normal.len() < cap,
             _ => false,
         }
     }
@@ -670,10 +692,26 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         if (req.len as usize) > MAX_PSDU_LEN {
             return Err(ArbiterError::InvalidFrameLen);
         }
+        let cap = self.effective_enqueue_cap(req.iid);
         match (req.iid, req.priority) {
-            (Iid::Thread, TxPriority::High) => self.thread_high.push_edf(req),
-            (Iid::Thread, TxPriority::Normal) => self.thread_normal.push_back(req),
-            (Iid::Zigbee, _) => self.zigbee_normal.push_back(req),
+            (Iid::Thread, TxPriority::High) => {
+                if self.thread_high.len() >= cap {
+                    return Err(ArbiterError::QueueFull);
+                }
+                self.thread_high.push_edf(req)
+            }
+            (Iid::Thread, TxPriority::Normal) => {
+                if self.thread_normal.len() >= cap {
+                    return Err(ArbiterError::QueueFull);
+                }
+                self.thread_normal.push_back(req)
+            }
+            (Iid::Zigbee, _) => {
+                if self.zigbee_normal.len() >= cap {
+                    return Err(ArbiterError::QueueFull);
+                }
+                self.zigbee_normal.push_back(req)
+            }
             _ => Err(ArbiterError::UnsupportedIid),
         }
     }
@@ -780,46 +818,62 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         if raw_frame.len() > MAX_PSDU_LEN {
             return Err(ArbiterError::InvalidFrameLen);
         }
+        let cap = self.effective_enqueue_cap(iid);
         match (iid, priority) {
-            (Iid::Thread, TxPriority::High) => self.thread_high.push_edf_raw(
-                iid,
-                priority,
-                raw_frame,
-                tx_time_us,
-                tid,
-                csma_ca_enabled,
-                max_csma_retries,
-                max_frame_retries,
-                header_updated,
-                tx_key_id,
-                tx_frame_counter,
-            ),
-            (Iid::Thread, TxPriority::Normal) => self.thread_normal.push_back_raw(
-                iid,
-                priority,
-                raw_frame,
-                tx_time_us,
-                tid,
-                csma_ca_enabled,
-                max_csma_retries,
-                max_frame_retries,
-                header_updated,
-                tx_key_id,
-                tx_frame_counter,
-            ),
-            (Iid::Zigbee, _) => self.zigbee_normal.push_back_raw(
-                iid,
-                priority,
-                raw_frame,
-                tx_time_us,
-                tid,
-                csma_ca_enabled,
-                max_csma_retries,
-                max_frame_retries,
-                header_updated,
-                tx_key_id,
-                tx_frame_counter,
-            ),
+            (Iid::Thread, TxPriority::High) => {
+                if self.thread_high.len() >= cap {
+                    return Err(ArbiterError::QueueFull);
+                }
+                self.thread_high.push_edf_raw(
+                    iid,
+                    priority,
+                    raw_frame,
+                    tx_time_us,
+                    tid,
+                    csma_ca_enabled,
+                    max_csma_retries,
+                    max_frame_retries,
+                    header_updated,
+                    tx_key_id,
+                    tx_frame_counter,
+                )
+            }
+            (Iid::Thread, TxPriority::Normal) => {
+                if self.thread_normal.len() >= cap {
+                    return Err(ArbiterError::QueueFull);
+                }
+                self.thread_normal.push_back_raw(
+                    iid,
+                    priority,
+                    raw_frame,
+                    tx_time_us,
+                    tid,
+                    csma_ca_enabled,
+                    max_csma_retries,
+                    max_frame_retries,
+                    header_updated,
+                    tx_key_id,
+                    tx_frame_counter,
+                )
+            }
+            (Iid::Zigbee, _) => {
+                if self.zigbee_normal.len() >= cap {
+                    return Err(ArbiterError::QueueFull);
+                }
+                self.zigbee_normal.push_back_raw(
+                    iid,
+                    priority,
+                    raw_frame,
+                    tx_time_us,
+                    tid,
+                    csma_ca_enabled,
+                    max_csma_retries,
+                    max_frame_retries,
+                    header_updated,
+                    tx_key_id,
+                    tx_frame_counter,
+                )
+            }
             _ => Err(ArbiterError::UnsupportedIid),
         }
     }
@@ -973,8 +1027,9 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     /// Reports a real hardware CCA failure for a previously dequeued `req` at timestamp `now_us`.
     ///
     /// Increments `req.csma_retries` and, if retries remain, computes an IEEE 802.15.4
-    /// exponential random backoff (`be = (3 + retries - 1).min(5)`, `slots = rng % (1 << be)`,
-    /// `delay_us = slots * 320`), stores `backoff_until_us = now_us.saturating_add(delay_us)`,
+    /// exponential random backoff (`be = (3 + retries - 1).min(5)`,
+    /// `slots = 1 + (rng % (1 << be))`, `delay_us = slots * 320`), stores
+    /// `backoff_until_us = now_us.saturating_add(delay_us)`,
     /// clears any expired scheduled `tx_time_us`, and re-queues `req` at the front of its queue.
     /// Drops the frame if `max_csma_retries` has been exceeded.
     pub fn on_cca_failure_at(&mut self, mut req: TxRequest, now_us: u64) -> CcaFailureOutcome {
@@ -987,7 +1042,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         req.csma_retries += 1;
         let retries = req.csma_retries;
         let be = 3u8.saturating_add(retries - 1).min(5);
-        let slots = self.next_rand() % (1u32 << be);
+        let slots = 1 + (self.next_rand() % (1u32 << be));
         let delay_us = (slots as u64).saturating_mul(A_UNIT_BACKOFF_PERIOD_US);
         let backoff_until = now_us.saturating_add(delay_us);
         req.backoff_until_us = backoff_until;
@@ -1440,8 +1495,10 @@ mod tests {
             CcaFailureOutcome::RetryQueued { retries: 1 }
         );
         let backoff_until = arb.backoff_until_us();
-        let max_be3 = ((1u64 << 3) - 1) * A_UNIT_BACKOFF_PERIOD_US;
-        assert!(backoff_until >= 10_000 && backoff_until - 10_000 <= max_be3);
+        let max_be3 = (1u64 << 3) * A_UNIT_BACKOFF_PERIOD_US;
+        assert!(
+            backoff_until >= 10_000 + A_UNIT_BACKOFF_PERIOD_US && backoff_until - 10_000 <= max_be3
+        );
 
         let retried = match arb.poll_next(backoff_until) {
             ArbiterDecision::Transmit(r) => r,
@@ -1773,5 +1830,103 @@ mod tests {
         assert!(arb.is_busy(6_000));
         arb.mark_ack_tx_complete();
         assert!(!arb.is_busy(6_000));
+    }
+
+    #[test]
+    fn active_tx_reserves_headroom_slot_for_requeue_front() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        let frame = [0x41u8; 20];
+
+        // Launch an active Thread TX and pop it from the queue.
+        arb.enqueue_raw(Iid::Thread, TxPriority::Normal, &frame, None, 1)
+            .unwrap();
+        let in_flight = match arb.poll_next(1_000) {
+            ArbiterDecision::Transmit(req) => req,
+            other => panic!("expected Transmit, got {other:?}"),
+        };
+        arb.mark_tx_started(Iid::Thread, 20_000);
+
+        // With `active_tx` in flight for Thread, only QCAP - 1 = 3 slots are available to enqueue.
+        for tid in 2u8..=4 {
+            assert!(arb.has_space(Iid::Thread, TxPriority::Normal));
+            arb.enqueue_raw(Iid::Thread, TxPriority::Normal, &frame, None, tid)
+                .unwrap();
+        }
+        assert!(!arb.has_space(Iid::Thread, TxPriority::Normal));
+        assert_eq!(
+            arb.enqueue_raw(Iid::Thread, TxPriority::Normal, &frame, None, 5),
+            Err(ArbiterError::QueueFull)
+        );
+        let extra = TxRequest::new(Iid::Thread, TxPriority::Normal, &frame, None, 6).unwrap();
+        assert_eq!(arb.enqueue(extra), Err(ArbiterError::QueueFull));
+
+        // Sibling IID (Zigbee) does NOT reserve headroom for Thread's active_tx and can fill all 4 slots.
+        for tid in 1u8..=4 {
+            assert!(arb.has_space(Iid::Zigbee, TxPriority::Normal));
+            arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &frame, None, tid)
+                .unwrap();
+        }
+        assert!(!arb.has_space(Iid::Zigbee, TxPriority::Normal));
+
+        // `requeue_front` MUST succeed by reclaiming the reserved 4th slot for Thread.
+        assert_eq!(arb.requeue_front(in_flight), Ok(()));
+        assert_eq!(arb.pending_count(Iid::Thread), 4);
+
+        // Once active_tx completes, the requeued frame is dispatched first, and space opens up.
+        arb.mark_tx_complete();
+        let first_out = match arb.poll_next(2_000) {
+            ArbiterDecision::Transmit(req) => req,
+            other => panic!("expected requeued Transmit, got {other:?}"),
+        };
+        assert_eq!(first_out.tid, 1);
+        assert!(arb.has_space(Iid::Thread, TxPriority::Normal));
+        arb.enqueue_raw(Iid::Thread, TxPriority::Normal, &frame, None, 7)
+            .unwrap();
+        assert_eq!(arb.pending_count(Iid::Thread), 4);
+    }
+
+    #[test]
+    fn csma_backoff_is_always_at_least_one_unit_backoff_period() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        let frame = [0x41u8; 20];
+        let mut now = 10_000u64;
+
+        // Exercise 64 CCA failures across many PRNG states and BE values (3, 4, 5).
+        for i in 0..64u64 {
+            let mut req = TxRequest::new(
+                Iid::Thread,
+                TxPriority::Normal,
+                &frame,
+                None,
+                (i & 0x0F) as u8,
+            )
+            .unwrap();
+            req.max_csma_retries = 5;
+            req.csma_retries = (i % 4) as u8;
+            let expected_retries = req.csma_retries + 1;
+            let be = 3u8.saturating_add(expected_retries - 1).min(5);
+            let max_delay = (1u64 << be) * A_UNIT_BACKOFF_PERIOD_US;
+
+            assert_eq!(
+                arb.on_cca_failure_at(req, now),
+                CcaFailureOutcome::RetryQueued {
+                    retries: expected_retries,
+                }
+            );
+            let delay = arb.backoff_until_us() - now;
+            assert!(
+                delay >= A_UNIT_BACKOFF_PERIOD_US,
+                "iter {i}: backoff delay {delay} us must be >= {A_UNIT_BACKOFF_PERIOD_US} us"
+            );
+            assert!(
+                delay <= max_delay,
+                "iter {i}: backoff delay {delay} us exceeded max {max_delay} us for be={be}"
+            );
+            assert_eq!(delay % A_UNIT_BACKOFF_PERIOD_US, 0);
+
+            // Drain the requeued frame so the next iteration starts cleanly.
+            now = arb.backoff_until_us();
+            assert!(matches!(arb.poll_next(now), ArbiterDecision::Transmit(_)));
+        }
     }
 }

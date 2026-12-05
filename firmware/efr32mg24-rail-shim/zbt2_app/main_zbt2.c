@@ -3,7 +3,7 @@
  * @brief Minimal bare-metal entry point for the open-multipan ZBT-2 RCP
  *        (EFR32MG24A420F1536IM40, Simplicity SDK sl_main bare-metal loop).
  *
- * Bridges EUSART0 (PA08 TX, PA07 RX, PA05 CTS, PA00 RTS @ 2000000 bps) to the
+ * Bridges EUSART0 (PA08 TX, PA07 RX, PA05 CTS, PA00 RTS @ 460800 bps) to the
  * pure-Rust `libefr32mg24_rail_shim.a` staticlib (`open_multipan_rcp_*`).
  *
  * TX draining uses bounded-wait writes to EUSART0->TXDATA when TXFL is set so
@@ -24,7 +24,7 @@
 
 #define ZBT2_UART_RX_CHUNK_BYTES    256u
 #define ZBT2_UART_RX_MAX_PER_TICK   512u
-#define ZBT2_UART_TX_CHUNK_BYTES    64u
+#define ZBT2_UART_TX_CHUNK_BYTES    256u
 #define ZBT2_WDOG_FEED_INTERVAL_US  250000u
 
 /* Spinel LAST_STATUS reset cause values (OpenThread Spinel specification). */
@@ -34,6 +34,7 @@
 #define ZBT2_SPINEL_STATUS_RESET_FAULT     115u
 #define ZBT2_SPINEL_STATUS_RESET_WATCHDOG  120u
 
+static uint8_t g_rx_buf[ZBT2_UART_RX_CHUNK_BYTES];
 static uint8_t g_tx_pending[ZBT2_UART_TX_CHUNK_BYTES];
 static size_t g_tx_pending_pos = 0u;
 static size_t g_tx_pending_len = 0u;
@@ -48,6 +49,10 @@ static void zbt2_drain_uart_tx_bounded(void)
     EUSART_TypeDef *eusart = SL_IOSTREAM_EUSART_VCOM_PERIPHERAL;
 
     if (g_tx_pending_pos >= g_tx_pending_len) {
+        if ((eusart->STATUS & EUSART_STATUS_TXFL) == 0u) {
+            /* TX FIFO full (or CTS deasserted): skip Rust ring poll until FIFO has space. */
+            return;
+        }
         g_tx_pending_pos = 0u;
         g_tx_pending_len = open_multipan_rcp_poll_uart_tx(
             g_tx_pending, sizeof(g_tx_pending));
@@ -92,6 +97,10 @@ static void zbt2_wdog_feed(void)
     if ((uint32_t)(now - g_last_wdog_feed_us) < ZBT2_WDOG_FEED_INTERVAL_US) {
         return;
     }
+    /* Keep the 32->64-bit RAIL time extender fresh every ~250 ms so a 71-minute
+     * 32-bit wraparound is never missed even when open_multipan_rcp_tick() takes
+     * the lock-free idle fast path. */
+    (void)rail_hal_now_us();
     /* Guard SYNCBUSY_CMD: issuing WDOG_CMD_CLEAR while a previous clear is still
      * synchronizing into the 1 kHz ULFRCO domain causes a BusFault on EFR32MG24. */
     if ((WDOG0->EN & WDOG_EN_EN) != 0u
@@ -140,8 +149,6 @@ void app_init(void)
 
 void app_process_action(void)
 {
-    uint8_t rx_buf[ZBT2_UART_RX_CHUNK_BYTES];
-
     /* 0. Rate-limited hardware WDOG0 feed (every 250 ms via RAIL_GetTime()). */
     zbt2_wdog_feed();
 
@@ -149,14 +156,14 @@ void app_process_action(void)
     size_t total_rx = 0u;
     while (total_rx < ZBT2_UART_RX_MAX_PER_TICK) {
         size_t bytes_read = 0u;
-        if (sl_iostream_read(sl_iostream_vcom_handle, rx_buf, sizeof(rx_buf), &bytes_read)
+        if (sl_iostream_read(sl_iostream_vcom_handle, g_rx_buf, sizeof(g_rx_buf), &bytes_read)
                 != SL_STATUS_OK
             || bytes_read == 0u) {
             break;
         }
-        open_multipan_rcp_feed_uart_bytes(rx_buf, bytes_read);
+        open_multipan_rcp_feed_uart_bytes(g_rx_buf, bytes_read);
         total_rx += bytes_read;
-        if (bytes_read < sizeof(rx_buf)) {
+        if (bytes_read < sizeof(g_rx_buf)) {
             break;
         }
     }

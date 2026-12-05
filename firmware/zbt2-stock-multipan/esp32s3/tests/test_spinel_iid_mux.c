@@ -1635,14 +1635,14 @@ static void test_bridge_ctrl_magic_baud_and_timeout(void)
     ASSERT_EQ_U(fsm.magic_stage, 1U);
     ASSERT_TRUE(!fsm.cmd_mode_enabled);
 
-    /* Intervening OS default baudrate (e.g. 9600 / 115200) does not break sequence */
-    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 9600U, 1500000ULL), BRIDGE_ACT_NONE);
+    /* Duplicate magic baudrate (e.g. OS repeating 150 / 300) does not break sequence */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 1000000ULL), BRIDGE_ACT_NONE);
     ASSERT_EQ_U(fsm.magic_stage, 1U);
 
     ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 2000000ULL), BRIDGE_ACT_NONE);
     ASSERT_EQ_U(fsm.magic_stage, 2U);
 
-    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 115200U, 3000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 3000000ULL), BRIDGE_ACT_NONE);
     ASSERT_EQ_U(fsm.magic_stage, 2U);
 
     /* Exact 5.0s boundary (6000000 - 1000000 == 5000000) still succeeds */
@@ -1674,6 +1674,61 @@ static void test_bridge_ctrl_magic_baud_and_timeout(void)
         BRIDGE_ACT_ENTER_CMD_MODE | BRIDGE_ACT_RESET_CMD_PARSER
     );
     ASSERT_TRUE(fsm.cmd_mode_enabled);
+}
+
+static void test_bridge_ctrl_intervening_baud_resets_magic_stage(void)
+{
+    bridge_ctrl_fsm_t fsm;
+    bridge_ctrl_init(&fsm, BRIDGE_CTRL_DEFAULT_BAUD);
+
+    /* 1) Intervening non-magic baud after stage 1 (150) resets magic_stage to 0 */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 1000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 1U);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 9600U, 1200000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 0U);
+    ASSERT_EQ_U(fsm.magic_start_us, 0ULL);
+
+    /* Following 300 -> 1200 must NOT enter command mode / arm bootloader */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 1400000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 0U);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 1200U, 1600000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 0U);
+    ASSERT_TRUE(!fsm.cmd_mode_enabled);
+
+    /* 2) Intervening non-magic baud after stage 2 (150 -> 300) resets magic_stage to 0 */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 2000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 2200000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 2U);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 115200U, 2400000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 0U);
+    ASSERT_EQ_U(fsm.magic_start_us, 0ULL);
+
+    /* Subsequent 1200 must NOT enter command mode */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 1200U, 2600000ULL), BRIDGE_ACT_NONE);
+    ASSERT_TRUE(!fsm.cmd_mode_enabled);
+    ASSERT_EQ_U(fsm.magic_stage, 0U);
+
+    /* 3) Clean fresh 150 -> 300 -> 1200 immediately after still succeeds */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 3000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 3100000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(
+        bridge_ctrl_on_line_coding(&fsm, 0U, 1200U, 3200000ULL),
+        BRIDGE_ACT_ENTER_CMD_MODE | BRIDGE_ACT_RESET_CMD_PARSER
+    );
+    ASSERT_TRUE(fsm.cmd_mode_enabled);
+    ASSERT_EQ_U(fsm.magic_stage, 0U);
+
+    /* 4) In bootloader mode, intervening non-magic baud resets magic_stage AND applies UART coding */
+    bridge_ctrl_enter_boot(&fsm);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 4000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 1U);
+    ASSERT_EQ_U(
+        bridge_ctrl_on_line_coding(&fsm, 0U, 115200U, 4100000ULL),
+        BRIDGE_ACT_APPLY_UART_CODING
+    );
+    ASSERT_EQ_U(fsm.magic_stage, 0U);
+    ASSERT_TRUE(fsm.in_boot);
+    ASSERT_TRUE(!fsm.cmd_mode_enabled);
 }
 
 static void test_bridge_ctrl_boot_auto_exit(void)
@@ -2578,6 +2633,7 @@ int main(void)
     RUN_TEST(test_dtr_reset_stack_builder);
     RUN_TEST(test_cmd_mode_parser);
     RUN_TEST(test_bridge_ctrl_magic_baud_and_timeout);
+    RUN_TEST(test_bridge_ctrl_intervening_baud_resets_magic_stage);
     RUN_TEST(test_bridge_ctrl_boot_auto_exit);
     RUN_TEST(test_bridge_ctrl_dtr_and_umount);
     RUN_TEST(test_bridge_ctrl_host_ready);

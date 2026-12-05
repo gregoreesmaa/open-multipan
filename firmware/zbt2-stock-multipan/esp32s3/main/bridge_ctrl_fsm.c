@@ -63,6 +63,10 @@ uint32_t bridge_ctrl_on_line_coding(
             /* Duplicate of current magic stage (e.g. OS repeating 300 baud): ignore cleanly */
             return BRIDGE_ACT_NONE;
         }
+        /* Intervening non-magic baudrate aborts any partial magic sequence so it
+         * cannot accidentally arm command mode / bootloader entry later. */
+        fsm->magic_stage = 0U;
+        fsm->magic_start_us = 0ULL;
     }
 
     /* Found on real ZBT-2 hardware (2026-12-05): host flashers and OTBR reopen

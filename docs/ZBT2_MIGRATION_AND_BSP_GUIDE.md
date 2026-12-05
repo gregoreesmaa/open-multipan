@@ -12,11 +12,11 @@ Host (Pi 5 / Linux / HAOS)
   └── /dev/open-multipan-zigbee  (USB CDC-ACM 1, iface 02 -> zigbee-herdsman zoh / ZHA, IID 1)
             │
      [ESP32-S3 Bridge]  firmware/zbt2-stock-multipan/esp32s3 (ESP-IDF v5.4.1 C, TinyUSB dual CDC-ACM)
-            │  UART1 (2,000,000 bps internal PCB link, 8N1, FLOW_CTRL_NONE — 100% transparent to host USB CDC 460800; see ZBT2_HARDWARE_REFERENCE.md)
+            │  UART1 (460,800 bps internal PCB link, 8N1, FLOW_CTRL_NONE — 16 B MG24 EUSART0 RX FIFO without hardware RTS/CTS requires <=460,800 bps so the 347 us FIFO fill time stays well above ~150 us RAIL ISR latency; matches host USB CDC 460800)
      [EFR32MG24 RCP]    multipan-rcp::MultipanRcp<RailRadioHal> + thin RAIL C shim (open_multipan_zbt2.gbl)
 ```
 
-Install [`udev/70-open-multipan-zbt2.rules`](../udev/70-open-multipan-zbt2.rules) on the host first so ModemManager (`ID_MM_DEVICE_IGNORE=1`) never injects `AT\r` probes into either CDC endpoint and both `/dev/open-multipan-*` symlinks stay stable across reboots.
+**Mandatory udev rule:** Install [`udev/70-open-multipan-zbt2.rules`](../udev/70-open-multipan-zbt2.rules) on the host before starting OTBR or Zigbee2MQTT so ModemManager (`ID_MM_DEVICE_IGNORE=1`) never injects `AT\r` probes into either CDC endpoint (which corrupts Spinel framing) and both `/dev/open-multipan-*` symlinks stay stable across reboots.
 
 - **Standard Linux:** copy to `/etc/udev/rules.d/70-open-multipan-zbt2.rules` and run `sudo udevadm control --reload-rules && sudo udevadm trigger`.
 - **Home Assistant OS (HAOS):** format a USB drive labeled `CONFIG` (FAT32/ext4), copy `udev/70-open-multipan-zbt2.rules` to `CONFIG/udev/70-open-multipan-zbt2.rules`, insert it into the HAOS host, and run *Settings -> System -> Hardware -> Import from USB* (or `ha os import` via the HAOS host console), then reboot so HAOS imports the rule into `/etc/udev/rules.d/`.
@@ -98,7 +98,7 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
    - Exposes two independent USB CDC-ACM interfaces on VID:PID `0x303A:0x831A`:
      - **CDC 0 (Interfaces `00`/`01`):** Thread (`IID 0`) -> `/dev/open-multipan-thread`
      - **CDC 1 (Interfaces `02`/`03`):** Zigbee (`IID 1`) -> `/dev/open-multipan-zigbee`
-   - Multiplexes both host ports over HDLC-Lite Multi-IID Spinel onto `UART1` (`GPIO14` TX / `GPIO13` RX, **`2,000,000 bps`** internal PCB baud — `0.0000%` clock error on both EFR32MG24 39/78 MHz and ESP32-S3 80 MHz APB, 8N1, `FLOW_CTRL_NONE` / `UART_HW_FLOWCTRL_DISABLE`, matching stock ZBT-2 pinout until ESP32-S3 RTS/CTS GPIOs are verified on the PCB — see [`ZBT2_HARDWARE_REFERENCE.md`](ZBT2_HARDWARE_REFERENCE.md)). Host USB CDC baud remains **`460800`** transparently.
+   - Multiplexes both host ports over HDLC-Lite Multi-IID Spinel onto `UART1` (`GPIO14` TX / `GPIO13` RX, **`460,800 bps`** internal PCB baud, 8N1, `FLOW_CTRL_NONE` / `UART_HW_FLOWCTRL_DISABLE`, matching stock ZBT-2 pinout — see [`ZBT2_HARDWARE_REFERENCE.md`](ZBT2_HARDWARE_REFERENCE.md)). The EFR32MG24 EUSART0 has a 16-byte RX FIFO without hardware RTS/CTS, which requires **`<= 460,800 bps`** so the `347 us` FIFO fill time (`16 B × 10 bits / 460,800 bps`) remains safely above `~150 us` RAIL ISR latency and prevents RX FIFO overruns during concurrent 802.15.4 Enh-Ack interrupts. Host USB CDC baud is also **`460800`**.
    - **Dual-Core Low-Latency Pipeline:** Core 0 services `UART1`/Spinel (`UART_TX_BUF_SIZE=512`, `rx_full=32`, `rx_tout=2`, `UART_ISR_IN_IRAM`) while Core 1 services TinyUSB (`CFG_TUD_CDC_TX_EPSIZE=512`), eliminating ~44 ms UART TX bufferbloat.
    - **Stack-Isolated Crash Recovery (`bridge_ctrl_fsm.c`):** Watches CDC control-line `DTR`/`RTS` transitions so a disconnect of the Zigbee host (`IID 1`) injects `SPINEL_CMD_RESET` (`SPINEL_RESET_STACK = 0x02`) for `IID 1` only, leaving Thread (`IID 0`) uninterrupted. On MG24 reset/crash, the bridge proactively injects dual-IID `LAST_STATUS(RESET_*)` for `< 50 ms` recovery (vs. 10–30 s host timeouts).
 2. **Build (`espressif/idf:v5.4.1`):**
@@ -120,7 +120,7 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
      0x10000 build/zbt2_multipan_bridge.bin
    ```
 4. **Unbrickable `150 -> 300 -> 1200` Magic Baudrate Recovery (`cmd_mode_parser.c`):**
-   - Opening CDC 0 with baudrate sequence **`150 -> 300 -> 1200`** within `5 s` enters command mode without opening the enclosure (unchanged by the `2,000,000 bps` internal UART upgrade; `460800` boot-exit also continues working unchanged):
+   - Opening CDC 0 with baudrate sequence **`150 -> 300 -> 1200`** within `5 s` enters command mode without opening the enclosure (at the `460,800 bps` internal UART link; `460800` boot-exit also continues working unchanged):
      - Send `bz` -> holds MG24 `PA06` (`ESP GPIO10`) `LOW` and pulses `RESETn` (`ESP GPIO4`) to drop the EFR32MG24 into XMODEM Gecko Bootloader (`115,200 bps`) for `.gbl` flashing or rollback.
      - Send `be` -> sets `RTC_CNTL_FORCE_DOWNLOAD_BOOT` and reboots the ESP32-S3 into its **USB-OTG ROM Download Mode (`303a:0009`, 8 MB flash)** for `esptool.py write_flash` recovery.
 
@@ -128,7 +128,7 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
 
 ## 3.1 Home Assistant OS (HAOS) Device Paths & Zigbee2MQTT (`zoh`) Config
 
-On Home Assistant OS, you can bind directly to the persistent `/dev/serial/by-id/` paths exported by the ESP32-S3 composite CDC-ACM descriptor (or the `/dev/open-multipan-*` udev symlinks from Section 1):
+On Home Assistant OS (and standard Linux), install the mandatory [`udev/70-open-multipan-zbt2.rules`](../udev/70-open-multipan-zbt2.rules) rule from Section 1 (`ID_MM_DEVICE_IGNORE=1` + persistent `/dev/open-multipan-thread` and `/dev/open-multipan-zigbee` symlinks), or bind directly to the `/dev/serial/by-id/` paths exported by the ESP32-S3 composite CDC-ACM descriptor:
 
 - **OpenThread Border Router (OTBR) Add-on — CDC 0 (`IID 0`):**
   ```yaml
@@ -145,11 +145,13 @@ On Home Assistant OS, you can bind directly to the persistent `/dev/serial/by-id
     rtscts: false
   advanced:
     channel: 15
-    adapter_concurrent: 4
+    adapter_concurrent: 2
+    adapter_delay: 25
     transmit_power: 10
     enable_external_js: true  # Required to load extensions/z2m-storm-shaper/storm_shaper.mjs
   ```
-  *(HAOS add-on note: the official `45df7312_zigbee2mqtt` Supervisor add-on UI schema regex currently lists `zstack|deconz|zigate|ezsp|ember|zboss` and rejects `zoh` in the add-on UI `serial.adapter` field; configure `serial.adapter: zoh` directly in `/config/zigbee2mqtt/configuration.yaml` instead and leave the add-on UI `serial` override empty — Zigbee2MQTT 2.14.4+ / `zigbee-herdsman 11.3.0+` loads `zoh` cleanly from `configuration.yaml`.)*
+  - **MultiPAN stability tuning (`adapter_concurrent: 2`, `adapter_delay: 25`):** Bounding Zigbee2MQTT to `2` concurrent adapter transactions with a `25 ms` inter-command pacing delay prevents Zigbee command bursts from saturating the shared single-radio TDM channel and `460,800 bps` Spinel UART, preserving deterministic Thread CSL/Enh-Ack timing.
+  - *(HAOS add-on note: the official `45df7312_zigbee2mqtt` Supervisor add-on UI schema regex currently lists `zstack|deconz|zigate|ezsp|ember|zboss` and rejects `zoh` in the add-on UI `serial.adapter` field; configure `serial.adapter: zoh` directly in `/config/zigbee2mqtt/configuration.yaml` instead and leave the add-on UI `serial` override empty — Zigbee2MQTT 2.14.4+ / `zigbee-herdsman 11.3.0+` loads `zoh` cleanly from `configuration.yaml`.)*
 - **ESP32-S3 Recovery PID:** Triggering `150 -> 300 -> 1200` + `'be'` on CDC 0 re-enumerates the dongle as **`303a:0009`** (ESP32-S3 USB-OTG ROM Download Mode, **8 MB** SPI flash) for `esptool.py` recovery without opening the enclosure.
 
 ### 3.2 Real ZBT-2 Hardware Lessons Learned (2026-12-05)
@@ -165,7 +167,7 @@ Live silicon bring-up on a production ZBT-2 surfaced six hardware/ecosystem deta
 
 #### Live Production ZBT-2 Verification (2026-12-05, Simultaneous OTBR 3.5.0 + Matter 9.3.0 + Zigbee2MQTT 2.14.4 `zoh` on Channel 15)
 
-| Metric | Live Measured (Wave 2, `2,000,000 bps` Internal UART) |
+| Metric | Live Measured (Wave 2, `460,800 bps` Internal UART) |
 | :--- | :---: |
 | Thread Mesh (`otbr-agent` on CDC 0, Ch 15, PAN `0xb18f`) | **16/16 peer routers** (`LQ In = 3`), **32/43** Matter-over-Thread nodes online |
 | Live Zigbee Coordinator (`Zigbee2MQTT 2.14.4` `zoh` on CDC 1, Ch 15) | **Online** (`PAN 0x6c69`, `txPower=10dBm`, live ambient `rssi=-106dBm`, `rxSensitivity=-105dBm`) |

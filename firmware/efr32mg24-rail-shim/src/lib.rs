@@ -26,10 +26,10 @@ use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU8, Ordering};
 use ieee802154_core::aes_ccm::{Aes128, Aes128BlockCipher, KeyedAes128Cipher, SecurityLevel};
 use ieee802154_core::crc::{hdlc_fcs_update, HDLC_FCS_INIT};
 use ieee802154_core::spinel::{
-    needs_escape, HdlcDecoder, Iid, HDLC_ESCAPE, HDLC_ESCAPE_XOR, HDLC_FLAG,
+    encode_hdlc, needs_escape, HdlcDecoder, Iid, HDLC_ESCAPE, HDLC_ESCAPE_XOR, HDLC_FLAG,
 };
 use multipan_rcp::{
-    CsmaParams, HalError, MultipanRcp, RadioHal, RxOutcome, SpinelDispatchOutcome,
+    CsmaParams, HalError, MultipanRcp, RadioHal, RxOutcome, SpinelDispatchOutcome, TxPollOutcome,
     MAX_SPINEL_PACKET_LEN, SPINEL_STATUS_CCA_FAILURE,
 };
 
@@ -535,6 +535,11 @@ const UART_TX_RING_CAP: usize = 8192;
 /// (leaves 2048 B strictly reserved for control replies and TX-done `LastStatus`).
 const UART_RX_TX_WATERMARK: usize = 6144;
 
+/// Worst-case HDLC-Lite encoded length for a `MAX_SPINEL_PACKET_LEN` Spinel frame:
+/// opening flag (1) + escaped payload (`2 * MAX_SPINEL_PACKET_LEN`) + escaped FCS-16 (4)
+/// + closing flag (1) + 2 B margin.
+const MAX_HDLC_ENCODED_FRAME_LEN: usize = 2 * MAX_SPINEL_PACKET_LEN + 8;
+
 /// Default Spinel `SPINEL_STATUS_RESET_POWER_ON` (`112`) for legacy `open_multipan_rcp_init()`.
 const SPINEL_STATUS_RESET_POWER_ON: u8 = 112;
 
@@ -580,6 +585,33 @@ impl<const N: usize> ByteRing<N> {
         self.head = 0;
         self.tail = 0;
         self.len = 0;
+    }
+
+    #[inline]
+    const fn free_space(&self) -> usize {
+        N - self.len
+    }
+
+    /// Appends a pre-encoded byte slice into `self.buf` using at most two
+    /// contiguous `copy_from_slice` copies, returning `false` without mutating
+    /// the ring if insufficient space remains.
+    fn push_raw_slice(&mut self, data: &[u8]) -> bool {
+        let count = data.len();
+        if count == 0 {
+            return true;
+        }
+        if count > N - self.len {
+            return false;
+        }
+        let first = (N - self.tail).min(count);
+        self.buf[self.tail..self.tail + first].copy_from_slice(&data[..first]);
+        let second = count - first;
+        if second > 0 {
+            self.buf[..second].copy_from_slice(&data[first..]);
+        }
+        self.tail = (self.tail + count) % N;
+        self.len += count;
+        true
     }
 
     /// Streams an HDLC-Lite encoded `spinel_frame` (`0x7E`, escaped payload +
@@ -680,6 +712,8 @@ static HDLC_RX_DECODER: SyncCell<MaybeUninit<HdlcDecoder<512>>> =
     SyncCell::new(MaybeUninit::uninit());
 static UART_TX_RING: SyncCell<ByteRing<UART_TX_RING_CAP>> = SyncCell::new(ByteRing::new());
 static UART_TX_NON_EMPTY: AtomicBool = AtomicBool::new(false);
+static HAS_PENDING_ACK_WAIT: AtomicBool = AtomicBool::new(false);
+static TX_POLL_NEEDED: AtomicBool = AtomicBool::new(false);
 
 /// Executes `f` inside a nested-safe Cortex-M33 PRIMASK interrupt critical section.
 #[inline]
@@ -734,6 +768,26 @@ fn enqueue_spinel_hdlc<const N: usize>(
     }
 }
 
+/// Thread-mode HDLC-Lite encoder: computes FCS-16 and HDLC byte-stuffing
+/// **outside** `PRIMASK` into a scratch buffer, then pushes the pre-encoded
+/// slice into `UART_TX_RING` inside a brief critical section (`push_raw_slice`).
+///
+/// Used only for thread-mode control replies and TX-done `LastStatus` frames
+/// (never subject to `UART_RX_TX_WATERMARK`).
+fn enqueue_spinel_hdlc_thread_mode(spinel_frame: &[u8]) {
+    let mut hdlc_buf = [0u8; MAX_HDLC_ENCODED_FRAME_LEN];
+    let Ok(encoded_len) = encode_hdlc(spinel_frame, &mut hdlc_buf) else {
+        return;
+    };
+    with_critical_section(|| {
+        // SAFETY: PRIMASK critical section serializes `UART_TX_RING` access.
+        let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+        if tx_ring.push_raw_slice(&hdlc_buf[..encoded_len]) {
+            UART_TX_NON_EMPTY.store(true, Ordering::Release);
+        }
+    });
+}
+
 /// Initializes the static `MultipanRcp<Efr32RailHal>`, `HdlcDecoder<512>`, priority-separated
 /// UART TX rings, proactive dual-IID `LAST_STATUS(reset_status)` notifications, and registers
 /// the RAIL ISR callbacks via `rail_hal_init`.
@@ -745,6 +799,8 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
             (*HDLC_RX_DECODER.get()).write(HdlcDecoder::new());
             (*UART_TX_RING.get()).clear();
             UART_TX_NON_EMPTY.store(false, Ordering::Release);
+            HAS_PENDING_ACK_WAIT.store(false, Ordering::Release);
+            TX_POLL_NEEDED.store(false, Ordering::Release);
             LAST_TX_POLL.store(RailHalTxPoll::InFlight as u8, Ordering::Release);
 
             let rcp_slot = RCP_STATE.get();
@@ -843,7 +899,13 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
                 // SAFETY: `RCP_INITIALIZED` is true and PRIMASK critical section
                 // serializes access against RAIL radio ISRs.
                 let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-                rcp.handle_spinel_frame_split(spinel_frame).ok()
+                let out = rcp.handle_spinel_frame_split(spinel_frame).ok();
+                let ack_wait = rcp.has_pending_ack_wait();
+                HAS_PENDING_ACK_WAIT.store(ack_wait, Ordering::Release);
+                if ack_wait || rcp.arbiter().total_pending() > 0 {
+                    TX_POLL_NEEDED.store(true, Ordering::Release);
+                }
+                out
             });
             let resp = match dispatch {
                 Some(SpinelDispatchOutcome::Immediate(resp)) => resp,
@@ -859,23 +921,25 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
                         // SAFETY: `RCP_INITIALIZED` is true and PRIMASK critical section
                         // serializes access against RAIL radio ISRs.
                         let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-                        if enc_ok {
+                        let out = if enc_ok {
                             rcp.commit_prepared_stream_raw_tx(prepared).ok().flatten()
                         } else {
                             let (iid, tid) = prepared.iid_tid();
                             rcp.build_status_reply(iid, tid, SPINEL_STATUS_CCA_FAILURE)
                                 .ok()
+                        };
+                        let ack_wait = rcp.has_pending_ack_wait();
+                        HAS_PENDING_ACK_WAIT.store(ack_wait, Ordering::Release);
+                        if ack_wait || rcp.arbiter().total_pending() > 0 {
+                            TX_POLL_NEEDED.store(true, Ordering::Release);
                         }
+                        out
                     })
                 }
                 None => None,
             };
             if let Some(resp) = resp {
-                with_critical_section(|| {
-                    // SAFETY: PRIMASK critical section serializes `UART_TX_RING` access.
-                    let tx_ring = unsafe { &mut *UART_TX_RING.get() };
-                    enqueue_spinel_hdlc(tx_ring, resp.as_bytes(), false);
-                });
+                enqueue_spinel_hdlc_thread_mode(resp.as_bytes());
             }
         }
 
@@ -918,15 +982,9 @@ pub extern "C" fn open_multipan_rcp_tick() {
         return;
     }
 
-    let allow_cal = with_critical_section(|| {
-        if !RCP_INITIALIZED.load(Ordering::Acquire) {
-            return false;
-        }
-        // SAFETY: `RCP_INITIALIZED` is true and PRIMASK critical section
-        // serializes access against RAIL radio ISRs.
-        let rcp = unsafe { (*RCP_STATE.get()).assume_init_ref() };
-        !rcp.has_pending_ack_wait()
-    });
+    // Lock-free calibration gate: updated under PRIMASK on every `pending_ack_wait`
+    // transition so idle ticks avoid a `PRIMASK` toggle.
+    let allow_cal = !HAS_PENDING_ACK_WAIT.load(Ordering::Acquire);
 
     // Service deferred radio TX-completion state and pending RAIL calibrations
     // (`RAIL_EVENT_CAL_NEEDED`) in thread mode with IRQs enabled (never inside
@@ -941,7 +999,16 @@ pub extern "C" fn open_multipan_rcp_tick() {
         let polled = unsafe { rail_hal_poll_tx_complete_ex(allow_cal) };
         if polled != RailHalTxPoll::InFlight {
             LAST_TX_POLL.store(polled as u8, Ordering::Release);
+            TX_POLL_NEEDED.store(true, Ordering::Release);
         }
+    }
+
+    // Lock-free idle fast path: skip `with_critical_section` when no TX, ACK wait,
+    // or pending TX-done completion exists.
+    if !TX_POLL_NEEDED.load(Ordering::Acquire)
+        && LAST_TX_POLL.load(Ordering::Acquire) == RailHalTxPoll::InFlight as u8
+    {
+        return;
     }
 
     let mut spinel_buf = [0u8; MAX_SPINEL_PACKET_LEN];
@@ -951,17 +1018,23 @@ pub extern "C" fn open_multipan_rcp_tick() {
                 return None;
             }
             // SAFETY: `RCP_INITIALIZED` is true and PRIMASK critical section
-            // serializes access against RAIL radio ISRs.
+            // serializes access to `UART_TX_RING` and `RCP_STATE` against RAIL ISRs.
+            let tx_ring = unsafe { &*UART_TX_RING.get() };
+            if tx_ring.free_space() < MAX_HDLC_ENCODED_FRAME_LEN {
+                // Defer polling until UART TX drains enough headroom for a worst-case
+                // HDLC-encoded Spinel LastStatus frame so it is never dropped.
+                return None;
+            }
             let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-            let (_outcome, maybe_len) = rcp.poll_tx_with_spinel(&mut spinel_buf);
+            let (outcome, maybe_len) = rcp.poll_tx_with_spinel(&mut spinel_buf);
+            HAS_PENDING_ACK_WAIT.store(rcp.has_pending_ack_wait(), Ordering::Release);
+            if matches!(outcome, TxPollOutcome::Idle) && maybe_len.is_none() {
+                TX_POLL_NEEDED.store(false, Ordering::Release);
+            }
             maybe_len
         });
         if let Some(n) = maybe_len {
-            with_critical_section(|| {
-                // SAFETY: PRIMASK critical section serializes `UART_TX_RING` access.
-                let tx_ring = unsafe { &mut *UART_TX_RING.get() };
-                enqueue_spinel_hdlc(tx_ring, &spinel_buf[..n], false);
-            });
+            enqueue_spinel_hdlc_thread_mode(&spinel_buf[..n]);
         } else {
             break;
         }
@@ -1058,6 +1131,11 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
         let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
         let tx_ring = unsafe { &mut *UART_TX_RING.get() };
         let outcome = rcp.on_frame_received_with_rssi(bytes, rx_end_us, rssi_dbm, lqi);
+        let now_ack_wait = rcp.has_pending_ack_wait();
+        let had_ack_wait = HAS_PENDING_ACK_WAIT.swap(now_ack_wait, Ordering::AcqRel);
+        if had_ack_wait || now_ack_wait || rcp.arbiter().total_pending() > 0 {
+            TX_POLL_NEEDED.store(true, Ordering::Release);
+        }
         rcp.hal_mut().on_rx_frame_end();
         for pkt in outcome.iter_packets() {
             enqueue_spinel_hdlc(tx_ring, pkt.as_bytes(), true);
@@ -1102,8 +1180,8 @@ mod preemption_watermark_tests {
         FrameVersion, KeyIdentifier, MAX_PSDU_LEN,
     };
     use ieee802154_core::spinel::{
-        decode_spinel_frame, encode_hdlc, encode_spinel_frame, encode_stream_raw_tx, SpinelCmd,
-        SpinelFrame, SpinelHeader, SpinelProp, StreamRawTxMeta,
+        decode_spinel_frame, encode_spinel_frame, encode_stream_raw_tx, SpinelCmd, SpinelFrame,
+        SpinelHeader, SpinelProp, StreamRawTxMeta,
     };
     use multipan_rcp::SPINEL_STATUS_OK;
 
@@ -1133,6 +1211,7 @@ mod preemption_watermark_tests {
     static ABORT_TX_COUNT: AtomicUsize = AtomicUsize::new(0);
     static RX_DROPPED_AT_WATERMARK: AtomicUsize = AtomicUsize::new(0);
     static RX_STORM_SEQ: AtomicU8 = AtomicU8::new(1);
+    static LAST_ALLOW_CAL: AtomicBool = AtomicBool::new(true);
 
     fn reset_mock_state() {
         MOCK_NOW_US.store(100_000, Ordering::SeqCst);
@@ -1147,6 +1226,7 @@ mod preemption_watermark_tests {
         ABORT_TX_COUNT.store(0, Ordering::SeqCst);
         RX_DROPPED_AT_WATERMARK.store(0, Ordering::SeqCst);
         RX_STORM_SEQ.store(1, Ordering::SeqCst);
+        LAST_ALLOW_CAL.store(true, Ordering::SeqCst);
     }
 
     fn inject_isr_enh_ack_and_rx_storm() {
@@ -1358,7 +1438,8 @@ mod preemption_watermark_tests {
     extern "C" fn rail_hal_on_rx_frame_end() {}
 
     #[no_mangle]
-    extern "C" fn rail_hal_poll_tx_complete_ex(_allow_cal: bool) -> RailHalTxPoll {
+    extern "C" fn rail_hal_poll_tx_complete_ex(allow_cal: bool) -> RailHalTxPoll {
+        LAST_ALLOW_CAL.store(allow_cal, Ordering::Release);
         let v = MOCK_TX_PENDING.swap(RailHalTxPoll::InFlight as u8, Ordering::AcqRel);
         if v != RailHalTxPoll::InFlight as u8 {
             HW_TX_POLLED_NON_INFLIGHT.fetch_add(1, Ordering::Relaxed);
@@ -1837,5 +1918,286 @@ mod preemption_watermark_tests {
         );
         assert_eq!(hal.poll_tx_complete(), None);
         assert_eq!(ABORT_TX_COUNT.load(Ordering::Acquire), 1);
+    }
+
+    fn setup_thread_pan_for_tx_tests() {
+        open_multipan_rcp_init();
+        let mut boot_cap = UartCapture::new();
+        boot_cap.drain_all_irregular();
+        let setup_cmds = [
+            encode_spinel_hdlc(
+                Iid::Thread,
+                1,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::PhyChan),
+                &[15],
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                2,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Mac154PanId),
+                &TEST_PAN_ID.to_le_bytes(),
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                3,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Mac154Saddr),
+                &TEST_SHORT_ADDR.to_le_bytes(),
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                4,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::PhyEnabled),
+                &[1],
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                5,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacRawStreamEnabled),
+                &[1],
+            ),
+        ];
+        for cmd in &setup_cmds {
+            feed_hdlc(cmd);
+        }
+        boot_cap.drain_all_irregular();
+    }
+
+    fn build_unsecured_tx_psdu(seq: u8, ack_request: bool) -> Vec<u8> {
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(seq),
+            dst_pan_id: Some(TEST_PAN_ID),
+            dst_addr: Addr::Short(PEER_SHORT_ADDR),
+            src_pan_id: None,
+            src_addr: Addr::Short(TEST_SHORT_ADDR),
+            aux_security: None,
+            header_ies: &[],
+            payload: b"perf02-tx",
+        };
+        let mut raw = [0u8; MAX_PSDU_LEN];
+        let n = build_frame(&fb, &mut raw).unwrap();
+        raw[..n].to_vec()
+    }
+
+    fn build_imm_ack_psdu(seq: u8) -> Vec<u8> {
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Ack,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: false,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::None,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::None,
+            },
+            seq_num: Some(seq),
+            dst_pan_id: None,
+            dst_addr: Addr::None,
+            src_pan_id: None,
+            src_addr: Addr::None,
+            aux_security: None,
+            header_ies: &[],
+            payload: &[],
+        };
+        let mut raw = [0u8; MAX_PSDU_LEN];
+        let n = build_frame(&fb, &mut raw).unwrap();
+        raw[..n].to_vec()
+    }
+
+    #[test]
+    fn perf02_idle_fast_path_and_ack_wait_flags() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_mock_state();
+        setup_thread_pan_for_tx_tests();
+
+        // After init + config, idle tick takes the lock-free fast path.
+        assert!(!TX_POLL_NEEDED.load(Ordering::Acquire));
+        assert!(!HAS_PENDING_ACK_WAIT.load(Ordering::Acquire));
+        open_multipan_rcp_tick();
+        assert!(LAST_ALLOW_CAL.load(Ordering::Acquire));
+        assert!(!TX_POLL_NEEDED.load(Ordering::Acquire));
+
+        // Enqueue an AckReq=1 host TX -> TX_POLL_NEEDED becomes true.
+        let seq = 0x42u8;
+        let psdu = build_unsecured_tx_psdu(seq, true);
+        let meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut raw_payload = [0u8; MAX_SPINEL_PACKET_LEN];
+        let plen = encode_stream_raw_tx(&psdu, &meta, &mut raw_payload).unwrap();
+        let tx_hdlc = encode_spinel_hdlc(
+            Iid::Thread,
+            9,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &raw_payload[..plen],
+        );
+        feed_hdlc(&tx_hdlc);
+        assert!(TX_POLL_NEEDED.load(Ordering::Acquire));
+
+        // Tick 1 launches TX -> enters pending_ack_wait (HAS_PENDING_ACK_WAIT = true).
+        open_multipan_rcp_tick();
+        assert!(HAS_PENDING_ACK_WAIT.load(Ordering::Acquire));
+        assert!(TX_POLL_NEEDED.load(Ordering::Acquire));
+
+        // Tick 2 polls TX complete while awaiting ACK -> allow_cal MUST be false.
+        open_multipan_rcp_tick();
+        assert!(!LAST_ALLOW_CAL.load(Ordering::Acquire));
+        assert!(HAS_PENDING_ACK_WAIT.load(Ordering::Acquire));
+        assert!(TX_POLL_NEEDED.load(Ordering::Acquire));
+
+        // Incoming matching Imm-Ack via ISR clears HAS_PENDING_ACK_WAIT and keeps
+        // TX_POLL_NEEDED = true so `pending_tx_done` is drained on the next tick.
+        let ack = build_imm_ack_psdu(seq);
+        let now = MOCK_NOW_US.fetch_add(300, Ordering::AcqRel);
+        // SAFETY: `ack` is a valid PSDU slice.
+        unsafe {
+            open_multipan_on_frame_received(
+                ptr::null_mut(),
+                ack.as_ptr(),
+                ack.len(),
+                now + 300,
+                -50,
+                220,
+            );
+        }
+        assert!(!HAS_PENDING_ACK_WAIT.load(Ordering::Acquire));
+        assert!(TX_POLL_NEEDED.load(Ordering::Acquire));
+
+        // Tick 3 drains pending_tx_done (pass 0) and reaches Idle (pass 1) -> TX_POLL_NEEDED = false.
+        open_multipan_rcp_tick();
+        assert!(LAST_ALLOW_CAL.load(Ordering::Acquire));
+        assert!(!TX_POLL_NEEDED.load(Ordering::Acquire));
+
+        let mut cap = UartCapture::new();
+        cap.drain_all_irregular();
+        assert_eq!(cap.hdlc_errors, 0);
+        assert_eq!(
+            cap.last_status_frames,
+            std::vec![(Iid::Thread, 9, SPINEL_STATUS_OK)]
+        );
+    }
+
+    #[test]
+    fn perf02_ring_full_backpressure_preserves_last_status() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_mock_state();
+        setup_thread_pan_for_tx_tests();
+
+        let psdu = build_unsecured_tx_psdu(0x77, false);
+        let meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut raw_payload = [0u8; MAX_SPINEL_PACKET_LEN];
+        let plen = encode_stream_raw_tx(&psdu, &meta, &mut raw_payload).unwrap();
+        let tx_hdlc = encode_spinel_hdlc(
+            Iid::Thread,
+            11,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &raw_payload[..plen],
+        );
+        feed_hdlc(&tx_hdlc);
+
+        // Tick 1 launches the broadcast TX into mock RAIL (completes immediately in mock).
+        open_multipan_rcp_tick();
+        assert_eq!(HOST_TX_LAUNCHED.load(Ordering::Acquire), 1);
+
+        // Artificially fill `UART_TX_RING` so free_space() < MAX_HDLC_ENCODED_FRAME_LEN.
+        with_critical_section(|| {
+            // SAFETY: Single-threaded test holding `TEST_LOCK`.
+            let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+            let fill_len = UART_TX_RING_CAP - (MAX_HDLC_ENCODED_FRAME_LEN - 1);
+            let filler = std::vec![HDLC_FLAG; fill_len];
+            assert!(tx_ring.push_raw_slice(&filler));
+            UART_TX_NON_EMPTY.store(true, Ordering::Release);
+            assert!(tx_ring.free_space() < MAX_HDLC_ENCODED_FRAME_LEN);
+        });
+
+        // Tick 2 must defer `poll_tx_with_spinel` instead of dropping LastStatus.
+        open_multipan_rcp_tick();
+        assert!(TX_POLL_NEEDED.load(Ordering::Acquire));
+        assert_eq!(
+            LAST_TX_POLL.load(Ordering::Acquire),
+            RailHalTxPoll::CompleteOk as u8,
+            "deferred poll must preserve LAST_TX_POLL until ring has headroom"
+        );
+
+        // Drain the filler bytes so ring has plenty of headroom, then tick again.
+        let mut cap = UartCapture::new();
+        cap.drain_all_irregular();
+        assert!(cap.last_status_frames.is_empty());
+
+        open_multipan_rcp_tick();
+        assert!(!TX_POLL_NEEDED.load(Ordering::Acquire));
+
+        cap.drain_all_irregular();
+        assert_eq!(cap.hdlc_errors, 0);
+        assert_eq!(
+            cap.last_status_frames,
+            std::vec![(Iid::Thread, 11, SPINEL_STATUS_OK)]
+        );
+    }
+
+    #[test]
+    fn perf02_byte_ring_push_raw_slice_wraparound() {
+        let mut ring: ByteRing<16> = ByteRing::new();
+        assert_eq!(ring.free_space(), 16);
+        assert!(ring.push_raw_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+        assert_eq!(ring.free_space(), 6);
+
+        let mut out = [0u8; 8];
+        assert_eq!(ring.pop_slice(&mut out), 8);
+        assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(ring.free_space(), 14);
+
+        // Wraparound push spanning tail=10..16 (6 B) + 0..6 (6 B) = 12 B.
+        let wrap = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22];
+        assert!(ring.push_raw_slice(&wrap));
+        assert_eq!(ring.free_space(), 2);
+
+        // Oversized push fails atomically without mutating ring.
+        assert!(!ring.push_raw_slice(&[99, 98, 97]));
+        assert_eq!(ring.free_space(), 2);
+
+        let mut all = [0u8; 14];
+        assert_eq!(ring.pop_slice(&mut all), 14);
+        assert_eq!(all, [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]);
+        assert_eq!(ring.free_space(), 16);
     }
 }

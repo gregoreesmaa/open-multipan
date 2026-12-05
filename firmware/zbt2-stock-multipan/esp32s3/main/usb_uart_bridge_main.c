@@ -7,7 +7,7 @@
  * Nabu Casa ZBT-2 Dual-CDC Spinel Multi-IID Bridge for ESP32-S3.
  *
  * Preserves 100% of ZBT-2 hardware configuration:
- *   - UART_NUM_1: TXD = GPIO14, RXD = GPIO13, default 2000000 8N1
+ *   - UART_NUM_1: TXD = GPIO14, RXD = GPIO13, default 460800 8N1
  *   - MG24_RESET = GPIO4 (open-drain output, init 1)
  *   - MG24_BTL   = GPIO10 (output with pull-up, init 1)
  *   - Unbrickable 150 -> 300 -> 1200 magic baudrate command mode on CDC 0
@@ -75,6 +75,40 @@ static const char *TAG = "ZBT2_MPAN";
 #define UART_TX_THREAD_BYTE_BUDGET  1024U
 #define BOOT_RAW_CHUNK_SIZE         512
 #define RX_SCRATCH_BUF_SIZE         256
+#define LOG_RATE_LIMIT_US           (1000LL * 1000LL)
+
+typedef struct {
+    _Atomic int64_t last_log_us;
+    _Atomic uint32_t suppressed;
+} log_rate_limit_t;
+
+static log_rate_limit_t s_rl_usb_tx_rb[SPINEL_MUX_NUM_PORTS] = {
+    {-LOG_RATE_LIMIT_US, 0U},
+    {-LOG_RATE_LIMIT_US, 0U},
+};
+static log_rate_limit_t s_rl_uart_tx_rb[SPINEL_MUX_NUM_PORTS] = {
+    {-LOG_RATE_LIMIT_US, 0U},
+    {-LOG_RATE_LIMIT_US, 0U},
+};
+static log_rate_limit_t s_rl_uart_ovf = {-LOG_RATE_LIMIT_US, 0U};
+static log_rate_limit_t s_rl_uart_frame_err = {-LOG_RATE_LIMIT_US, 0U};
+
+static bool log_rate_limit_allow(log_rate_limit_t *rl, uint32_t *suppressed_out)
+{
+    int64_t now = esp_timer_get_time();
+    int64_t prev = atomic_load_explicit(&rl->last_log_us, memory_order_relaxed);
+    if ((now - prev) < LOG_RATE_LIMIT_US) {
+        atomic_fetch_add_explicit(&rl->suppressed, 1U, memory_order_relaxed);
+        return false;
+    }
+    if (!atomic_compare_exchange_strong_explicit(
+            &rl->last_log_us, &prev, now, memory_order_acq_rel, memory_order_relaxed)) {
+        atomic_fetch_add_explicit(&rl->suppressed, 1U, memory_order_relaxed);
+        return false;
+    }
+    *suppressed_out = atomic_exchange_explicit(&rl->suppressed, 0U, memory_order_relaxed);
+    return true;
+}
 
 #define CFG_BAUD_RATE(b) (b)
 #define CFG_STOP_BITS(s) (((s)==2)?UART_STOP_BITS_2:(((s)==1)?UART_STOP_BITS_1_5:UART_STOP_BITS_1))
@@ -170,7 +204,11 @@ static void usb_tx_ringbuf_push(uint8_t port_iid, const uint8_t *data, size_t le
     }
     BaseType_t res = xRingbufferSend(s_usb_tx_ringbuf[port_iid], data, len, 0);
     if (res != pdTRUE) {
-        ESP_LOGW(TAG, "CDC%u TX ringbuf full, dropped %u bytes", (unsigned)port_iid, (unsigned)len);
+        uint32_t suppressed = 0U;
+        if (log_rate_limit_allow(&s_rl_usb_tx_rb[port_iid], &suppressed)) {
+            ESP_LOGW(TAG, "CDC%u TX ringbuf full, dropped %u bytes (suppressed %" PRIu32 ")",
+                     (unsigned)port_iid, (unsigned)len, suppressed);
+        }
     }
 }
 
@@ -197,13 +235,29 @@ static void uart_tx_enqueue_frame(uint8_t port_iid, const uint8_t *data, size_t 
             xTaskNotifyGive(s_uart_tx_handle);
         }
     } else {
-        ESP_LOGE(TAG, "UART TX ringbuf[%u] full, dropped %u bytes", (unsigned)port_iid, (unsigned)len);
+        uint32_t suppressed = 0U;
+        if (log_rate_limit_allow(&s_rl_uart_tx_rb[port_iid], &suppressed)) {
+            ESP_LOGW(TAG, "UART TX ringbuf[%u] full, dropped %u bytes (suppressed %" PRIu32 ")",
+                     (unsigned)port_iid, (unsigned)len, suppressed);
+        }
     }
 }
 
 static void uart_tx_request_reset_stack(uint8_t port_iid)
 {
     if (port_iid >= SPINEL_MUX_NUM_PORTS) {
+        return;
+    }
+    /* Enqueue RESET_STACK in-band when space is available so an async flush
+     * never deletes valid post-reset frames queued immediately after. Fall
+     * back to flush + express mailbox only when the ringbuf is full. */
+    uint8_t reset_hdlc[16];
+    size_t enc_len = spinel_mux_build_reset_stack(port_iid, reset_hdlc, sizeof(reset_hdlc));
+    if ((enc_len > 0U) &&
+        (xRingbufferSend(s_uart_tx_ringbuf[port_iid], reset_hdlc, enc_len, 0) == pdTRUE)) {
+        if (s_uart_tx_handle != NULL) {
+            xTaskNotifyGive(s_uart_tx_handle);
+        }
         return;
     }
     atomic_store_explicit(&s_uart_tx_flush_req[port_iid], true, memory_order_release);
@@ -458,22 +512,29 @@ static void on_cdc_rx_frame(uint8_t *frame, size_t len, void *ctx)
         c->port_iid, frame, len, frame, SPINEL_HDLC_MAX_FRAME
     );
     if (stamped_len > 0U) {
-        /* Express atomic mailbox for host SoftResetIid (0x3C00): flush stale
-         * queued frames for this IID and deliver without ringbuf drop risk. */
-        if ((stamped_len == 4U) &&
-            (frame[1] == SPINEL_CMD_SOFT_RESET_IID_B0) &&
-            (frame[2] == SPINEL_CMD_SOFT_RESET_IID_B1)) {
-            atomic_store_explicit(&s_uart_tx_flush_req[c->port_iid], true, memory_order_release);
-            atomic_store_explicit(&s_pending_soft_reset_hdr[c->port_iid], frame[0], memory_order_release);
-            if (s_uart_tx_handle != NULL) {
-                xTaskNotifyGive(s_uart_tx_handle);
-            }
-            return;
-        }
         size_t enc_len = spinel_hdlc_encode(
             frame, stamped_len, c->encoded_frame, c->encoded_cap
         );
         if (enc_len > 0U) {
+            /* Enqueue host SoftResetIid (0x3C00) in-band when space is available
+             * so an async flush never deletes valid post-reset frames queued
+             * right after; fall back to flush + express mailbox only when full. */
+            if ((stamped_len == 4U) &&
+                (frame[1] == SPINEL_CMD_SOFT_RESET_IID_B0) &&
+                (frame[2] == SPINEL_CMD_SOFT_RESET_IID_B1)) {
+                if (xRingbufferSend(s_uart_tx_ringbuf[c->port_iid], c->encoded_frame, enc_len, 0) == pdTRUE) {
+                    if (s_uart_tx_handle != NULL) {
+                        xTaskNotifyGive(s_uart_tx_handle);
+                    }
+                } else {
+                    atomic_store_explicit(&s_uart_tx_flush_req[c->port_iid], true, memory_order_release);
+                    atomic_store_explicit(&s_pending_soft_reset_hdr[c->port_iid], frame[0], memory_order_release);
+                    if (s_uart_tx_handle != NULL) {
+                        xTaskNotifyGive(s_uart_tx_handle);
+                    }
+                }
+                return;
+            }
             uart_tx_enqueue_frame(c->port_iid, c->encoded_frame, enc_len);
         }
     }
@@ -616,6 +677,16 @@ static void tinyusb_cdc_line_coding_changed_callback(int itf, cdcacm_event_t *ev
         if ((act & BRIDGE_ACT_RESET_CMD_PARSER) != 0U) {
             cmd_mode_parser_init(&s_cmd_parser);
             atomic_store_explicit(&s_cmd_mode_enabled, false, memory_order_release);
+        }
+        for (uint8_t iid = 0U; iid < SPINEL_MUX_NUM_PORTS; iid++) {
+            atomic_store_explicit(&s_uart_tx_flush_req[iid], true, memory_order_release);
+            atomic_store_explicit(&s_usb_tx_flush_req[iid], true, memory_order_release);
+            if (s_usb_tx_handle[iid] != NULL) {
+                xTaskNotifyGive(s_usb_tx_handle[iid]);
+            }
+        }
+        if (s_uart_tx_handle != NULL) {
+            xTaskNotifyGive(s_uart_tx_handle);
         }
         set_uart_line_coding(BOARD_UART_DEFAULT_BAUD, 0U, 0U, 8U);
         uart_flush_input(BOARD_UART_PORT);
@@ -850,16 +921,25 @@ static void uart_rx_task(void *arg)
                 break;
 
             case UART_FIFO_OVF:
-            case UART_BUFFER_FULL:
-                ESP_LOGW(TAG, "UART RX overflow (event=%d), flushing", event.type);
+            case UART_BUFFER_FULL: {
+                uint32_t suppressed = 0U;
+                if (log_rate_limit_allow(&s_rl_uart_ovf, &suppressed)) {
+                    ESP_LOGW(TAG, "UART RX overflow (event=%d), flushing (suppressed %" PRIu32 ")",
+                             event.type, suppressed);
+                }
                 uart_flush_input(BOARD_UART_PORT);
                 xQueueReset(uart_queue);
                 spinel_hdlc_decoder_init(&uart_decoder);
                 break;
+            }
 
-            case UART_FRAME_ERR:
-                ESP_LOGW(TAG, "UART RX frame error");
+            case UART_FRAME_ERR: {
+                uint32_t suppressed = 0U;
+                if (log_rate_limit_allow(&s_rl_uart_frame_err, &suppressed)) {
+                    ESP_LOGW(TAG, "UART RX frame error (suppressed %" PRIu32 ")", suppressed);
+                }
                 break;
+            }
 
             default:
                 ESP_LOGD(TAG, "UART event type: %d", event.type);

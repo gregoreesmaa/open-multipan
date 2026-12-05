@@ -708,50 +708,56 @@ fn fault_2_requeue_front_full_queue_all_paths() {
     assert!(submit_stream_raw_tx(&mut rcp, &mut ledger, Iid::Thread, 1, &bcast, 0).is_none());
     let _ = RailTickDriver::tick(&mut rcp, &mut ledger); // launches tid=1
 
-    // Saturate thread_normal completely (`DEFAULT_QUEUE_CAP` = 16 frames).
-    for i in 0..DEFAULT_QUEUE_CAP {
+    // Saturate thread_normal up to the active-TX headroom limit (`DEFAULT_QUEUE_CAP - 1` = 15).
+    for i in 0..(DEFAULT_QUEUE_CAP - 1) {
         let tid = ((i % 14) + 2) as u8;
         assert!(submit_stream_raw_tx(&mut rcp, &mut ledger, Iid::Thread, tid, &bcast, 0).is_none());
     }
-    // Complete tid=1 with async RadioBusy -> queue full -> must emit CCA_FAILURE immediately.
-    rcp.hal_mut().advance_us(2_000);
-    let done_a = RailTickDriver::tick(&mut rcp, &mut ledger);
+    // The 16th enqueue while tid=1 is active MUST be rejected with NOMEM to preserve the retry slot.
+    let overflow_a = submit_stream_raw_tx(&mut rcp, &mut ledger, Iid::Thread, 15, &bcast, 0);
     assert!(
-        done_a
-            .iter()
-            .any(|d| d.tid == 1 && d.status == SPINEL_STATUS_CCA_FAILURE),
-        "async RadioBusy with full queue must emit CCA_FAILURE for tid=1"
+        overflow_a.is_some(),
+        "16th enqueue while active_tx is in flight must return NOMEM to reserve requeue_front headroom"
     );
+    // Complete tid=1 with async RadioBusy -> reserved slot allows requeue_front() to succeed and retry cleanly.
+    rcp.hal_mut().advance_us(2_000);
+    let _ = RailTickDriver::tick(&mut rcp, &mut ledger);
 
-    // Drain all remaining queued frames.
+    // Drain tid=1 retry and all remaining queued frames — all must be accounted for with zero drops.
     for _ in 0..64 {
         rcp.hal_mut().advance_us(5_000);
         let _ = RailTickDriver::tick(&mut rcp, &mut ledger);
     }
     ledger.assert_all_accounted_for();
 
-    // --- Path C: `PendingAckWait` timeout with `retries_remaining > 0` and full queue ---
+    // --- Path C: `PendingAckWait` timeout with `retries_remaining > 0` and headroom-saturated queue ---
     rcp.hal_mut().async_outcomes.push_back((1_000, Ok(())));
     assert!(submit_stream_raw_tx(&mut rcp, &mut ledger, Iid::Thread, 10, &unicast, 2).is_none());
     let _ = RailTickDriver::tick(&mut rcp, &mut ledger); // launches tid=10 (AckReq=1, retries=2)
     rcp.hal_mut().advance_us(2_000);
     let _ = RailTickDriver::tick(&mut rcp, &mut ledger); // TX_PACKET_SENT -> arms ACK timeout
 
-    // Saturate thread_normal completely (`DEFAULT_QUEUE_CAP` = 16 frames).
-    for i in 0..DEFAULT_QUEUE_CAP {
+    // Saturate thread_normal up to the active-TX headroom limit (`DEFAULT_QUEUE_CAP - 1` = 15).
+    for i in 0..(DEFAULT_QUEUE_CAP - 1) {
         let tid = ((i % 14) + 1) as u8;
         let tid = if tid == 10 { 15 } else { tid };
         assert!(submit_stream_raw_tx(&mut rcp, &mut ledger, Iid::Thread, tid, &bcast, 0).is_none());
     }
-    // Expire ACK timeout for tid=10 -> requeue_front fails -> must emit SPINEL_STATUS_NO_ACK!
-    rcp.hal_mut().advance_us(10_000);
-    let done_c = RailTickDriver::tick(&mut rcp, &mut ledger);
+    // 16th enqueue while tid=10 is waiting for ACK must return NOMEM to preserve retry headroom.
+    let overflow_c = submit_stream_raw_tx(&mut rcp, &mut ledger, Iid::Thread, 14, &bcast, 0);
     assert!(
-        done_c
-            .iter()
-            .any(|d| d.tid == 10 && d.status == SPINEL_STATUS_NO_ACK),
-        "PendingAckWait retry with full queue must emit NO_ACK for tid=10"
+        overflow_c.is_some(),
+        "16th enqueue during PendingAckWait must return NOMEM to reserve retry headroom"
     );
+    // Expire ACK timeout for tid=10 -> requeue_front succeeds via reserved slot and retries (no premature drop).
+    rcp.hal_mut().advance_us(10_000);
+    let _ = RailTickDriver::tick(&mut rcp, &mut ledger);
+    // Drain retries and remaining queued frames — every accepted frame must complete cleanly.
+    for _ in 0..64 {
+        rcp.hal_mut().advance_us(10_000);
+        let _ = RailTickDriver::tick(&mut rcp, &mut ledger);
+    }
+    ledger.assert_all_accounted_for();
 
     // Drain remaining frames.
     for _ in 0..64 {

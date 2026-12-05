@@ -1439,11 +1439,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         if self.pending_ack_valid && self.pending_ack.iid == iid {
             self.clear_pending_ack();
         }
-        if self.pending_ack_wait.is_some_and(|w| w.iid == iid) {
+        if self.pending_ack_wait.as_ref().is_some_and(|w| w.iid == iid) {
             self.pending_ack_wait = None;
             self.last_tx_seq_num = None;
         }
-        if self.active_tx_req.is_some_and(|r| r.iid == iid) {
+        if self.active_tx_req.as_ref().is_some_and(|r| r.iid == iid) {
             self.hal.abort_tx();
             self.active_tx_req = None;
             self.last_tx_seq_num = None;
@@ -1685,30 +1685,36 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
 
         // Correlate incoming Imm-Ack / 2015 Enh-Ack against an in-flight `PendingAckWait`.
         if prefix.fcf.frame_type == FrameType::Ack {
-            if let Some(wait) = self.pending_ack_wait {
-                if self.ack_matches_pending_wait(&prefix, &wait) {
-                    if !wait.tx_sent {
+            if let Some(wait) = self.pending_ack_wait.as_ref() {
+                if self.ack_matches_pending_wait(&prefix, wait) {
+                    let wait_tx_sent = wait.tx_sent;
+                    let wait_iid = wait.iid;
+                    let wait_tid = wait.tid;
+                    let wait_header_updated = wait.header_updated;
+                    let wait_tx_key_id = wait.tx_key_id;
+                    let wait_tx_frame_counter = wait.tx_frame_counter;
+                    if !wait_tx_sent {
                         self.hal.abort_tx();
                     }
                     self.clear_pending_ack();
                     self.pending_ack_wait = None;
                     self.active_tx_req = None;
                     self.last_tx_seq_num = None;
-                    if self.arbiter.active_tx_iid_at(rx_end_us) == Some(wait.iid) {
+                    if self.arbiter.active_tx_iid_at(rx_end_us) == Some(wait_iid) {
                         self.arbiter.mark_tx_complete();
                     }
-                    self.last_tx_header_updated = wait.header_updated;
-                    self.last_tx_key_id = wait.tx_key_id;
-                    self.last_tx_frame_counter = wait.tx_frame_counter;
-                    let header_sec = if wait.header_updated {
-                        Some((wait.tx_key_id, wait.tx_frame_counter))
+                    self.last_tx_header_updated = wait_header_updated;
+                    self.last_tx_key_id = wait_tx_key_id;
+                    self.last_tx_frame_counter = wait_tx_frame_counter;
+                    let header_sec = if wait_header_updated {
+                        Some((wait_tx_key_id, wait_tx_frame_counter))
                     } else {
                         None
                     };
                     let ack_ts = rx_end_us.saturating_sub(32u64 + (raw_frame.len() as u64) * 32u64);
                     self.pending_tx_done = self.build_tx_done_spinel_with_meta(
-                        wait.iid,
-                        wait.tid,
+                        wait_iid,
+                        wait_tid,
                         SPINEL_STATUS_OK,
                         Some(raw_frame),
                         rssi_dbm,
@@ -1722,7 +1728,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     // duplicate our own matched ACK as an unsolicited StreamRaw RX on `wait.iid`.
                     let mut packets = [None; 2];
                     let mut count = 0usize;
-                    let sibling_idx = 1 - ((wait.iid as usize) & 1);
+                    let sibling_idx = 1 - ((wait_iid as usize) & 1);
                     let sibling_iid = if sibling_idx == 0 {
                         Iid::Thread
                     } else {
@@ -1747,7 +1753,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     }
                     self.telemetry.rx_frames += 1;
                     return RxOutcome::Received {
-                        iid: wait.iid,
+                        iid: wait_iid,
                         ack_sent: false,
                         ack_was_enh: false,
                         ack_tx_time_us: None,
@@ -2087,16 +2093,20 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         if let Some(async_res) = self.hal.poll_tx_complete() {
             match async_res {
                 Ok(()) => {
-                    if let Some(mut wait) = self.pending_ack_wait {
+                    if let Some(wait) = self.pending_ack_wait.as_ref() {
+                        let need_arm = H::ASYNC_TX && !wait.tx_sent;
+                        let is_2015 = wait.tx_req.is_2015_frame();
+                        let wait_iid = wait.iid;
                         self.active_tx_req = None;
-                        if H::ASYNC_TX && !wait.tx_sent {
+                        if need_arm {
                             let now = self.hal.now_us();
-                            let ack_timeout =
-                                self.effective_ack_timeout_us(wait.tx_req.is_2015_frame());
-                            wait.tx_sent = true;
-                            wait.deadline_us = now.saturating_add(ack_timeout);
-                            self.pending_ack_wait = Some(wait);
-                            self.arbiter.mark_tx_started(wait.iid, wait.deadline_us);
+                            let ack_timeout = self.effective_ack_timeout_us(is_2015);
+                            let deadline = now.saturating_add(ack_timeout);
+                            if let Some(wait_mut) = self.pending_ack_wait.as_mut() {
+                                wait_mut.tx_sent = true;
+                                wait_mut.deadline_us = deadline;
+                            }
+                            self.arbiter.mark_tx_started(wait_iid, deadline);
                         }
                     } else {
                         let completed_req = self.active_tx_req.take();
@@ -2237,15 +2247,38 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         }
 
         // 3. Enforce active `PendingAckWait` deadline and `max_frame_retries`.
-        if let Some(wait) = self.pending_ack_wait {
+        if let Some(wait) = self.pending_ack_wait.as_ref() {
             let now = self.hal.now_us();
             if now < wait.deadline_us {
                 return (TxPollOutcome::Busy, None);
             }
-            self.pending_ack_wait = None;
+            let wait = self.pending_ack_wait.take().unwrap();
             self.active_tx_req = None;
             self.last_tx_seq_num = None;
             self.arbiter.mark_tx_complete();
+
+            // Pre-CSMA deadline (`ASYNC_TX_PRE_CSMA_DEADLINE_US`) expired before the
+            // hardware radio ever finished transmitting: abort any stale queued/deferred
+            // hardware TX before reporting `SPINEL_STATUS_CCA_FAILURE`.
+            if !wait.tx_sent {
+                self.hal.abort_tx();
+                self.last_tx_header_updated = wait.header_updated;
+                self.last_tx_key_id = wait.tx_key_id;
+                self.last_tx_frame_counter = wait.tx_frame_counter;
+                let written = self.write_tx_done_status(
+                    wait.iid,
+                    wait.tid,
+                    SPINEL_STATUS_CCA_FAILURE,
+                    out_spinel,
+                );
+                return (
+                    TxPollOutcome::ChannelAccessFailure {
+                        iid: wait.iid,
+                        tid: wait.tid,
+                    },
+                    written,
+                );
+            }
 
             if wait.retries_remaining > 0 {
                 let mut retry_req = wait.tx_req;
@@ -5839,8 +5872,9 @@ mod tests {
         ));
         assert!(s1.is_none());
 
-        // Saturate `thread_normal` completely so `requeue_front` will return Err.
-        for tid in 1u8..=(DEFAULT_QUEUE_CAP as u8) {
+        // Saturate `thread_normal` completely (QCAP - 1 via enqueue headroom limit +
+        // 1 via `requeue_front`) so the defensive `requeue_front` failure path is exercised.
+        for tid in 1u8..=(DEFAULT_QUEUE_CAP as u8 - 1) {
             rcp.arbiter_mut()
                 .enqueue_raw_with_meta_and_retries(
                     Iid::Thread,
@@ -5857,6 +5891,8 @@ mod tests {
                 )
                 .unwrap();
         }
+        let filler = TxRequest::new(Iid::Thread, TxPriority::Normal, &raw_psdu, None, 15).unwrap();
+        rcp.arbiter_mut().requeue_front(filler).unwrap();
 
         // Now async `poll_tx_complete()` reports `HalError::RadioBusy`. Because the
         // queue is full, `requeue_front` fails and must emit `SPINEL_STATUS_CCA_FAILURE`
@@ -6103,5 +6139,110 @@ mod tests {
         assert!(!rcp.has_pending_ack_wait());
         assert!(rcp.active_tx_req.is_none());
         assert_eq!(rcp.hal().abort_calls, 1);
+    }
+
+    #[test]
+    fn pre_csma_deadline_expiry_aborts_tx_and_emits_cca_failure() {
+        struct StalledAsyncHal {
+            now_us: u64,
+            abort_calls: usize,
+        }
+        impl RadioHal for StalledAsyncHal {
+            const HW_FCS: bool = true;
+            const ASYNC_TX: bool = true;
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _ch: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn abort_tx(&mut self) {
+                self.abort_calls += 1;
+            }
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _f: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_at(&mut self, _t: u64, _f: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn poll_tx_complete(&mut self) -> Option<Result<(), HalError>> {
+                None
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(StalledAsyncHal {
+            now_us: 10_000,
+            abort_calls: 0,
+        });
+        let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+        pan.enabled = true;
+        pan.phy_enabled = true;
+        pan.stream_raw_ot_metadata = true;
+        pan.pan_id = 0xB18F;
+        pan.short_addr = 0x1111;
+
+        // AckReq=1 2015 frame with max_frame_retries=2: if pre-CSMA deadline expires
+        // while `!wait.tx_sent`, RCP must call `hal.abort_tx()` and emit
+        // `SPINEL_STATUS_CCA_FAILURE` (not `NO_ACK` / silent retry).
+        let tx_frame = [
+            0x61u8, 0xA8, 0x55, 0x8F, 0xB1, 0x22, 0x22, 0x11, 0x11, 0xAA, 0xBB, 0x00, 0x00,
+        ];
+        rcp.arbiter_mut()
+            .enqueue_raw_with_meta_and_retries(
+                Iid::Thread,
+                TxPriority::Normal,
+                &tx_frame,
+                None,
+                11,
+                true,
+                4,
+                2,
+                false,
+                0,
+                0,
+            )
+            .unwrap();
+
+        let mut out = [0u8; MAX_SPINEL_PACKET_LEN];
+        let (o1, s1) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(
+            o1,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 11
+            }
+        ));
+        assert!(s1.is_none());
+        assert!(rcp.has_pending_ack_wait());
+        assert_eq!(rcp.hal().abort_calls, 0);
+
+        // Before `ASYNC_TX_PRE_CSMA_DEADLINE_US` expires, polling returns Busy without aborting.
+        rcp.hal_mut().now_us = 10_000 + ASYNC_TX_PRE_CSMA_DEADLINE_US - 1;
+        let (o2, s2) = rcp.poll_tx_with_spinel(&mut out);
+        assert_eq!(o2, TxPollOutcome::Busy);
+        assert!(s2.is_none());
+        assert_eq!(rcp.hal().abort_calls, 0);
+
+        // At `ASYNC_TX_PRE_CSMA_DEADLINE_US`, `!wait.tx_sent` triggers `abort_tx()` and
+        // emits `SPINEL_STATUS_CCA_FAILURE`.
+        rcp.hal_mut().now_us = 10_000 + ASYNC_TX_PRE_CSMA_DEADLINE_US;
+        let (o3, s3) = rcp.poll_tx_with_spinel(&mut out);
+        assert_eq!(
+            o3,
+            TxPollOutcome::ChannelAccessFailure {
+                iid: Iid::Thread,
+                tid: 11,
+            }
+        );
+        let n3 = s3.expect("pre-CSMA deadline expiry must emit Spinel LastStatus");
+        let dec = decode_spinel_frame(&out[..n3]).unwrap();
+        assert_eq!(dec.header.iid, Iid::Thread);
+        assert_eq!(dec.header.tid, 11);
+        assert_eq!(dec.payload[0], SPINEL_STATUS_CCA_FAILURE);
+        assert_eq!(rcp.hal().abort_calls, 1);
+        assert!(!rcp.has_pending_ack_wait());
+        assert!(rcp.active_tx_req.is_none());
     }
 }
