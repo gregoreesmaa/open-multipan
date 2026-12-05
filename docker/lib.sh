@@ -8,6 +8,7 @@ export MSYS2_ARG_CONV_EXCL="*"
 
 OTBR_IMAGE="${OTBR_IMAGE:-open-multipan-otbr-test}"
 ZOH_IMAGE="${ZOH_IMAGE:-open-multipan-zoh-client}"
+ZHA_IMAGE="${ZHA_IMAGE:-open-multipan-zha-client}"
 ORACLE_IMAGE="${ORACLE_IMAGE:-open-multipan-wireshark-oracle}"
 
 mpan_repo_root() {
@@ -89,7 +90,7 @@ mpan_wait_ot_ready() {
                 return 0
             fi
         fi
-        sleep 0.5
+        sleep 0.2
     done
     mpan_log "Timed out waiting ${timeout_s}s for ot-ctl readiness in ${container}"
     return 1
@@ -107,7 +108,7 @@ mpan_wait_ot_state() {
             mpan_log "${container} reached state=${state}"
             return 0
         fi
-        sleep 0.5
+        sleep 0.2
     done
     mpan_log "Timed out waiting ${timeout_s}s for ${container} state=${expected_state} (last=${state:-<none>})"
     return 1
@@ -122,7 +123,7 @@ mpan_wait_log() {
         if docker logs "$container" 2>&1 | grep -E "$pattern" >/dev/null; then
             return 0
         fi
-        sleep 0.5
+        sleep 0.2
     done
     mpan_log "Timed out waiting ${timeout_s}s for pattern '${pattern}' in ${container} logs"
     return 1
@@ -164,7 +165,7 @@ mpan_start_otbr() {
     mpan_log "Starting ${container} on network ${net} (bridge_args='${bridge_args}')"
 
     local cmd
-    cmd="mkdir -p /run/dbus /var/run/dbus && rm -f /run/dbus/pid /var/run/dbus/pid && (dbus-daemon --system --fork || true) && otbr-agent -I wpan0 -v -d 7 '${spinel_url}' >/tmp/otbr.log 2>&1 & pid=\$!; wait \$pid"
+    cmd="mkdir -p /run/dbus /var/run/dbus && rm -f /run/dbus/pid /var/run/dbus/pid && (dbus-daemon --system --fork || true) && exec otbr-agent -I wpan0 -v -d 7 '${spinel_url}' >/tmp/otbr.log 2>&1"
 
     docker run -d \
         --name "$container" \

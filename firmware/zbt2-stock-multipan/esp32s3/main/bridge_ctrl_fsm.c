@@ -1,0 +1,176 @@
+/*
+ * ZBT-2 Dual-CDC Control-Plane State Machine implementation (strict C99, zero malloc).
+ */
+
+#include "bridge_ctrl_fsm.h"
+
+#include <stddef.h>
+
+static const uint32_t k_magic_bauds[3] = {150U, 300U, 1200U};
+
+void bridge_ctrl_init(bridge_ctrl_fsm_t *fsm, uint32_t default_baud)
+{
+    if (fsm == NULL) {
+        return;
+    }
+    fsm->cmd_mode_enabled = false;
+    fsm->in_boot = false;
+    fsm->cdc_prev_dtr[0] = false;
+    fsm->cdc_prev_dtr[1] = false;
+    fsm->magic_stage = 0U;
+    fsm->magic_start_us = 0ULL;
+    fsm->default_baud = (default_baud != 0U) ? default_baud : BRIDGE_CTRL_DEFAULT_BAUD;
+}
+
+uint32_t bridge_ctrl_on_line_coding(
+    bridge_ctrl_fsm_t *fsm,
+    uint8_t itf,
+    uint32_t baud,
+    uint64_t now_us)
+{
+    if ((fsm == NULL) || (itf != 0U)) {
+        return BRIDGE_ACT_NONE;
+    }
+
+    if ((fsm->magic_stage > 0U) &&
+        ((now_us - fsm->magic_start_us) > BRIDGE_CTRL_MAGIC_TIMEOUT_US)) {
+        fsm->magic_stage = 0U;
+    }
+
+    if (baud == k_magic_bauds[fsm->magic_stage]) {
+        if (fsm->magic_stage == 0U) {
+            fsm->magic_start_us = now_us;
+        }
+        fsm->magic_stage++;
+
+        if (fsm->magic_stage == (uint8_t)(sizeof(k_magic_bauds) / sizeof(k_magic_bauds[0]))) {
+            fsm->magic_stage = 0U;
+            fsm->cmd_mode_enabled = true;
+            return BRIDGE_ACT_ENTER_CMD_MODE | BRIDGE_ACT_RESET_CMD_PARSER;
+        }
+        /* Do not forward 150/300 baud to MG24 UART while sequencing magic trigger */
+        return BRIDGE_ACT_NONE;
+    }
+
+    if (!fsm->in_boot) {
+        return BRIDGE_ACT_NONE;
+    }
+
+    if (baud == fsm->default_baud) {
+        fsm->in_boot = false;
+        return BRIDGE_ACT_EXIT_BOOT_TO_MULTIPAN |
+               BRIDGE_ACT_RESET_CDC0_DECODER |
+               BRIDGE_ACT_RESET_CDC1_DECODER |
+               BRIDGE_ACT_RESET_UART_DECODER;
+    }
+
+    return BRIDGE_ACT_APPLY_UART_CODING;
+}
+
+uint32_t bridge_ctrl_on_line_state(
+    bridge_ctrl_fsm_t *fsm,
+    uint8_t itf,
+    bool dtr)
+{
+    if ((fsm == NULL) || (itf >= BRIDGE_CTRL_NUM_PORTS)) {
+        return BRIDGE_ACT_NONE;
+    }
+
+    uint32_t act = BRIDGE_ACT_NONE;
+
+    if (fsm->cdc_prev_dtr[itf] && !dtr) {
+        bool suppress_cdc0_tx_clear = (itf == 0U) && (fsm->cmd_mode_enabled || fsm->in_boot);
+        if (!suppress_cdc0_tx_clear) {
+            act |= BRIDGE_ACT_CLEAR_USB_TX;
+        }
+
+        if (!fsm->in_boot) {
+            if (itf == 0U) {
+                if (!fsm->cmd_mode_enabled) {
+                    act |= BRIDGE_ACT_RESET_CDC0_DECODER;
+                }
+            } else {
+                act |= BRIDGE_ACT_RESET_CDC1_DECODER | BRIDGE_ACT_INJECT_ZIGBEE_RESET;
+            }
+        }
+    }
+
+    fsm->cdc_prev_dtr[itf] = dtr;
+    return act;
+}
+
+uint32_t bridge_ctrl_on_umount(bridge_ctrl_fsm_t *fsm)
+{
+    if (fsm == NULL) {
+        return BRIDGE_ACT_NONE;
+    }
+
+    fsm->cdc_prev_dtr[0] = false;
+    fsm->cdc_prev_dtr[1] = false;
+    fsm->cmd_mode_enabled = false;
+    fsm->magic_stage = 0U;
+    fsm->magic_start_us = 0ULL;
+
+    return BRIDGE_ACT_RESET_CDC0_DECODER |
+           BRIDGE_ACT_RESET_CDC1_DECODER |
+           BRIDGE_ACT_RESET_CMD_PARSER;
+}
+
+bool bridge_ctrl_host_ready(
+    const bridge_ctrl_fsm_t *fsm,
+    uint8_t itf,
+    bool connected,
+    bool ready)
+{
+    if ((fsm == NULL) || (itf >= BRIDGE_CTRL_NUM_PORTS)) {
+        return false;
+    }
+
+    if ((itf == 0U) && (fsm->cmd_mode_enabled || fsm->in_boot)) {
+        return ready;
+    }
+
+    return connected;
+}
+
+uint32_t bridge_ctrl_enter_boot(bridge_ctrl_fsm_t *fsm)
+{
+    if (fsm == NULL) {
+        return BRIDGE_ACT_NONE;
+    }
+
+    fsm->in_boot = true;
+    fsm->cmd_mode_enabled = false;
+    fsm->magic_stage = 0U;
+    fsm->magic_start_us = 0ULL;
+
+    return BRIDGE_ACT_RESET_CMD_PARSER;
+}
+
+uint32_t bridge_ctrl_exit_boot(bridge_ctrl_fsm_t *fsm)
+{
+    if (fsm == NULL) {
+        return BRIDGE_ACT_NONE;
+    }
+
+    fsm->in_boot = false;
+    fsm->cmd_mode_enabled = false;
+    fsm->magic_stage = 0U;
+    fsm->magic_start_us = 0ULL;
+
+    return BRIDGE_ACT_EXIT_BOOT_TO_MULTIPAN |
+           BRIDGE_ACT_RESET_CDC0_DECODER |
+           BRIDGE_ACT_RESET_CDC1_DECODER |
+           BRIDGE_ACT_RESET_UART_DECODER |
+           BRIDGE_ACT_RESET_CMD_PARSER;
+}
+
+uint32_t bridge_ctrl_exit_cmd_mode(bridge_ctrl_fsm_t *fsm)
+{
+    if (fsm == NULL) {
+        return BRIDGE_ACT_NONE;
+    }
+
+    fsm->cmd_mode_enabled = false;
+    return BRIDGE_ACT_RESET_CMD_PARSER;
+}

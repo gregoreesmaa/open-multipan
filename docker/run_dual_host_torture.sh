@@ -84,6 +84,9 @@ fi
 if docker logs "$ZOH_MISMATCH_CONT" 2>&1 | grep -F "ZOH_READY" >/dev/null; then
     mpan_die "ZoH logged ZOH_READY despite channel mismatch"
 fi
+if ! docker logs "$ZOH_MISMATCH_CONT" 2>&1 | grep -F "ZOH_ERROR" >/dev/null; then
+    mpan_die "Expected ZOH_ERROR in channel-20 mismatch logs"
+fi
 mpan_log "Step 1 OK: ZoH rejected channel 20 (exit=${MISMATCH_EXIT}); verifying OTBR leader intact..."
 assert_leader_ch15
 mpan_cleanup_containers "$ZOH_MISMATCH_CONT"

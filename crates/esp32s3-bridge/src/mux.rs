@@ -2252,4 +2252,151 @@ mod tests {
         assert_eq!(&buf[..n2], &[0x92, 0x02, 0xFB]);
         assert_eq!(radio.poll_radio_tx_frame(&mut buf).unwrap(), None);
     }
+
+    #[test]
+    fn multibyte_non_reset_vendor_command_passes_through_with_iid_stamped() {
+        let mut bridge: DualCdcBridge<256, 256, 64> = DualCdcBridge::new();
+        let mut buf = [0u8; 64];
+
+        // 2-byte canonical uint21 vendor command 0x3C01 ([0x81, 0x78]) with payload from Zigbee.
+        let vendor_2b = encode_frame(&[0x81, 0x81, 0x78, 0xDE, 0xAD]);
+        assert_eq!(bridge.feed_host_bytes(HostPort::Zigbee, &vendor_2b), 1);
+        assert_eq!(bridge.telemetry().port(HostPort::Zigbee).framing_errors, 0);
+        let (port, n) = bridge.poll_radio_tx_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(port, HostPort::Zigbee);
+        assert_eq!(&buf[..n], &[0x91, 0x81, 0x78, 0xDE, 0xAD]);
+
+        // 3-byte canonical uint21 vendor command 0x4002 ([0x82, 0x80, 0x01]) from Thread with spoofed IID 3.
+        let vendor_3b = encode_frame(&[0xB3, 0x82, 0x80, 0x01, 0xCA, 0xFE]);
+        assert_eq!(bridge.feed_host_bytes(HostPort::Thread, &vendor_3b), 1);
+        assert_eq!(bridge.telemetry().port(HostPort::Thread).framing_errors, 0);
+        let (port, n) = bridge.poll_radio_tx_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(port, HostPort::Thread);
+        assert_eq!(&buf[..n], &[0x83, 0x82, 0x80, 0x01, 0xCA, 0xFE]);
+    }
+
+    #[test]
+    fn soft_reset_iid_missing_target_or_trailing_bytes_normalized() {
+        let mut bridge: DualCdcBridge<256, 256, 64> = DualCdcBridge::new();
+        let mut buf = [0u8; 64];
+
+        // 1. SoftResetIid missing target-IID byte -> normalized to canonical 4-byte frame with sender's IID.
+        let missing_iid = encode_frame(&[0x81, 0x80, 0x78]);
+        assert_eq!(bridge.feed_host_bytes(HostPort::Zigbee, &missing_iid), 1);
+        let (port, n) = bridge.poll_radio_tx_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(port, HostPort::Zigbee);
+        assert_eq!(&buf[..n], &[0x91, 0x80, 0x78, HostPort::Zigbee.iid()]);
+
+        // 2. SoftResetIid with extra trailing bytes -> stripped and target-IID rewritten to sender's IID.
+        let trailing = encode_frame(&[0x82, 0x80, 0x78, HostPort::Thread.iid(), 0xAA, 0xBB]);
+        assert_eq!(bridge.feed_host_bytes(HostPort::Zigbee, &trailing), 1);
+        let (port, n) = bridge.poll_radio_tx_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(port, HostPort::Zigbee);
+        assert_eq!(&buf[..n], &[0x92, 0x80, 0x78, HostPort::Zigbee.iid()]);
+        assert_eq!(bridge.telemetry().port(HostPort::Zigbee).framing_errors, 0);
+    }
+
+    #[test]
+    fn simultaneous_thread_and_zigbee_disconnect_ordering_in_split_mode() {
+        let mut bridge: DualCdcBridge<256, 256, 64> = DualCdcBridge::new();
+        let (mut usb, mut radio) = bridge.split();
+
+        // 1. Frame path: disconnect Zigbee first, then Thread; queue fresh frames on both.
+        let stale_t = encode_frame(&[0x81, 0x02, 0x11]);
+        let stale_z = encode_frame(&[0x82, 0x02, 0x22]);
+        let fresh_t = encode_frame(&[0x83, 0x02, 0x33]);
+        let fresh_z = encode_frame(&[0x84, 0x02, 0x44]);
+
+        assert_eq!(usb.feed_host_bytes(HostPort::Thread, &stale_t), 1);
+        assert_eq!(usb.feed_host_bytes(HostPort::Zigbee, &stale_z), 1);
+        usb.on_host_disconnect(HostPort::Zigbee);
+        usb.on_host_disconnect(HostPort::Thread);
+        assert_eq!(usb.feed_host_bytes(HostPort::Thread, &fresh_t), 1);
+        assert_eq!(usb.feed_host_bytes(HostPort::Zigbee, &fresh_z), 1);
+
+        // Thread SoftResetIid MUST be emitted before Zigbee SoftResetIid, then fresh frames.
+        let mut buf = [0u8; 64];
+        let (p1, n1) = radio.poll_radio_tx_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(p1, HostPort::Thread);
+        assert_eq!(&buf[..n1], &HostPort::Thread.soft_reset_frame());
+
+        let (p2, n2) = radio.poll_radio_tx_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(p2, HostPort::Zigbee);
+        assert_eq!(&buf[..n2], &HostPort::Zigbee.soft_reset_frame());
+
+        let (p3, n3) = radio.poll_radio_tx_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(p3, HostPort::Thread);
+        assert_eq!(&buf[..n3], &[0x83, 0x02, 0x33]);
+
+        let (p4, n4) = radio.poll_radio_tx_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(p4, HostPort::Zigbee);
+        assert_eq!(&buf[..n4], &[0x94, 0x02, 0x44]);
+        assert_eq!(radio.poll_radio_tx_frame(&mut buf).unwrap(), None);
+
+        // 2. HDLC path: same simultaneous disconnect ordering.
+        usb.on_host_disconnect(HostPort::Zigbee);
+        usb.on_host_disconnect(HostPort::Thread);
+        let mut hdlc_buf = [0u8; 64];
+        let mut dec: HdlcDecoder<64> = HdlcDecoder::new();
+        let mut decoded = Vec::new();
+
+        let (hp1, hn1) = radio.poll_radio_tx_hdlc(&mut hdlc_buf).unwrap().unwrap();
+        assert_eq!(hp1, HostPort::Thread);
+        dec.feed_slice(&hdlc_buf[..hn1], |r| decoded.push(r.unwrap().to_vec()));
+        assert_eq!(decoded, vec![HostPort::Thread.soft_reset_frame().to_vec()]);
+
+        decoded.clear();
+        let (hp2, hn2) = radio.poll_radio_tx_hdlc(&mut hdlc_buf).unwrap().unwrap();
+        assert_eq!(hp2, HostPort::Zigbee);
+        dec.feed_slice(&hdlc_buf[..hn2], |r| decoded.push(r.unwrap().to_vec()));
+        assert_eq!(decoded, vec![HostPort::Zigbee.soft_reset_frame().to_vec()]);
+        assert_eq!(radio.poll_radio_tx_hdlc(&mut hdlc_buf).unwrap(), None);
+    }
+
+    #[test]
+    fn unsplit_host_tx_cap_below_5_falls_back_to_pending_soft_reset_mailbox() {
+        // HOST_TX_CAP = 4 < 5 (2B length header + 3B SoftResetIid): push_frame fails,
+        // so DualCdcBridge::on_host_disconnect must fall back to the atomic mailbox.
+        let mut bridge: DualCdcBridge<4, 4, 32> = DualCdcBridge::new();
+
+        // 1. Frame path on Zigbee.
+        bridge.on_host_disconnect(HostPort::Zigbee);
+        assert_eq!(
+            bridge
+                .telemetry()
+                .port(HostPort::Zigbee)
+                .soft_resets_injected,
+            1
+        );
+        assert_eq!(bridge.telemetry().port(HostPort::Zigbee).tx_drops, 0);
+
+        let mut buf = [0u8; 32];
+        let (port, n) = bridge.poll_radio_tx_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(port, HostPort::Zigbee);
+        assert_eq!(&buf[..n], &HostPort::Zigbee.soft_reset_frame());
+        assert_eq!(bridge.telemetry().port(HostPort::Zigbee).frames_tx, 1);
+        assert_eq!(bridge.poll_radio_tx_frame(&mut buf).unwrap(), None);
+
+        // 2. HDLC path on Thread.
+        bridge.on_host_disconnect(HostPort::Thread);
+        assert_eq!(
+            bridge
+                .telemetry()
+                .port(HostPort::Thread)
+                .soft_resets_injected,
+            1
+        );
+        assert_eq!(bridge.telemetry().port(HostPort::Thread).tx_drops, 0);
+
+        let mut hdlc_buf = [0u8; 32];
+        let (port, hn) = bridge.poll_radio_tx_hdlc(&mut hdlc_buf).unwrap().unwrap();
+        assert_eq!(port, HostPort::Thread);
+        assert_eq!(bridge.telemetry().port(HostPort::Thread).frames_tx, 1);
+
+        let mut dec: HdlcDecoder<32> = HdlcDecoder::new();
+        let mut decoded = Vec::new();
+        dec.feed_slice(&hdlc_buf[..hn], |r| decoded.push(r.unwrap().to_vec()));
+        assert_eq!(decoded, vec![HostPort::Thread.soft_reset_frame().to_vec()]);
+        assert_eq!(bridge.poll_radio_tx_hdlc(&mut hdlc_buf).unwrap(), None);
+    }
 }

@@ -460,6 +460,18 @@ impl AuxSecurityHeader {
         ))
     }
 
+    /// Encoded byte length of this Auxiliary Security Header.
+    #[inline]
+    const fn encoded_len(&self) -> usize {
+        let key_len = match self.key_id {
+            KeyIdentifier::Implicit => 0,
+            KeyIdentifier::KeyIndex(_) => 1,
+            KeyIdentifier::KeySource4Index { .. } => 5,
+            KeyIdentifier::KeySource8Index { .. } => 9,
+        };
+        1 + if self.frame_counter.is_some() { 4 } else { 0 } + key_len
+    }
+
     /// Encode this Auxiliary Security Header into `out`, returning bytes written.
     #[inline]
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, FrameError> {
@@ -469,13 +481,7 @@ impl AuxSecurityHeader {
             | ((fc_suppressed as u8) << 5)
             | ((self.asn_in_nonce as u8) << 6);
 
-        let key_len = match self.key_id {
-            KeyIdentifier::Implicit => 0,
-            KeyIdentifier::KeyIndex(_) => 1,
-            KeyIdentifier::KeySource4Index { .. } => 5,
-            KeyIdentifier::KeySource8Index { .. } => 9,
-        };
-        let total = 1 + if fc_suppressed { 0 } else { 4 } + key_len;
+        let total = self.encoded_len();
         if out.len() < total {
             return Err(FrameError::BufferTooSmall);
         }
@@ -847,91 +853,69 @@ pub fn build_frame(frame: &FrameBuilder<'_>, out: &mut [u8]) -> Result<usize, Fr
         return Err(FrameError::InvalidIe);
     }
 
-    let mut pos = 0;
-
-    if out.len() < 2 {
-        return Err(FrameError::BufferTooSmall);
-    }
-    out[pos..pos + 2].copy_from_slice(&frame.fcf.to_u16().to_le_bytes());
-    pos += 2;
-
     let seq_suppressed =
         frame.fcf.frame_version == FrameVersion::Ieee2015 && frame.fcf.seq_num_suppression;
-    if !seq_suppressed {
-        let seq = frame.seq_num.ok_or(FrameError::TooShort)?;
-        if out.len() < pos + 1 {
-            return Err(FrameError::BufferTooSmall);
-        }
-        out[pos] = seq;
-        pos += 1;
-    }
+    let seq = if !seq_suppressed {
+        Some(frame.seq_num.ok_or(FrameError::TooShort)?)
+    } else {
+        None
+    };
 
     let (dst_pan_present, src_pan_present) = pan_id_presence(&frame.fcf);
-    if dst_pan_present {
-        let pan = frame
-            .dst_pan_id
-            .ok_or(FrameError::InvalidPanIdCompression)?;
-        if out.len() < pos + 2 {
-            return Err(FrameError::BufferTooSmall);
-        }
-        out[pos..pos + 2].copy_from_slice(&pan.to_le_bytes());
-        pos += 2;
-    }
+    let dst_pan = if dst_pan_present {
+        Some(
+            frame
+                .dst_pan_id
+                .ok_or(FrameError::InvalidPanIdCompression)?,
+        )
+    } else {
+        None
+    };
+    let src_pan = if src_pan_present {
+        Some(
+            frame
+                .src_pan_id
+                .ok_or(FrameError::InvalidPanIdCompression)?,
+        )
+    } else {
+        None
+    };
 
-    match frame.dst_addr {
-        Addr::None => {}
-        Addr::Short(a) => {
-            if out.len() < pos + 2 {
-                return Err(FrameError::BufferTooSmall);
-            }
-            out[pos..pos + 2].copy_from_slice(&a.to_le_bytes());
-            pos += 2;
+    let aux = if frame.fcf.security_enabled {
+        if frame.fcf.frame_version == FrameVersion::Ieee2003 {
+            return Err(FrameError::InvalidSecurityHeader);
         }
-        Addr::Extended(a) => {
-            if out.len() < pos + 8 {
-                return Err(FrameError::BufferTooSmall);
-            }
-            out[pos..pos + 8].copy_from_slice(&a.to_le_bytes());
-            pos += 8;
-        }
-    }
-
-    if src_pan_present {
-        let pan = frame
-            .src_pan_id
-            .ok_or(FrameError::InvalidPanIdCompression)?;
-        if out.len() < pos + 2 {
-            return Err(FrameError::BufferTooSmall);
-        }
-        out[pos..pos + 2].copy_from_slice(&pan.to_le_bytes());
-        pos += 2;
-    }
-
-    match frame.src_addr {
-        Addr::None => {}
-        Addr::Short(a) => {
-            if out.len() < pos + 2 {
-                return Err(FrameError::BufferTooSmall);
-            }
-            out[pos..pos + 2].copy_from_slice(&a.to_le_bytes());
-            pos += 2;
-        }
-        Addr::Extended(a) => {
-            if out.len() < pos + 8 {
-                return Err(FrameError::BufferTooSmall);
-            }
-            out[pos..pos + 8].copy_from_slice(&a.to_le_bytes());
-            pos += 8;
-        }
-    }
-
-    if frame.fcf.security_enabled {
         let aux = frame
             .aux_security
             .as_ref()
             .ok_or(FrameError::InvalidSecurityHeader)?;
-        pos += aux.encode(&mut out[pos..])?;
-    }
+        if frame.fcf.frame_version == FrameVersion::Ieee2006
+            && (aux.frame_counter.is_none() || aux.asn_in_nonce)
+        {
+            return Err(FrameError::InvalidSecurityHeader);
+        }
+        Some(aux)
+    } else {
+        None
+    };
+
+    let dst_addr_len = match frame.dst_addr {
+        Addr::None => 0,
+        Addr::Short(_) => 2,
+        Addr::Extended(_) => 8,
+    };
+    let src_addr_len = match frame.src_addr {
+        Addr::None => 0,
+        Addr::Short(_) => 2,
+        Addr::Extended(_) => 8,
+    };
+    let header_len: usize = 2
+        + usize::from(seq.is_some())
+        + if dst_pan.is_some() { 2 } else { 0 }
+        + dst_addr_len
+        + if src_pan.is_some() { 2 } else { 0 }
+        + src_addr_len
+        + aux.map_or(0, AuxSecurityHeader::encoded_len);
 
     let mut ie_total_len: usize = 0;
     if frame.fcf.ie_present {
@@ -952,7 +936,7 @@ pub fn build_frame(frame: &FrameBuilder<'_>, out: &mut [u8]) -> Result<usize, Fr
         }
     }
 
-    let total = pos
+    let total = header_len
         .checked_add(ie_total_len)
         .and_then(|n| n.checked_add(frame.payload.len()))
         .and_then(|n| n.checked_add(2))
@@ -962,6 +946,54 @@ pub fn build_frame(frame: &FrameBuilder<'_>, out: &mut [u8]) -> Result<usize, Fr
     }
     if out.len() < total {
         return Err(FrameError::BufferTooSmall);
+    }
+    let out = &mut out[..total];
+
+    let mut pos = 0;
+    out[pos..pos + 2].copy_from_slice(&frame.fcf.to_u16().to_le_bytes());
+    pos += 2;
+
+    if let Some(seq) = seq {
+        out[pos] = seq;
+        pos += 1;
+    }
+
+    if let Some(pan) = dst_pan {
+        out[pos..pos + 2].copy_from_slice(&pan.to_le_bytes());
+        pos += 2;
+    }
+
+    match frame.dst_addr {
+        Addr::None => {}
+        Addr::Short(a) => {
+            out[pos..pos + 2].copy_from_slice(&a.to_le_bytes());
+            pos += 2;
+        }
+        Addr::Extended(a) => {
+            out[pos..pos + 8].copy_from_slice(&a.to_le_bytes());
+            pos += 8;
+        }
+    }
+
+    if let Some(pan) = src_pan {
+        out[pos..pos + 2].copy_from_slice(&pan.to_le_bytes());
+        pos += 2;
+    }
+
+    match frame.src_addr {
+        Addr::None => {}
+        Addr::Short(a) => {
+            out[pos..pos + 2].copy_from_slice(&a.to_le_bytes());
+            pos += 2;
+        }
+        Addr::Extended(a) => {
+            out[pos..pos + 8].copy_from_slice(&a.to_le_bytes());
+            pos += 8;
+        }
+    }
+
+    if let Some(aux) = aux {
+        pos += aux.encode(&mut out[pos..])?;
     }
 
     if frame.fcf.ie_present {
@@ -2443,5 +2475,212 @@ mod tests {
         assert_eq!(aux_2015.frame_counter, None);
         assert!(aux_2015.asn_in_nonce);
         assert_eq!(consumed_2015, 2);
+    }
+
+    #[test]
+    fn build_frame_rejects_invalid_legacy_security_and_preserves_out_on_too_long() {
+        let valid_aux = AuxSecurityHeader {
+            sec_level: SecurityLevel::EncMic32,
+            key_id: KeyIdentifier::KeyIndex(1),
+            frame_counter: Some(42),
+            asn_in_nonce: false,
+        };
+        let mut out = [0xA5u8; 64];
+
+        // 1. Ieee2003 with security_enabled == true is rejected.
+        let fb_2003 = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(1),
+            dst_pan_id: Some(0x1234),
+            dst_addr: Addr::Short(0x0001),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x0002),
+            aux_security: Some(valid_aux),
+            header_ies: &[],
+            payload: &[0x11, 0x22],
+        };
+        assert_eq!(
+            build_frame(&fb_2003, &mut out),
+            Err(FrameError::InvalidSecurityHeader)
+        );
+        assert_eq!(out, [0xA5u8; 64]);
+
+        // 2. Ieee2006 with fc_suppressed (frame_counter == None) is rejected.
+        let fb_2006_fc_suppressed = FrameBuilder {
+            fcf: FrameControl {
+                frame_version: FrameVersion::Ieee2006,
+                ..fb_2003.fcf
+            },
+            aux_security: Some(AuxSecurityHeader {
+                frame_counter: None,
+                ..valid_aux
+            }),
+            ..fb_2003.clone()
+        };
+        assert_eq!(
+            build_frame(&fb_2006_fc_suppressed, &mut out),
+            Err(FrameError::InvalidSecurityHeader)
+        );
+        assert_eq!(out, [0xA5u8; 64]);
+
+        // 3. Ieee2006 with asn_in_nonce == true is rejected.
+        let fb_2006_asn = FrameBuilder {
+            fcf: FrameControl {
+                frame_version: FrameVersion::Ieee2006,
+                ..fb_2003.fcf
+            },
+            aux_security: Some(AuxSecurityHeader {
+                asn_in_nonce: true,
+                ..valid_aux
+            }),
+            ..fb_2003.clone()
+        };
+        assert_eq!(
+            build_frame(&fb_2006_asn, &mut out),
+            Err(FrameError::InvalidSecurityHeader)
+        );
+        assert_eq!(out, [0xA5u8; 64]);
+
+        // 4. Oversized frame into a small buffer returns TooLong (not BufferTooSmall)
+        //    and does not mutate `out`.
+        let oversized_payload = [0x5Au8; MAX_PSDU_LEN];
+        let fb_oversized = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(7),
+            dst_pan_id: Some(0x1234),
+            dst_addr: Addr::Short(0x0001),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x0002),
+            aux_security: None,
+            header_ies: &[],
+            payload: &oversized_payload,
+        };
+        let mut small_out = [0xCCu8; 4];
+        assert_eq!(
+            build_frame(&fb_oversized, &mut small_out),
+            Err(FrameError::TooLong)
+        );
+        assert_eq!(small_out, [0xCCu8; 4]);
+    }
+
+    #[test]
+    fn parse_frame_ignores_ie_present_on_legacy_versions() {
+        for version in [FrameVersion::Ieee2003, FrameVersion::Ieee2006] {
+            let fcf = FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: true, // Reserved bit 9 in 2003/2006; must be ignored by parser.
+                dst_addr_mode: AddrMode::Short,
+                frame_version: version,
+                src_addr_mode: AddrMode::Short,
+            };
+            let mut frame = [0u8; 20];
+            frame[0..2].copy_from_slice(&fcf.to_u16().to_le_bytes());
+            frame[2] = 0x33;
+            frame[3..5].copy_from_slice(&0x1234u16.to_le_bytes());
+            frame[5..7].copy_from_slice(&0x0001u16.to_le_bytes());
+            frame[7..9].copy_from_slice(&0x0002u16.to_le_bytes());
+            // Bytes that would fail Header IE parsing (bit 15 = 1, Payload IE type) if IEs were parsed.
+            frame[9..13].copy_from_slice(&[0xFF, 0xFF, 0xAA, 0xBB]);
+            let fcs = crate::crc::ieee802154_fcs(&frame[..13]);
+            frame[13..15].copy_from_slice(&fcs.to_le_bytes());
+
+            let parsed = parse_frame(&frame[..15]).unwrap();
+            assert_eq!(parsed.prefix.fcf.frame_version, version);
+            assert!(parsed.prefix.fcf.ie_present);
+            assert_eq!(parsed.csl_ie, None);
+            assert!(!parsed.has_payload_ies);
+            assert_eq!(parsed.mhr_len, 9);
+            assert_eq!(parsed.payload, &[0xFF, 0xFF, 0xAA, 0xBB]);
+        }
+    }
+
+    #[test]
+    fn parse_frame_6byte_csl_ie_and_preceding_header_ie() {
+        let fcf = FrameControl {
+            frame_type: FrameType::Data,
+            security_enabled: false,
+            frame_pending: false,
+            ack_request: false,
+            pan_id_compression: true,
+            seq_num_suppression: false,
+            ie_present: true,
+            dst_addr_mode: AddrMode::Short,
+            frame_version: FrameVersion::Ieee2015,
+            src_addr_mode: AddrMode::Short,
+        };
+        let mut frame = [0u8; 64];
+        frame[0..2].copy_from_slice(&fcf.to_u16().to_le_bytes());
+        frame[2] = 0x77;
+        frame[3..5].copy_from_slice(&0xABCDu16.to_le_bytes());
+        frame[5..7].copy_from_slice(&0x1111u16.to_le_bytes());
+        frame[7..9].copy_from_slice(&0x2222u16.to_le_bytes());
+        let mut pos = 9;
+
+        // Preceding unknown Header IE (element_id = 0x2A, len = 3)
+        pos += encode_header_ie(
+            HeaderIe::Unknown {
+                element_id: 0x2A,
+                data: &[0x10, 0x20, 0x30],
+            },
+            &mut frame[pos..],
+        )
+        .unwrap();
+
+        // 6-byte CSL IE (csl_phase = 0x0123, csl_period = 0x0456, 2-byte Rendezvous Time = 0x0789)
+        let csl_desc: u16 = 6 | ((IE_ID_CSL as u16) << 7);
+        frame[pos..pos + 2].copy_from_slice(&csl_desc.to_le_bytes());
+        frame[pos + 2..pos + 4].copy_from_slice(&0x0123u16.to_le_bytes());
+        frame[pos + 4..pos + 6].copy_from_slice(&0x0456u16.to_le_bytes());
+        frame[pos + 6..pos + 8].copy_from_slice(&0x0789u16.to_le_bytes());
+        pos += 8;
+
+        // Header Termination 2 followed by MAC payload
+        pos += encode_header_ie(HeaderIe::HeaderTermination2, &mut frame[pos..]).unwrap();
+        let expected_mhr_len = pos;
+        frame[pos..pos + 3].copy_from_slice(&[0xDE, 0xAD, 0x01]);
+        pos += 3;
+
+        let fcs = crate::crc::ieee802154_fcs(&frame[..pos]);
+        frame[pos..pos + 2].copy_from_slice(&fcs.to_le_bytes());
+        pos += 2;
+
+        let parsed = parse_frame(&frame[..pos]).unwrap();
+        assert_eq!(
+            parsed.csl_ie,
+            Some(CslIe {
+                csl_phase: 0x0123,
+                csl_period: 0x0456,
+            })
+        );
+        assert!(!parsed.has_payload_ies);
+        assert_eq!(parsed.mhr_len, expected_mhr_len);
+        assert_eq!(parsed.payload, &[0xDE, 0xAD, 0x01]);
     }
 }

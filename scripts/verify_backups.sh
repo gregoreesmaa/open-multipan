@@ -50,7 +50,7 @@ find_python() {
 compute_sha256() {
     local file="$1"
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum < "$file" | awk '{print tolower($1)}'
+        sha256sum -b < "$file" | awk '{print tolower($1)}'
     elif command -v shasum >/dev/null 2>&1; then
         shasum -a 256 < "$file" | awk '{print tolower($1)}'
     else
@@ -206,7 +206,10 @@ validate_gbl_manifest() {
             continue
         fi
 
-        actual="$(compute_sha256 "$gbl")"
+        if ! actual="$(compute_sha256 "$gbl")"; then
+            fail "Failed to compute SHA-256 for ${base}"
+            continue
+        fi
         if [[ "$actual" != "$expected" ]]; then
             fail "SHA-256 mismatch for ${base} (expected ${expected}, got ${actual})"
             continue
@@ -314,6 +317,57 @@ run_self_test() {
         return 1
     fi
     printf '[PASS] self-test: no Bash 4+-only case-modification parameter expansion found\n'
+
+    # CRLF SHA256SUMS -> must pass
+    local crlf_sha="${tmp}/crlf_sha"
+    cp -r "$good" "$crlf_sha"
+    printf '%s  %s\r\n' "$digest" "zbt2_stock.gbl" > "${crlf_sha}/SHA256SUMS"
+    if ! verify_dir "$crlf_sha" >/dev/null 2>&1; then
+        printf '[FAIL] self-test: CRLF SHA256SUMS was rejected\n' >&2
+        return 1
+    fi
+    printf '[PASS] self-test: CRLF SHA256SUMS accepted\n'
+
+    # Binary-mode *filename marker -> must pass
+    local bin_marker="${tmp}/bin_marker"
+    cp -r "$good" "$bin_marker"
+    printf '%s *%s\n' "$digest" "zbt2_stock.gbl" > "${bin_marker}/SHA256SUMS"
+    if ! verify_dir "$bin_marker" >/dev/null 2>&1; then
+        printf '[FAIL] self-test: *filename binary marker was rejected\n' >&2
+        return 1
+    fi
+    printf '[PASS] self-test: *filename binary marker accepted\n'
+
+    # *.sha256 fallback manifest -> must pass
+    local fallback_manifest="${tmp}/fallback_manifest"
+    cp -r "$good" "$fallback_manifest"
+    rm -f "${fallback_manifest}/SHA256SUMS"
+    printf '%s  %s\n' "$digest" "zbt2_stock.gbl" > "${fallback_manifest}/zbt2_stock.gbl.sha256"
+    if ! verify_dir "$fallback_manifest" >/dev/null 2>&1; then
+        printf '[FAIL] self-test: *.sha256 fallback manifest was rejected\n' >&2
+        return 1
+    fi
+    printf '[PASS] self-test: *.sha256 fallback manifest accepted\n'
+
+    # Empty JSON object {} -> must fail
+    local empty_json="${tmp}/empty_json"
+    cp -r "$good" "$empty_json"
+    printf '{}\n' > "${empty_json}/coordinator_backup.json"
+    if verify_dir "$empty_json" >/dev/null 2>&1; then
+        printf '[FAIL] self-test: empty JSON {} was not rejected\n' >&2
+        return 1
+    fi
+    printf '[PASS] self-test: empty JSON {} rejected\n'
+
+    # Invalid hex in thread_dataset.hex -> must fail
+    local invalid_hex="${tmp}/invalid_hex"
+    cp -r "$good" "$invalid_hex"
+    printf '%s\n' "0e080000000000010000000300000f35ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ" > "${invalid_hex}/thread_dataset.hex"
+    if verify_dir "$invalid_hex" >/dev/null 2>&1; then
+        printf '[FAIL] self-test: invalid hex thread_dataset.hex was not rejected\n' >&2
+        return 1
+    fi
+    printf '[PASS] self-test: invalid hex thread_dataset.hex rejected\n'
 
     printf '\nAll verify_backups.sh self-tests PASSED.\n'
     return 0

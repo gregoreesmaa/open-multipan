@@ -5,8 +5,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=docker/lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
-ZHA_IMAGE="${ZHA_IMAGE:-open-multipan-zha-client}"
-
 NET="mpan-zha-dual-host-net"
 OTBR_CONT="mpan-zha-otbr-leader"
 OTBR_ALIAS="otbr-leader"
@@ -85,6 +83,9 @@ if [[ "$MISMATCH_EXIT" -eq 0 ]]; then
 fi
 if docker logs "$ZHA_MISMATCH_CONT" 2>&1 | grep -F "ZHA_READY" >/dev/null; then
     mpan_die "ZHA logged ZHA_READY despite channel mismatch"
+fi
+if ! docker logs "$ZHA_MISMATCH_CONT" 2>&1 | grep -F "ZHA_ERROR" >/dev/null; then
+    mpan_die "Expected ZHA_ERROR in channel-20 mismatch logs"
 fi
 mpan_log "Step 1 OK: ZHA rejected channel 20 (exit=${MISMATCH_EXIT}); verifying ${OTBR_ALIAS} leader intact..."
 assert_leader_ch15

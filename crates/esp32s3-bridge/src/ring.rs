@@ -282,7 +282,11 @@ impl<const N: usize> SpscRing<N> {
         if N == 0 {
             return 100;
         }
-        (((self.len() as u128) * 100) / (N as u128)).min(100) as u8
+        if N <= usize::MAX / 100 {
+            ((self.len() * 100) / N).min(100) as u8
+        } else {
+            (((self.len() as u128) * 100) / (N as u128)).min(100) as u8
+        }
     }
 
     /// Resets the ring buffer with exclusive access, clearing contents and peak telemetry.
@@ -2006,5 +2010,97 @@ mod tests {
         run_multithreaded_spsc_flush_and_retry_torture::<17>(8_000);
         run_multithreaded_spsc_flush_and_retry_torture::<63>(8_000);
         run_multithreaded_spsc_flush_and_retry_torture::<64>(8_000);
+    }
+
+    #[test]
+    fn degenerate_capacities_and_error_paths() {
+        // 1. SpscRing::<0>
+        let mut ring0: SpscRing<0> = SpscRing::new();
+        assert_eq!(ring0.capacity(), 0);
+        assert_eq!(ring0.high_water_threshold(), 0);
+        assert!(ring0.is_empty());
+        assert!(ring0.is_full());
+        assert_eq!(ring0.len(), 0);
+        assert_eq!(ring0.free(), 0);
+        assert_eq!(ring0.fill_percent(), 100);
+        assert!(!ring0.is_high_water());
+        assert_eq!(ring0.backpressure(), BackpressureState::Full);
+        assert_eq!(ring0.push_byte(0x42), Err(RingError::Full));
+        assert_eq!(ring0.push_slice(&[1]), Err(RingError::Full));
+        assert_eq!(ring0.push_slice(&[]), Ok(()));
+        assert_eq!(ring0.push_frame(&[]), Err(RingError::Full));
+        assert_eq!(ring0.pop_byte(), None);
+        let mut out = [0u8; 8];
+        assert_eq!(ring0.pop_slice(&mut out), 0);
+        assert_eq!(ring0.peek_frame_len(), None);
+        assert_eq!(ring0.peek_frame(&mut out), Err(RingError::Empty));
+        assert_eq!(ring0.pop_frame(&mut out), Err(RingError::Empty));
+        assert_eq!(ring0.discard_frame(), Err(RingError::Empty));
+        assert_eq!(ring0.try_pop_frame_with(|_, _| Ok::<(), ()>(())), Ok(None));
+        ring0.flush_consumer();
+        ring0.flush_consumer_to(0);
+
+        // 2. SpscRing::<1>
+        let ring1: SpscRing<1> = SpscRing::new();
+        assert_eq!(ring1.capacity(), 1);
+        assert_eq!(ring1.high_water_threshold(), 1);
+        assert_eq!(ring1.fill_percent(), 0);
+        assert_eq!(ring1.backpressure(), BackpressureState::Normal);
+        assert_eq!(ring1.push_frame(&[]), Err(RingError::Full));
+        assert_eq!(ring1.push_byte(0xAA), Ok(()));
+        assert_eq!(ring1.len(), 1);
+        assert!(ring1.is_full());
+        assert_eq!(ring1.fill_percent(), 100);
+        assert_eq!(ring1.backpressure(), BackpressureState::Full);
+        assert_eq!(ring1.push_byte(0xBB), Err(RingError::Full));
+        assert_eq!(ring1.pop_frame(&mut out), Err(RingError::Empty));
+        assert_eq!(ring1.pop_byte(), Some(0xAA));
+        assert!(ring1.is_empty());
+        assert_eq!(ring1.fill_percent(), 0);
+
+        // 3. with_high_water(0)
+        let ring_hw0: SpscRing<8> = SpscRing::with_high_water(0);
+        assert_eq!(ring_hw0.high_water_threshold(), 0);
+        assert!(ring_hw0.is_high_water());
+        assert_eq!(ring_hw0.backpressure(), BackpressureState::HighWater);
+        ring_hw0.push_slice(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert_eq!(ring_hw0.backpressure(), BackpressureState::Full);
+        assert_eq!(ring_hw0.fill_percent(), 100);
+
+        // 4. FrameTooLarge (> u16::MAX)
+        let mut ring_big: SpscRing<64> = SpscRing::new();
+        let oversized = vec![0x5Au8; (u16::MAX as usize) + 1];
+        assert_eq!(
+            ring_big.push_frame(&oversized),
+            Err(RingError::FrameTooLarge)
+        );
+        assert!(ring_big.is_empty());
+        {
+            let (mut prod, _cons) = ring_big.split();
+            assert_eq!(prod.push_frame(&oversized), Err(RingError::FrameTooLarge));
+            assert!(prod.is_empty());
+        }
+
+        // 5. Corrupted truncated length header (header claims 10 bytes, only 3 bytes present)
+        let mut ring_corrupt: SpscRing<16> = SpscRing::new();
+        ring_corrupt
+            .push_slice(&[10u8, 0u8, 0xAA, 0xBB, 0xCC])
+            .unwrap();
+        assert_eq!(ring_corrupt.peek_frame_len(), None);
+        assert_eq!(ring_corrupt.peek_frame(&mut out), Err(RingError::Corrupted));
+        assert_eq!(ring_corrupt.pop_frame(&mut out), Err(RingError::Corrupted));
+        assert_eq!(ring_corrupt.discard_frame(), Err(RingError::Corrupted));
+        assert_eq!(
+            ring_corrupt.try_pop_frame_with(|_, _| Ok::<(), ()>(())),
+            Ok(None)
+        );
+        {
+            let (_prod, mut cons) = ring_corrupt.split();
+            assert_eq!(cons.peek_frame_len(), None);
+            assert_eq!(cons.peek_frame(&mut out), Err(RingError::Corrupted));
+            assert_eq!(cons.pop_frame(&mut out), Err(RingError::Corrupted));
+            assert_eq!(cons.discard_frame(), Err(RingError::Corrupted));
+            assert_eq!(cons.try_pop_frame_with(|_, _| Ok::<(), ()>(())), Ok(None));
+        }
     }
 }

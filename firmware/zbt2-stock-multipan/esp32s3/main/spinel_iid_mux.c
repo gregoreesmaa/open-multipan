@@ -6,13 +6,16 @@
 
 #include <string.h>
 
-static bool hdlc_needs_escape(uint8_t b)
+/* 32-byte .rodata escape bitmap for 0x11, 0x13, 0x7D, 0x7E, 0xF8 */
+static const uint8_t k_hdlc_escape_bitmap[32] = {
+    [0x11U >> 3] = (uint8_t)((1U << (0x11U & 7U)) | (1U << (0x13U & 7U))),
+    [0x7DU >> 3] = (uint8_t)((1U << (0x7DU & 7U)) | (1U << (0x7EU & 7U))),
+    [0xF8U >> 3] = (uint8_t)(1U << (0xF8U & 7U)),
+};
+
+static inline bool hdlc_needs_escape(uint8_t b)
 {
-    return (b == SPINEL_HDLC_FLAG) ||
-           (b == SPINEL_HDLC_ESCAPE) ||
-           (b == SPINEL_HDLC_XON) ||
-           (b == SPINEL_HDLC_XOFF) ||
-           (b == SPINEL_HDLC_SPECIAL);
+    return (k_hdlc_escape_bitmap[b >> 3] & (uint8_t)(1U << (b & 7U))) != 0U;
 }
 
 static bool hdlc_append_escaped(uint8_t *out, size_t out_cap, size_t *pos, uint8_t b)
@@ -286,6 +289,44 @@ size_t spinel_hdlc_encode(
         return 0U;
     }
 
+    /* Unchecked fast-path when output buffer can hold worst-case 2x escaped frame + flags + FCS */
+    if (out_cap >= (2U + 2U * (len + SPINEL_HDLC_FCS_SIZE))) {
+        uint8_t *p = out;
+        *p++ = SPINEL_HDLC_FLAG;
+
+        uint16_t fcs = SPINEL_HDLC_CRC_INIT;
+        for (size_t i = 0U; i < len; i++) {
+            uint8_t b = payload[i];
+            fcs = (uint16_t)((fcs >> 8) ^ k_crc16_lut[(fcs ^ b) & 0xFFU]);
+            if (hdlc_needs_escape(b)) {
+                *p++ = SPINEL_HDLC_ESCAPE;
+                *p++ = (uint8_t)(b ^ SPINEL_HDLC_ESCAPE_XOR);
+            } else {
+                *p++ = b;
+            }
+        }
+
+        fcs = (uint16_t)(fcs ^ 0xFFFFU);
+        uint8_t fcs_lo = (uint8_t)(fcs & 0xFFU);
+        uint8_t fcs_hi = (uint8_t)((fcs >> 8) & 0xFFU);
+
+        if (hdlc_needs_escape(fcs_lo)) {
+            *p++ = SPINEL_HDLC_ESCAPE;
+            *p++ = (uint8_t)(fcs_lo ^ SPINEL_HDLC_ESCAPE_XOR);
+        } else {
+            *p++ = fcs_lo;
+        }
+        if (hdlc_needs_escape(fcs_hi)) {
+            *p++ = SPINEL_HDLC_ESCAPE;
+            *p++ = (uint8_t)(fcs_hi ^ SPINEL_HDLC_ESCAPE_XOR);
+        } else {
+            *p++ = fcs_hi;
+        }
+
+        *p++ = SPINEL_HDLC_FLAG;
+        return (size_t)(p - out);
+    }
+
     size_t pos = 0U;
     if (pos + 1U > out_cap) {
         return 0U;
@@ -295,7 +336,7 @@ size_t spinel_hdlc_encode(
     uint16_t fcs = SPINEL_HDLC_CRC_INIT;
     for (size_t i = 0U; i < len; i++) {
         uint8_t b = payload[i];
-        fcs = spinel_hdlc_crc16_update(fcs, b);
+        fcs = (uint16_t)((fcs >> 8) ^ k_crc16_lut[(fcs ^ b) & 0xFFU]);
         if (!hdlc_append_escaped(out, out_cap, &pos, b)) {
             return 0U;
         }

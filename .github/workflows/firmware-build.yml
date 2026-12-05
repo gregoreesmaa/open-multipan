@@ -7,6 +7,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -88,14 +92,21 @@ jobs:
                 exit 1
               fi
 
-              for req_sym in RAIL_ConfigTxPower RAIL_GetRxTimeFrameEndAlt RAIL_ConfigCal RAIL_Calibrate efr32_cryptoacc_aes128_ecb_encrypt_blocks sli_aes_crypt_ecb_radio; do
+              SE_MATCHES=$(printf "%s\n" "${NM_OUT}" | grep -E " [TtDdBbRrWw] .*sl_se_aes_crypt_ecb" || true)
+              if [[ -n "${SE_MATCHES}" ]]; then
+                echo "ERROR: Unexpected SE Manager AES (sl_se_aes_crypt_ecb) symbols found in ${ELF}:" >&2
+                echo "${SE_MATCHES}" >&2
+                exit 1
+              fi
+
+              for req_sym in RAIL_ConfigTxPower RAIL_GetRxTimeFrameEndAlt RAIL_ConfigCal RAIL_Calibrate efr32_cryptoacc_aes128_ecb_encrypt_blocks sli_aes_crypt_ecb_radio sl_device_init_emu; do
                 if ! printf "%s\n" "${NM_OUT}" | grep -E " [TtWw] ${req_sym}$" >/dev/null; then
                   echo "ERROR: Expected ${req_sym} symbol missing from ${ELF}" >&2
                   exit 1
                 fi
               done
 
-              echo "Verified: ${GBL} exists, 0 __rust_alloc, 0 nvm3_, 0 soft-AES fixslice, PA/Cal/FrameEnd/RADIOAES symbols present."
+              echo "Verified: ${GBL} exists, 0 __rust_alloc, 0 nvm3_, 0 soft-AES fixslice, 0 sl_se_, PA/Cal/FrameEnd/RADIOAES/EMU symbols present."
             '
 
       - name: Upload open_multipan_zbt2.gbl artifact
@@ -115,10 +126,11 @@ jobs:
 
       - name: Build and run host C99 spinel_iid_mux unit tests
         run: |
-          cc -std=c99 -Wall -Wextra -Werror -Wpedantic \
+          cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 \
             -Ifirmware/zbt2-stock-multipan/esp32s3/main \
             firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
             firmware/zbt2-stock-multipan/esp32s3/main/cmd_mode_parser.c \
+            firmware/zbt2-stock-multipan/esp32s3/main/bridge_ctrl_fsm.c \
             firmware/zbt2-stock-multipan/esp32s3/tests/test_spinel_iid_mux.c \
             -o /tmp/test_spinel_iid_mux
           /tmp/test_spinel_iid_mux

@@ -843,8 +843,8 @@ pub fn decrypt_nwk_frame_into(
 
     let src_ieee = aux
         .source_ieee
-        .or(header.src_ieee)
         .or(fallback_src_ieee)
+        .or(header.src_ieee)
         .ok_or(NwkError::MissingSourceIeee)?;
 
     out_plaintext[..ct_len].copy_from_slice(&frame_bytes[body_start..mic_start]);
@@ -920,8 +920,8 @@ pub fn decrypt_nwk_frame_with_cipher(
 
     let src_ieee = aux
         .source_ieee
-        .or(header.src_ieee)
         .or(fallback_src_ieee)
+        .or(header.src_ieee)
         .ok_or(NwkError::MissingSourceIeee)?;
 
     let mut aux_buf = [0u8; 14];

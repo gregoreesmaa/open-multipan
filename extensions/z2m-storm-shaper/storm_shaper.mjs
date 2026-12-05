@@ -75,7 +75,12 @@ export class StormShaperCore {
             setTimeout: timers.setTimeout.bind(timers),
             clearTimeout: timers.clearTimeout.bind(timers),
         };
-        this.logger = { ...NOOP_LOGGER, ...logger };
+        this.logger = {
+            debug: typeof logger?.debug === 'function' ? logger.debug.bind(logger) : NOOP_LOGGER.debug,
+            info: typeof logger?.info === 'function' ? logger.info.bind(logger) : NOOP_LOGGER.info,
+            warn: typeof logger?.warn === 'function' ? logger.warn.bind(logger) : NOOP_LOGGER.warn,
+            error: typeof logger?.error === 'function' ? logger.error.bind(logger) : NOOP_LOGGER.error,
+        };
 
         /** @type {Map<string, number>} */
         this._epochs = new Map();
@@ -88,6 +93,7 @@ export class StormShaperCore {
         this._coalesceTimer = null;
         /** @type {Map<string, ReturnType<typeof setTimeout>>} */
         this._deviceTimers = new Map();
+        this._flushing = false;
         this._stopped = false;
 
         this._stats = {
@@ -254,7 +260,8 @@ export class StormShaperCore {
     }
 
     async _flushBatch() {
-        if (this._stopped || this._pendingBatch.size === 0) return;
+        if (this._stopped || this._flushing || this._pendingBatch.size === 0) return;
+        this._flushing = true;
 
         const snapshot = [...this._pendingBatch.values()];
         this._pendingBatch.clear();
@@ -316,7 +323,10 @@ export class StormShaperCore {
                     }
                 }
 
-                const { selectedGroups, uncovered } = this._planGroupcasts(entries, excludedGroups);
+                const { selectedGroups, uncovered, knownMembersByGroup } = this._planGroupcasts(
+                    entries,
+                    excludedGroups,
+                );
 
                 for (const { groupId, members } of selectedGroups) {
                     if (this._stopped) return;
@@ -332,14 +342,11 @@ export class StormShaperCore {
                         (entry) => this._getEpoch(entry.deviceId) !== entry.epoch,
                     );
                     if (supersededInPass.length > 0 || this._pendingBatch.size > 0) {
-                        const groupMembers =
-                            typeof this.transport.getGroupMembers === 'function'
-                                ? this.transport.getGroupMembers(groupId)
-                                : null;
+                        const groupMembers = knownMembersByGroup.get(groupId) ?? null;
                         const hasSupersededInGroup = supersededInPass.some(
                             (entry) =>
                                 entry.groupIds.includes(groupId) ||
-                                (Array.isArray(groupMembers) && groupMembers.includes(entry.deviceId)),
+                                (groupMembers !== null && groupMembers.has(entry.deviceId)),
                         );
                         if (hasSupersededInGroup) {
                             uncovered.push(...activeMembers);
@@ -350,7 +357,7 @@ export class StormShaperCore {
                             if (
                                 pending.targetState !== targetState &&
                                 (pending.groupIds.includes(groupId) ||
-                                    (Array.isArray(groupMembers) && groupMembers.includes(pending.deviceId)))
+                                    (groupMembers !== null && groupMembers.has(pending.deviceId)))
                             ) {
                                 hasOppositePendingInGroup = true;
                                 break;
@@ -373,6 +380,10 @@ export class StormShaperCore {
         } finally {
             for (const entry of snapshot) {
                 this._releaseAsync(entry.deviceId);
+            }
+            this._flushing = false;
+            if (!this._stopped && this._pendingBatch.size > 0 && this._coalesceTimer === null) {
+                void this._flushBatch();
             }
         }
     }
@@ -398,11 +409,14 @@ export class StormShaperCore {
             }
         }
 
-        /** @type {Map<string, string[] | undefined>} */
+        /** @type {Map<string, Set<string>>} */
         const knownMembersByGroup = new Map();
         if (typeof this.transport.getGroupMembers === 'function') {
             for (const groupId of candidates.keys()) {
-                knownMembersByGroup.set(groupId, this.transport.getGroupMembers(groupId));
+                const members = this.transport.getGroupMembers(groupId);
+                if (Array.isArray(members)) {
+                    knownMembersByGroup.set(groupId, new Set(members));
+                }
             }
         }
 
@@ -423,13 +437,19 @@ export class StormShaperCore {
                 const knownMembers = knownMembersByGroup.get(groupId);
 
                 if (this.config.requireFullGroupMatch) {
-                    if (!Array.isArray(knownMembers) || knownMembers.length === 0) continue;
+                    if (!knownMembers || knownMembers.size === 0) continue;
                     const eligibleIds = new Set(eligible.map((e) => e.deviceId));
-                    const allPresent = knownMembers.every((id) => eligibleIds.has(id));
+                    let allPresent = true;
+                    for (const id of knownMembers) {
+                        if (!eligibleIds.has(id)) {
+                            allPresent = false;
+                            break;
+                        }
+                    }
                     if (!allPresent) continue;
                 }
 
-                const totalSize = Array.isArray(knownMembers) ? knownMembers.length : eligible.length;
+                const totalSize = knownMembers ? knownMembers.size : eligible.length;
                 const isBetter =
                     eligible.length > bestMembers.length ||
                     (eligible.length === bestMembers.length && totalSize < bestTotalSize) ||
@@ -453,7 +473,7 @@ export class StormShaperCore {
         }
 
         const uncovered = entries.filter((e) => uncoveredSet.has(e.deviceId));
-        return { selectedGroups, uncovered };
+        return { selectedGroups, uncovered, knownMembersByGroup };
     }
 
     /**
@@ -636,6 +656,7 @@ export class StormShaperExtension {
 
         this._boundOnMQTTMessage = (data) => this._onMQTTMessage(data);
         this._boundInvalidateTopologyCache = () => this._invalidateTopologyCache();
+        this._boundOnEntityLifecycleEvent = (data) => this._onEntityLifecycleEvent(data);
         this._originalEmitMQTTMessage = null;
         this._wrappedEmitMQTTMessage = null;
         this._hadOwnEmitMQTTMessage = false;
@@ -664,16 +685,16 @@ export class StormShaperExtension {
             this.eventBus.onGroupMembersChanged(this, this._boundInvalidateTopologyCache);
         }
         if (typeof this.eventBus?.onEntityRenamed === 'function') {
-            this.eventBus.onEntityRenamed(this, this._boundInvalidateTopologyCache);
+            this.eventBus.onEntityRenamed(this, this._boundOnEntityLifecycleEvent);
         }
         if (typeof this.eventBus?.onEntityRemoved === 'function') {
-            this.eventBus.onEntityRemoved(this, this._boundInvalidateTopologyCache);
+            this.eventBus.onEntityRemoved(this, this._boundOnEntityLifecycleEvent);
         }
         if (typeof this.eventBus?.onDeviceLeave === 'function') {
-            this.eventBus.onDeviceLeave(this, this._boundInvalidateTopologyCache);
+            this.eventBus.onDeviceLeave(this, this._boundOnEntityLifecycleEvent);
         }
         if (typeof this.eventBus?.onDeviceRemoved === 'function') {
-            this.eventBus.onDeviceRemoved(this, this._boundInvalidateTopologyCache);
+            this.eventBus.onDeviceRemoved(this, this._boundOnEntityLifecycleEvent);
         }
 
         if (typeof this.eventBus?.emitMQTTMessage === 'function') {
@@ -789,7 +810,7 @@ export class StormShaperExtension {
 
         // If a direct group command arrives, supersede any pending per-member verifications.
         if (this._isGroupEntity(entity)) {
-            const members = this._getGroupMembers(entityName) ?? [];
+            const members = this._getGroupMembers(entity.name ?? entityName) ?? [];
             for (const memberId of members) {
                 this.core.supersede(memberId);
             }
@@ -879,6 +900,14 @@ export class StormShaperExtension {
 
     _invalidateTopologyCache() {
         this._topologyCache = null;
+    }
+
+    _onEntityLifecycleEvent(data) {
+        this._invalidateTopologyCache();
+        const name = data?.from ?? data?.entity?.name ?? data?.name;
+        if (typeof name === 'string') {
+            this.core.supersede(name);
+        }
     }
 
     _getTopologyCache() {
@@ -1014,19 +1043,19 @@ export class StormShaperExtension {
         const members = group?.zh?.members ?? group?.members;
         if (!Array.isArray(members)) return undefined;
 
-        const names = [];
+        const names = new Set();
         for (const m of members) {
             const ieee = m?.getDevice?.()?.ieeeAddr ?? m?.deviceIeeeAddress ?? m?.ieeeAddr;
             if (ieee && typeof this.zigbee?.resolveEntity === 'function') {
                 const dev = this.zigbee.resolveEntity(ieee);
                 if (dev?.name) {
-                    names.push(dev.name);
+                    names.add(dev.name);
                     continue;
                 }
             }
-            if (m?.name) names.push(m.name);
+            if (m?.name) names.add(m.name);
         }
-        return names;
+        return [...names];
     }
 
     async _sendGroupcast(groupId, targetState) {

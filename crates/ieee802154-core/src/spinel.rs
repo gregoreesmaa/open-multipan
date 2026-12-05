@@ -131,6 +131,8 @@ pub enum SpinelCmd {
     PropValueInsert = 4,
     PropValueRemove = 5,
     PropValueIs = 6,
+    PropValueInserted = 7,
+    PropValueRemoved = 8,
     /// Vendor command (`0x3C00` range) to soft-reset a single IID without resetting the other stack.
     SoftResetIid = 0x3C00,
 }
@@ -144,9 +146,15 @@ impl SpinelCmd {
             4 => Ok(Self::PropValueInsert),
             5 => Ok(Self::PropValueRemove),
             6 => Ok(Self::PropValueIs),
+            7 => Ok(Self::PropValueInserted),
+            8 => Ok(Self::PropValueRemoved),
             0x3C00 => Ok(Self::SoftResetIid),
             _ => Err(SpinelError::UnknownCmd(v)),
         }
+    }
+
+    pub const fn to_u32(self) -> u32 {
+        self as u32
     }
 
     /// Whether this command is followed by a Spinel property ID.
@@ -158,6 +166,8 @@ impl SpinelCmd {
                 | Self::PropValueInsert
                 | Self::PropValueRemove
                 | Self::PropValueIs
+                | Self::PropValueInserted
+                | Self::PropValueRemoved
         )
     }
 }
@@ -1581,6 +1591,8 @@ mod tests {
             SpinelCmd::PropValueInsert,
             SpinelCmd::PropValueRemove,
             SpinelCmd::PropValueIs,
+            SpinelCmd::PropValueInserted,
+            SpinelCmd::PropValueRemoved,
         ] {
             let bad = SpinelFrame {
                 header: SpinelHeader::new(Iid::Thread, 1),
@@ -1667,8 +1679,8 @@ mod tests {
             Err(SpinelError::UnknownCmd(0))
         );
         assert_eq!(
-            decode_spinel_frame(&[0x81, 0x07]),
-            Err(SpinelError::UnknownCmd(7))
+            decode_spinel_frame(&[0x81, 0x09]),
+            Err(SpinelError::UnknownCmd(9))
         );
         assert_eq!(
             decode_spinel_frame(&[0x82, 0x81, 0x78]),
@@ -1744,6 +1756,8 @@ mod tests {
             SpinelCmd::PropValueInsert,
             SpinelCmd::PropValueRemove,
             SpinelCmd::PropValueIs,
+            SpinelCmd::PropValueInserted,
+            SpinelCmd::PropValueRemoved,
             SpinelCmd::SoftResetIid,
         ];
         let known_props = [
@@ -1850,5 +1864,117 @@ mod tests {
             assert_eq!(prop.to_u32(), id);
             assert_eq!(SpinelProp::from_u32(id), prop);
         }
+    }
+
+    #[test]
+    fn spinel_cmd_inserted_removed_roundtrip() {
+        for (cmd, id) in [
+            (SpinelCmd::PropValueInserted, 7u32),
+            (SpinelCmd::PropValueRemoved, 8u32),
+        ] {
+            assert_eq!(cmd.to_u32(), id);
+            assert_eq!(SpinelCmd::from_u32(id), Ok(cmd));
+            assert!(cmd.has_prop());
+
+            let frame = SpinelFrame {
+                header: SpinelHeader::new(Iid::Thread, 3),
+                cmd,
+                prop: Some(SpinelProp::MacSrcMatchShortEntries),
+                payload: &[0x34, 0x12],
+            };
+            let mut buf = [0u8; 32];
+            let n = encode_spinel_frame(&frame, &mut buf).unwrap();
+            assert_eq!(decode_spinel_frame(&buf[..n]).unwrap(), frame);
+        }
+    }
+
+    #[test]
+    fn stream_raw_rx_edge_cases_and_legacy_variants() {
+        let psdu = [0x41u8, 0x88, 0x01, 0xCD, 0xAB];
+        let mut buf = [0u8; 64];
+
+        // 1. rx_error >= 128 encodes as 2-byte uint21 and roundtrips cleanly.
+        let high_err_meta = StreamRawRxMeta {
+            rssi: -62,
+            noise_floor: -95,
+            flags: SPINEL_MD_FLAG_ACKED_FP | SPINEL_MD_FLAG_ACKED_SEC,
+            channel: 15,
+            lqi: 240,
+            timestamp_us: 0x0102_0304_0506_0708,
+            rx_error: 200,
+            ack_key_id: 5,
+            ack_frame_counter: 0xDEAD_BEEF,
+        };
+        let n = encode_stream_raw_rx(&psdu, &high_err_meta, &mut buf).unwrap();
+        // 2-byte uint21 adds 1 byte over STREAM_RAW_RX_META_OVERHEAD.
+        assert_eq!(n, psdu.len() + STREAM_RAW_RX_META_OVERHEAD + 1);
+        let (dec_psdu, dec_meta) = decode_stream_raw_rx(&buf[..n]).unwrap();
+        assert_eq!(dec_psdu, &psdu);
+        assert_eq!(dec_meta, high_err_meta);
+
+        // 2. struct_len > 10 (extra trailing bytes in t(C C X)) and ack_len > 5 (extra bytes in t(C L)).
+        let mut wire = [0u8; 64];
+        let mut pos = 0;
+        wire[pos..pos + 2].copy_from_slice(&(psdu.len() as u16).to_le_bytes());
+        pos += 2;
+        wire[pos..pos + psdu.len()].copy_from_slice(&psdu);
+        pos += psdu.len();
+        wire[pos] = (-50i8) as u8;
+        wire[pos + 1] = (-90i8) as u8;
+        wire[pos + 2..pos + 4].copy_from_slice(&SPINEL_MD_FLAG_ACKED_SEC.to_le_bytes());
+        // struct_len = 13 (10 standard bytes + 3 future extension bytes)
+        wire[pos + 4..pos + 6].copy_from_slice(&13u16.to_le_bytes());
+        pos += 6;
+        wire[pos] = 20; // channel
+        wire[pos + 1] = 200; // lqi
+        wire[pos + 2..pos + 10].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        wire[pos + 10..pos + 13].copy_from_slice(&[0xAA, 0xBB, 0xCC]); // extra struct bytes
+        pos += 13;
+        // t(i): vlen = 1, rx_error = 3
+        wire[pos..pos + 2].copy_from_slice(&1u16.to_le_bytes());
+        wire[pos + 2] = 3;
+        pos += 3;
+        // t(C L ...): ack_len = 8 (5 standard bytes + 3 future extension bytes)
+        wire[pos..pos + 2].copy_from_slice(&8u16.to_le_bytes());
+        wire[pos + 2] = 9; // ack_key_id
+        wire[pos + 3..pos + 7].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        wire[pos + 7..pos + 10].copy_from_slice(&[0xDD, 0xEE, 0xFF]);
+        pos += 10;
+
+        let (p_ext, m_ext) = decode_stream_raw_rx(&wire[..pos]).unwrap();
+        assert_eq!(p_ext, &psdu);
+        assert_eq!(m_ext.rssi, -50);
+        assert_eq!(m_ext.noise_floor, -90);
+        assert_eq!(m_ext.flags, SPINEL_MD_FLAG_ACKED_SEC);
+        assert_eq!(m_ext.channel, 20);
+        assert_eq!(m_ext.lqi, 200);
+        assert_eq!(m_ext.timestamp_us, 0x1122_3344_5566_7788);
+        assert_eq!(m_ext.rx_error, 3);
+        assert_eq!(m_ext.ack_key_id, 9);
+        assert_eq!(m_ext.ack_frame_counter, 0xCAFE_BABE);
+
+        // 3. Legacy frames omitting t(C L) only, and omitting both t(i) and t(C L).
+        let base_end = 2 + psdu.len() + 6 + 13; // right after t(C C X)
+        let after_v_end = base_end + 3; // right after t(i)
+        let (p_no_ack, m_no_ack) = decode_stream_raw_rx(&wire[..after_v_end]).unwrap();
+        assert_eq!(p_no_ack, &psdu);
+        assert_eq!(m_no_ack.rx_error, 3);
+        assert_eq!(m_no_ack.ack_key_id, 0);
+        assert_eq!(m_no_ack.ack_frame_counter, 0);
+
+        let (p_legacy, m_legacy) = decode_stream_raw_rx(&wire[..base_end]).unwrap();
+        assert_eq!(p_legacy, &psdu);
+        assert_eq!(m_legacy.rx_error, 0);
+        assert_eq!(m_legacy.ack_key_id, 0);
+        assert_eq!(m_legacy.ack_frame_counter, 0);
+
+        // 4. Malformed uint21 in t(i) returns InvalidUint21.
+        let mut bad_v = wire;
+        bad_v[base_end..base_end + 2].copy_from_slice(&3u16.to_le_bytes());
+        bad_v[base_end + 2..base_end + 5].copy_from_slice(&[0x80, 0x80, 0x80]);
+        assert_eq!(
+            decode_stream_raw_rx(&bad_v[..base_end + 5]),
+            Err(SpinelError::InvalidUint21)
+        );
     }
 }

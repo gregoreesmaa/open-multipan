@@ -1,13 +1,15 @@
 /*
- * Comprehensive C99 unit test suite for spinel_iid_mux and cmd_mode_parser.
+ * Comprehensive C99 unit test suite for spinel_iid_mux, cmd_mode_parser, and bridge_ctrl_fsm.
  *
  * Build & run on host:
- *   cc -std=c99 -Wall -Wextra -Werror -Wpedantic -I../main \
- *      test_spinel_iid_mux.c ../main/spinel_iid_mux.c ../main/cmd_mode_parser.c \
+ *   cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 -I../main \
+ *      test_spinel_iid_mux.c ../main/spinel_iid_mux.c \
+ *      ../main/cmd_mode_parser.c ../main/bridge_ctrl_fsm.c \
  *      -o test_spinel_iid_mux
  *   ./test_spinel_iid_mux
  */
 
+#include "bridge_ctrl_fsm.h"
 #include "cmd_mode_parser.h"
 #include "spinel_iid_mux.h"
 
@@ -1492,6 +1494,223 @@ static void test_cmd_mode_parser(void)
     ASSERT_EQ_U(p.pending, 0U);
 }
 
+static void test_bridge_ctrl_magic_baud_and_timeout(void)
+{
+    bridge_ctrl_fsm_t fsm;
+    bridge_ctrl_init(&fsm, BRIDGE_CTRL_DEFAULT_BAUD);
+
+    /* NULL and out-of-range interface safety */
+    bridge_ctrl_init(NULL, 460800U);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(NULL, 0U, 150U, 1000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 1U, 150U, 1000ULL), BRIDGE_ACT_NONE);
+
+    /* 1) Magic 150 -> 300 -> 1200 within 5s triggers command mode */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 1000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 1U);
+    ASSERT_TRUE(!fsm.cmd_mode_enabled);
+
+    /* Intervening OS default baudrate (e.g. 9600 / 115200) does not break sequence */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 9600U, 1500000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 1U);
+
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 2000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 2U);
+
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 115200U, 3000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 2U);
+
+    /* Exact 5.0s boundary (6000000 - 1000000 == 5000000) still succeeds */
+    uint32_t act = bridge_ctrl_on_line_coding(&fsm, 0U, 1200U, 6000000ULL);
+    ASSERT_EQ_U(act, BRIDGE_ACT_ENTER_CMD_MODE | BRIDGE_ACT_RESET_CMD_PARSER);
+    ASSERT_TRUE(fsm.cmd_mode_enabled);
+    ASSERT_EQ_U(fsm.magic_stage, 0U);
+
+    /* Exit command mode */
+    ASSERT_EQ_U(bridge_ctrl_exit_cmd_mode(&fsm), BRIDGE_ACT_RESET_CMD_PARSER);
+    ASSERT_TRUE(!fsm.cmd_mode_enabled);
+
+    /* 2) >5s timeout resets stage so late 1200 does NOT trigger */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 10000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 11000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 2U);
+
+    /* 5s + 1us later: times out and resets stage to 0 */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 1200U, 15000001ULL), BRIDGE_ACT_NONE);
+    ASSERT_TRUE(!fsm.cmd_mode_enabled);
+    ASSERT_EQ_U(fsm.magic_stage, 0U);
+
+    /* Fresh 150 immediately after timeout starts a new sequence cleanly */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 15000002ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 1U);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 16000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(
+        bridge_ctrl_on_line_coding(&fsm, 0U, 1200U, 17000000ULL),
+        BRIDGE_ACT_ENTER_CMD_MODE | BRIDGE_ACT_RESET_CMD_PARSER
+    );
+    ASSERT_TRUE(fsm.cmd_mode_enabled);
+}
+
+static void test_bridge_ctrl_boot_auto_exit(void)
+{
+    bridge_ctrl_fsm_t fsm;
+    bridge_ctrl_init(&fsm, 0U); /* 0 falls back to BRIDGE_CTRL_DEFAULT_BAUD (460800) */
+    ASSERT_EQ_U(fsm.default_baud, 460800U);
+
+    /* Normal mode: 115200 and 460800 are ignored (UART stays locked at 460800) */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 115200U, 1000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 460800U, 2000ULL), BRIDGE_ACT_NONE);
+
+    /* Enter MG24 bootloader ('bz') */
+    uint32_t act = bridge_ctrl_enter_boot(&fsm);
+    ASSERT_EQ_U(act, BRIDGE_ACT_RESET_CMD_PARSER);
+    ASSERT_TRUE(fsm.in_boot);
+    ASSERT_TRUE(!fsm.cmd_mode_enabled);
+
+    /* 115200 in boot mode applies UART line coding and stays in_boot */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 115200U, 3000ULL), BRIDGE_ACT_APPLY_UART_CODING);
+    ASSERT_TRUE(fsm.in_boot);
+
+    /* CDC 1 line coding in boot mode is ignored */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 1U, 460800U, 4000ULL), BRIDGE_ACT_NONE);
+    ASSERT_TRUE(fsm.in_boot);
+
+    /* CDC 0 set to 460800 in boot mode auto-exits to MultiPAN and resets all decoders */
+    act = bridge_ctrl_on_line_coding(&fsm, 0U, 460800U, 5000ULL);
+    ASSERT_EQ_U(
+        act,
+        BRIDGE_ACT_EXIT_BOOT_TO_MULTIPAN |
+        BRIDGE_ACT_RESET_CDC0_DECODER |
+        BRIDGE_ACT_RESET_CDC1_DECODER |
+        BRIDGE_ACT_RESET_UART_DECODER
+    );
+    ASSERT_TRUE(!fsm.in_boot);
+
+    /* Explicit exit_boot ('rz') also clears in_boot and resets decoders + cmd parser */
+    bridge_ctrl_enter_boot(&fsm);
+    ASSERT_TRUE(fsm.in_boot);
+    act = bridge_ctrl_exit_boot(&fsm);
+    ASSERT_EQ_U(
+        act,
+        BRIDGE_ACT_EXIT_BOOT_TO_MULTIPAN |
+        BRIDGE_ACT_RESET_CDC0_DECODER |
+        BRIDGE_ACT_RESET_CDC1_DECODER |
+        BRIDGE_ACT_RESET_UART_DECODER |
+        BRIDGE_ACT_RESET_CMD_PARSER
+    );
+    ASSERT_TRUE(!fsm.in_boot);
+}
+
+static void test_bridge_ctrl_dtr_and_umount(void)
+{
+    bridge_ctrl_fsm_t fsm;
+    bridge_ctrl_init(&fsm, BRIDGE_CTRL_DEFAULT_BAUD);
+
+    /* NULL and out-of-range checks */
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(NULL, 0U, false), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 2U, false), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_umount(NULL), BRIDGE_ACT_NONE);
+
+    /* 1) Normal mode: DTR 0->1 does nothing; DTR 1->0 clears TX + resets decoder (+ Zigbee RESET_STACK on CDC 1) */
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 0U, true), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(
+        bridge_ctrl_on_line_state(&fsm, 0U, false),
+        BRIDGE_ACT_CLEAR_USB_TX | BRIDGE_ACT_RESET_CDC0_DECODER
+    );
+    /* Repeated DTR=0 does not re-fire */
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 0U, false), BRIDGE_ACT_NONE);
+
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 1U, true), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(
+        bridge_ctrl_on_line_state(&fsm, 1U, false),
+        BRIDGE_ACT_CLEAR_USB_TX | BRIDGE_ACT_RESET_CDC1_DECODER | BRIDGE_ACT_INJECT_ZIGBEE_RESET
+    );
+
+    /* 2) Command mode: CDC 0 DTR 1->0 MUST suppress CLEAR_USB_TX so "cmd> " is never wiped! */
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 0U, true), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 1U, true), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 100ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 200ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(
+        bridge_ctrl_on_line_coding(&fsm, 0U, 1200U, 300ULL),
+        BRIDGE_ACT_ENTER_CMD_MODE | BRIDGE_ACT_RESET_CMD_PARSER
+    );
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 0U, false), BRIDGE_ACT_NONE);
+    /* Meanwhile CDC 1 is still in normal MultiPAN mode (in_boot == false) */
+    ASSERT_EQ_U(
+        bridge_ctrl_on_line_state(&fsm, 1U, false),
+        BRIDGE_ACT_CLEAR_USB_TX | BRIDGE_ACT_RESET_CDC1_DECODER | BRIDGE_ACT_INJECT_ZIGBEE_RESET
+    );
+
+    /* 3) Bootloader mode: CDC 0 DTR 1->0 MUST suppress CLEAR_USB_TX so Gecko banner is never wiped;
+     *    CDC 1 DTR 1->0 clears stale TX but does NOT inject RESET_STACK while MG24 is in bootloader. */
+    bridge_ctrl_enter_boot(&fsm);
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 0U, true), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 0U, false), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 1U, true), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 1U, false), BRIDGE_ACT_CLEAR_USB_TX);
+    bridge_ctrl_exit_boot(&fsm);
+
+    /* 4) on_umount clears prev_dtr[0..1], cmd_mode_enabled, magic_stage, and signals decoder + parser reset */
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 0U, true), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 1U, true), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 1000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 2000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(
+        bridge_ctrl_on_line_coding(&fsm, 0U, 1200U, 3000ULL),
+        BRIDGE_ACT_ENTER_CMD_MODE | BRIDGE_ACT_RESET_CMD_PARSER
+    );
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 4000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 1U);
+
+    uint32_t act = bridge_ctrl_on_umount(&fsm);
+    ASSERT_EQ_U(
+        act,
+        BRIDGE_ACT_RESET_CDC0_DECODER |
+        BRIDGE_ACT_RESET_CDC1_DECODER |
+        BRIDGE_ACT_RESET_CMD_PARSER
+    );
+    ASSERT_TRUE(!fsm.cdc_prev_dtr[0]);
+    ASSERT_TRUE(!fsm.cdc_prev_dtr[1]);
+    ASSERT_TRUE(!fsm.cmd_mode_enabled);
+    ASSERT_EQ_U(fsm.magic_stage, 0U);
+
+    /* Post-remount DTR=0 MUST NOT fire spurious DTR-fall or Zigbee RESET_STACK */
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 0U, false), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 1U, false), BRIDGE_ACT_NONE);
+}
+
+static void test_bridge_ctrl_host_ready(void)
+{
+    bridge_ctrl_fsm_t fsm;
+    bridge_ctrl_init(&fsm, BRIDGE_CTRL_DEFAULT_BAUD);
+
+    /* NULL and out-of-range safety */
+    ASSERT_TRUE(!bridge_ctrl_host_ready(NULL, 0U, true, true));
+    ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 2U, true, true));
+
+    /* Normal mode: both CDC 0 and CDC 1 gate on `connected` (DTR) */
+    ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 0U, false, true));
+    ASSERT_TRUE(bridge_ctrl_host_ready(&fsm, 0U, true, false));
+    ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 1U, false, true));
+    ASSERT_TRUE(bridge_ctrl_host_ready(&fsm, 1U, true, false));
+
+    /* Command mode: CDC 0 gates on `ready` (even when DTR=0), CDC 1 still gates on `connected` */
+    bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 100ULL);
+    bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 200ULL);
+    bridge_ctrl_on_line_coding(&fsm, 0U, 1200U, 300ULL);
+    ASSERT_TRUE(bridge_ctrl_host_ready(&fsm, 0U, false, true));
+    ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 0U, true, false));
+    ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 1U, false, true));
+    ASSERT_TRUE(bridge_ctrl_host_ready(&fsm, 1U, true, false));
+
+    /* Bootloader mode: CDC 0 gates on `ready`, CDC 1 still gates on `connected` */
+    bridge_ctrl_enter_boot(&fsm);
+    ASSERT_TRUE(bridge_ctrl_host_ready(&fsm, 0U, false, true));
+    ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 0U, true, false));
+    ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 1U, false, true));
+    ASSERT_TRUE(bridge_ctrl_host_ready(&fsm, 1U, true, false));
+}
+
 int main(void)
 {
     RUN_TEST(test_crc16_lut_matches_bitwise_reference);
@@ -1509,6 +1728,10 @@ int main(void)
     RUN_TEST(test_rcp_to_host_demux_and_stripping);
     RUN_TEST(test_dtr_reset_stack_builder);
     RUN_TEST(test_cmd_mode_parser);
+    RUN_TEST(test_bridge_ctrl_magic_baud_and_timeout);
+    RUN_TEST(test_bridge_ctrl_boot_auto_exit);
+    RUN_TEST(test_bridge_ctrl_dtr_and_umount);
+    RUN_TEST(test_bridge_ctrl_host_ready);
     RUN_TEST(test_10k_dual_stack_chaos_simulation);
 
     printf("\nSummary: %d/%d tests passed\n", g_tests_run - g_tests_failed, g_tests_run);

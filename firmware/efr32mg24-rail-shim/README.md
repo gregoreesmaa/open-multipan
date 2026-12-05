@@ -7,7 +7,7 @@ This directory bridges Silicon Labs' **EFR32MG24** (Cortex-M33, `thumbv8m.main-n
 | File | Role |
 |---|---|
 | `include/rail_hal_shim.h` | C99 ABI contract mapping 1-to-1 to `multipan_rcp::RadioHal`, `HalError`, `CsmaParams`, and hardware AES-128-ECB |
-| `src/rail_hal_shim.c` | Silicon Labs Simplicity SDK / Gecko SDK (`rail.h`, `rail_ieee802154.h`, `sl_se_manager_cipher.h`) implementation |
+| `src/rail_hal_shim.c` | Silicon Labs Simplicity SDK / Gecko SDK (`rail.h`, `rail_ieee802154.h`, `sli_protocol_crypto.h`) implementation |
 | `src/lib.rs` | `#![no_std]` Rust FFI wrapper providing `Efr32RailHal` (`impl RadioHal`), `Efr32CryptoAccAes` (`impl Aes128BlockCipher`), and RAIL ISR trampolines into `MultipanRcp` |
 
 ## Why RAIL Auto-ACK & Address Filtering Are Disabled
@@ -20,13 +20,13 @@ Stock Silicon Labs MultiPAN firmware relies on RAIL's internal 16–32 entry har
 2. **`RAIL_EVENT_RX_FIFO_ALMOST_FULL`** (24-byte `BCMATCH` threshold) peeks the PHR + MHR prefix while the frame payload is still on the air and calls `MultipanRcp::on_header_prefix`, which performs O(1) lookup in `SourceMatchTable<256>` and pre-builds the 5-byte Imm-Ack or encrypted Thread 2015 Enh-Ack (with CSL IE).
 3. **`RAIL_EVENT_RX_PACKET_RECEIVED`** extracts the hardware `RAIL_PACKET_TIME_AT_PACKET_END` timestamp (`rx_end_us`) and calls `MultipanRcp::on_frame_received`, which verifies the trailing 2-byte FCS-16 and schedules `RadioHal::transmit_at(rx_end_us + 192, plan.ack_bytes())` via `RAIL_StartScheduledTx`.
 4. **Atomic CCA + TX:** `Efr32RailHal::transmit_with_cca` overrides the default fallback with `RAIL_StartCcaCsmaTx` / `RAIL_StartScheduledCcaCsmaTx`, eliminating software TOCTOU between CCA and TX ramp-up.
-5. **Hardware AES-128-ECB (`Efr32CryptoAccAes`):** Implements `ieee802154_core::aes_ccm::Aes128BlockCipher` (including batched 2-block `encrypt_two_blocks`) over `sl_se_aes_crypt_ecb` so Enh-Ack CCM\* authentication finishes well inside `MAX_ACK_GEN_BUDGET_US = 152` µs (leaving 40 µs for RX→TX synthesizer ramp inside the 192 µs `aTurnaroundTime` window).
+5. **Hardware AES-128-ECB (`Efr32CryptoAccAes`):** Implements `ieee802154_core::aes_ccm::Aes128BlockCipher` over `sli_aes_crypt_ecb_radio` so Enh-Ack CCM\* authentication finishes well inside `MAX_ACK_GEN_BUDGET_US = 152` µs (leaving 40 µs for RX→TX synthesizer ramp inside the 192 µs `aTurnaroundTime` window).
 
 ## Integrating with Simplicity SDK / Gecko SDK
 
-1. Generate a minimal EFR32MG24B210F1536IM48 platform project with Simplicity Studio / `slc` containing:
+1. Generate a minimal EFR32MG24A420F1536IM40 platform project with Simplicity Studio / `slc` containing:
    - `rail_lib_singleprotocol` (2.4 GHz IEEE 802.15.4)
-   - `se_manager` (CRYPTOACC / Secure Element AES-ECB)
+   - `sli_protocol_crypto` (direct-MMIO RADIOAES) + `rail_util_pa` (`SL_RAIL_UTIL_PA_VOLTAGE_MV = 3300`)
    - `emlib_core` + EUSART DMA (for the HDLC-Lite Spinel link to the ESP32-S3 bridge)
 2. Compile `src/rail_hal_shim.c` with `-DEFR32MG24_GSDK_PRESENT` and link it as a static library (`librail_hal_shim.a`) alongside `librail_efr32xg24`.
 3. Build your board crate for `thumbv8m.main-none-eabihf` depending on `multipan-rcp` (`default-features = false`), `ieee802154-core` (`default-features = false`), and this crate.

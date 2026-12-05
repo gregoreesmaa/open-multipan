@@ -557,6 +557,18 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         x
     }
 
+    /// Returns `true` if the target bounded TX queue for `(iid, priority)` has capacity
+    /// for at least one more frame.
+    #[inline]
+    pub const fn has_space(&self, iid: Iid, priority: TxPriority) -> bool {
+        match (iid, priority) {
+            (Iid::Thread, TxPriority::High) => self.thread_high.len() < QCAP,
+            (Iid::Thread, TxPriority::Normal) => self.thread_normal.len() < QCAP,
+            (Iid::Zigbee, _) => self.zigbee_normal.len() < QCAP,
+            _ => false,
+        }
+    }
+
     /// Enqueues a TX request into the bounded queue for `req.iid` and `req.priority`.
     pub fn enqueue(&mut self, req: TxRequest) -> Result<(), ArbiterError> {
         if req.len == 0 {

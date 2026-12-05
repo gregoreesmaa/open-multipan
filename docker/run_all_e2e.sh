@@ -54,6 +54,9 @@ run_suite "4-Container Mesh + SED + PCAP" "run_mesh_sed_e2e.sh" || true
 run_suite "Thread Leader Failover + SED" "run_leader_failover_e2e.sh" || true
 run_suite "5-Container Real-World Chaos" "run_realworld_chaos_e2e.sh" || true
 run_suite "PHY-Faulted Drift + ACK Drop" "run_phy_fault_e2e.sh" || true
+if [[ "${INCLUDE_ZHA:-0}" == "1" ]]; then
+    run_suite "ZHA Dual-Host (OTBR + ZHA)" "run_zha_dual_host_e2e.sh" || true
+fi
 
 echo ""
 echo "================================================================"

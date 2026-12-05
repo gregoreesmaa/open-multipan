@@ -361,6 +361,39 @@ fn cbc_absorb_two_aad<C: Aes128BlockCipher>(
     cbc
 }
 
+/// Compute `(cbc_tag, s0)` for authenticated-only CCM* paths (`EncMic*` with empty payload,
+/// e.g. Thread Enh-Ack, or MIC-only levels `Mic32`/`Mic64`/`Mic128` where `a = aad || payload`).
+fn cbc_mac_auth_only<C: Aes128BlockCipher>(
+    cipher: &C,
+    a_base: [u8; 16],
+    aad: &[u8],
+    payload: &[u8],
+    sec_level: SecurityLevel,
+) -> ([u8; 16], [u8; 16]) {
+    let mic_len = sec_level.mic_len();
+    let has_aad = if sec_level.is_encrypted() {
+        !aad.is_empty()
+    } else {
+        !aad.is_empty() || !payload.is_empty()
+    };
+    let b0 = build_b0(a_base, has_aad, mic_len, 0);
+    let (mut cbc, s0) = encrypt_two_blocks_val(cipher, b0, a_base);
+    if sec_level.is_encrypted() {
+        if !aad.is_empty() {
+            cbc = cbc_absorb_aad_leave_last(cipher, cbc, aad);
+            cipher.encrypt_block(&mut cbc);
+        }
+    } else if has_aad {
+        if payload.is_empty() {
+            cbc = cbc_absorb_aad_leave_last(cipher, cbc, aad);
+            cipher.encrypt_block(&mut cbc);
+        } else {
+            cbc = cbc_absorb_two_aad(cipher, cbc, aad, payload);
+        }
+    }
+    (cbc, s0)
+}
+
 /// Write `mic_len` (`4`, `8`, or `16`) bytes of `tag ^ s0` directly into `mic_out`.
 #[inline(always)]
 fn write_mic(tag: &[u8; 16], s0: &[u8; 16], mic_len: usize, mic_out: &mut [u8]) {
@@ -462,7 +495,9 @@ pub fn ccm_star_encrypt_with_backend<C: Aes128BlockCipher>(
         let mut counter = 2u16;
         let mut rem = payload;
         while rem.len() > 16 {
-            let (chunk, next_rem) = rem.split_at_mut(16);
+            let Some((chunk, next_rem)) = rem.split_first_chunk_mut::<16>() else {
+                unreachable!()
+            };
             for i in 0..16 {
                 let pt = chunk[i];
                 cbc[i] ^= pt;
@@ -491,26 +526,7 @@ pub fn ccm_star_encrypt_with_backend<C: Aes128BlockCipher>(
     // Authenticated without encrypted payload (EncMic* with empty payload, e.g. Thread Enh-Ack,
     // or MIC-only levels Mic32/Mic64/Mic128).
     if mic_len > 0 {
-        let has_aad = if sec_level.is_encrypted() {
-            !aad.is_empty()
-        } else {
-            !aad.is_empty() || !payload.is_empty()
-        };
-        let b0 = build_b0(a_base, has_aad, mic_len, 0);
-        let (mut cbc, mut s0) = encrypt_two_blocks_val(cipher, b0, a_base);
-        if sec_level.is_encrypted() {
-            if !aad.is_empty() {
-                cbc = cbc_absorb_aad_leave_last(cipher, cbc, aad);
-                cipher.encrypt_block(&mut cbc);
-            }
-        } else if has_aad {
-            if payload.is_empty() {
-                cbc = cbc_absorb_aad_leave_last(cipher, cbc, aad);
-                cipher.encrypt_block(&mut cbc);
-            } else {
-                cbc = cbc_absorb_two_aad(cipher, cbc, aad, payload);
-            }
-        }
+        let (mut cbc, mut s0) = cbc_mac_auth_only(cipher, a_base, aad, payload, sec_level);
         write_mic(&cbc, &s0, mic_len, mic_out);
         cbc.zeroize();
         s0.zeroize();
@@ -613,7 +629,9 @@ pub fn ccm_star_decrypt_with_backend<C: Aes128BlockCipher>(
         let mut counter = 2u16;
         let mut rem = &mut payload[..];
         while rem.len() > 16 {
-            let (chunk, next_rem) = rem.split_at_mut(16);
+            let Some((chunk, next_rem)) = rem.split_first_chunk_mut::<16>() else {
+                unreachable!()
+            };
             for i in 0..16 {
                 let pt = chunk[i] ^ ks[i];
                 cbc[i] ^= pt;
@@ -644,26 +662,7 @@ pub fn ccm_star_decrypt_with_backend<C: Aes128BlockCipher>(
     }
 
     if mic_len > 0 {
-        let has_aad = if sec_level.is_encrypted() {
-            !aad.is_empty()
-        } else {
-            !aad.is_empty() || !payload.is_empty()
-        };
-        let b0 = build_b0(a_base, has_aad, mic_len, 0);
-        let (mut cbc, mut s0) = encrypt_two_blocks_val(cipher, b0, a_base);
-        if sec_level.is_encrypted() {
-            if !aad.is_empty() {
-                cbc = cbc_absorb_aad_leave_last(cipher, cbc, aad);
-                cipher.encrypt_block(&mut cbc);
-            }
-        } else if has_aad {
-            if payload.is_empty() {
-                cbc = cbc_absorb_aad_leave_last(cipher, cbc, aad);
-                cipher.encrypt_block(&mut cbc);
-            } else {
-                cbc = cbc_absorb_two_aad(cipher, cbc, aad, payload);
-            }
-        }
+        let (mut cbc, mut s0) = cbc_mac_auth_only(cipher, a_base, aad, payload, sec_level);
         let ok = verify_mic_ct(&cbc, &s0, mic);
         cbc.zeroize();
         s0.zeroize();

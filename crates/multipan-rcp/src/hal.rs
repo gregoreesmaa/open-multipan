@@ -82,6 +82,14 @@ impl CsmaParams {
 ///   [`crate::MultipanRcp::poll_tx_with_spinel`], and [`RadioHal::poll_tx_complete`] for
 ///   asynchronous DMA TX completion polling.
 pub trait RadioHal {
+    /// Set to `true` when the transceiver hardware performs IEEE 802.15.4 FCS (CRC-16)
+    /// verification on RX and generation on TX automatically (e.g., ESP32-H2 / nRF54L15).
+    ///
+    /// When `true`, [`crate::MultipanRcp`] skips software FCS verification on RX (still
+    /// enforcing `raw_frame.len() >= 5`) and skips software FCS computation on TX (still
+    /// writing 2 trailing zero placeholder bytes so PSDU length stays intact for `load_tx_fifo`).
+    const HW_FCS: bool = false;
+
     /// Returns the monotonic hardware radio timer in microseconds.
     fn now_us(&self) -> u64;
 

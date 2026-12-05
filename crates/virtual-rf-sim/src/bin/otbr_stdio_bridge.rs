@@ -965,6 +965,7 @@ impl StdioBridgeState {
         }
     }
 
+    #[cfg(test)]
     fn poll_rcp_tx(&mut self) {
         self.poll_rcp_tx_with_hub(false);
     }
@@ -1096,7 +1097,7 @@ impl StdioBridgeState {
         self.drain_zigbee_rx_discard();
     }
 
-    fn inject_zigbee_chaos_cycle(&mut self, now_us: u64) {
+    fn inject_zigbee_chaos_cycle(&mut self, now_us: u64, rf_hub_active: bool) {
         self.chaos_cycles += 1;
         self.chaos_toggle_on = !self.chaos_toggle_on;
 
@@ -1120,7 +1121,7 @@ impl StdioBridgeState {
 
         // Pump Zigbee frames into the RCP & arbiter before simulating a host crash.
         self.pump_bridge_to_rcp();
-        self.poll_rcp_tx();
+        self.poll_rcp_tx_with_hub(rf_hub_active);
 
         // Simulate Zigbee host crash / USB CDC DTR drop -> injects SoftResetIid on IID 1 only.
         self.clear_pending_ack_wait(Iid::Zigbee);
@@ -1544,7 +1545,7 @@ fn main() -> ExitCode {
 
         if zigbee_tcp.is_none() && zigbee_chaos && last_chaos.elapsed() >= ZIGBEE_CHAOS_INTERVAL {
             last_chaos = Instant::now();
-            state.inject_zigbee_chaos_cycle(now_us);
+            state.inject_zigbee_chaos_cycle(now_us, rf_hub.is_some());
         }
 
         if let Some(ref mut tcp) = zigbee_tcp {
@@ -1679,7 +1680,7 @@ mod tests {
 
         // 3. Inject Zigbee chaos cycle (Init + 20-bulb Groupcast + DTR disconnect SoftResetIid).
         state.advance_clock(2_000_000);
-        state.inject_zigbee_chaos_cycle(2_000_000);
+        state.inject_zigbee_chaos_cycle(2_000_000, false);
         assert_eq!(state.chaos_cycles, 1);
         // Thread PAN config must remain completely untouched after Zigbee SoftResetIid!
         assert_eq!(state.rcp.pan_config(Iid::Thread).unwrap().pan_id, 0xB18F);
@@ -3161,6 +3162,187 @@ mod tests {
         assert!(
             state.rcp.hal().now_us() >= offset_us,
             "rcp.hal().now_us() must reflect offset_us immediately before any advance_clock_with_hub call"
+        );
+    }
+
+    #[test]
+    fn emit_tx_done_no_ack_encodes_6b_and_11b_header_updated_frames() {
+        let mut state = StdioBridgeState::new(false);
+        let mut boot = Vec::new();
+        state.drain_thread_stdout(&mut boot).unwrap();
+
+        // Case 1: header_updated == 0 -> exact 6-byte Spinel frame.
+        state.emit_tx_done_no_ack(PendingAckWait {
+            iid: Iid::Thread,
+            tid: 5,
+            dsn: 0x33,
+            header_updated: 0,
+            tx_key_id: 0xAA,
+            tx_frame_counter: 0x1122_3344,
+            deadline: Instant::now(),
+        });
+        let mut raw = Vec::new();
+        state.drain_thread_stdout(&mut raw).unwrap();
+        let frames = decode_all_hdlc(&raw);
+        assert_eq!(frames.len(), 1);
+        let f0 = &frames[0];
+        assert_eq!(
+            f0.len(),
+            6,
+            "header_updated==0 NO_ACK frame must be 6 bytes"
+        );
+        assert_eq!(f0[0], SpinelHeader::new(Iid::Thread, 5).to_byte());
+        assert_eq!(f0[1], SpinelCmd::PropValueIs as u8);
+        assert_eq!(f0[2], SpinelProp::LastStatus.to_u32() as u8);
+        assert_eq!(f0[3], SPINEL_STATUS_NO_ACK);
+        assert_eq!(f0[4], 0);
+        assert_eq!(f0[5], 0);
+
+        // Case 2: header_updated == 1 -> exact 11-byte Spinel frame with (key_id, fc) at offset 6.
+        let expected_fc = 0xDEAD_BEEFu32;
+        state.emit_tx_done_no_ack(PendingAckWait {
+            iid: Iid::Thread,
+            tid: 7,
+            dsn: 0x44,
+            header_updated: 1,
+            tx_key_id: 0x2A,
+            tx_frame_counter: expected_fc,
+            deadline: Instant::now(),
+        });
+        raw.clear();
+        state.drain_thread_stdout(&mut raw).unwrap();
+        let frames = decode_all_hdlc(&raw);
+        assert_eq!(frames.len(), 1);
+        let f1 = &frames[0];
+        assert_eq!(
+            f1.len(),
+            11,
+            "header_updated==1 NO_ACK frame must be 11 bytes"
+        );
+        assert_eq!(f1[0], SpinelHeader::new(Iid::Thread, 7).to_byte());
+        assert_eq!(f1[3], SPINEL_STATUS_NO_ACK);
+        assert_eq!(f1[4], 0);
+        assert_eq!(f1[5], 1);
+        assert_eq!(f1[6], 0x2A);
+        assert_eq!(&f1[7..11], &expected_fc.to_le_bytes());
+    }
+
+    #[test]
+    fn check_pending_ack_timeout_emits_spinel_status_no_ack() {
+        let mut state = StdioBridgeState::new(false);
+        let mut boot = Vec::new();
+        state.drain_thread_stdout(&mut boot).unwrap();
+
+        let slot = iid_idx(Iid::Thread).unwrap();
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(5))
+            .unwrap_or_else(Instant::now);
+        state.pending_ack_wait[slot] = Some(PendingAckWait {
+            iid: Iid::Thread,
+            tid: 9,
+            dsn: 0x77,
+            header_updated: 1,
+            tx_key_id: 0x05,
+            tx_frame_counter: 0x0102_0304,
+            deadline: expired,
+        });
+
+        state.check_pending_ack_timeout();
+        assert!(
+            state.pending_ack_wait[slot].is_none(),
+            "expired pending_ack_wait must be cleared on timeout"
+        );
+
+        let mut raw = Vec::new();
+        state.drain_thread_stdout(&mut raw).unwrap();
+        let frames = decode_all_hdlc(&raw);
+        assert_eq!(frames.len(), 1);
+        let decoded = decode_spinel_frame(&frames[0]).unwrap();
+        assert_eq!(decoded.header.iid, Iid::Thread);
+        assert_eq!(decoded.header.tid, 9);
+        assert_eq!(decoded.cmd, SpinelCmd::PropValueIs);
+        assert_eq!(decoded.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(decoded.payload[0], SPINEL_STATUS_NO_ACK);
+        assert_eq!(decoded.payload[2], 1);
+        assert_eq!(decoded.payload[3], 0x05);
+        assert_eq!(&decoded.payload[4..8], &0x0102_0304u32.to_le_bytes());
+    }
+
+    #[test]
+    fn emit_tx_done_with_ack_appends_security_meta_when_header_updated() {
+        let mut state = StdioBridgeState::new(false);
+        let mut boot = Vec::new();
+        state.drain_thread_stdout(&mut boot).unwrap();
+
+        // Build a valid 5-byte Imm-Ack with FramePending=1 (0x12).
+        let mut ack_psdu = [0x12u8, 0x00, 0x55, 0x00, 0x00];
+        let fcs = ieee802154_fcs(&ack_psdu[..3]).to_le_bytes();
+        ack_psdu[3] = fcs[0];
+        ack_psdu[4] = fcs[1];
+
+        let expected_key_id = 0x3Cu8;
+        let expected_fc = 0xCAFE_BABEu32;
+        state.emit_tx_done_with_ack(
+            PendingAckWait {
+                iid: Iid::Thread,
+                tid: 11,
+                dsn: 0x55,
+                header_updated: 1,
+                tx_key_id: expected_key_id,
+                tx_frame_counter: expected_fc,
+                deadline: Instant::now() + PENDING_ACK_TIMEOUT,
+            },
+            SHARED_CHANNEL,
+            RF_DEFAULT_RSSI,
+            &ack_psdu,
+            123_456,
+        );
+
+        let mut raw = Vec::new();
+        state.drain_thread_stdout(&mut raw).unwrap();
+        let frames = decode_all_hdlc(&raw);
+        assert_eq!(frames.len(), 1);
+        let f = &frames[0];
+        assert_eq!(f[0], SpinelHeader::new(Iid::Thread, 11).to_byte());
+        assert_eq!(f[1], SpinelCmd::PropValueIs as u8);
+        assert_eq!(f[2], SpinelProp::LastStatus.to_u32() as u8);
+        assert_eq!(f[3], SPINEL_STATUS_OK);
+        assert_eq!(f[4], 1, "frame_pending bit must mirror ACK FCF bit 4");
+        assert_eq!(f[5], 1, "header_updated byte must be 1");
+        assert!(f.len() >= 11);
+        assert_eq!(f[f.len() - 5], expected_key_id);
+        assert_eq!(&f[f.len() - 4..], &expected_fc.to_le_bytes());
+    }
+
+    #[test]
+    fn inject_zigbee_chaos_cycle_with_rf_hub_preserves_thread_pending_ack_wait() {
+        let mut state = StdioBridgeState::new(false);
+        let mut boot = Vec::new();
+        state.drain_thread_stdout(&mut boot).unwrap();
+
+        let thread_slot = iid_idx(Iid::Thread).unwrap();
+        let zigbee_slot = iid_idx(Iid::Zigbee).unwrap();
+        state.pending_ack_wait[thread_slot] = Some(PendingAckWait {
+            iid: Iid::Thread,
+            tid: 13,
+            dsn: 0x6E,
+            header_updated: 0,
+            tx_key_id: 0,
+            tx_frame_counter: 0,
+            deadline: Instant::now() + PENDING_ACK_TIMEOUT,
+        });
+
+        state.inject_zigbee_chaos_cycle(2_000_000, true);
+
+        let preserved = state.pending_ack_wait[thread_slot]
+            .as_ref()
+            .expect("Thread pending_ack_wait must be preserved across Zigbee chaos cycle");
+        assert_eq!(preserved.iid, Iid::Thread);
+        assert_eq!(preserved.tid, 13);
+        assert_eq!(preserved.dsn, 0x6E);
+        assert!(
+            state.pending_ack_wait[zigbee_slot].is_none(),
+            "Zigbee pending_ack_wait must be cleared by Zigbee disconnect in chaos cycle"
         );
     }
 }

@@ -43,11 +43,6 @@ start_zoh() {
     mpan_wait_log "$ZOH_CONT" "ZOH_READY" 30 || mpan_die "${ZOH_CONT} failed to reach ZOH_READY"
 }
 
-get_ipv6_rx_success() {
-    local container="$1"
-    mpan_otctl "$container" counters ipv6 | awk '/RxSuccess:/{print $2}' | head -n 1 | tr -d '[:space:]'
-}
-
 mpan_log "=== 4-Container Real-Home Mesh + SED + ZoH + Live PCAP E2E ==="
 mpan_ensure_network "$NET"
 

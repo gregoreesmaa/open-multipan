@@ -27,9 +27,10 @@ trap cleanup EXIT
 mpan_log "=== PHY-Faulted Thread 1.4 + SED + ZoH E2E (+-40ppm drift, 15% ACK drop, u32 wrap) ==="
 mpan_ensure_network "$NET"
 
-# u32::MAX - 15_000_000 = 4279967295 -> crosses u32 wraparound at t+15s during active SED join/pings.
+# u32::MAX - 10_000_000 = 4284967295 -> crosses u32 wraparound at t+10s during active SED join/pings.
+LEADER_START_S=$SECONDS
 mpan_start_otbr "$LEADER_CONT" "$NET" \
-    "--node-id 1 --rf-hub-listen 0.0.0.0:19998 --zigbee-tcp 0.0.0.0:19999 --sim-time-offset-us 4279967295 --rf-clock-drift-ppm 40 --rf-ack-drop-pct 15"
+    "--node-id 1 --rf-hub-listen 0.0.0.0:19998 --zigbee-tcp 0.0.0.0:19999 --sim-time-offset-us 4284967295 --rf-clock-drift-ppm 40 --rf-ack-drop-pct 15"
 mpan_start_otbr "$SED_CONT" "$NET" \
     "--node-id 2 --rf-hub-connect ${LEADER_CONT}:19998 --rf-clock-drift-ppm -40 --rf-ack-drop-pct 15"
 
@@ -58,6 +59,12 @@ docker run -d \
 mpan_wait_log "$ZOH_CONT" "ZOH_READY" 25 || mpan_die "ZoH did not reach ZOH_READY under PHY faults"
 
 SED_IP="$(mpan_get_ot_mleid "$SED_CONT")"
+ELAPSED=$((SECONDS - LEADER_START_S))
+if (( ELAPSED < 12 )); then
+    REMAIN=$((12 - ELAPSED))
+    mpan_log "Waiting ${REMAIN}s (elapsed=${ELAPSED}s < 12s) to ensure post-wraparound u32::MAX ping..."
+    sleep "$REMAIN"
+fi
 mpan_ping_assert "$LEADER_CONT" "$SED_IP" 10 16 0.5
 
 FAILED=0

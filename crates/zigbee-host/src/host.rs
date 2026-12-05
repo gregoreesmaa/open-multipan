@@ -23,19 +23,19 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::aps_zcl::{
     build_aps_ack_into, build_aps_tunnel_data, build_transport_key_aps,
-    build_transport_link_key_aps, build_zdo_mgmt_permit_joining_req, decrypt_aps_command_payload,
-    derive_install_code_link_key, derive_key_verify_hash, parse_active_ep_req, parse_node_desc_req,
-    parse_zcl_read_attributes_response, parse_zcl_report_attributes, ActiveEpRsp, ApsDeliveryMode,
-    ApsFrameType, ApsHeader, ApsZclError, AttributeReport, ConfirmKeyCommand, DeviceAnnce,
-    MatchDescReq, MatchDescRsp, NodeDescRsp, OnOffCmd, ReadAttributeStatusRecord,
-    RequestKeyCommand, TransportKeyCommand, TransportLinkKeyCommand, UpdateDeviceCommand,
-    UpdateDeviceStatus, VerifyKeyCommand, ZclFrameType, ZclHeader, ZclValue, APS_CMD_REQUEST_KEY,
-    APS_CMD_UPDATE_DEVICE, APS_CMD_VERIFY_KEY, APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS,
-    CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO, REQUEST_KEY_TYPE_TC_LINK_KEY, ZCL_ATTR_ON_OFF,
-    ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_CMD_REPORT_ATTRIBUTES, ZCL_STATUS_SUCCESS,
-    ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP, ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ, ZDO_DEVICE_ANNCE,
-    ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP, ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP,
-    ZDO_STATUS_SUCCESS, ZIGBEE_ALLIANCE_09_KEY,
+    build_transport_link_key_aps, build_zdo_mgmt_permit_joining_req,
+    decrypt_aps_command_payload_into, derive_install_code_link_key, derive_key_verify_hash,
+    parse_active_ep_req, parse_node_desc_req, parse_zcl_read_attributes_response,
+    parse_zcl_report_attributes, ActiveEpRsp, ApsDeliveryMode, ApsFrameType, ApsHeader,
+    ApsZclError, AttributeReport, ConfirmKeyCommand, DeviceAnnce, MatchDescReq, MatchDescRsp,
+    NodeDescRsp, OnOffCmd, ReadAttributeStatusRecord, RequestKeyCommand, TransportKeyCommand,
+    TransportLinkKeyCommand, UpdateDeviceCommand, UpdateDeviceStatus, VerifyKeyCommand,
+    ZclFrameType, ZclHeader, ZclValue, APS_CMD_REQUEST_KEY, APS_CMD_UPDATE_DEVICE,
+    APS_CMD_VERIFY_KEY, APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS, CLUSTER_ON_OFF, PROFILE_HA,
+    PROFILE_ZDO, REQUEST_KEY_TYPE_TC_LINK_KEY, ZCL_ATTR_ON_OFF, ZCL_CMD_READ_ATTRIBUTES_RESPONSE,
+    ZCL_CMD_REPORT_ATTRIBUTES, ZCL_STATUS_SUCCESS, ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP,
+    ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ, ZDO_DEVICE_ANNCE, ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP,
+    ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP, ZDO_STATUS_SUCCESS, ZIGBEE_ALLIANCE_09_KEY,
 };
 use crate::fxhash::FxHashMap;
 use crate::nwk::{
@@ -302,6 +302,7 @@ pub struct ZigbeeHost {
     neighbor_link_costs: FxHashMap<u16, (u8, u8)>,
     source_routes: SourceRouteCache,
     short_to_ieee: FxHashMap<u16, u64>,
+    ieee_to_short: FxHashMap<u64, u16>,
     incoming_frame_counters: FxHashMap<u64, u32>,
     incoming_aps_frame_counters: FxHashMap<u64, u32>,
     indirect_tx_queue: FxHashMap<u64, VecDeque<IndirectTxEntry>>,
@@ -350,6 +351,7 @@ impl ZigbeeHost {
             neighbor_link_costs: FxHashMap::default(),
             source_routes: SourceRouteCache::new(),
             short_to_ieee: FxHashMap::default(),
+            ieee_to_short: FxHashMap::default(),
             incoming_frame_counters: FxHashMap::default(),
             incoming_aps_frame_counters: FxHashMap::default(),
             indirect_tx_queue: FxHashMap::default(),
@@ -454,15 +456,9 @@ impl ZigbeeHost {
     }
 
     fn build_src_match_remove_frames(&mut self, dst_ieee: u64) -> Vec<Vec<u8>> {
-        let mut matching_shorts: Vec<u16> = self
-            .short_to_ieee
-            .iter()
-            .filter_map(|(&short, &ieee)| (ieee == dst_ieee).then_some(short))
-            .collect();
-        matching_shorts.sort_unstable();
-
-        let mut frames = Vec::with_capacity(matching_shorts.len() + 1);
-        for short_addr in matching_shorts {
+        let short_opt = self.ieee_to_short.get(&dst_ieee).copied();
+        let mut frames = Vec::with_capacity(usize::from(short_opt.is_some()) + 1);
+        if let Some(short_addr) = short_opt {
             frames.push(self.encode_spinel_remove(
                 SpinelProp::MacSrcMatchShortEntries,
                 &short_addr.to_le_bytes(),
@@ -759,16 +755,19 @@ impl ZigbeeHost {
         if self.short_to_ieee.get(&short_addr) == Some(&device_ieee) {
             return;
         }
-        let evicted_shorts: Vec<u16> = self
-            .short_to_ieee
-            .iter()
-            .filter_map(|(&s, &i)| (i == device_ieee && s != short_addr).then_some(s))
-            .collect();
-        self.short_to_ieee
-            .retain(|&s, &mut i| i != device_ieee || s == short_addr);
+        let evicted_short = self
+            .ieee_to_short
+            .insert(device_ieee, short_addr)
+            .filter(|&s| s != short_addr);
+        if let Some(old_short) = evicted_short {
+            self.short_to_ieee.remove(&old_short);
+        }
         let displaced_ieee = self.short_to_ieee.insert(short_addr, device_ieee);
         if let Some(old_ieee) = displaced_ieee {
             if old_ieee != device_ieee {
+                if self.ieee_to_short.get(&old_ieee) == Some(&short_addr) {
+                    self.ieee_to_short.remove(&old_ieee);
+                }
                 self.neighbors.remove(short_addr);
                 self.source_routes.remove(short_addr);
                 self.neighbor_link_costs.remove(&short_addr);
@@ -781,12 +780,11 @@ impl ZigbeeHost {
                 }
             }
         }
-        let has_indirect = self.indirect_tx_queue.contains_key(&device_ieee);
-        for old_short in evicted_shorts {
+        if let Some(old_short) = evicted_short {
             self.neighbors.remove(old_short);
             self.source_routes.remove(old_short);
             self.neighbor_link_costs.remove(&old_short);
-            if has_indirect {
+            if self.indirect_tx_queue.contains_key(&device_ieee) {
                 let frame = self.encode_spinel_remove(
                     SpinelProp::MacSrcMatchShortEntries,
                     &old_short.to_le_bytes(),
@@ -945,10 +943,7 @@ impl ZigbeeHost {
         nwk_hdr.try_encode_into(&mut nwk_buf[..hdr_len])?;
         nwk_buf[hdr_len..total_nwk].copy_from_slice(aps_bytes);
 
-        let mut psdu = [0u8; MAX_PSDU_LEN];
-        let psdu_len =
-            self.wrap_mac_data_into(dst_short, true, &nwk_buf[..total_nwk], &mut psdu)?;
-        Ok(self.encode_spinel_set(SpinelProp::StreamRaw, &psdu[..psdu_len]))
+        self.wrap_mac_data_spinel(dst_short, true, &nwk_buf[..total_nwk])
     }
 
     /// Build a full Spinel `IID 1` `StreamRaw` frame carrying an APS-encrypted `Transport-Key`
@@ -1055,10 +1050,7 @@ impl ZigbeeHost {
                         } else {
                             let capability = mac.payload[1];
                             let is_ffd = (capability & (1 << 1)) != 0;
-                            let existing_short = self
-                                .short_to_ieee
-                                .iter()
-                                .find_map(|(&s, &i)| (i == device_ieee).then_some(s));
+                            let existing_short = self.ieee_to_short.get(&device_ieee).copied();
                             let already_end_device_child =
                                 self.end_device_children.contains(&device_ieee);
                             if !is_ffd
@@ -1183,8 +1175,8 @@ impl ZigbeeHost {
                 }
                 let auth_src_ieee = aux
                     .source_ieee
-                    .or(nwk_header.src_ieee)
                     .or(fallback_ieee)
+                    .or(nwk_header.src_ieee)
                     .ok_or(HostError::Nwk(NwkError::MissingSourceIeee))?;
                 if let Some(cur) = self.incoming_frame_counters.get_mut(&auth_src_ieee) {
                     if aux.frame_counter <= *cur {
@@ -1299,7 +1291,6 @@ impl ZigbeeHost {
                 }
 
                 let (aps, aps_len) = ApsHeader::parse(nwk_payload)?;
-                let aps_payload = &nwk_payload[aps_len..];
 
                 if aps.frame_type == ApsFrameType::Ack {
                     let matched = self.shaper.on_aps_ack(src_addr, aps.aps_counter);
@@ -1310,47 +1301,73 @@ impl ZigbeeHost {
                     });
                 }
 
+                // In multi-hop Zigbee frames, `aux.source_ieee` is the 1-hop relaying router's
+                // IEEE, NOT the APS originator's IEEE. Resolve the APS originator from the NWK
+                // header `src_ieee` or `short_to_ieee[nwk.src_addr]` first.
+                let aps_originator_ieee = nwk_header
+                    .src_ieee
+                    .or_else(|| self.short_to_ieee.get(&src_addr).copied())
+                    .or(aux.source_ieee)
+                    .unwrap_or(auth_src_ieee);
+
+                let mut aps_dec_buf = [0u8; MAX_PSDU_LEN];
+                let mut aps_dec_len: Option<usize> = None;
                 if aps.frame_type == ApsFrameType::Data {
+                    if aps.security {
+                        let active_key = self.device_link_key_ref(aps_originator_ieee);
+                        let (aps_fc, dec_len) = decrypt_aps_command_payload_into(
+                            nwk_payload,
+                            aps_len,
+                            active_key,
+                            Some(aps_originator_ieee),
+                            &mut aps_dec_buf,
+                        )?;
+                        match self.incoming_aps_frame_counters.entry(aps_originator_ieee) {
+                            Entry::Occupied(mut e) => {
+                                if aps_fc <= *e.get() {
+                                    return Err(HostError::ApsZcl(ApsZclError::ReplayDetected));
+                                }
+                                *e.get_mut() = aps_fc;
+                            }
+                            Entry::Vacant(e) => {
+                                e.insert(aps_fc);
+                            }
+                        }
+                        aps_dec_len = Some(dec_len);
+                    }
                     self.maybe_enqueue_aps_ack(src_addr, &aps);
                 }
 
                 if aps.frame_type == ApsFrameType::Command {
-                    // In multi-hop Zigbee frames, `aux.source_ieee` is the 1-hop relaying router's
-                    // IEEE, NOT the APS originator's IEEE. Resolve the APS originator from the NWK
-                    // header `src_ieee` or `short_to_ieee[nwk.src_addr]` first.
-                    let aps_originator_ieee = nwk_header
-                        .src_ieee
-                        .or_else(|| self.short_to_ieee.get(&src_addr).copied())
-                        .or(aux.source_ieee)
-                        .unwrap_or(auth_src_ieee);
-
-                    let decrypted_buf;
                     let mut verified_pending_aps_fc: Option<u32> = None;
                     let cmd_payload: &[u8] = if aps.security {
                         let primary_key = self.device_link_key_ref(aps_originator_ieee);
-                        let (aps_fc, payload, used_pending_key) = match decrypt_aps_command_payload(
-                            nwk_payload,
-                            aps_len,
-                            primary_key,
-                            Some(aps_originator_ieee),
-                        ) {
-                            Ok((fc, buf)) => (fc, buf, false),
-                            Err(err) => {
-                                if let Some(pending_key) =
-                                    self.pending_tclk_keys.get(&aps_originator_ieee)
-                                {
-                                    let (fc, buf) = decrypt_aps_command_payload(
-                                        nwk_payload,
-                                        aps_len,
-                                        pending_key,
-                                        Some(aps_originator_ieee),
-                                    )?;
-                                    (fc, buf, true)
-                                } else {
-                                    return Err(err.into());
+                        let (aps_fc, dec_len, used_pending_key) =
+                            match decrypt_aps_command_payload_into(
+                                nwk_payload,
+                                aps_len,
+                                primary_key,
+                                Some(aps_originator_ieee),
+                                &mut aps_dec_buf,
+                            ) {
+                                Ok((fc, len)) => (fc, len, false),
+                                Err(err) => {
+                                    if let Some(pending_key) =
+                                        self.pending_tclk_keys.get(&aps_originator_ieee)
+                                    {
+                                        let (fc, len) = decrypt_aps_command_payload_into(
+                                            nwk_payload,
+                                            aps_len,
+                                            pending_key,
+                                            Some(aps_originator_ieee),
+                                            &mut aps_dec_buf,
+                                        )?;
+                                        (fc, len, true)
+                                    } else {
+                                        return Err(err.into());
+                                    }
                                 }
-                            }
-                        };
+                            };
                         if used_pending_key {
                             verified_pending_aps_fc = Some(aps_fc);
                         } else {
@@ -1366,10 +1383,9 @@ impl ZigbeeHost {
                                 }
                             }
                         }
-                        decrypted_buf = payload;
-                        &decrypted_buf
+                        &aps_dec_buf[..dec_len]
                     } else {
-                        aps_payload
+                        &nwk_payload[aps_len..]
                     };
                     let cmd_id = *cmd_payload.first().ok_or(ApsZclError::TooShort)?;
                     if verified_pending_aps_fc.is_some() && cmd_id != APS_CMD_VERIFY_KEY {
@@ -1480,6 +1496,11 @@ impl ZigbeeHost {
                         }
                     }
                 }
+
+                let aps_payload: &[u8] = match aps_dec_len {
+                    Some(len) => &aps_dec_buf[..len],
+                    None => &nwk_payload[aps_len..],
+                };
 
                 if aps.profile_id == Some(PROFILE_ZDO) {
                     match aps.cluster_id {
@@ -1683,24 +1704,23 @@ impl ZigbeeHost {
                 self.immediate_tx.push_back(frame);
             }
         }
-        let mut shorts_to_purge: Vec<u16> = self
-            .short_to_ieee
-            .iter()
-            .filter_map(|(&s, &i)| (i == device_ieee).then_some(s))
-            .collect();
-        if self
-            .short_to_ieee
-            .get(&short_addr)
-            .is_none_or(|&i| i == device_ieee)
-            && !shorts_to_purge.contains(&short_addr)
-        {
-            shorts_to_purge.push(short_addr);
-        }
-        for s in shorts_to_purge {
+        let mapped_short = self.ieee_to_short.remove(&device_ieee);
+        if let Some(s) = mapped_short {
             self.short_to_ieee.remove(&s);
             self.source_routes.remove(s);
             self.neighbors.remove(s);
             self.neighbor_link_costs.remove(&s);
+        }
+        if mapped_short != Some(short_addr)
+            && self
+                .short_to_ieee
+                .get(&short_addr)
+                .is_none_or(|&i| i == device_ieee)
+        {
+            self.short_to_ieee.remove(&short_addr);
+            self.source_routes.remove(short_addr);
+            self.neighbors.remove(short_addr);
+            self.neighbor_link_costs.remove(&short_addr);
         }
         if let Some(k) = self.device_link_keys.get_mut(&device_ieee) {
             k.zeroize();
@@ -2260,38 +2280,6 @@ impl ZigbeeHost {
         let psdu_len = build_frame(&builder, &mut out[3..])?;
         out.truncate(3 + psdu_len);
         Ok(out)
-    }
-
-    fn wrap_mac_data_into(
-        &mut self,
-        mac_dst: u16,
-        ack_request: bool,
-        nwk_frame: &[u8],
-        psdu: &mut [u8; MAX_PSDU_LEN],
-    ) -> Result<usize, HostError> {
-        let builder = FrameBuilder {
-            fcf: FrameControl {
-                frame_type: FrameType::Data,
-                security_enabled: false,
-                frame_pending: false,
-                ack_request,
-                pan_id_compression: true,
-                seq_num_suppression: false,
-                ie_present: false,
-                dst_addr_mode: AddrMode::Short,
-                frame_version: FrameVersion::Ieee2003,
-                src_addr_mode: AddrMode::Short,
-            },
-            seq_num: Some(self.alloc_mac_seq()),
-            dst_pan_id: Some(self.config.pan_id),
-            dst_addr: Addr::Short(mac_dst),
-            src_pan_id: None,
-            src_addr: Addr::Short(COORDINATOR_SHORT_ADDR),
-            aux_security: None,
-            header_ies: &[],
-            payload: nwk_frame,
-        };
-        Ok(build_frame(&builder, psdu)?)
     }
 
     fn encode_spinel_set(&mut self, prop: SpinelProp, payload: &[u8]) -> Vec<u8> {

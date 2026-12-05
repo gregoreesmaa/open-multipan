@@ -186,7 +186,7 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete(void);
 
 /**
  * Hardware AES-128-ECB encryption of `num_blocks` contiguous 16-byte blocks
- * in place using the EFR32MG24 CRYPTOACC / Secure Element (`sl_se_aes_crypt_ecb`).
+ * in place using the EFR32MG24 direct-MMIO RADIOAES (`sli_aes_crypt_ecb_radio`).
  *
  * Used by `Efr32CryptoAccAes` implementing `ieee802154_core::aes_ccm::Aes128BlockCipher`
  * to accelerate Thread 2015 Enh-Ack CCM* MIC computation inside the 152 us budget.

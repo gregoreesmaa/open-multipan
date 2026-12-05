@@ -274,7 +274,7 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
             reasons=[f"CSV file not found: {csv_path}"],
         )
 
-    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         if not reader.fieldnames:
             return EvaluationResult(
@@ -398,10 +398,11 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
                 if state_raw not in HEALTHY_THREAD_STATES:
                     unhealthy_state_rows += 1
 
+            row_ping_failed = False
             if ping_ok_col is not None:
                 ok_raw = (row.get(ping_ok_col) or "").strip().lower()
                 if ok_raw not in HEALTHY_PING_OK_VALUES:
-                    ping_fail_rows += 1
+                    row_ping_failed = True
 
             if ping_loss_col is not None:
                 loss_raw = row.get(ping_loss_col)
@@ -409,7 +410,10 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
                 if _is_malformed_numeric(loss_raw, loss_val):
                     reasons.append(f"Row {row_idx}: malformed numeric value {loss_raw!r} in `{ping_loss_col}`")
                 elif loss_val is not None and loss_val > 0.0:
-                    ping_fail_rows += 1
+                    row_ping_failed = True
+
+            if row_ping_failed:
+                ping_fail_rows += 1
 
     if sample_count < 2:
         reasons.append(f"Insufficient samples ({sample_count}; at least 2 required)")
@@ -915,6 +919,47 @@ def run_self_test() -> int:
             f"reasons={res_neg_drop.reasons}",
         )
 
+        # 18. UTF-8 BOM CSV header -> parsed cleanly and passes GO
+        bom_csv = root / "soak_utf8_bom.csv"
+        bom_bytes = b"\xef\xbb\xbf" + go_csv.read_bytes()
+        bom_csv.write_bytes(bom_bytes)
+        res_bom = evaluate_csv(bom_csv)
+        check(
+            "go_utf8_bom_csv",
+            res_bom.go is True and res_bom.sample_count == len(rows),
+            f"reasons={res_bom.reasons}",
+        )
+
+        # 19. Combined ping_ok=0 + ping_loss_pct=100 on the same row counts as 1 failed ping row
+        combo_header = header + ["ping_loss_pct"]
+        combo_rows = [list(r) + ["0.0"] for r in rows]
+        combo_rows[4][6] = 0
+        combo_rows[4][8] = "100.0"
+        combo_csv = root / "soak_combo_ping_fail.csv"
+        _write_csv(combo_csv, combo_header, combo_rows)
+        res_combo = evaluate_csv(combo_csv)
+        check(
+            "combined_ping_ok_and_loss_single_row_count",
+            res_combo.go is False
+            and not res_combo.dropouts_pass
+            and res_combo.thread_dropouts == 1
+            and any("failed ping rows=1" in d for d in res_combo.dropout_details),
+            f"dropouts={res_combo.thread_dropouts}, details={res_combo.dropout_details}",
+        )
+
+        # 20. CLI -o/--output writes LF-only report file without errors (Python 3.8/3.9 compatible)
+        out_md = root / "nested" / "canary_report.md"
+        rc_out = main([str(go_csv), "-o", str(out_md)])
+        out_bytes = out_md.read_bytes() if out_md.exists() else b""
+        check(
+            "cli_output_flag_writes_lf_report",
+            rc_out == 0
+            and out_md.exists()
+            and b"\r" not in out_bytes
+            and b"Canary Report: GO (PASS)" in out_bytes,
+            f"rc={rc_out}, exists={out_md.exists()}",
+        )
+
     if failures:
         print(f"\nSelf-test FAILED ({len(failures)} failure(s)).", file=sys.stderr)
         return 1
@@ -992,7 +1037,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sys.stdout.write(report)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(report, encoding="utf-8", newline="\n")
+        with args.output.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(report)
 
     return 0 if result.go else 1
 

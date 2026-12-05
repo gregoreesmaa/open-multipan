@@ -64,6 +64,31 @@ fi
 
 cp "${ELF_PATH}" "${DIST_DIR}/open_multipan_zbt2.elf"
 
+echo "=== [2.5/4] Post-link ELF & generated config verification gates ==="
+NM_OUT="$(arm-none-eabi-nm -n "${DIST_DIR}/open_multipan_zbt2.elf")"
+for sym in sli_aes_crypt_ecb_radio sl_device_init_emu sl_device_init_dcdc RAIL_ConfigCal RAIL_Calibrate; do
+    if ! grep -qE "[[:space:]]${sym}$" <<< "${NM_OUT}"; then
+        echo "ERROR: Required ELF symbol missing: ${sym}" >&2
+        exit 1
+    fi
+done
+for bad_sym in nvm3_ sl_se_aes_crypt_ecb; do
+    if grep -qE "[[:space:]]${bad_sym}" <<< "${NM_OUT}"; then
+        echo "ERROR: Forbidden ELF symbol present: ${bad_sym}" >&2
+        grep -E "[[:space:]]${bad_sym}" <<< "${NM_OUT}" | head -n 10 >&2
+        exit 1
+    fi
+done
+if ! grep -rnE 'SL_RAIL_UTIL_PA_VOLTAGE_MV.*3300' "${BUILD_DIR}/config" >/dev/null 2>&1; then
+    echo "ERROR: Generated config missing SL_RAIL_UTIL_PA_VOLTAGE_MV.*3300" >&2
+    exit 1
+fi
+if ! grep -rnE 'SL_IOSTREAM_EUSART_UART_FLOW_CTRL_NONE' "${BUILD_DIR}/config" >/dev/null 2>&1; then
+    echo "ERROR: Generated config missing SL_IOSTREAM_EUSART_UART_FLOW_CTRL_NONE" >&2
+    exit 1
+fi
+echo "ELF & config verification gates: OK"
+
 echo "=== [3/4] arm-none-eabi-size ==="
 arm-none-eabi-size -A "${DIST_DIR}/open_multipan_zbt2.elf"
 arm-none-eabi-size "${DIST_DIR}/open_multipan_zbt2.elf"

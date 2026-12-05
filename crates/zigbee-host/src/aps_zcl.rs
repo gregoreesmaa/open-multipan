@@ -632,10 +632,16 @@ pub fn aes_mmo_hash(data: &[u8]) -> [u8; 16] {
 }
 
 static ZIGBEE_ALLIANCE_09_KTK: OnceLock<[u8; 16]> = OnceLock::new();
+static ZIGBEE_ALLIANCE_09_KLK: OnceLock<[u8; 16]> = OnceLock::new();
 
 /// Return the cached Key-Transport Key derived from [`ZIGBEE_ALLIANCE_09_KEY`].
 pub fn zigbee_alliance_09_key_transport_key() -> &'static [u8; 16] {
     ZIGBEE_ALLIANCE_09_KTK.get_or_init(|| derive_key_transport_key(&ZIGBEE_ALLIANCE_09_KEY))
+}
+
+/// Return the cached Key-Load Key derived from [`ZIGBEE_ALLIANCE_09_KEY`].
+pub fn zigbee_alliance_09_key_load_key() -> &'static [u8; 16] {
+    ZIGBEE_ALLIANCE_09_KLK.get_or_init(|| derive_key_load_key(&ZIGBEE_ALLIANCE_09_KEY))
 }
 
 /// Compute the IEEE 802.15.4 / Zigbee BDB §10.1 CRC-16-CCITT FCS
@@ -695,6 +701,12 @@ pub fn derive_key_transport_key(tc_link_key: &[u8; 16]) -> [u8; 16] {
     hmac_aes_mmo_byte(tc_link_key, 0x00)
 }
 
+/// Derive the Zigbee Key-Load Key from a Trust Center Link Key via
+/// `HMAC-AES-MMO(tc_link_key, 0x02)` (Zigbee PRO §4.5.1.1.2).
+pub fn derive_key_load_key(tc_link_key: &[u8; 16]) -> [u8; 16] {
+    hmac_aes_mmo_byte(tc_link_key, 0x02)
+}
+
 /// Derive the Zigbee 3.0 Verify-Key initiator hash from a Trust Center Link Key via
 /// `HMAC-AES-MMO(tclk, 0x03)` (Zigbee PRO §4.4.10.2).
 pub fn derive_key_verify_hash(tclk: &[u8; 16]) -> [u8; 16] {
@@ -707,6 +719,15 @@ fn resolve_key_transport_key(tc_link_key: &[u8; 16]) -> [u8; 16] {
         *zigbee_alliance_09_key_transport_key()
     } else {
         derive_key_transport_key(tc_link_key)
+    }
+}
+
+#[inline]
+fn resolve_key_load_key(tc_link_key: &[u8; 16]) -> [u8; 16] {
+    if bool::from(tc_link_key.ct_eq(&ZIGBEE_ALLIANCE_09_KEY)) {
+        *zigbee_alliance_09_key_load_key()
+    } else {
+        derive_key_load_key(tc_link_key)
     }
 }
 
@@ -855,6 +876,11 @@ pub fn parse_transport_key_aps(
         return Err(ApsZclError::SecurityNotEnabled);
     }
     let (aux, aux_len) = NwkAuxSecHeader::parse(&bytes[hdr_len..])?;
+    if aux.key_type != ZigbeeKeyType::KeyTransportKey {
+        return Err(ApsZclError::Nwk(NwkError::InvalidKeyType(
+            aux.key_type as u8,
+        )));
+    }
     let body_start = hdr_len + aux_len;
     if bytes.len() < body_start + 4 {
         return Err(ApsZclError::TooShort);
@@ -996,7 +1022,7 @@ pub fn build_transport_link_key_aps(
     aad[..aps_hdr_len].copy_from_slice(&aps_hdr_buf[..aps_hdr_len]);
     aad[aps_hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_len]);
 
-    let mut key_load_key = hmac_aes_mmo_byte(current_tc_link_key, 0x02);
+    let mut key_load_key = resolve_key_load_key(current_tc_link_key);
     let nonce = build_zigbee_nonce(cmd.src_ieee, aps_frame_counter, aux.sec_ctrl_crypto());
 
     let mut payload = cmd.encode();
@@ -1065,7 +1091,7 @@ pub fn parse_transport_link_key_aps(
     aad[..hdr_len].copy_from_slice(&bytes[..hdr_len]);
     aad[hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_crypto_len]);
 
-    let mut key_load_key = hmac_aes_mmo_byte(current_tc_link_key, 0x02);
+    let mut key_load_key = resolve_key_load_key(current_tc_link_key);
     let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
 
     let dec_res = ccm_star_decrypt(
@@ -1088,15 +1114,19 @@ pub fn parse_transport_link_key_aps(
     Ok((aps_hdr, aux.frame_counter, cmd))
 }
 
-/// Decrypt an APS-encrypted command payload (when `aps_hdr.security == true`) using the
-/// appropriate key derived from `tc_link_key` (DataKey uses `tc_link_key` directly;
-/// KeyTransportKey uses `HMAC-AES-MMO(tc_link_key, 0x00)`).
-pub fn decrypt_aps_command_payload(
+/// Decrypt an APS-encrypted command or data payload (when `aps_hdr.security == true`) into
+/// `out_plaintext` with zero heap allocations, returning `(aps_frame_counter, plaintext_len)`.
+///
+/// Key derivation from `tc_link_key`: `DataKey` uses `tc_link_key` directly,
+/// `KeyTransportKey` uses `HMAC-AES-MMO(tc_link_key, 0x00)`, and
+/// `KeyLoadKey` uses `HMAC-AES-MMO(tc_link_key, 0x02)`.
+pub fn decrypt_aps_command_payload_into(
     full_aps_frame: &[u8],
     aps_hdr_len: usize,
     tc_link_key: &[u8; 16],
     fallback_src_ieee: Option<u64>,
-) -> Result<(u32, Vec<u8>), ApsZclError> {
+    out_plaintext: &mut [u8],
+) -> Result<(u32, usize), ApsZclError> {
     if aps_hdr_len > full_aps_frame.len() {
         return Err(ApsZclError::TooShort);
     }
@@ -1106,7 +1136,10 @@ pub fn decrypt_aps_command_payload(
         return Err(ApsZclError::TooShort);
     }
     let mic_start = full_aps_frame.len() - 4;
-    let mut plaintext = full_aps_frame[body_start..mic_start].to_vec();
+    let ct_len = mic_start - body_start;
+    if ct_len > out_plaintext.len() {
+        return Err(ApsZclError::BufferTooSmall);
+    }
     let mic = &full_aps_frame[mic_start..];
 
     if let (Some(aux_ieee), Some(fb_ieee)) = (aux.source_ieee, fallback_src_ieee) {
@@ -1134,9 +1167,8 @@ pub fn decrypt_aps_command_payload(
     let mut key = match aux.key_type {
         ZigbeeKeyType::DataKey => *tc_link_key,
         ZigbeeKeyType::KeyTransportKey => resolve_key_transport_key(tc_link_key),
-        ZigbeeKeyType::KeyLoadKey => hmac_aes_mmo_byte(tc_link_key, 0x02),
+        ZigbeeKeyType::KeyLoadKey => resolve_key_load_key(tc_link_key),
         ZigbeeKeyType::NetworkKey => {
-            plaintext.as_mut_slice().zeroize();
             return Err(ApsZclError::Nwk(NwkError::InvalidKeyType(
                 ZigbeeKeyType::NetworkKey as u8,
             )));
@@ -1144,20 +1176,51 @@ pub fn decrypt_aps_command_payload(
     };
     let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
 
+    let plaintext = &mut out_plaintext[..ct_len];
+    plaintext.copy_from_slice(&full_aps_frame[body_start..mic_start]);
     let dec_res = ccm_star_decrypt(
         &key,
         &nonce,
         &aad[..aad_len],
-        &mut plaintext,
+        plaintext,
         mic,
         SecurityLevel::EncMic32,
     );
     key.zeroize();
     if let Err(err) = dec_res {
-        plaintext.as_mut_slice().zeroize();
+        plaintext.zeroize();
         return Err(err.into());
     }
-    Ok((aux.frame_counter, plaintext))
+    Ok((aux.frame_counter, ct_len))
+}
+
+/// Decrypt an APS-encrypted command payload (when `aps_hdr.security == true`) using the
+/// appropriate key derived from `tc_link_key` (DataKey uses `tc_link_key` directly;
+/// KeyTransportKey uses `HMAC-AES-MMO(tc_link_key, 0x00)`;
+/// KeyLoadKey uses `HMAC-AES-MMO(tc_link_key, 0x02)`).
+pub fn decrypt_aps_command_payload(
+    full_aps_frame: &[u8],
+    aps_hdr_len: usize,
+    tc_link_key: &[u8; 16],
+    fallback_src_ieee: Option<u64>,
+) -> Result<(u32, Vec<u8>), ApsZclError> {
+    let mut out = vec![0u8; full_aps_frame.len()];
+    match decrypt_aps_command_payload_into(
+        full_aps_frame,
+        aps_hdr_len,
+        tc_link_key,
+        fallback_src_ieee,
+        &mut out,
+    ) {
+        Ok((fc, len)) => {
+            out.truncate(len);
+            Ok((fc, out))
+        }
+        Err(err) => {
+            out.as_mut_slice().zeroize();
+            Err(err)
+        }
+    }
 }
 
 /// Status byte of a Zigbee APS `Update-Device` (`0x06`) command (Zigbee PRO r22 §4.4.9.2).

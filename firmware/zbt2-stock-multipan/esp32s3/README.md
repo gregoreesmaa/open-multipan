@@ -35,11 +35,13 @@ Open CDC 0 sequentially at `150` -> `300` -> `1200` baud within 5 seconds to rec
 
 ## Building & Testing
 
-### Host Unit Tests (`spinel_iid_mux`, strict C99)
+### Host Unit Tests (`spinel_iid_mux`, `cmd_mode_parser`, `bridge_ctrl_fsm`, strict C99)
 
 ```sh
-cc -std=c99 -Wall -Wextra -Werror -Wpedantic -Imain \
-    tests/test_spinel_iid_mux.c main/spinel_iid_mux.c -o test_spinel_iid_mux
+cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 -Imain \
+    tests/test_spinel_iid_mux.c main/spinel_iid_mux.c \
+    main/cmd_mode_parser.c main/bridge_ctrl_fsm.c \
+    -o test_spinel_iid_mux
 ./test_spinel_iid_mux
 ```
 

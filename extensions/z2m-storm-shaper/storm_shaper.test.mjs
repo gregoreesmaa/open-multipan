@@ -2151,3 +2151,439 @@ test('StormShaperExtension supports Z2M v2.x 10-arg constructor, custom base_top
     assert.equal(logMessages.info.length, 2, 'stop() should log through resolved v2 logger');
     assert.match(logMessages.info[1], /stopped/);
 });
+
+test('class-instance Logger prototype methods using this work via 10-arg Z2M v2.x constructor', async () => {
+    class ClassLogger {
+        constructor(prefix) {
+            this.prefix = prefix;
+            this.entries = { debug: [], info: [], warn: [], error: [] };
+        }
+        debug(msg) {
+            this.entries.debug.push(`${this.prefix} ${msg}`);
+        }
+        info(msg) {
+            this.entries.info.push(`${this.prefix} ${msg}`);
+        }
+        warn(msg) {
+            this.entries.warn.push(`${this.prefix} ${msg}`);
+        }
+        error(msg) {
+            this.entries.error.push(`${this.prefix} ${msg}`);
+        }
+    }
+
+    const classLogger = new ClassLogger('[z2m-v2]');
+    const deviceStates = new Map([
+        ['desk_1', 1],
+        ['desk_2', 1],
+    ]);
+    let failGroupcast = false;
+
+    const makeDevice = (name, ieeeAddr) => ({
+        name,
+        ieeeAddr,
+        endpoint: () => ({
+            async command(_cluster, cmd) {
+                deviceStates.set(name, cmd === 'on' ? 1 : 0);
+            },
+            async read() {
+                return { onOff: deviceStates.get(name) };
+            },
+        }),
+    });
+    const devices = new Map([
+        ['desk_1', makeDevice('desk_1', '0x0001')],
+        ['desk_2', makeDevice('desk_2', '0x0002')],
+    ]);
+    const officeGroup = {
+        name: 'office_lights',
+        isGroup: () => true,
+        zh: {
+            members: [
+                { deviceIeeeAddress: '0x0001', name: 'desk_1' },
+                { deviceIeeeAddress: '0x0002', name: 'desk_2' },
+            ],
+            async command(_cluster, cmd) {
+                if (failGroupcast) throw new Error('RADIO_BUSY');
+                for (const key of deviceStates.keys()) {
+                    deviceStates.set(key, cmd === 'on' ? 1 : 0);
+                }
+            },
+        },
+    };
+    const zigbee = {
+        resolveEntity(id) {
+            if (id === 'office_lights') return officeGroup;
+            return devices.get(id) ?? [...devices.values()].find((d) => d.ieeeAddr === id) ?? null;
+        },
+        groupsIterator: () => [officeGroup],
+    };
+    const eventBus = { emitMQTTMessage() {} };
+    const settings = {
+        get: () => ({
+            mqtt: { base_topic: 'zigbee2mqtt' },
+            storm_shaper: { coalesceWindowMs: 15, verifyDelayMs: 20, staggerMs: 5, retryDelayMs: 15 },
+        }),
+    };
+
+    const ext = new StormShaperExtension(
+        zigbee,
+        null,
+        null,
+        null,
+        eventBus,
+        () => {},
+        () => {},
+        () => {},
+        settings,
+        classLogger,
+    );
+
+    await ext.start();
+    eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_1/set', message: '{"state":"OFF"}' });
+    eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_2/set', message: '{"state":"OFF"}' });
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(classLogger.entries.info.length, 1, 'start() info must preserve Logger `this`');
+    assert.match(classLogger.entries.info[0], /^\[z2m-v2\] StormShaper extension started/);
+    assert.equal(classLogger.entries.debug.length >= 1, true, 'StormShaperCore debug must invoke prototype method with `this`');
+    assert.match(classLogger.entries.debug[0], /^\[z2m-v2\] StormShaper: groupcast OFF/);
+
+    // Also exercise core.logger.warn on groupcast failure
+    failGroupcast = true;
+    eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_1/set', message: '{"state":"ON"}' });
+    eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_2/set', message: '{"state":"ON"}' });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(classLogger.entries.warn.length >= 1, true, 'StormShaperCore warn must invoke prototype method with `this`');
+    assert.match(classLogger.entries.warn[0], /^\[z2m-v2\] StormShaper: groupcast ON -> group "office_lights" failed/);
+
+    await ext.stop();
+    assert.equal(classLogger.entries.info.length >= 2, true);
+});
+
+test('slow sendGroupcast (> coalesceWindowMs) serializes _flushBatch and prevents opposite-polarity clobbering', async () => {
+    const clock = new FakeClock();
+    const radioState = new Map([
+        ['a1', 'OFF'],
+        ['a2', 'OFF'],
+        ['b1', 'OFF'],
+        ['b2', 'OFF'],
+        ['c1', 'ON'],
+    ]);
+    const groupcasts = [];
+    const unicasts = [];
+    let resolveGroupA;
+
+    const core = new StormShaperCore(
+        {
+            sendGroupcast(groupId, targetState) {
+                groupcasts.push({ at: clock.now, groupId, targetState });
+                if (groupId === 'group_a') {
+                    return new Promise((resolve) => {
+                        resolveGroupA = () => {
+                            radioState.set('a1', targetState);
+                            radioState.set('a2', targetState);
+                            resolve();
+                        };
+                    });
+                }
+                if (groupId === 'group_b') {
+                    for (const id of ['b1', 'b2', 'c1']) {
+                        radioState.set(id, targetState);
+                    }
+                }
+                return Promise.resolve();
+            },
+            async sendUnicast(deviceId, targetState) {
+                unicasts.push({ at: clock.now, deviceId, targetState });
+                radioState.set(deviceId, targetState);
+            },
+            async readState(deviceId) {
+                return radioState.get(deviceId);
+            },
+            getGroupMembers(groupId) {
+                if (groupId === 'group_a') return ['a1', 'a2'];
+                if (groupId === 'group_b') return ['b1', 'b2', 'c1'];
+                return [];
+            },
+        },
+        { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, retryDelayMs: 150, maxRetries: 2 },
+        clock,
+    );
+
+    // Batch #1: group_a (a1, a2 -> ON) and group_b (b1, b2 -> ON).
+    core.enqueue('a1', 'ON', ['group_a']);
+    core.enqueue('a2', 'ON', ['group_a']);
+    core.enqueue('b1', 'ON', ['group_b']);
+    core.enqueue('b2', 'ON', ['group_b']);
+
+    // Flush #1 begins at t=100ms; group_a is slow and stays in-flight past another coalesceWindowMs.
+    await clock.advance(100);
+    assert.deepEqual(groupcasts, [{ at: 100, groupId: 'group_a', targetState: 'ON' }]);
+    assert.equal(typeof resolveGroupA, 'function');
+
+    // At t=120ms, opposite-polarity c1 OFF arrives for group_b.
+    await clock.advance(20);
+    core.enqueue('c1', 'OFF', ['group_b']);
+
+    // Advance past t=220ms so the second coalesce timer fires WHILE Flush #1 is still awaiting group_a.
+    await clock.advance(150);
+    assert.equal(unicasts.length, 0, 'Flush #2 must be serialized behind active Flush #1');
+    assert.equal(core._pendingBatch.has('c1'), true, 'c1 OFF must remain in _pendingBatch for Flush #1 conflict guard');
+
+    // Now slow group_a completes at t=270ms.
+    resolveGroupA();
+    await clock.flushMicrotasks(20);
+
+    // Flush #1 must see c1 OFF in _pendingBatch, refuse to groupcast group_b, fall back b1/b2 to ON unicasts,
+    // and then Flush #1's finally must immediately drain Flush #2 (c1 OFF direct unicast).
+    assert.deepEqual(
+        groupcasts,
+        [{ at: 100, groupId: 'group_a', targetState: 'ON' }],
+        'group_b must NOT groupcast ON while c1 OFF is pending',
+    );
+    assert.deepEqual(
+        unicasts,
+        [
+            { at: 270, deviceId: 'b1', targetState: 'ON' },
+            { at: 270, deviceId: 'b2', targetState: 'ON' },
+            { at: 270, deviceId: 'c1', targetState: 'OFF' },
+        ],
+        'b1 and b2 must fall back to ON unicasts, followed immediately by serialized c1 OFF unicast',
+    );
+    assert.equal(radioState.get('a1'), 'ON');
+    assert.equal(radioState.get('a2'), 'ON');
+    assert.equal(radioState.get('b1'), 'ON');
+    assert.equal(radioState.get('b2'), 'ON');
+    assert.equal(radioState.get('c1'), 'OFF', 'c1 must never be clobbered to ON');
+
+    await clock.advance(1000);
+    assert.equal(clock.pendingCount, 0);
+    assert.equal(core._epochs.size, 0);
+});
+
+test('onEntityRemoved, onDeviceLeave, onEntityRenamed, and onDeviceRemoved cancel pending verifications', async () => {
+    const unicasts = [];
+    const listeners = {
+        entityRemoved: [],
+        deviceLeave: [],
+        entityRenamed: [],
+        deviceRemoved: [],
+    };
+    const deviceStates = new Map([
+        ['desk_1', 1],
+        ['desk_2', 1],
+        ['desk_3', 1],
+        ['desk_4', 1],
+    ]);
+
+    const makeDevice = (name, ieeeAddr) => ({
+        name,
+        ieeeAddr,
+        endpoint: () => ({
+            async command(_cluster, cmd) {
+                unicasts.push({ name, cmd });
+                deviceStates.set(name, cmd === 'on' ? 1 : 0);
+            },
+            async read() {
+                return { onOff: deviceStates.get(name) };
+            },
+        }),
+    });
+    const devices = new Map([
+        ['desk_1', makeDevice('desk_1', '0x0001')],
+        ['desk_2', makeDevice('desk_2', '0x0002')],
+        ['desk_3', makeDevice('desk_3', '0x0003')],
+        ['desk_4', makeDevice('desk_4', '0x0004')],
+    ]);
+    const officeGroup = {
+        name: 'office_lights',
+        isGroup: () => true,
+        zh: {
+            members: [
+                { deviceIeeeAddress: '0x0001', name: 'desk_1' },
+                { deviceIeeeAddress: '0x0002', name: 'desk_2' },
+                { deviceIeeeAddress: '0x0003', name: 'desk_3' },
+                { deviceIeeeAddress: '0x0004', name: 'desk_4' },
+            ],
+            async command() {
+                // All 4 drop groupcast (stay ON) so verifications would otherwise send corrective unicasts.
+            },
+        },
+    };
+    const zigbee = {
+        resolveEntity(id) {
+            if (id === 'office_lights') return officeGroup;
+            return devices.get(id) ?? [...devices.values()].find((d) => d.ieeeAddr === id) ?? null;
+        },
+        groupsIterator: () => [officeGroup],
+    };
+    const eventBus = {
+        emitMQTTMessage() {},
+        onEntityRemoved(_owner, cb) {
+            listeners.entityRemoved.push(cb);
+        },
+        onDeviceLeave(_owner, cb) {
+            listeners.deviceLeave.push(cb);
+        },
+        onEntityRenamed(_owner, cb) {
+            listeners.entityRenamed.push(cb);
+        },
+        onDeviceRemoved(_owner, cb) {
+            listeners.deviceRemoved.push(cb);
+        },
+        removeListeners() {
+            for (const list of Object.values(listeners)) list.length = 0;
+        },
+    };
+    const settings = {
+        get: () => ({
+            mqtt: { base_topic: 'zigbee2mqtt' },
+            storm_shaper: { coalesceWindowMs: 15, verifyDelayMs: 80, staggerMs: 10, retryDelayMs: 20 },
+        }),
+    };
+
+    const ext = new StormShaperExtension(zigbee, null, null, null, eventBus, settings, {
+        debug() {},
+        info() {},
+        warn() {},
+        error() {},
+    });
+    await ext.start();
+
+    for (const name of ['desk_1', 'desk_2', 'desk_3', 'desk_4']) {
+        eventBus.emitMQTTMessage({ topic: `zigbee2mqtt/${name}/set`, message: '{"state":"OFF"}' });
+    }
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(ext.core.getPendingVerificationCount(), 4);
+
+    // Cancel each device's pending verification via the 4 lifecycle events.
+    listeners.entityRemoved[0]({ entity: { name: 'desk_1' } });
+    assert.equal(ext.core.getPendingVerificationCount(), 3, 'onEntityRemoved must cancel desk_1 verification');
+
+    listeners.deviceLeave[0]({ ieeeAddr: '0x0002', name: 'desk_2' });
+    assert.equal(ext.core.getPendingVerificationCount(), 2, 'onDeviceLeave must cancel desk_2 verification');
+
+    listeners.entityRenamed[0]({ from: 'desk_3', to: 'desk_3_renamed' });
+    assert.equal(ext.core.getPendingVerificationCount(), 1, 'onEntityRenamed must cancel desk_3 verification');
+
+    listeners.deviceRemoved[0]({ name: 'desk_4' });
+    assert.equal(ext.core.getPendingVerificationCount(), 0, 'onDeviceRemoved must cancel desk_4 verification');
+
+    await new Promise((r) => setTimeout(r, 140));
+    assert.equal(unicasts.length, 0, 'no stale corrective unicasts may fire for removed/left/renamed devices');
+    assert.equal(ext.core.getStats().verificationsCancelled, 4);
+
+    await ext.stop();
+});
+
+test('direct group command via numeric group ID hits topology cache, supersedes member verifications, and uncached _getGroupMembers deduplicates', async () => {
+    const publishCalls = [];
+    const unicasts = [];
+    let groupsIteratorCalls = 0;
+    const resolveCalls = [];
+    const deviceStates = new Map([
+        ['desk_1', 1],
+        ['desk_2', 1],
+    ]);
+
+    const makeDevice = (name, ieeeAddr) => ({
+        name,
+        ieeeAddr,
+        endpoint: () => ({
+            async command(_cluster, cmd) {
+                unicasts.push({ name, cmd });
+                deviceStates.set(name, cmd === 'on' ? 1 : 0);
+            },
+            async read() {
+                return { onOff: deviceStates.get(name) };
+            },
+        }),
+    });
+    const devices = new Map([
+        ['desk_1', makeDevice('desk_1', '0x0001')],
+        ['desk_2', makeDevice('desk_2', '0x0002')],
+    ]);
+    const officeGroup = {
+        name: 'office_lights',
+        isGroup: () => true,
+        zh: {
+            members: [
+                { deviceIeeeAddress: '0x0001', name: 'desk_1' },
+                { deviceIeeeAddress: '0x0001', name: 'desk_1' }, // duplicate multi-endpoint entry
+                { deviceIeeeAddress: '0x0002', name: 'desk_2' },
+            ],
+            async command() {
+                // Simulate dropped groupcast so pending verifications remain armed
+            },
+        },
+    };
+    const zigbee = {
+        resolveEntity(id) {
+            resolveCalls.push(id);
+            if (id === 'office_lights' || id === '1') return officeGroup;
+            return devices.get(id) ?? [...devices.values()].find((d) => d.ieeeAddr === id) ?? null;
+        },
+        groupsIterator() {
+            groupsIteratorCalls += 1;
+            return [officeGroup];
+        },
+    };
+    const eventBus = {
+        emitMQTTMessage(data) {
+            publishCalls.push(data);
+        },
+    };
+    const settings = {
+        get: () => ({
+            mqtt: { base_topic: 'zigbee2mqtt' },
+            storm_shaper: { coalesceWindowMs: 15, verifyDelayMs: 80, staggerMs: 10, groupCacheTtlMs: 5000 },
+        }),
+    };
+
+    const ext = new StormShaperExtension(zigbee, null, null, null, eventBus, settings, {
+        debug() {},
+        info() {},
+        warn() {},
+        error() {},
+    });
+    await ext.start();
+
+    eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_1/set', message: '{"state":"OFF"}' });
+    eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_2/set', message: '{"state":"OFF"}' });
+    assert.equal(groupsIteratorCalls, 1);
+
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(ext.core.getPendingVerificationCount(), 2);
+
+    const resolveCountBeforeGroupCmd = resolveCalls.length;
+    const numericGroupMsg = { topic: 'zigbee2mqtt/1/set', message: '{"state":"ON"}' };
+    eventBus.emitMQTTMessage(numericGroupMsg);
+
+    assert.equal(publishCalls.length, 1, 'direct numeric group command must pass through to Z2M Publish');
+    assert.deepEqual(publishCalls[0], numericGroupMsg);
+    assert.equal(groupsIteratorCalls, 1, 'numeric group ID lookup must hit populated topology cache');
+    assert.deepEqual(
+        resolveCalls.slice(resolveCountBeforeGroupCmd),
+        ['1'],
+        '_getGroupMembers must hit cache via entity.name without extra resolveEntity fallback calls',
+    );
+    assert.equal(ext.core.getPendingVerificationCount(), 0, 'all member verifications must be superseded');
+    assert.equal(ext.core.getStats().superseded, 2);
+
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(unicasts.length, 0, 'no stale corrective unicasts after direct numeric group command');
+    await ext.stop();
+
+    // Uncached _getGroupMembers must also deduplicate multi-endpoint members.
+    const uncachedExt = new StormShaperExtension(
+        zigbee,
+        null,
+        null,
+        null,
+        { emitMQTTMessage() {} },
+        { get: () => ({ mqtt: { base_topic: 'zigbee2mqtt' }, storm_shaper: { groupCacheTtlMs: 0 } }) },
+        { debug() {}, info() {}, warn() {}, error() {} },
+    );
+    assert.deepEqual(uncachedExt._getGroupMembers('1'), ['desk_1', 'desk_2']);
+});

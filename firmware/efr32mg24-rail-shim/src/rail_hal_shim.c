@@ -67,9 +67,10 @@ static uint64_t g_time_high_32 = 0u;
 
 static RAIL_Handle_t g_rail_handle = NULL;
 static uint8_t g_tx_fifo[RAIL_HAL_TX_FIFO_BYTES] __attribute__((aligned(4)));
-static uint8_t g_rx_scratch[RAIL_HAL_MAX_PSDU_LEN + 1u];
+static uint8_t g_rx_scratch[RAIL_HAL_MAX_PSDU_LEN + 1u] __attribute__((aligned(4)));
 static volatile bool g_bcmatch_fired = false;
 static volatile uint64_t g_rx_start_us = 0u;
+static volatile bool g_cal_needed = false;
 
 /**
  * Extend a historical 32-bit RAIL hardware timestamp (e.g. RX packet-end time)
@@ -162,9 +163,11 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
         }
     }
 
-    /* 2. Frame start (SFD/PHR detected): latch rx_start_us and arm BCMATCH. */
+    /* 2. Frame start (SFD/PHR detected): latch preamble-aligned rx_start_us
+     *    (SFD detection is 160 us = 10 symbols after preamble start) and arm BCMATCH. */
     if ((events & RAIL_EVENT_RX_SYNC1_DETECT) != 0u) {
-        g_rx_start_us = rail_hal_now_us();
+        uint64_t now = rail_hal_now_us();
+        g_rx_start_us = (now >= 160ULL) ? (now - 160ULL) : 0ULL;
         g_bcmatch_fired = false;
         (void)RAIL_SetRxFifoThreshold(handle, RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u);
         if (g_callbacks.on_rx_frame_start != NULL) {
@@ -212,7 +215,7 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
             &pkt_info);
 
         if (pkt_handle != RAIL_RX_PACKET_HANDLE_INVALID
-            && pkt_info.packetStatus != RAIL_RX_PACKET_RECEIVING) {
+            && pkt_info.packetStatus == RAIL_RX_PACKET_READY_SUCCESS) {
             RAIL_RxPacketDetails_t details = {
                 .timeReceived = {
                     .timePosition = RAIL_PACKET_TIME_AT_PACKET_END,
@@ -266,9 +269,9 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
         }
     }
 
-    /* 6. Temperature/RF calibration requested by RAIL. */
+    /* 6. Temperature/RF calibration requested by RAIL: defer to main loop. */
     if ((events & RAIL_EVENT_CAL_NEEDED) != 0u) {
-        (void)RAIL_Calibrate(handle, NULL, RAIL_CAL_ALL_PENDING);
+        g_cal_needed = true;
     }
 }
 
@@ -293,6 +296,7 @@ rail_hal_status_t rail_hal_init(
     g_time_high_32 = 0u;
 
 #ifdef EFR32MG24_GSDK_PRESENT
+    g_cal_needed = false;
     static RAIL_Config_t rail_cfg = {
         .eventsCallback = &rail_event_handler,
     };
@@ -379,7 +383,9 @@ rail_hal_status_t rail_hal_init(
         | RAIL_EVENT_TX_UNDERFLOW
         | RAIL_EVENT_TX_SCHEDULED_TX_MISSED
         | RAIL_EVENT_CAL_NEEDED;
-    (void)RAIL_ConfigEvents(g_rail_handle, RAIL_EVENTS_ALL, mask);
+    if (RAIL_ConfigEvents(g_rail_handle, RAIL_EVENTS_ALL, mask) != RAIL_STATUS_NO_ERROR) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
 
     if (RAIL_SetTxPowerDbm(g_rail_handle, (RAIL_TxPower_t)((int16_t)g_active_tx_power_dbm * 10))
         != RAIL_STATUS_NO_ERROR) {
@@ -718,7 +724,22 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete(void)
     if (st != RAIL_HAL_TX_IN_FLIGHT) {
         g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     }
+    bool run_cal = (g_rail_handle != NULL)
+        && g_cal_needed
+        && !g_ack_tx_in_flight
+        && !g_host_tx_in_flight
+        && ((RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX) == 0u);
     CORE_EXIT_ATOMIC();
+
+    if (run_cal) {
+        if (RAIL_Calibrate(g_rail_handle, NULL, RAIL_CAL_ALL_PENDING)
+            == RAIL_STATUS_NO_ERROR) {
+            CORE_ENTER_ATOMIC();
+            g_cal_needed = false;
+            CORE_EXIT_ATOMIC();
+            (void)RAIL_StartRx(g_rail_handle, g_active_channel, NULL);
+        }
+    }
     return st;
 #else
     rail_hal_tx_poll_t st = g_tx_poll_state;

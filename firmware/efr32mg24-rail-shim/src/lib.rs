@@ -6,7 +6,7 @@
 //!   hardware CCA/CSMA-CA (`RAIL_StartCcaCsmaTx`), 64-bit extended `RAIL_GetTime`,
 //!   and asynchronous DMA TX completion polling.
 //! - [`Efr32CryptoAccAes`]: implements [`ieee802154_core::aes_ccm::Aes128BlockCipher`]
-//!   over the EFR32MG24 CRYPTOACC / Secure Element (`sl_se_aes_crypt_ecb`),
+//!   over the EFR32MG24 direct-MMIO RADIOAES (`sli_aes_crypt_ecb_radio`),
 //!   offloading Thread 2015 Enh-Ack CCM\* encryption inside the 152 us CPU budget.
 //!
 //! Also provides `extern "C"` ISR trampolines ([`rail_isr_callbacks`]) that wire
@@ -193,6 +193,10 @@ impl Efr32RailHal {
 }
 
 impl RadioHal for Efr32RailHal {
+    /// EFR32MG24 RAIL validates RX CRC-16 in hardware (`RAIL_RX_PACKET_READY_SUCCESS`)
+    /// and strips/appends TX CRC-16 in hardware (`load_tx_fifo` strips the 2 trailing bytes).
+    const HW_FCS: bool = true;
+
     #[inline]
     fn now_us(&self) -> u64 {
         // SAFETY: `rail_hal_now_us` uses an IRQ-safe critical section internally.
@@ -279,7 +283,7 @@ impl RadioHal for Efr32RailHal {
 // ---------------------------------------------------------------------------
 
 /// Hardware-accelerated AES-128-ECB block cipher backed by the EFR32MG24
-/// CRYPTOACC / Secure Element (`sl_se_aes_crypt_ecb`).
+/// direct-MMIO RADIOAES (`sli_aes_crypt_ecb_radio`).
 ///
 /// Key material is scrubbed with volatile writes on [`Drop`].
 pub struct Efr32CryptoAccAes {
@@ -319,40 +323,6 @@ impl Aes128BlockCipher for Efr32CryptoAccAes {
             efr32_cryptoacc_aes128_ecb_encrypt_blocks(self.key.as_ptr(), block.as_mut_ptr(), 1)
         };
         assert_eq!(st, RailHalStatus::Ok, "CRYPTOACC AES-128-ECB fault");
-    }
-
-    /// Batches both independent CCM* blocks (`B_0` + `A_0`, or `CBC` + `CTR`)
-    /// into a single 32-byte CRYPTOACC/SE ECB call to halve per-call overhead.
-    #[inline]
-    fn encrypt_two_blocks(&self, b0: &mut [u8; 16], b1: &mut [u8; 16]) {
-        let mut pair = [0u8; 32];
-        pair[..16].copy_from_slice(b0);
-        pair[16..].copy_from_slice(b1);
-
-        // SAFETY: `self.key` is 16 bytes and `pair` is 32 bytes (2 contiguous blocks).
-        let st = unsafe {
-            efr32_cryptoacc_aes128_ecb_encrypt_blocks(self.key.as_ptr(), pair.as_mut_ptr(), 2)
-        };
-        if st != RailHalStatus::Ok {
-            // Scrub transient stack buffer BEFORE panicking so keystream/CBC
-            // material is never left on the stack on hardware fault.
-            for byte in &mut pair {
-                // SAFETY: `byte` is a valid mutable reference to local stack memory.
-                unsafe { ptr::write_volatile(byte, 0) };
-            }
-            compiler_fence(Ordering::SeqCst);
-            assert_eq!(st, RailHalStatus::Ok, "CRYPTOACC batched AES-128-ECB fault");
-        }
-
-        b0.copy_from_slice(&pair[..16]);
-        b1.copy_from_slice(&pair[16..]);
-
-        // Scrub transient stack buffer holding intermediate CBC/keystream blocks.
-        for byte in &mut pair {
-            // SAFETY: `byte` is a valid mutable reference to local stack memory.
-            unsafe { ptr::write_volatile(byte, 0) };
-        }
-        compiler_fence(Ordering::SeqCst);
     }
 }
 
@@ -681,7 +651,7 @@ pub extern "C" fn open_multipan_rcp_init() {
     });
 
     let callbacks = RailHalRxCallbacks {
-        on_rx_frame_start: Some(open_multipan_on_rx_frame_start),
+        on_rx_frame_start: None,
         on_header_prefix: Some(open_multipan_on_header_prefix),
         on_frame_received: Some(open_multipan_on_frame_received),
         on_rx_abort: Some(open_multipan_on_rx_abort),
@@ -765,6 +735,13 @@ pub extern "C" fn open_multipan_rcp_tick() {
     if !RCP_INITIALIZED.load(Ordering::Acquire) {
         return;
     }
+
+    // Service deferred radio TX-completion state and pending RAIL calibrations
+    // (`RAIL_EVENT_CAL_NEEDED`) in thread mode with IRQs enabled (never inside
+    // the radio ISR or PRIMASK critical section).
+    // SAFETY: `RCP_INITIALIZED` is true and `rail_hal_poll_tx_complete` is
+    // designed for thread-mode polling.
+    let _ = unsafe { rail_hal_poll_tx_complete() };
 
     let mut spinel_buf = [0u8; 40];
     let maybe_len = with_critical_section(|| {

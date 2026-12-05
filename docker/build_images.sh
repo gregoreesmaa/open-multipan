@@ -12,7 +12,11 @@ if [[ "${SKIP_BUILD:-0}" == "1" ]]; then
     exit 0
 fi
 
-mpan_log "Building ${OTBR_IMAGE}, ${ZOH_IMAGE}, and ${ORACLE_IMAGE} in parallel..."
+if [[ "${INCLUDE_ZHA:-0}" == "1" ]]; then
+    mpan_log "Building ${OTBR_IMAGE}, ${ZOH_IMAGE}, ${ORACLE_IMAGE}, and ${ZHA_IMAGE} in parallel..."
+else
+    mpan_log "Building ${OTBR_IMAGE}, ${ZOH_IMAGE}, and ${ORACLE_IMAGE} in parallel..."
+fi
 
 (
     mpan_log "Building ${OTBR_IMAGE} from docker/Dockerfile.otbr-test..."
@@ -32,10 +36,22 @@ pid_zoh=$!
 ) &
 pid_oracle=$!
 
+pid_zha=""
+if [[ "${INCLUDE_ZHA:-0}" == "1" ]]; then
+    (
+        mpan_log "Building ${ZHA_IMAGE} from docker/Dockerfile.zha-client..."
+        docker build -f "${REPO_ROOT}/docker/Dockerfile.zha-client" -t "${ZHA_IMAGE}" "${REPO_ROOT}"
+    ) &
+    pid_zha=$!
+fi
+
 rc=0
 wait "$pid_otbr" || rc=$?
 wait "$pid_zoh" || rc=$?
 wait "$pid_oracle" || rc=$?
+if [[ -n "$pid_zha" ]]; then
+    wait "$pid_zha" || rc=$?
+fi
 if [[ "$rc" -ne 0 ]]; then
     mpan_die "One or more Docker image builds failed (exit=${rc})"
 fi
