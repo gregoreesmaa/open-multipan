@@ -8704,4 +8704,115 @@ mod tests {
         assert_eq!(n, 6);
         assert_eq!(tx_done[3], SPINEL_STATUS_CCA_FAILURE);
     }
+
+    #[test]
+    fn async_hal_late_cca_error_after_ackreq0_immediate_tx_done_does_not_retry_or_duplicate_status()
+    {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        struct AsyncCcaFailHal {
+            now_us: u64,
+            pending_result: Option<Result<(), HalError>>,
+            tx_starts: usize,
+        }
+        impl RadioHal for AsyncCcaFailHal {
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                self.tx_starts += 1;
+                self.pending_result = Some(Err(HalError::ChannelBusy));
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                self.tx_starts += 1;
+                self.pending_result = Some(Err(HalError::ChannelBusy));
+                Ok(())
+            }
+            fn poll_tx_complete(&mut self) -> Option<Result<(), HalError>> {
+                self.pending_result.take()
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(AsyncCcaFailHal {
+            now_us: 1_000,
+            pending_result: None,
+            tx_starts: 0,
+        });
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.enabled = true;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        // Data frame with AckReq == 0 (FCF byte 0 = 0x41: Data + PAN ID compression, no ACK req).
+        let psdu = [
+            0x41u8, 0x88, 0x23, 0x8F, 0xB1, 0xFF, 0xFF, 0x00, 0x04, 0xAA, 0xBB, 0x00, 0x00,
+        ];
+        let tx_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 2,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut sp = [0u8; 64];
+        let sp_len = encode_stream_raw_tx(&psdu, &tx_meta, &mut sp).unwrap();
+        assert!(rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                9,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &sp[..sp_len],
+            ))
+            .unwrap()
+            .is_none());
+
+        let mut tx_done = [0u8; MAX_SPINEL_PACKET_LEN];
+        // AckReq == 0 completes immediately with SPINEL_STATUS_OK and does not arm PendingAckWait.
+        let (out1, w1) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            out1,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 9,
+            }
+        );
+        let n1 = w1.expect("AckReq == 0 TX must emit immediate LastStatus");
+        let done_frame = decode_spinel_frame(&tx_done[..n1]).unwrap();
+        assert_eq!(done_frame.header.iid, Iid::Thread);
+        assert_eq!(done_frame.header.tid, 9);
+        assert_eq!(done_frame.cmd, SpinelCmd::PropValueIs);
+        assert_eq!(done_frame.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(done_frame.payload.first().copied(), Some(SPINEL_STATUS_OK));
+        assert!(!rcp.has_pending_ack_wait());
+        assert_eq!(rcp.hal().tx_starts, 1);
+
+        // Subsequent hal.poll_tx_complete() == Some(Err(HalError::ChannelBusy)) must NOT retry
+        // the already-completed frame or emit a duplicate LastStatus.
+        let (out2, w2) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(out2, TxPollOutcome::Idle);
+        assert!(w2.is_none());
+        assert_eq!(rcp.arbiter().pending_count(Iid::Thread), 0);
+        assert_eq!(rcp.hal().tx_starts, 1);
+
+        // Advancing time confirms no retry was scheduled.
+        rcp.hal_mut().now_us += 100_000;
+        let (out3, w3) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(out3, TxPollOutcome::Idle);
+        assert!(w3.is_none());
+        assert_eq!(rcp.hal().tx_starts, 1);
+    }
 }

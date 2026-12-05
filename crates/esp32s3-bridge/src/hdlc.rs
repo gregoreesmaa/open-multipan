@@ -51,7 +51,7 @@ pub enum HdlcDecodeError {
     FrameTooShort,
     /// Received frame exceeded `MAX_FRAME` bytes.
     FrameOverflow,
-    /// Escape sequence was aborted by an immediate flag byte (`0x7D 0x7E`).
+    /// Frame was aborted by an invalid escape sequence (`0x7D 0x7E` or `0x7D 0x7D`).
     Aborted,
 }
 
@@ -61,7 +61,7 @@ impl core::fmt::Display for HdlcDecodeError {
             Self::CrcMismatch => f.write_str("HDLC-Lite FCS-16 mismatch"),
             Self::FrameTooShort => f.write_str("HDLC frame shorter than 2-byte FCS"),
             Self::FrameOverflow => f.write_str("HDLC frame exceeds decoder capacity"),
-            Self::Aborted => f.write_str("HDLC escape sequence aborted by flag byte"),
+            Self::Aborted => f.write_str("HDLC frame aborted by invalid escape sequence"),
         }
     }
 }
@@ -528,6 +528,7 @@ pub struct HdlcDecoder<const MAX_FRAME: usize> {
     fcs: u16,
     escaped: bool,
     overflowed: bool,
+    aborted: bool,
 }
 
 impl<const MAX_FRAME: usize> HdlcDecoder<MAX_FRAME> {
@@ -539,6 +540,7 @@ impl<const MAX_FRAME: usize> HdlcDecoder<MAX_FRAME> {
             fcs: HDLC_FCS_INIT,
             escaped: false,
             overflowed: false,
+            aborted: false,
         }
     }
 
@@ -562,6 +564,7 @@ impl<const MAX_FRAME: usize> HdlcDecoder<MAX_FRAME> {
             core::ptr::addr_of_mut!((*dst).fcs).write(HDLC_FCS_INIT);
             core::ptr::addr_of_mut!((*dst).escaped).write(false);
             core::ptr::addr_of_mut!((*dst).overflowed).write(false);
+            core::ptr::addr_of_mut!((*dst).aborted).write(false);
         }
     }
 
@@ -571,6 +574,7 @@ impl<const MAX_FRAME: usize> HdlcDecoder<MAX_FRAME> {
         self.fcs = HDLC_FCS_INIT;
         self.escaped = false;
         self.overflowed = false;
+        self.aborted = false;
     }
 
     /// Feeds one raw byte from the wire.
@@ -591,6 +595,7 @@ impl<const MAX_FRAME: usize> HdlcDecoder<MAX_FRAME> {
         if byte == HDLC_FLAG {
             let was_escaped = self.escaped;
             let was_overflowed = self.overflowed;
+            let was_aborted = self.aborted;
             let total_len = self.len;
             let fcs = self.fcs;
 
@@ -599,12 +604,17 @@ impl<const MAX_FRAME: usize> HdlcDecoder<MAX_FRAME> {
             self.fcs = HDLC_FCS_INIT;
             self.escaped = false;
             self.overflowed = false;
+            self.aborted = false;
 
             if was_escaped {
                 return Err(HdlcDecodeError::Aborted);
             }
             if was_overflowed {
                 return Err(HdlcDecodeError::FrameOverflow);
+            }
+            if was_aborted {
+                // Double-escape (0x7D 0x7D) already reported `Aborted`; resync silently.
+                return Ok(None);
             }
             if total_len == 0 {
                 // Consecutive or leading flag byte: stay synced.
@@ -619,13 +629,20 @@ impl<const MAX_FRAME: usize> HdlcDecoder<MAX_FRAME> {
             return Ok(Some(&mut self.buf[..total_len - 2]));
         }
 
-        if self.overflowed {
+        if self.overflowed || self.aborted {
             // Drain bytes until the closing 0x7E flag.
             return Ok(None);
         }
 
         let decoded = if self.escaped {
             self.escaped = false;
+            if byte == HDLC_ESCAPE {
+                // RFC 1662 invalid double-escape (0x7D 0x7D): abort frame and drain until next 0x7E.
+                self.len = 0;
+                self.fcs = HDLC_FCS_INIT;
+                self.aborted = true;
+                return Err(HdlcDecodeError::Aborted);
+            }
             byte ^ HDLC_ESCAPE_XOR
         } else if byte == HDLC_ESCAPE {
             self.escaped = true;
@@ -669,6 +686,7 @@ impl<const MAX_FRAME: usize> HdlcDecoder<MAX_FRAME> {
         let mut fcs = self.fcs;
         let mut escaped = self.escaped;
         let mut overflowed = self.overflowed;
+        let mut aborted = self.aborted;
         let mut i = 0usize;
         let n = bytes.len();
 
@@ -683,7 +701,23 @@ impl<const MAX_FRAME: usize> HdlcDecoder<MAX_FRAME> {
                     fcs = HDLC_FCS_INIT;
                     escaped = false;
                     overflowed = false;
+                    aborted = false;
                     on_frame(Err(HdlcDecodeError::FrameOverflow));
+                }
+                continue;
+            }
+
+            if aborted {
+                while i < n && bytes[i] != HDLC_FLAG {
+                    i += 1;
+                }
+                if i < n {
+                    i += 1;
+                    len = 0;
+                    fcs = HDLC_FCS_INIT;
+                    escaped = false;
+                    overflowed = false;
+                    aborted = false;
                 }
                 continue;
             }
@@ -696,6 +730,17 @@ impl<const MAX_FRAME: usize> HdlcDecoder<MAX_FRAME> {
                     fcs = HDLC_FCS_INIT;
                     escaped = false;
                     overflowed = false;
+                    aborted = false;
+                    on_frame(Err(HdlcDecodeError::Aborted));
+                    continue;
+                }
+                if b == HDLC_ESCAPE {
+                    // RFC 1662 invalid double-escape (0x7D 0x7D): abort frame and drain until next 0x7E.
+                    len = 0;
+                    fcs = HDLC_FCS_INIT;
+                    escaped = false;
+                    overflowed = false;
+                    aborted = true;
                     on_frame(Err(HdlcDecodeError::Aborted));
                     continue;
                 }
@@ -738,6 +783,7 @@ impl<const MAX_FRAME: usize> HdlcDecoder<MAX_FRAME> {
                 fcs = HDLC_FCS_INIT;
                 escaped = false;
                 overflowed = false;
+                aborted = false;
 
                 if total_len == 0 {
                     // Consecutive or leading flag byte: stay synced.
@@ -764,6 +810,7 @@ impl<const MAX_FRAME: usize> HdlcDecoder<MAX_FRAME> {
         self.fcs = fcs;
         self.escaped = escaped;
         self.overflowed = overflowed;
+        self.aborted = aborted;
     }
 }
 
@@ -1206,9 +1253,19 @@ mod tests {
             }
         }
 
-        // 5) Explicit FrameTooShort (1 byte) and Aborted (0x7D 0x7E)
+        // 5) Explicit FrameTooShort (1 byte), Aborted (0x7D 0x7E), and double-escape abort (0x7D 0x7D)
         stream.extend_from_slice(&[HDLC_FLAG, 0x42, HDLC_FLAG]);
         stream.extend_from_slice(&[HDLC_FLAG, 0x80, HDLC_ESCAPE, HDLC_FLAG]);
+        stream.extend_from_slice(&[
+            HDLC_FLAG,
+            0x80,
+            HDLC_ESCAPE,
+            HDLC_ESCAPE,
+            HDLC_ESCAPE,
+            0x11,
+            0x22,
+            HDLC_FLAG,
+        ]);
 
         // 6) Generate adversarial randomized corpus until >= min_wire_bytes.
         let mut payload = Vec::with_capacity(MAX_FRAME + 16);
@@ -1558,5 +1615,68 @@ mod tests {
             }
         }
         assert!(payloads_tested >= 500);
+    }
+
+    #[test]
+    fn double_escape_aborts_and_drains_until_next_flag() {
+        let valid = [0x81, 0x02, 0xDE, 0xAD];
+        let mut wire_valid = [0u8; 32];
+        let nv = HdlcEncoder::encode(&valid, &mut wire_valid).unwrap();
+
+        // Stream: [0x7E, 0x80, 0x7D, 0x7D, 0x7D, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x7E] + valid frame.
+        // Note: MAX_FRAME = 4, and we append > MAX_FRAME + 2 garbage bytes after 0x7D 0x7D
+        // to prove it drains cleanly without falsely reporting FrameOverflow or double-counting Aborted.
+        let mut stream = vec![
+            HDLC_FLAG,
+            0x80,
+            HDLC_ESCAPE,
+            HDLC_ESCAPE,
+            HDLC_ESCAPE,
+            0xAA,
+            0xBB,
+            0xCC,
+            0xDD,
+            0xEE,
+            0xFF,
+            HDLC_FLAG,
+        ];
+        stream.extend_from_slice(&wire_valid[..nv]);
+
+        // 1. Byte-by-byte feed_byte_mut.
+        let mut byte_dec: HdlcDecoder<4> = HdlcDecoder::new();
+        let mut byte_events: Vec<Result<Vec<u8>, HdlcDecodeError>> = Vec::new();
+        for &b in &stream {
+            match byte_dec.feed_byte_mut(b) {
+                Ok(Some(f)) => byte_events.push(Ok(f.to_vec())),
+                Ok(None) => {}
+                Err(e) => byte_events.push(Err(e)),
+            }
+        }
+        assert_eq!(
+            byte_events,
+            vec![Err(HdlcDecodeError::Aborted), Ok(valid.to_vec())]
+        );
+
+        // 2. Single-shot feed_slice_mut.
+        let mut slice_dec: HdlcDecoder<4> = HdlcDecoder::new();
+        let mut slice_events: Vec<Result<Vec<u8>, HdlcDecodeError>> = Vec::new();
+        slice_dec.feed_slice_mut(&stream, |res| match res {
+            Ok(f) => slice_events.push(Ok(f.to_vec())),
+            Err(e) => slice_events.push(Err(e)),
+        });
+        assert_eq!(slice_events, byte_events);
+
+        // 3. Chunked feed_slice_mut splitting right between the two 0x7D bytes (chunk size 1, 2, 3).
+        for chunk_size in [1usize, 2, 3, 4] {
+            let mut dec: HdlcDecoder<4> = HdlcDecoder::new();
+            let mut events: Vec<Result<Vec<u8>, HdlcDecodeError>> = Vec::new();
+            for chunk in stream.chunks(chunk_size) {
+                dec.feed_slice_mut(chunk, |res| match res {
+                    Ok(f) => events.push(Ok(f.to_vec())),
+                    Err(e) => events.push(Err(e)),
+                });
+            }
+            assert_eq!(events, byte_events, "chunk_size={chunk_size} mismatch");
+        }
     }
 }

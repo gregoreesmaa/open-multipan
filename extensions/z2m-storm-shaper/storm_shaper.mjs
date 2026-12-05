@@ -1104,8 +1104,10 @@ export class StormShaperExtension {
 
     async _publishDeviceState(deviceName, targetState) {
         if (typeof this.publishEntityState !== 'function') return;
+        const entity = this.zigbee?.resolveEntity?.(deviceName);
+        if (!entity) return;
         try {
-            await this.publishEntityState(deviceName, { state: targetState });
+            await this.publishEntityState(entity, { state: targetState });
         } catch (err) {
             this.logger.warn?.(
                 `StormShaper: publishEntityState("${deviceName}", { state: "${targetState}" }) failed: ${err?.message ?? err}`,

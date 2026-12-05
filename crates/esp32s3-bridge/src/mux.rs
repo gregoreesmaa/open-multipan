@@ -14,6 +14,8 @@ use crate::ring::{BackpressureState, RingError, SpscConsumer, SpscProducer, Spsc
 
 /// Spinel header flag bits (`0b1000_0000`).
 pub const SPINEL_HEADER_FLAG: u8 = 0x80;
+/// Spinel header flag bitmask (`bits 7..6`, must equal `0b10` = [`SPINEL_HEADER_FLAG`]).
+const SPINEL_HEADER_FLAG_MASK: u8 = 0xC0;
 /// Spinel IID bitmask inside byte 0 (`bits 5..4`).
 const SPINEL_HEADER_IID_MASK: u8 = 0x30;
 /// Spinel IID bit shift inside byte 0.
@@ -144,9 +146,9 @@ pub struct BridgeTelemetry {
     pub ports: [PortTelemetry; 2],
     /// HDLC FCS-16 CRC errors detected on the radio UART/SPI link.
     pub radio_crc_errors: u64,
-    /// HDLC framing errors (aborts, overflows, short frames) on the radio link.
+    /// HDLC or Spinel framing errors (aborts, overflows, short/malformed frames) on the radio link.
     pub radio_framing_errors: u64,
-    /// Radio frames dropped due to empty payload or unrecognized Spinel IID (`>= 2`).
+    /// Radio frames dropped due to an unrecognized Spinel IID (`>= 2`).
     pub unknown_iid_drops: u64,
     /// Number of times the scheduler yielded a radio TX slot to Zigbee to prevent starvation.
     pub priority_yields: u64,
@@ -206,9 +208,9 @@ pub struct RadioCoreTelemetry {
     pub ports: [RadioPortTelemetry; 2],
     /// HDLC FCS-16 CRC errors detected on the radio UART/SPI link.
     pub radio_crc_errors: u64,
-    /// HDLC framing errors (aborts, overflows, short frames) on the radio link.
+    /// HDLC or Spinel framing errors (aborts, overflows, short/malformed frames) on the radio link.
     pub radio_framing_errors: u64,
-    /// Radio frames dropped due to empty payload or unrecognized Spinel IID (`>= 2`).
+    /// Radio frames dropped due to an unrecognized Spinel IID (`>= 2`).
     pub unknown_iid_drops: u64,
     /// Number of times the scheduler yielded a radio TX slot to Zigbee to prevent starvation.
     pub priority_yields: u64,
@@ -553,9 +555,16 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
 
     /// Feeds raw HDLC-Lite bytes arriving from the internal radio UART/SPI link.
     ///
-    /// Inspects each valid Spinel frame's IID and routes it to the matching
-    /// host port's RX ring. If one port's RX ring is full (e.g., stalled Zigbee
+    /// Validates each decoded Spinel frame (`len >= 2` and header flag bits
+    /// `7..6 == 0b10`), inspects its IID, and routes it to the matching host
+    /// port's RX ring. If one port's RX ring is full (e.g., stalled Zigbee
     /// consumer), only that port drops frames — the sibling port is unaffected.
+    ///
+    /// Note: `DualCdcBridge` intentionally preserves the Spinel IID bits in the
+    /// forwarded header (unlike the C firmware `spinel_iid_mux.c`, which strips
+    /// IID back to 0 for single-IID external daemons), because Rust consumers
+    /// (`ZigbeeHost::handle_spinel_rx`, `otbr_stdio_bridge`, and `virtual-rf-sim`)
+    /// explicitly validate `header.iid == Iid::Zigbee`.
     ///
     /// Returns the number of frames successfully routed to host RX rings.
     pub fn feed_radio_bytes(&mut self, bytes: &[u8]) -> usize {
@@ -857,8 +866,11 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
 
     /// Feeds raw HDLC-Lite bytes arriving from the internal radio UART/SPI link.
     ///
-    /// Inspects each valid Spinel frame's IID and routes it to the matching
-    /// host port's RX [`SpscProducer`]. Returns the number of frames routed.
+    /// Validates each decoded Spinel frame (`len >= 2` and header flag bits
+    /// `7..6 == 0b10`), inspects its IID, and routes it to the matching host
+    /// port's RX [`SpscProducer`] while preserving the Spinel IID bits (required
+    /// by `ZigbeeHost::handle_spinel_rx` / `otbr_stdio_bridge`). Returns the
+    /// number of frames routed.
     pub fn feed_radio_bytes(&mut self, bytes: &[u8]) -> usize {
         let rx_producers = &mut self.host_rx_producers;
         let telemetry = &mut self.telemetry;
@@ -1011,7 +1023,9 @@ fn feed_host_bytes_impl<const MAX_FRAME: usize>(
 
     decoder.feed_slice_mut(bytes, |result| match result {
         Ok(frame) => {
-            if frame.is_empty() {
+            // Match C `spinel_iid_mux.c`: a valid Spinel frame has at least 2 bytes
+            // (header + command) and header flag bits 7..6 == 0b10.
+            if frame.len() < 2 || (frame[0] & SPINEL_HEADER_FLAG_MASK) != SPINEL_HEADER_FLAG {
                 *framing_errors += 1;
                 return;
             }
@@ -1027,7 +1041,7 @@ fn feed_host_bytes_impl<const MAX_FRAME: usize>(
             //    rewritten to the sender's own `port.iid()`.
             // 3. Any malformed, truncated, >3-byte, or overlong uint21 command varint is
             //    rejected and counted as a framing error (never laundered or forwarded).
-            let res = if frame.len() > 1 && (frame[1] == SPINEL_CMD_RESET || frame[1] >= 0x80) {
+            let res = if frame[1] == SPINEL_CMD_RESET || frame[1] >= 0x80 {
                 match decode_uint21(&frame[1..]) {
                     Some((cmd, _)) if cmd == u32::from(SPINEL_CMD_RESET) => {
                         let normalized = [stamped_hdr, SPINEL_CMD_RESET, SPINEL_RESET_STACK];
@@ -1090,8 +1104,10 @@ fn feed_radio_bytes_impl<const MAX_FRAME: usize>(
 
     decoder.feed_slice(bytes, |result| match result {
         Ok(frame) => {
-            if frame.is_empty() {
-                *unknown_iid_drops += 1;
+            // Match C `spinel_iid_mux.c`: a valid Spinel frame has at least 2 bytes
+            // (header + command) and header flag bits 7..6 == 0b10.
+            if frame.len() < 2 || (frame[0] & SPINEL_HEADER_FLAG_MASK) != SPINEL_HEADER_FLAG {
+                *radio_framing_errors += 1;
                 return;
             }
             let iid = (frame[0] & SPINEL_HEADER_IID_MASK) >> SPINEL_HEADER_IID_SHIFT;
@@ -1100,6 +1116,9 @@ fn feed_radio_bytes_impl<const MAX_FRAME: usize>(
                 return;
             };
 
+            // Preserve the Spinel IID bits in `frame[0]` (do NOT strip with `& 0xCF`):
+            // `ZigbeeHost::handle_spinel_rx` (used by `otbr_stdio_bridge` and
+            // `virtual-rf-sim`) explicitly validates `sp.header.iid == Iid::Zigbee`.
             match push_for_port(port, frame) {
                 Ok(()) => {
                     on_rx_result(port, true);
@@ -2398,5 +2417,65 @@ mod tests {
         dec.feed_slice(&hdlc_buf[..hn], |r| decoded.push(r.unwrap().to_vec()));
         assert_eq!(decoded, vec![HostPort::Thread.soft_reset_frame().to_vec()]);
         assert_eq!(bridge.poll_radio_tx_hdlc(&mut hdlc_buf).unwrap(), None);
+    }
+
+    #[test]
+    fn malformed_spinel_frames_dropped_cleanly_on_host_and_radio_links() {
+        let mut bridge: DualCdcBridge<256, 256, 64> = DualCdcBridge::new();
+        let mut buf = [0u8; 64];
+
+        // Host -> Radio: empty, 1-byte, and invalid header flag bits (0b00, 0b01, 0b11)
+        // must all be dropped without corrupting state, followed by a valid frame.
+        let malformed_host: [&[u8]; 5] = [
+            &[],                 // len 0 (< 2)
+            &[0x81],             // len 1 (< 2)
+            &[0x01, 0x02],       // flag bits 0b00 != 0b10
+            &[0x41, 0x02],       // flag bits 0b01 != 0b10
+            &[0xC1, 0x02, 0x33], // flag bits 0b11 != 0b10
+        ];
+        let mut host_stream = Vec::new();
+        for f in malformed_host {
+            host_stream.extend_from_slice(&encode_frame(f));
+        }
+        host_stream.extend_from_slice(&encode_frame(&[0x85, 0x02, 0xAB]));
+
+        assert_eq!(bridge.feed_host_bytes(HostPort::Zigbee, &host_stream), 1);
+        assert_eq!(bridge.telemetry().port(HostPort::Zigbee).framing_errors, 5);
+        assert_eq!(bridge.telemetry().port(HostPort::Zigbee).crc_errors, 0);
+        let (port, n) = bridge.poll_radio_tx_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(port, HostPort::Zigbee);
+        assert_eq!(&buf[..n], &[0x95, 0x02, 0xAB]);
+        assert_eq!(bridge.poll_radio_tx_frame(&mut buf).unwrap(), None);
+
+        // Radio -> Host: empty, 1-byte, and invalid header flag bits (0b00, 0b01, 0b11)
+        // must increment `radio_framing_errors` (not `unknown_iid_drops`), followed by a valid frame.
+        let malformed_radio: [&[u8]; 5] = [
+            &[],
+            &[0x91],
+            &[0x11, 0x06, 0xAA], // flag bits 0b00
+            &[0x51, 0x06, 0xAA], // flag bits 0b01
+            &[0xD1, 0x06, 0xAA], // flag bits 0b11
+        ];
+        let mut radio_stream = Vec::new();
+        for f in malformed_radio {
+            radio_stream.extend_from_slice(&encode_frame(f));
+        }
+        radio_stream.extend_from_slice(&encode_frame(&[0x92, 0x06, 0xCD]));
+
+        assert_eq!(bridge.feed_radio_bytes(&radio_stream), 1);
+        assert_eq!(bridge.telemetry().radio_framing_errors, 5);
+        assert_eq!(bridge.telemetry().unknown_iid_drops, 0);
+        assert_eq!(bridge.telemetry().radio_crc_errors, 0);
+        let n = bridge
+            .pop_host_rx_frame(HostPort::Zigbee, &mut buf)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], &[0x92, 0x06, 0xCD]);
+        assert_eq!(
+            bridge
+                .pop_host_rx_frame(HostPort::Zigbee, &mut buf)
+                .unwrap(),
+            None
+        );
     }
 }

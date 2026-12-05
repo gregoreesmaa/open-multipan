@@ -2683,6 +2683,7 @@ test('StormShaperExtension invokes publishEntityState after groupcast, unicast f
         const makeDevice = (name, ieeeAddr) => ({
             name,
             ieeeAddr,
+            isDevice: () => true,
             endpoint: () => ({
                 supportsInputCluster: (c) => c === 'genOnOff',
                 async command(_cluster, cmd) {
@@ -2723,6 +2724,11 @@ test('StormShaperExtension invokes publishEntityState after groupcast, unicast f
         };
         const eventBus = { emitMQTTMessage() {} };
         const publishEntityState = async (entity, payload) => {
+            assert.equal(
+                typeof entity === 'object' && entity !== null && typeof entity.isDevice === 'function',
+                true,
+                'publishEntityState must receive a resolved Z2M Device entity object',
+            );
             published.push({ entity, payload });
         };
         const settings = {
@@ -2754,9 +2760,9 @@ test('StormShaperExtension invokes publishEntityState after groupcast, unicast f
         assert.equal(ext.core.getStats().correctiveUnicastsSent, 1);
         assert.equal(ext.core.getStats().healed, 1);
 
-        const desk1Off = published.filter((p) => p.entity === 'desk_1' && p.payload.state === 'OFF');
-        const desk2Off = published.filter((p) => p.entity === 'desk_2' && p.payload.state === 'OFF');
-        const desk3Off = published.filter((p) => p.entity === 'desk_3' && p.payload.state === 'OFF');
+        const desk1Off = published.filter((p) => p.entity.name === 'desk_1' && p.payload.state === 'OFF');
+        const desk2Off = published.filter((p) => p.entity.name === 'desk_2' && p.payload.state === 'OFF');
+        const desk3Off = published.filter((p) => p.entity.name === 'desk_3' && p.payload.state === 'OFF');
         assert.equal(desk1Off.length >= 1, true, 'desk_1 state must be published after groupcast');
         assert.equal(desk3Off.length >= 1, true, 'desk_3 state must be published after groupcast');
         assert.equal(
@@ -2770,7 +2776,10 @@ test('StormShaperExtension invokes publishEntityState after groupcast, unicast f
         eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_1/set', message: '{"state":"ON"}' });
         await new Promise((r) => setTimeout(r, 60));
 
-        assert.deepEqual(published, [{ entity: 'desk_1', payload: { state: 'ON' } }]);
+        assert.equal(published.length, 1);
+        assert.equal(published[0].entity.name, 'desk_1');
+        assert.equal(published[0].entity, devices.get('desk_1'));
+        assert.deepEqual(published[0].payload, { state: 'ON' });
         await ext.stop();
     }
 
@@ -2784,6 +2793,7 @@ test('StormShaperExtension invokes publishEntityState after groupcast, unicast f
         const makeDevice = (name, ieeeAddr) => ({
             name,
             ieeeAddr,
+            isDevice: () => true,
             endpoint: () => ({
                 async command(_cluster, cmd) {
                     deviceStates.set(name, cmd === 'on' ? 1 : 0);
@@ -2819,7 +2829,12 @@ test('StormShaperExtension invokes publishEntityState after groupcast, unicast f
             groupsIterator: () => [officeGroup],
         };
         const eventBus = { emitMQTTMessage() {} };
-        const throwingPublish = async () => {
+        const throwingPublish = async (entity) => {
+            assert.equal(
+                typeof entity === 'object' && entity !== null && typeof entity.isDevice === 'function',
+                true,
+                'publishEntityState must receive a resolved Z2M Device entity object',
+            );
             throw new Error('MQTT_DISCONNECTED');
         };
         const settings = {
@@ -2855,7 +2870,7 @@ test('StormShaperExtension invokes publishEntityState after groupcast, unicast f
         assert.equal(ext.core.getStats().groupcastsSent, 1, 'throwing publishEntityState must not abort groupcast');
         assert.equal(ext.core.getStats().healed, 1, 'throwing publishEntityState must not prevent corrective heal');
         assert.equal(deviceStates.get('desk_2'), 0);
-        assert.equal(warnings.some((w) => w.includes('publishEntityState')), true);
+        assert.equal(warnings.some((w) => w.includes('publishEntityState') && w.includes('MQTT_DISCONNECTED')), true);
         await ext.stop();
     }
 });

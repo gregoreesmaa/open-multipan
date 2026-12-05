@@ -2047,6 +2047,10 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             _ => return (outcome, None),
         };
 
+        // Terminal TX-done emitted immediately (AckReq == 0, !ot_meta, or sync error):
+        // clear `active_tx_req` so a late async `hal.poll_tx_complete()` error cannot
+        // retry an already-completed frame or emit a duplicate `LastStatus` for `tid`.
+        self.active_tx_req = None;
         let written = self.write_tx_done_status(iid, tid, status, out_spinel);
         (outcome, written)
     }
