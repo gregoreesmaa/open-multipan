@@ -1814,27 +1814,29 @@ static void test_bridge_ctrl_host_ready(void)
     ASSERT_TRUE(!bridge_ctrl_host_ready(NULL, 0U, true, true));
     ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 2U, true, true));
 
-    /* Normal mode: both CDC 0 and CDC 1 gate on `connected` (DTR) */
-    ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 0U, false, true));
-    ASSERT_TRUE(bridge_ctrl_host_ready(&fsm, 0U, true, false));
-    ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 1U, false, true));
-    ASSERT_TRUE(bridge_ctrl_host_ready(&fsm, 1U, true, false));
+    /* Found on real ZBT-2 hardware (2026-12-05): HA OTBR 3.5.0 serialx/aiospinel
+     * clears DTR=0 (`ModemPins[!dtr !rts]`) before sending Spinel CMD_RESET.
+     * Regression test: normal mode MUST gate on `ready` (not `connected`/DTR=1). */
+    ASSERT_TRUE(bridge_ctrl_host_ready(&fsm, 0U, false, true));
+    ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 0U, true, false));
+    ASSERT_TRUE(bridge_ctrl_host_ready(&fsm, 1U, false, true));
+    ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 1U, true, false));
 
-    /* Command mode: CDC 0 gates on `ready` (even when DTR=0), CDC 1 still gates on `connected` */
+    /* Command mode: both CDC 0 and CDC 1 gate on `ready` */
     bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 100ULL);
     bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 200ULL);
     bridge_ctrl_on_line_coding(&fsm, 0U, 1200U, 300ULL);
     ASSERT_TRUE(bridge_ctrl_host_ready(&fsm, 0U, false, true));
     ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 0U, true, false));
-    ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 1U, false, true));
-    ASSERT_TRUE(bridge_ctrl_host_ready(&fsm, 1U, true, false));
+    ASSERT_TRUE(bridge_ctrl_host_ready(&fsm, 1U, false, true));
+    ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 1U, true, false));
 
-    /* Bootloader mode: CDC 0 gates on `ready`, CDC 1 still gates on `connected` */
+    /* Bootloader mode: CDC 0 gates on `ready`, CDC 1 is suppressed (`false`) */
     bridge_ctrl_enter_boot(&fsm);
     ASSERT_TRUE(bridge_ctrl_host_ready(&fsm, 0U, false, true));
     ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 0U, true, false));
+    ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 1U, true, true));
     ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 1U, false, true));
-    ASSERT_TRUE(bridge_ctrl_host_ready(&fsm, 1U, true, false));
 }
 
 int main(void)

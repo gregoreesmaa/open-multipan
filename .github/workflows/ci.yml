@@ -209,7 +209,8 @@ jobs:
                   if "ENV{ID_MM_PORT_IGNORE}=\"1\"" not in rule:
                       raise SystemExit(f"udev regression: SUBSYSTEM==\"tty\" rule missing ENV{{ID_MM_PORT_IGNORE}}=\"1\": {rule}")
 
-          for vid, pid in [("303a", "831a"), ("303a", "4001"), ("303a", "8001"), ("303a", "1001"), ("10c4", "ea60")]:
+          # Includes 303a:0009 (ESP32-S3 USB-OTG ROM Download Mode, found on real ZBT-2 hardware 2026-12-05)
+          for vid, pid in [("303a", "831a"), ("303a", "4001"), ("303a", "8001"), ("303a", "1001"), ("303a", "0009"), ("10c4", "ea60")]:
               if not any(
                   (f"ATTR{{idVendor}}==\"{vid}\"" in r or f"ATTRS{{idVendor}}==\"{vid}\"" in r)
                   and (f"ATTR{{idProduct}}==\"{pid}\"" in r or f"ATTRS{{idProduct}}==\"{pid}\"" in r)

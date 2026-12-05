@@ -122,15 +122,23 @@ bool bridge_ctrl_host_ready(
     bool connected,
     bool ready)
 {
+    (void)connected;
     if ((fsm == NULL) || (itf >= BRIDGE_CTRL_NUM_PORTS)) {
         return false;
     }
 
-    if ((itf == 0U) && (fsm->cmd_mode_enabled || fsm->in_boot)) {
-        return ready;
+    /* Found on real ZBT-2 hardware (2026-12-05): HA OTBR 3.5.0's startup
+     * settings-migration script (`serialx` + `aiospinel`) explicitly clears
+     * DTR/RTS (`ModemPins[!dtr !rts]`, TIOCMBIC 0x06) before sending Spinel
+     * CMD_RESET. Gating USB TX on `tud_cdc_n_connected()` (`DTR == 1`) caused
+     * the bridge to drop the Spinel reply and stall OTBR boot. Gate USB TX on
+     * `tud_cdc_n_ready()` (USB mounted & interface active), while suppressing
+     * CDC 1 during MG24 bootloader passthrough. */
+    if ((itf == 1U) && fsm->in_boot) {
+        return false;
     }
 
-    return connected;
+    return ready;
 }
 
 uint32_t bridge_ctrl_enter_boot(bridge_ctrl_fsm_t *fsm)

@@ -39,6 +39,11 @@ ACTION=="add|change|move|bind", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{i
 # Espressif ESP32-S3 ROM USB Download/JTAG mode (303a:1001)
 SUBSYSTEM=="usb", ACTION=="add|change|move|bind", ATTR{idVendor}=="303a", ATTR{idProduct}=="1001", \
     ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
+# Espressif ESP32-S3 USB-OTG ROM Download mode (303a:0009)
+# Found on real ZBT-2 hardware (2026-12-05): entering ESP32-S3 bootloader via
+# 150->300->1200 + 'be' enumerates as 303a:0009 rather than 303a:1001.
+SUBSYSTEM=="usb", ACTION=="add|change|move|bind", ATTR{idVendor}=="303a", ATTR{idProduct}=="0009", \
+    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
 # Silicon Labs CP210x USB-UART bridge / Connect ZBT-1 (10c4:ea60)
 SUBSYSTEM=="usb", ACTION=="add|change|move|bind", ATTR{idVendor}=="10c4", ATTR{idProduct}=="ea60", \
     ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
