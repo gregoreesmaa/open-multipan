@@ -10,6 +10,30 @@ This guide walks you through flashing **Open-MultiPAN** onto a **Home Assistant 
 
 ---
 
+## Step 0: Aligning Your Thread & Zigbee Channel
+
+Because a single half-duplex 802.15.4 radio can only tune to **one channel at a time**, both networks must be on the same channel (**Channels `15`, `20`, or `25`** are best — they sit in the quiet gaps between 20 MHz Wi-Fi channels 1, 6, and 11; **avoid Channel `26`**, which is clamped to `0 dBm` for 2483.5 MHz band-edge compliance and unsupported by some Zigbee devices).
+
+**Which network should you move?**
+
+| Your Situation | Recommended Move | Why |
+| :--- | :--- | :--- |
+| **Existing Zigbee network** (e.g. Ch 11/15/20/25) + **HA-owned Thread network** | **Move Thread to Zigbee's channel** | Thread has a native **Pending Operational Dataset** mechanism: all Matter-over-Thread devices (including battery sensors) jump to the new channel together automatically in ~30–60 s with **zero re-pairing**. |
+| **Fresh Zigbee network** (or migrating off IKEA DIRIGERA / Hue) **OR** Thread is **locked to Apple HomePod** (usually Ch 25) | **Set Zigbee to Thread's channel** | Zigbee's live channel change (`Mgmt_NWK_Update_req`) often drops sleepy battery remotes/sensors and Z2M requires re-forming cleanly anyway. If you're pairing Zigbee fresh, just match `advanced.channel` to Thread's channel. |
+| **Large existing Zigbee on Ch 15 + Apple HomePod Thread locked on Ch 25** | **Use two separate radios** | Don't fight it — keep ZBT-2 on one network and add a second `$30` coordinator on the other channel. |
+
+### How to Move Thread Live (Zero Re-Pairing)
+In Home Assistant (**Settings → Devices & Services → Thread → Configure → Change channel**), or via `ot-ctl` inside the OTBR add-on (example moving to Channel `15`):
+```bash
+ot-ctl dataset init active
+ot-ctl dataset channel 15
+ot-ctl dataset delay 60000
+ot-ctl dataset commit pending
+```
+Wait ~60–90 seconds and verify `ot-ctl channel` reports `15` and `ot-ctl neighbor table` shows your routers back online.
+
+---
+
 ## Step 1: 2-Minute Mandatory Backup
 
 Before touching your ZBT-2, save both network credentials off-host so you can restore or revert cleanly:
