@@ -104,6 +104,11 @@ tier2_c99_host() {
                 /workspace/firmware/zbt2-stock-multipan/esp32s3/main/bridge_ctrl_fsm.c \
                 /workspace/firmware/zbt2-stock-multipan/esp32s3/tests/test_spinel_iid_mux.c -o /tmp/test_spinel_iid_mux
             /tmp/test_spinel_iid_mux
+            cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 \
+                -I/workspace/firmware/zbt2-stock-multipan/esp32s3/main \
+                /workspace/firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
+                /workspace/firmware/zbt2-stock-multipan/esp32s3/tests/test_uart_460800_saturation.c -o /tmp/test_uart_460800_saturation
+            /tmp/test_uart_460800_saturation
         '
         return
     fi
@@ -130,6 +135,12 @@ tier2_c99_host() {
         firmware/zbt2-stock-multipan/esp32s3/main/bridge_ctrl_fsm.c \
         firmware/zbt2-stock-multipan/esp32s3/tests/test_spinel_iid_mux.c -o "${tmp_dir}/test_spinel_iid_mux"
     "${tmp_dir}/test_spinel_iid_mux"
+
+    "${cc_bin}" -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 \
+        -Ifirmware/zbt2-stock-multipan/esp32s3/main \
+        firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
+        firmware/zbt2-stock-multipan/esp32s3/tests/test_uart_460800_saturation.c -o "${tmp_dir}/test_uart_460800_saturation"
+    "${tmp_dir}/test_uart_460800_saturation"
 }
 
 tier3_tooling() {
@@ -139,6 +150,7 @@ tier3_tooling() {
     fi
     node --test extensions/z2m-storm-shaper/storm_shaper.test.mjs
     "${py_bin}" scripts/zbt2_canary_check.py --self-test
+    "${py_bin}" scripts/analyze_mg24_elf.py --self-test
     bash scripts/verify_backups.sh --self-test
     for f in docker/*.sh scripts/*.sh firmware/efr32mg24-rail-shim/zbt2_app/build_gbl.sh firmware/zbt2-stock-multipan/efr32mg24/build_mg24_gbl.sh; do
         bash -n "$f"
@@ -175,6 +187,7 @@ def require_cfg(name, expected):
         raise SystemExit(f"SLCP regression: expected {name} == {expected}")
 
 require_cfg("SL_RAIL_UTIL_PA_VOLTAGE_MV", "\"3300\"")
+require_cfg("SL_STACK_SIZE", "\"8192\"")
 require_cfg("SL_HEAP_SIZE", "\"0\"")
 require_cfg("SL_CLOCK_MANAGER_HFXO_FREQ", "\"39000000\"")
 require_cfg("SL_CLOCK_MANAGER_HFXO_CTUNE", "\"108\"")
@@ -278,6 +291,7 @@ tier4_firmware() {
             for s in RAIL_ConfigTxPower RAIL_GetRxTimeFrameEndAlt RAIL_ConfigCal RAIL_Calibrate efr32_cryptoacc_aes128_ecb_encrypt_blocks sli_aes_crypt_ecb_radio sl_device_init_emu; do
                 printf "%s\n" "${NM_OUT}" | grep -E " [TtWw] ${s}$" >/dev/null
             done
+            /opt/venv/bin/python3 scripts/analyze_mg24_elf.py "${ELF}"
         '
     MSYS_NO_PATHCONV=1 docker run --rm -v "${DOCKER_REPO_ROOT}:/workspace" -w /workspace/firmware/zbt2-stock-multipan/esp32s3 \
         espressif/idf:v5.4.1 bash -euo pipefail -c '
@@ -292,14 +306,14 @@ tier5_docker_e2e() {
 
 run_gate "Tier 1: Rust Workspace, no_std, small-crc & Sim" tier1_rust
 if [[ "${RUN_TIER2_C99}" -eq 1 ]]; then
-    run_gate "Tier 2: C99 RAIL Shim (17) + ESP32-S3 Mux (21) + ABI" tier2_c99_host
+    run_gate "Tier 2: C99 RAIL (17) + ESP32 (21) + UART460k (4) + ABI" tier2_c99_host
 fi
-run_gate "Tier 3: Z2M JS (25), Canary (24), Backups (11), OSS Gate" tier3_tooling
+run_gate "Tier 3: Z2M (25), Canary (24), Backups (11), ELF/OSS Gate" tier3_tooling
 if [[ "${RUN_TIER4_FIRMWARE}" -eq 1 ]]; then
     run_gate "Tier 4: Real Hardware .gbl + ESP32-S3 .bin + ELF Gates" tier4_firmware
 fi
 if [[ "${RUN_TIER5_DOCKER}" -eq 1 ]]; then
-    run_gate "Tier 5: 7-Suite Live Docker E2E + Wireshark Oracle" tier5_docker_e2e
+    run_gate "Tier 5: 9-Suite Live Docker E2E + Flasher + Join-BR" tier5_docker_e2e
 fi
 
 echo ""

@@ -64,7 +64,7 @@ configuration:
   - name: SL_CLOCK_MANAGER_SYSCLK_SOURCE
     value: CMU_SYSCLKCTRL_CLKSEL_HFRCODPLL
   - name: SL_STACK_SIZE
-    value: "4096"
+    value: "8192"
   - name: SL_HEAP_SIZE
     value: "0"
   - name: SL_IOSTREAM_EUSART_VCOM_BAUDRATE

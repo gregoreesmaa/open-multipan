@@ -106,7 +106,9 @@ jobs:
                 fi
               done
 
-              echo "Verified: ${GBL} exists, 0 __rust_alloc, 0 nvm3_, 0 soft-AES fixslice, 0 sl_se_, PA/Cal/FrameEnd/RADIOAES/EMU symbols present."
+              /opt/venv/bin/python3 scripts/analyze_mg24_elf.py "${ELF}"
+
+              echo "Verified: ${GBL} exists, 0 __rust_alloc, 0 nvm3_, 0 soft-AES fixslice, 0 sl_se_aes_crypt_ecb, PA/Cal/FrameEnd/RADIOAES/EMU symbols & stack/RAM/Flash budgets present."
             '
 
       - name: Upload open_multipan_zbt2.gbl artifact
