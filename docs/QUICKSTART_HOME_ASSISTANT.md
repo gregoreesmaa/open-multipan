@@ -80,7 +80,7 @@ universal-silabs-flasher --device /dev/ttyACM0 flash \
    ```
 3. Unplug and replug the ZBT-2 (using a **1.5–2 m shielded USB 2.0 extension cable** plugged into a **USB 2.0 black port** on Raspberry Pi 5 to avoid USB 3.0 2.4 GHz EMI). Verify two USB CDC interfaces appear:
    ```bash
-   ls -l /dev/serial/by-id/*ZBT-2_MultiPAN*
+   ls -l /dev/serial/by-id/*ZBT-2_Open-MultiPAN*
    # Expect:
    #   ...-if00  -> Thread (OTBR, Spinel IID 0)
    #   ...-if02  -> Zigbee (Zigbee2MQTT zoh, Spinel IID 1)
@@ -95,7 +95,7 @@ universal-silabs-flasher --device /dev/ttyACM0 flash \
 In Home Assistant → **Settings → Add-ons → OpenThread Border Router → Configuration**:
 
 ```yaml
-device: /dev/serial/by-id/usb-Nabu_Casa_ZBT-2_MultiPAN_<YOUR_SERIAL>-if00
+device: /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<YOUR_SERIAL>-if00
 baudrate: "460800"
 flow_control: false
 ```
@@ -115,7 +115,7 @@ Set `channel` to match your Thread channel (e.g., `15`), bind to `-if02`, and ap
 
 ```yaml
 serial:
-  port: /dev/serial/by-id/usb-Nabu_Casa_ZBT-2_MultiPAN_<YOUR_SERIAL>-if02
+  port: /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<YOUR_SERIAL>-if02
   adapter: zoh
   baudrate: 460800
   rtscts: false
@@ -124,7 +124,7 @@ advanced:
   channel: 15                 # MUST match your OTBR Thread channel
   adapter_concurrent: 2       # Bounds simultaneous Zigbee transactions on shared radio
   adapter_delay: 25           # 25 ms pacing prevents starving Thread CSL / Enh-Ack
-  transmit_power: 6           # EU/ETSI: 6 dBm (+4.16 dBi dipole ~= 10 dBm EIRP); FCC/US: <= 8 dBm. Firmware hard-clamps <= 10 dBm (Ch 11-25) & <= 0 dBm (Ch 26).
+  transmit_power: 6           # EU/ETSI: 6 dBm (+4.16 dBi dipole ~= 10 dBm EIRP); FCC/US: <= 8 dBm. Firmware enforces region-aware clamp (<= 6 dBm EU/default, <= 8 dBm US/FCC, <= 0 dBm Ch 26).
   enable_external_js: true    # Optional: required only if installing storm_shaper.mjs
 ```
 

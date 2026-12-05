@@ -16,7 +16,7 @@
 | **HFXO Crystal** | **`39,000,000 Hz`** (39 MHz), `10 ppm` precision, **`CTUNE = 108`** | `zbt2_openthread_rcp.yaml` |
 | **Antenna** | External 4.16 dBi dipole on `RF2G4_IO` matching network | FCC `2A8ZE04` / datasheet |
 | **USB-to-UART Bridge SoC** | Espressif **`ESP32-S3`** (`240 MHz`, 8 MB QIO Flash, unlocked bootloader, ESP-IDF `v5.4.1`) | `zwave-esp-bridge` (`puddly/zbt2-final`) / ZBT-2 hardware verify |
-| **USB VID : PID** | **`0x303A : 0x831A`** runtime (`bcdDevice = 0x0101`, Manufacturer `"Nabu Casa"`); **`0x303A : 0x0009`** USB-OTG ROM Download Mode | `sdkconfig.defaults` / ZBT-2 hardware verify |
+| **USB VID : PID** | **`0x303A : 0x831A`** runtime (`bcdDevice = 0x0101`, Manufacturer `"Open-MultiPAN"`, Product `"ZBT-2 Open-MultiPAN"`); **`0x303A : 0x0009`** USB-OTG ROM Download Mode | `sdkconfig.defaults` / ZBT-2 hardware verify |
 | **Accelerometer** | **`QMA6100P`** on `I2C0` (`SCL = PC06`, `SDA = PC07`) | `zbt2_openthread_rcp.yaml` |
 | **Status LEDs** | `4× WS2812` via `EUSART1` SPI @ `3.2 MHz` (`TX=PC02`, `RX=PC01`, `SCLK=PD02`, `EN=PC03`) | `zbt2_openthread_rcp.yaml` |
 | **Pinhole Reset Button** | MG24 **`PC05`** (`gpioPortC`, pin 5) | `zbt2_openthread_rcp.yaml` |

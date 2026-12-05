@@ -1090,6 +1090,46 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         self.region_code
     }
 
+    /// Clamps a requested conducted TX power (dBm) to ZBT-2 regulatory limits
+    /// (4.16 dBi external dipole, FCC ID `2A8ZE04` / CE ETSI EN 300 328):
+    /// - Channel 26 (2480 MHz band-edge): `<= 0 dBm` conducted everywhere.
+    /// - FCC/US/CA/MX/AU/NZ/JP regions: `<= 8 dBm` conducted.
+    /// - EU/ETSI and default/unset (`0x0000`) regions: `<= 6 dBm` conducted (`~10 dBm` EIRP).
+    #[inline]
+    pub const fn clamp_tx_power_for_region(region_code: u16, channel: u8, requested_dbm: i8) -> i8 {
+        let max_dbm: i8 = if channel == 26 {
+            0
+        } else {
+            match region_code {
+                // ISO 3166-1 alpha-2 ASCII (big-endian or little-endian encoding):
+                // US, CA, MX, AU, NZ, JP -> 8 dBm conducted (FCC / non-ETSI ceiling)
+                0x5553 | 0x5355 // "US"
+                | 0x4341 | 0x4143 // "CA"
+                | 0x4D58 | 0x584D // "MX"
+                | 0x4155 | 0x5541 // "AU"
+                | 0x4E5A | 0x5A4E // "NZ"
+                | 0x4A50 | 0x504A // "JP"
+                => 8,
+                // EU/ETSI & unset (0x0000): 6 dBm conducted (+4.16 dBi dipole ~= 10 dBm EIRP)
+                _ => 6,
+            }
+        };
+        if requested_dbm > max_dbm {
+            max_dbm
+        } else if requested_dbm < -30 {
+            -30
+        } else {
+            requested_dbm
+        }
+    }
+
+    /// Returns the effective regulatory-clamped conducted TX power (dBm) for `iid`.
+    #[inline]
+    pub fn effective_tx_power_dbm(&self, iid: Iid) -> i8 {
+        let req = self.pan_config(iid).map_or(0, |p| p.tx_power_dbm);
+        Self::clamp_tx_power_for_region(self.region_code, self.channel, req)
+    }
+
     /// Returns the RSSI (dBm) of the most recently received valid-FCS frame
     /// (`SPINEL_PROP_PHY_RSSI`, default `-90`).
     #[inline]
@@ -1650,7 +1690,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 let iid = plan.iid;
                 let plan_frame_pending = plan.frame_pending;
                 let ot_meta = pan.stream_raw_ot_metadata;
-                let pan_tx_power = pan.tx_power_dbm;
+                let pan_tx_power = Self::clamp_tx_power_for_region(
+                    self.region_code,
+                    self.channel,
+                    pan.tx_power_dbm,
+                );
                 self.hal.set_tx_power(pan_tx_power);
                 let tx_ok = match transmit_ack_with_fallback(
                     &mut self.hal,
@@ -1913,7 +1957,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             };
 
             if reuse_pending {
-                self.hal.set_tx_power(self.pans[idx].tx_power_dbm);
+                let eff_dbm = Self::clamp_tx_power_for_region(
+                    self.region_code,
+                    self.channel,
+                    self.pans[idx].tx_power_dbm,
+                );
+                self.hal.set_tx_power(eff_dbm);
                 let tx_ok = {
                     let plan = &self.pending_ack;
                     match transmit_ack_with_fallback(
@@ -1970,7 +2019,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     rx_end_us,
                     Some(rx_end_us),
                 ) {
-                    self.hal.set_tx_power(self.pans[idx].tx_power_dbm);
+                    let eff_dbm = Self::clamp_tx_power_for_region(
+                        self.region_code,
+                        self.channel,
+                        self.pans[idx].tx_power_dbm,
+                    );
+                    self.hal.set_tx_power(eff_dbm);
                     let tx_ok = {
                         let plan = &self.pending_ack;
                         match transmit_ack_with_fallback(
@@ -2503,7 +2557,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             }
             ArbiterDecision::Transmit(req) => {
                 if let Some(pan) = self.pan_config(req.iid) {
-                    let pan_tx_power = pan.tx_power_dbm;
+                    let pan_tx_power = Self::clamp_tx_power_for_region(
+                        self.region_code,
+                        self.channel,
+                        pan.tx_power_dbm,
+                    );
                     let pan_cca = pan.cca_threshold_dbm;
                     self.hal.set_tx_power(pan_tx_power);
                     let _ = self.hal.set_cca_threshold(pan_cca);
@@ -2849,7 +2907,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 }
             }
             SpinelProp::PhyTxPower => {
-                let dbm = self.pan_config(iid).map_or(0i8, |p| p.tx_power_dbm);
+                let dbm = self.effective_tx_power_dbm(iid);
                 self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[dbm as u8])
             }
             SpinelProp::PhyCcaThreshold => {
@@ -3087,13 +3145,14 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
                 let dbm = payload[0] as i8;
+                let eff = Self::clamp_tx_power_for_region(self.region_code, self.channel, dbm);
                 if let Some(pan) = self.pan_config_mut(iid) {
                     if pan.tx_power_dbm != dbm {
                         pan.tx_power_dbm = dbm;
-                        self.hal.set_tx_power(dbm);
+                        self.hal.set_tx_power(eff);
                     }
                 }
-                self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[dbm as u8])
+                self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[eff as u8])
             }
             SpinelProp::PhyCcaThreshold => {
                 if self.pan_config(iid).is_none() {
@@ -3117,6 +3176,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
                 self.region_code = u16::from_le_bytes([payload[0], payload[1]]);
+                let eff = self.effective_tx_power_dbm(iid);
+                self.hal.set_tx_power(eff);
                 self.reply_prop(
                     iid,
                     tid,
@@ -6459,7 +6520,7 @@ mod tests {
         );
         assert_eq!(
             decode_spinel_frame(p_th.as_bytes()).unwrap().payload,
-            &[10u8]
+            &[6u8]
         );
         assert_eq!(
             decode_spinel_frame(p_zb.as_bytes()).unwrap().payload,
@@ -6515,9 +6576,9 @@ mod tests {
                 tid: 2
             }
         ));
-        assert_eq!(rcp.hal().tx_log, &[(10, -75), (4, -82)]);
+        assert_eq!(rcp.hal().tx_log, &[(6, -75), (4, -82)]);
 
-        // Also verify RX ACK for Thread uses Thread's TX power (10) even though Zigbee TX'd last (4).
+        // Also verify RX ACK for Thread uses Thread's clamped TX power (6) even though Zigbee TX'd last (4).
         {
             let th = rcp.pan_config_mut(Iid::Thread).unwrap();
             th.enabled = true;
@@ -6550,7 +6611,27 @@ mod tests {
         let mut raw = [0u8; 64];
         let len = build_frame(&fb, &mut raw).unwrap();
         let _ = rcp.on_frame_received(&raw[..len], 40_000);
-        assert_eq!(rcp.hal().ack_tx_power_log, &[10]);
+        assert_eq!(rcp.hal().ack_tx_power_log, &[6]);
+
+        // Verify region-aware clamp: "US" raises ceiling to 8 dBm, "EE" lowers back to 6 dBm, Ch 26 rolls off to 0 dBm.
+        let us_code: u16 = 0x5553;
+        send_cmd(
+            &mut rcp,
+            Iid::Thread,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyRegionCode,
+            &us_code.to_le_bytes(),
+        );
+        assert_eq!(rcp.effective_tx_power_dbm(Iid::Thread), 8);
+        assert_eq!(rcp.effective_tx_power_dbm(Iid::Zigbee), 4);
+        assert_eq!(
+            MultipanRcp::<PowerTrackingHal>::clamp_tx_power_for_region(0x4545, 15, 10),
+            6
+        );
+        assert_eq!(
+            MultipanRcp::<PowerTrackingHal>::clamp_tx_power_for_region(0x5553, 26, 10),
+            0
+        );
     }
 
     #[test]
