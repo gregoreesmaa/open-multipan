@@ -69,8 +69,9 @@ static const char *TAG = "ZBT2_MPAN";
 #define USB_RX_BUF_SIZE             CONFIG_USB_RX_BUF_SIZE
 #define USB_TX_BUF_SIZE             CONFIG_USB_TX_BUF_SIZE
 
-/* Atomic frame ringbuffer per port for UART TX (holds multiple max-size HDLC frames) */
-#define UART_TX_FRAME_RINGBUF_SIZE  4096
+/* Atomic frame ringbuffers per port (hold multiple max-size HDLC frames) */
+#define USB_TX_FRAME_RINGBUF_SIZE   8192
+#define UART_TX_FRAME_RINGBUF_SIZE  8192
 #define UART_TX_THREAD_BYTE_BUDGET  1024U
 #define BOOT_RAW_CHUNK_SIZE         512
 #define RX_SCRATCH_BUF_SIZE         256
@@ -276,6 +277,12 @@ static void enter_mg24_bootloader(void)
     gpio_set_level(BOARD_MG24_BTL_PIN, 1);
     gpio_set_level(BOARD_MG24_RESET_PIN, 0);
     set_uart_line_coding(BOARD_UART_BOOTLOADER_BAUD, 0U, 0U, 8U);
+    for (uint8_t iid = 0U; iid < SPINEL_MUX_NUM_PORTS; iid++) {
+        atomic_store_explicit(&s_uart_tx_flush_req[iid], true, memory_order_release);
+    }
+    if (s_uart_tx_handle != NULL) {
+        xTaskNotifyGive(s_uart_tx_handle);
+    }
     uart_flush_input(BOARD_UART_PORT);
     vTaskDelay(pdMS_TO_TICKS(15));
     gpio_set_level(BOARD_MG24_BTL_PIN, 0);
@@ -650,8 +657,8 @@ static bool usb_tx_handle_flush_req(tinyusb_cdcacm_itf_t itf)
     if (atomic_exchange_explicit(&s_usb_tx_flush_req[itf], false, memory_order_acq_rel)) {
         while (1) {
             size_t stale_size = 0U;
-            uint8_t *stale = (uint8_t *)xRingbufferReceiveUpTo(
-                s_usb_tx_ringbuf[itf], &stale_size, 0, USB_TX_BUF_SIZE
+            uint8_t *stale = (uint8_t *)xRingbufferReceive(
+                s_usb_tx_ringbuf[itf], &stale_size, 0
             );
             if (stale == NULL) {
                 break;
@@ -683,8 +690,8 @@ static void usb_tx_task(void *arg)
             }
 
             size_t tx_data_size = 0U;
-            uint8_t *data = (uint8_t *)xRingbufferReceiveUpTo(
-                s_usb_tx_ringbuf[itf], &tx_data_size, 0, USB_TX_BUF_SIZE
+            uint8_t *data = (uint8_t *)xRingbufferReceive(
+                s_usb_tx_ringbuf[itf], &tx_data_size, 0
             );
             if ((data == NULL) || (tx_data_size == 0U)) {
                 if (data != NULL) {
@@ -699,49 +706,47 @@ static void usb_tx_task(void *arg)
                 continue;
             }
 
+            /* Never truncate an HDLC frame mid-stream: require full FIFO space before writing */
+            if (tud_cdc_n_write_available((uint8_t)itf) < tx_data_size) {
+                queued_any = false;
+
+                const TickType_t start_ticks = xTaskGetTickCount();
+                const TickType_t timeout_ticks = pdMS_TO_TICKS(250);
+                bool can_write = false;
+                while (!atomic_load_explicit(&s_shutting_down, memory_order_acquire)) {
+                    if (atomic_load_explicit(&s_usb_tx_flush_req[itf], memory_order_acquire) ||
+                        !usb_cdc_host_ready(itf)) {
+                        break;
+                    }
+                    if (tud_cdc_n_write_available((uint8_t)itf) >= tx_data_size) {
+                        can_write = true;
+                        break;
+                    }
+                    TickType_t elapsed = xTaskGetTickCount() - start_ticks;
+                    if (elapsed >= timeout_ticks) {
+                        break;
+                    }
+                    (void)tud_cdc_n_write_flush((uint8_t)itf);
+                    ulTaskNotifyTake(pdTRUE, timeout_ticks - elapsed);
+                }
+                if (!can_write) {
+                    ESP_LOGW(TAG, "CDC%d TX FIFO full/disconnected, dropped whole %u-byte frame",
+                             (int)itf, (unsigned)tx_data_size);
+                    vRingbufferReturnItem(s_usb_tx_ringbuf[itf], (void *)data);
+                    continue;
+                }
+            }
+
             ESP_LOGD(TAG, "CDC%d TX: %u bytes", (int)itf, (unsigned)tx_data_size);
             ESP_LOG_BUFFER_HEXDUMP(TAG, data, tx_data_size, ESP_LOG_VERBOSE);
 
-            const uint8_t *data_head = data;
-            size_t queued = tinyusb_cdcacm_write_queue(itf, data_head, tx_data_size);
-            tx_data_size -= queued;
-            data_head += queued;
-
-            if (tx_data_size == 0U) {
-                /* Batch-drain: defer tud_cdc_n_write_flush() until ringbuf is empty or FIFO fills */
-                queued_any = true;
-                vRingbufferReturnItem(s_usb_tx_ringbuf[itf], (void *)data);
-                continue;
+            size_t queued = tinyusb_cdcacm_write_queue(itf, data, tx_data_size);
+            if (queued != tx_data_size) {
+                ESP_LOGW(TAG, "CDC%d TX short write (%u/%u)",
+                         (int)itf, (unsigned)queued, (unsigned)tx_data_size);
             }
-
-            /* TinyUSB TX FIFO is full: flush now and drain remainder with bounded wait */
-            (void)tud_cdc_n_write_flush((uint8_t)itf);
-            queued_any = false;
-
-            const TickType_t start_ticks = xTaskGetTickCount();
-            const TickType_t timeout_ticks = pdMS_TO_TICKS(75);
-            while ((tx_data_size > 0U) && !atomic_load_explicit(&s_shutting_down, memory_order_acquire)) {
-                if (atomic_load_explicit(&s_usb_tx_flush_req[itf], memory_order_acquire) ||
-                    !usb_cdc_host_ready(itf)) {
-                    break;
-                }
-                TickType_t elapsed = xTaskGetTickCount() - start_ticks;
-                if (elapsed >= timeout_ticks) {
-                    ESP_LOGD(TAG, "CDC%d TX flush timeout/disconnected", (int)itf);
-                    break;
-                }
-                ulTaskNotifyTake(pdTRUE, timeout_ticks - elapsed);
-
-                if (atomic_load_explicit(&s_usb_tx_flush_req[itf], memory_order_acquire) ||
-                    !usb_cdc_host_ready(itf)) {
-                    break;
-                }
-                queued = tinyusb_cdcacm_write_queue(itf, data_head, tx_data_size);
-                tx_data_size -= queued;
-                data_head += queued;
-                (void)tud_cdc_n_write_flush((uint8_t)itf);
-            }
-
+            /* Batch-drain: defer tud_cdc_n_write_flush() until ringbuf is empty or FIFO fills */
+            queued_any = true;
             vRingbufferReturnItem(s_usb_tx_ringbuf[itf], (void *)data);
         }
 
@@ -850,6 +855,10 @@ static void uart_rx_task(void *arg)
                 uart_flush_input(BOARD_UART_PORT);
                 xQueueReset(uart_queue);
                 spinel_hdlc_decoder_init(&uart_decoder);
+                break;
+
+            case UART_FRAME_ERR:
+                ESP_LOGW(TAG, "UART RX frame error");
                 break;
 
             default:
@@ -1056,7 +1065,7 @@ void app_main(void)
     assert(s_uart_cfg_mutex != NULL);
 
     for (uint8_t i = 0U; i < SPINEL_MUX_NUM_PORTS; i++) {
-        s_usb_tx_ringbuf[i] = xRingbufferCreate(USB_TX_BUF_SIZE, RINGBUF_TYPE_BYTEBUF);
+        s_usb_tx_ringbuf[i] = xRingbufferCreate(USB_TX_FRAME_RINGBUF_SIZE, RINGBUF_TYPE_NOSPLIT);
         assert(s_usb_tx_ringbuf[i] != NULL);
 
         s_uart_tx_ringbuf[i] = xRingbufferCreate(UART_TX_FRAME_RINGBUF_SIZE, RINGBUF_TYPE_NOSPLIT);

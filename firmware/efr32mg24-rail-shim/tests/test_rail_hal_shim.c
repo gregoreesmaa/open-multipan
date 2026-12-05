@@ -121,6 +121,7 @@ static int cb_rx_received_calls = 0;
 static uint8_t cb_rx_last_psdu[128];
 static size_t cb_rx_last_len = 0u;
 static uint64_t cb_rx_last_end_us = 0u;
+static bool cb_rx_in_progress_inside_cb = true;
 static int cb_rx_abort_calls = 0;
 
 /* SIM-02: NVIC priority tracking + opt-in CSMA/PROTIMER preemption simulation.
@@ -294,6 +295,7 @@ static void reset_mocks(void)
     memset(cb_rx_last_psdu, 0, sizeof(cb_rx_last_psdu));
     cb_rx_last_len = 0u;
     cb_rx_last_end_us = 0u;
+    cb_rx_in_progress_inside_cb = true;
     cb_rx_abort_calls = 0;
 
     reset_nvic_and_csma_mocks();
@@ -733,6 +735,7 @@ static void on_test_frame_received(
     cb_rx_received_calls++;
     cb_rx_last_len = psdu_len;
     cb_rx_last_end_us = rx_end_us;
+    cb_rx_in_progress_inside_cb = g_rx_in_progress;
     if (psdu_len <= sizeof(cb_rx_last_psdu)) {
         memcpy(cb_rx_last_psdu, psdu, psdu_len);
     }
@@ -933,18 +936,37 @@ static void test_e_scheduled_tx_deadline_and_wraparound_guards(void)
 
     const uint8_t frame[5] = { 0x02u, 0x00u, 0x01u, 0x11u, 0x22u };
     const rail_hal_csma_t csma = { .max_backoffs = 4u, .min_be = 3u, .max_be = 5u, .cca_enabled = true };
+    const rail_hal_csma_t nocca = { .max_backoffs = 0u, .min_be = 0u, .max_be = 0u, .cca_enabled = false };
     uint64_t now = rail_hal_now_us();
 
-    /* Past deadline (tx_time_us < now and == now). */
-    assert(rail_hal_transmit_at(now - 1u, frame, sizeof(frame)) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
-    assert(rail_hal_transmit_at(now, frame, sizeof(frame)) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
+    /* Past deadline for ACK TX beyond 300 us late-ACK grace window -> TX_DEADLINE_MISSED. */
+    assert(rail_hal_transmit_at(now - 300u, frame, sizeof(frame)) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
+    assert(rail_hal_transmit_at(now - 301u, frame, sizeof(frame)) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
+
+    /* Past/tight deadline for ACK TX within 300 us grace window -> immediate fallback (RAIL_StartTx). */
+    int start_tx_before = mock_start_tx_calls;
+    assert(rail_hal_transmit_at(now - 1u, frame, sizeof(frame)) == RAIL_HAL_OK);
+    assert(mock_start_tx_calls == start_tx_before + 1);
+    assert(g_ack_tx_in_flight == true && g_host_tx_in_flight == false);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    assert(rail_hal_transmit_at(now, frame, sizeof(frame)) == RAIL_HAL_OK);
+    assert(mock_start_tx_calls == start_tx_before + 2);
+    assert(g_ack_tx_in_flight == true && g_host_tx_in_flight == false);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    assert(rail_hal_transmit_at(now + RAIL_HAL_MIN_SCHEDULE_LEAD_US - 1u, frame, sizeof(frame)) == RAIL_HAL_OK);
+    assert(mock_start_tx_calls == start_tx_before + 3);
+    assert(g_ack_tx_in_flight == true && g_host_tx_in_flight == false);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    /* Past deadline & tight lead time for non-ACK scheduled TX (both no-CCA and CCA). */
+    assert(rail_hal_transmit_with_cca(true, now - 1u, frame, sizeof(frame), &nocca) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
+    assert(rail_hal_transmit_with_cca(true, now, frame, sizeof(frame), &nocca) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
+    assert(rail_hal_transmit_with_cca(true, now + RAIL_HAL_MIN_SCHEDULE_LEAD_US - 1u, frame, sizeof(frame), &nocca)
+           == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
     assert(rail_hal_transmit_with_cca(true, now - 1u, frame, sizeof(frame), &csma) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
     assert(rail_hal_transmit_with_cca(true, now, frame, sizeof(frame), &csma) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
-
-    /* Lead time < RAIL_HAL_MIN_SCHEDULE_LEAD_US (30 us) for non-CCA scheduled TX,
-     * and < RAIL_HAL_MIN_SCHEDULE_LEAD_US + RAIL_HAL_CCA_DURATION_US (158 us) for scheduled CCA TX. */
-    assert(rail_hal_transmit_at(now + RAIL_HAL_MIN_SCHEDULE_LEAD_US - 1u, frame, sizeof(frame))
-           == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
     assert(rail_hal_transmit_with_cca(true, now + 10u, frame, sizeof(frame), &csma)
            == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
     assert(rail_hal_transmit_with_cca(
@@ -1284,20 +1306,24 @@ static void test_m_cal_config_event_and_tx_to_rx_timing(void)
     assert(mock_calibrate_calls == 1);
     assert(g_cal_needed == true);
 
-    /* While radio is actively receiving a frame (RX_ACTIVE), defer calibration! */
+    /* While a frame is actively on air (g_rx_in_progress == true), defer calibration! */
     mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    assert(g_rx_in_progress == true);
     assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
     assert(mock_calibrate_calls == 1);
     assert(g_cal_needed == true);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_ABORTED);
+    assert(g_rx_in_progress == false);
 
-    /* While allow_cal == false (pending ACK wait), defer calibration even in RX search! */
-    mock_radio_state = RAIL_RF_STATE_RX;
+    /* While allow_cal == false (pending ACK wait), defer calibration even when idle in RX! */
+    mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
     assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_IN_FLIGHT);
     assert(mock_calibrate_calls == 1);
     assert(g_cal_needed == true);
 
-    /* When idle/RX-search and RAIL_Calibrate returns error, keep g_cal_needed=true for retry
-     * and still restore RX after RAIL_Idle(). */
+    /* When idle in RX (RAIL_RF_STATE_RX_ACTIVE && !g_rx_in_progress) and RAIL_Calibrate
+     * returns error, keep g_cal_needed=true for retry and still restore RX after RAIL_Idle(). */
     mock_calibrate_ret = RAIL_STATUS_INVALID_STATE;
     int idle_before = mock_idle_calls;
     assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
@@ -1386,14 +1412,26 @@ static void test_p_sched_error_maps_to_tx_deadline_missed(void)
 
     const uint8_t frame[5] = { 0x02u, 0x00u, 0x01u, 0x11u, 0x22u };
     const rail_hal_csma_t csma = { .max_backoffs = 4u, .min_be = 3u, .max_be = 5u, .cca_enabled = true };
+    const rail_hal_csma_t nocca = { .max_backoffs = 0u, .min_be = 0u, .max_be = 0u, .cca_enabled = false };
     uint64_t now = rail_hal_now_us();
 
-    /* RAIL_StartScheduledTx returning RAIL_STATUS_SCHED_ERROR -> TX_DEADLINE_MISSED, in-flight flags false. */
+    /* Non-ACK RAIL_StartScheduledTx returning RAIL_STATUS_SCHED_ERROR -> TX_DEADLINE_MISSED, in-flight flags false. */
     mock_start_sched_tx_ret = RAIL_STATUS_SCHED_ERROR;
-    assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
+    assert(rail_hal_transmit_with_cca(true, now + 192u, frame, sizeof(frame), &nocca)
+           == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
     assert(g_ack_tx_in_flight == false);
     assert(g_host_tx_in_flight == false);
     assert(mock_atomic_depth == 0);
+
+    /* ACK TX RAIL_StartScheduledTx returning RAIL_STATUS_SCHED_ERROR within 300 us grace -> immediate fallback. */
+    int start_tx_before = mock_start_tx_calls;
+    assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_OK);
+    assert(mock_start_tx_calls == start_tx_before + 1);
+    assert(g_ack_tx_in_flight == true);
+    assert(g_host_tx_in_flight == false);
+    assert(mock_atomic_depth == 0);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(g_ack_tx_in_flight == false);
 
     /* RAIL_StartScheduledCcaCsmaTx returning RAIL_STATUS_SCHED_ERROR -> TX_DEADLINE_MISSED, in-flight flags false. */
     mock_start_sched_csma_tx_ret = RAIL_STATUS_SCHED_ERROR;
@@ -1516,19 +1554,74 @@ static void test_s_ack_abort_tx_and_csma_preemption(void)
     assert(g_host_tx_in_flight == true);
     mock_radio_state = RAIL_RF_STATE_TX;
 
-    /* 2. Found on real ZBT-2 hardware (2026-12-05): Return RADIO_BUSY cleanly
-     *    when g_host_tx_in_flight is true instead of calling RAIL_StopTx inside
-     *    the RX EOF ISR (keeps host TX FIFO intact and avoids RX/TX state races). */
+    /* 2. EXP-01 (a): is_ack_tx preempts paused CSMA host TX (not TX_ACTIVE) via
+     *    RAIL_StopTx(ACTIVE | PENDING), marks RAIL_HAL_TX_COMPLETE_PREEMPTED,
+     *    and swallows the deferred RAIL_EVENT_TX_ABORTED without clearing g_ack_tx_in_flight. */
     int idle_before = mock_idle_calls;
-    assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_ERR_RADIO_BUSY);
+    int stop_before = mock_stop_tx_calls;
+    assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_OK);
     assert(mock_idle_calls == idle_before);
-    assert(g_host_tx_in_flight == true);
-    assert(g_ack_tx_in_flight == false);
-    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(mock_stop_tx_calls == stop_before + 1);
+    assert(mock_last_stop_tx_mode == (RAIL_STOP_MODE_ACTIVE | RAIL_STOP_MODE_PENDING));
     assert(g_host_tx_in_flight == false);
-    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_OK);
+    assert(g_ack_tx_in_flight == true);
+    assert(g_ignore_next_tx_abort == true);
+    assert(g_tx_poll_state == RAIL_HAL_TX_COMPLETE_PREEMPTED);
 
-    /* 2b. ACK TX when radio is in RX (no host TX pending) keeps RF synth locked
+    /* Deferred TX_ABORTED from preempted CSMA TX must be swallowed cleanly. */
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_ABORTED);
+    assert(g_ignore_next_tx_abort == false);
+    assert(g_ack_tx_in_flight == true);
+    assert(g_tx_poll_state == RAIL_HAL_TX_COMPLETE_PREEMPTED);
+
+    /* ACK finishes -> poll reports RAIL_HAL_TX_COMPLETE_PREEMPTED for the host TX. */
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(g_ack_tx_in_flight == false);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_PREEMPTED);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+
+    /* 2a. EXP-01 (b): g_rx_in_progress must be cleared BEFORE on_frame_received runs. */
+    mock_rx_pkt_buf[0] = 5u;
+    mock_rx_pkt_buf[1] = 0x02u;
+    mock_rx_pkt_buf[2] = 0x00u;
+    mock_rx_pkt_buf[3] = 0x42u;
+    mock_rx_pkt_buf[4] = 0xAAu;
+    mock_rx_pkt_buf[5] = 0xBBu;
+    mock_rx_pkt_len = 6u;
+    mock_rx_pkt_status = RAIL_RX_PACKET_READY_SUCCESS;
+    cb_rx_in_progress_inside_cb = true;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    assert(g_rx_in_progress == true);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+    assert(cb_rx_in_progress_inside_cb == false);
+    assert(g_rx_in_progress == false);
+
+    /* 2b. EXP-01 (c): Late-ACK immediate fallback inside start_scheduled_tx on
+     *     RAIL_STATUS_SCHED_ERROR sets g_ack_tx_in_flight = true without touching g_host_tx_in_flight. */
+    mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
+    mock_start_sched_tx_ret = RAIL_STATUS_SCHED_ERROR;
+    int start_tx_before = mock_start_tx_calls;
+    assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_OK);
+    assert(mock_start_tx_calls == start_tx_before + 1);
+    assert(g_ack_tx_in_flight == true);
+    assert(g_host_tx_in_flight == false);
+    assert(g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(g_ack_tx_in_flight == false);
+    mock_start_sched_tx_ret = RAIL_STATUS_NO_ERROR;
+
+    /* 2c. EXP-04 (d): RAIL_Calibrate executes when mock_radio_state == RAIL_RF_STATE_RX_ACTIVE
+     *     and !g_rx_in_progress! */
+    mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
+    assert(g_rx_in_progress == false);
+    int cal_before = mock_calibrate_calls;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_CAL_NEEDED);
+    assert(g_cal_needed == true);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_calibrate_calls == cal_before + 1);
+    assert(g_cal_needed == false);
+
+    /* 2d. ACK TX when radio is in RX (no host TX pending) keeps RF synth locked
      *     (ZERO RAIL_Idle calls!) and uses POSTPONE_TX (never ABORT_TX). */
     mock_radio_state = RAIL_RF_STATE_RX;
     idle_before = mock_idle_calls;
@@ -1538,7 +1631,7 @@ static void test_s_ack_abort_tx_and_csma_preemption(void)
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
     assert(g_ack_tx_in_flight == false);
 
-    /* 2c. Anti-wedge 65 ms host TX watchdog recovers cleanly before 80 ms RCP deadline. */
+    /* 2e. Anti-wedge 65 ms host TX watchdog recovers cleanly before 80 ms RCP deadline. */
     mock_radio_state = RAIL_RF_STATE_RX;
     assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
     assert(g_host_tx_in_flight == true);

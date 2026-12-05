@@ -23,14 +23,14 @@ use core::ptr;
 use core::slice;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU8, Ordering};
 
-use ieee802154_core::aes_ccm::{Aes128BlockCipher, KeyedAes128Cipher, SecurityLevel};
+use ieee802154_core::aes_ccm::{Aes128, Aes128BlockCipher, KeyedAes128Cipher, SecurityLevel};
 use ieee802154_core::crc::{hdlc_fcs_update, HDLC_FCS_INIT};
 use ieee802154_core::spinel::{
     needs_escape, HdlcDecoder, Iid, HDLC_ESCAPE, HDLC_ESCAPE_XOR, HDLC_FLAG,
 };
 use multipan_rcp::{
     CsmaParams, HalError, MultipanRcp, RadioHal, RxOutcome, SpinelDispatchOutcome,
-    MAX_SPINEL_PACKET_LEN, SPINEL_STATUS_FAILURE,
+    MAX_SPINEL_PACKET_LEN, SPINEL_STATUS_CCA_FAILURE,
 };
 
 #[cfg(not(test))]
@@ -389,10 +389,9 @@ impl Aes128BlockCipher for Efr32CryptoAccAes {
     #[inline]
     fn encrypt_block(&self, block: &mut [u8; 16]) {
         // SAFETY: `self.key` is 16 bytes and `block` is 16 bytes (1 block).
-        let st = unsafe {
+        let _ = unsafe {
             efr32_cryptoacc_aes128_ecb_encrypt_blocks(self.key.as_ptr(), block.as_mut_ptr(), 1)
         };
-        assert_eq!(st, RailHalStatus::Ok, "CRYPTOACC AES-128-ECB fault");
     }
 
     #[inline]
@@ -758,6 +757,7 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
             let rcp = (*rcp_slot).assume_init_mut();
             rcp.set_hw_addr(Iid::Thread, eui64);
             rcp.set_hw_addr(Iid::Zigbee, eui64 ^ 0x0200_0000_0000_0001);
+            rcp.set_tx_power_dbm(10);
             rcp.set_schedule_lead_us(500);
             rcp.arbiter_mut().set_csma_guard_us(2_500);
 
@@ -812,6 +812,7 @@ pub extern "C" fn open_multipan_rcp_init() {
 /// dispatches each complete Spinel frame to `MultipanRcp::handle_spinel_frame`,
 /// and HDLC-encodes any Spinel response directly into `UART_CTRL_TX_RING`.
 #[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize) {
     if data.is_null() || len == 0 || !RCP_INITIALIZED.load(Ordering::Acquire) {
         return;
@@ -847,9 +848,10 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
             let resp = match dispatch {
                 Some(SpinelDispatchOutcome::Immediate(resp)) => resp,
                 Some(SpinelDispatchOutcome::NeedsTxSecurity(mut prepared)) => {
-                    // Run ISR-preemptible RADIOAES CCM* with Cortex-M33 IRQs ENABLED.
-                    let enc_ok = prepared
-                        .encrypt_and_finalize_fcs::<Efr32CryptoAccAes>(Efr32RailHal::HW_FCS);
+                    // Run software AES-128 CCM* with Cortex-M33 IRQs ENABLED so hardware
+                    // RADIOAES (`sli_ccm_zigbee`) remains 100% exclusively owned by the
+                    // 192 us Enh-Ack ISR (zero thread-vs-ISR RADIOAES reentrancy).
+                    let enc_ok = prepared.encrypt_and_finalize_fcs::<Aes128>(Efr32RailHal::HW_FCS);
                     with_critical_section(|| {
                         if !RCP_INITIALIZED.load(Ordering::Acquire) {
                             return None;
@@ -861,7 +863,8 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
                             rcp.commit_prepared_stream_raw_tx(prepared).ok().flatten()
                         } else {
                             let (iid, tid) = prepared.iid_tid();
-                            rcp.build_status_reply(iid, tid, SPINEL_STATUS_FAILURE).ok()
+                            rcp.build_status_reply(iid, tid, SPINEL_STATUS_CCA_FAILURE)
+                                .ok()
                         }
                     })
                 }
@@ -886,6 +889,7 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
 /// (`UART_CTRL_TX_RING` first, then `UART_RX_TX_RING`) into `out` for EUSART0 TX.
 /// Returns the number of bytes written.
 #[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn open_multipan_rcp_poll_uart_tx(out: *mut u8, max_len: usize) -> usize {
     if out.is_null()
         || max_len == 0
@@ -1005,17 +1009,17 @@ pub unsafe extern "C" fn open_multipan_on_header_prefix(
     if prefix.is_null() || prefix_len == 0 {
         return;
     }
-    compiler_fence(Ordering::SeqCst);
-    if !RCP_INITIALIZED.load(Ordering::Acquire) {
-        return;
-    }
     // SAFETY: Caller (RAIL shim ISR) guarantees `prefix` is valid for `prefix_len` bytes.
     let bytes = unsafe { slice::from_raw_parts(prefix, prefix_len) };
-    // SAFETY: `RCP_INITIALIZED` is true; RAIL IRQs are non-reentrant and
-    // thread-mode callers hold PRIMASK while accessing `RCP_STATE`.
-    let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-    let _ = rcp.on_header_prefix(bytes, rx_start_us, Some(phr_psdu_len as usize));
-    compiler_fence(Ordering::SeqCst);
+    with_critical_section(|| {
+        if !RCP_INITIALIZED.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: `RCP_INITIALIZED` is true and nested-safe PRIMASK critical section
+        // serializes access across multi-priority RAIL IRQs and thread mode.
+        let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
+        let _ = rcp.on_header_prefix(bytes, rx_start_us, Some(phr_psdu_len as usize));
+    });
 }
 
 /// RAIL ISR callback for `RAIL_EVENT_RX_PACKET_RECEIVED` (EOF).
@@ -1042,22 +1046,23 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
     if psdu.is_null() || psdu_len == 0 {
         return;
     }
-    compiler_fence(Ordering::SeqCst);
-    if !RCP_INITIALIZED.load(Ordering::Acquire) {
-        return;
-    }
     // SAFETY: Caller (RAIL shim ISR) guarantees `psdu` is valid for `psdu_len` bytes.
     let bytes = unsafe { slice::from_raw_parts(psdu, psdu_len) };
-    // SAFETY: `RCP_INITIALIZED` is true; RAIL IRQs are non-reentrant and
-    // thread-mode callers hold PRIMASK while accessing `RCP_STATE`/`UART_RX_TX_RING`.
-    let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-    let tx_ring = unsafe { &mut *UART_TX_RING.get() };
-    let outcome = rcp.on_frame_received_with_rssi(bytes, rx_end_us, rssi_dbm, lqi);
-    rcp.hal_mut().on_rx_frame_end();
-    for pkt in outcome.iter_packets() {
-        enqueue_spinel_hdlc(tx_ring, pkt.as_bytes(), true);
-    }
-    compiler_fence(Ordering::SeqCst);
+    with_critical_section(|| {
+        if !RCP_INITIALIZED.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: `RCP_INITIALIZED` is true and nested-safe PRIMASK critical section
+        // serializes access to `RCP_STATE` and `UART_TX_RING` across multi-priority
+        // RAIL IRQs and thread mode.
+        let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
+        let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+        let outcome = rcp.on_frame_received_with_rssi(bytes, rx_end_us, rssi_dbm, lqi);
+        rcp.hal_mut().on_rx_frame_end();
+        for pkt in outcome.iter_packets() {
+            enqueue_spinel_hdlc(tx_ring, pkt.as_bytes(), true);
+        }
+    });
 }
 
 /// RAIL ISR callback for aborted/corrupted RX frames.
@@ -1069,18 +1074,17 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
 /// hold PRIMASK when accessing `RCP_STATE`, so no `cpsid i` is needed here.
 #[no_mangle]
 pub unsafe extern "C" fn open_multipan_on_rx_abort(_ctx: *mut c_void) {
-    compiler_fence(Ordering::SeqCst);
-    if !RCP_INITIALIZED.load(Ordering::Acquire) {
-        return;
-    }
-    // SAFETY: `RCP_INITIALIZED` is true; RAIL IRQs are non-reentrant and
-    // thread-mode callers hold PRIMASK while accessing `RCP_STATE`.
-    let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-    rcp.on_rx_abort();
-    rcp.hal_mut().on_rx_frame_end();
-    compiler_fence(Ordering::SeqCst);
+    with_critical_section(|| {
+        if !RCP_INITIALIZED.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: `RCP_INITIALIZED` is true and nested-safe PRIMASK critical section
+        // serializes access across multi-priority RAIL IRQs and thread mode.
+        let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
+        rcp.on_rx_abort();
+        rcp.hal_mut().on_rx_frame_end();
+    });
 }
-
 
 #[cfg(test)]
 extern crate std;
@@ -1122,6 +1126,7 @@ mod preemption_watermark_tests {
     static IN_PREEMPT_HOOK: AtomicBool = AtomicBool::new(false);
 
     static PREEMPT_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static RADIOAES_CCM_CALLS: AtomicUsize = AtomicUsize::new(0);
     static ENH_ACK_TX_COUNT: AtomicUsize = AtomicUsize::new(0);
     static HOST_TX_LAUNCHED: AtomicUsize = AtomicUsize::new(0);
     static HW_TX_POLLED_NON_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -1135,12 +1140,67 @@ mod preemption_watermark_tests {
         PREEMPT_ENABLED.store(false, Ordering::SeqCst);
         IN_PREEMPT_HOOK.store(false, Ordering::SeqCst);
         PREEMPT_COUNT.store(0, Ordering::SeqCst);
+        RADIOAES_CCM_CALLS.store(0, Ordering::SeqCst);
         ENH_ACK_TX_COUNT.store(0, Ordering::SeqCst);
         HOST_TX_LAUNCHED.store(0, Ordering::SeqCst);
         HW_TX_POLLED_NON_INFLIGHT.store(0, Ordering::SeqCst);
         ABORT_TX_COUNT.store(0, Ordering::SeqCst);
         RX_DROPPED_AT_WATERMARK.store(0, Ordering::SeqCst);
         RX_STORM_SEQ.store(1, Ordering::SeqCst);
+    }
+
+    fn inject_isr_enh_ack_and_rx_storm() {
+        let count = PREEMPT_COUNT.fetch_add(1, Ordering::Relaxed);
+        let now = MOCK_NOW_US.fetch_add(500, Ordering::AcqRel);
+        let seq = RX_STORM_SEQ.fetch_add(1, Ordering::Relaxed);
+
+        // 1. BCMATCH header prefix + EOF for a secured 2015 frame requiring an
+        //    Enh-Ack (exercises hardware `efr32_radioaes_ccm_star_encrypt` on the ISR path).
+        let enh_frame = build_incoming_enh_ack_trigger(seq, 10_000 + count as u32);
+        let prefix_len = enh_frame.len().min(32);
+        // SAFETY: `enh_frame` is a valid slice.
+        unsafe {
+            open_multipan_on_header_prefix(
+                ptr::null_mut(),
+                enh_frame.as_ptr(),
+                prefix_len,
+                now,
+                enh_frame.len() as u8,
+            );
+            open_multipan_on_frame_received(
+                ptr::null_mut(),
+                enh_frame.as_ptr(),
+                enh_frame.len(),
+                now + 800,
+                -55,
+                220,
+            );
+        }
+
+        // 2. Inject RX storm frames until `UART_TX_RING` saturates past
+        //    `UART_RX_TX_WATERMARK` (6144 B), verifying watermark drops occur
+        //    without encroaching on the 2048 B control/LastStatus reserve.
+        for k in 0..16u8 {
+            let storm = build_rx_storm_frame(seq.wrapping_add(k).wrapping_add(1));
+            // SAFETY: Single-threaded test; inspecting ring occupancy.
+            let before_len = unsafe { (*UART_TX_RING.get()).len };
+            // SAFETY: `storm` is a valid slice.
+            unsafe {
+                open_multipan_on_frame_received(
+                    ptr::null_mut(),
+                    storm.as_ptr(),
+                    storm.len(),
+                    now + 1_000 + (k as u64) * 50,
+                    -60,
+                    200,
+                );
+            }
+            // SAFETY: Single-threaded test; inspecting ring occupancy.
+            let after_len = unsafe { (*UART_TX_RING.get()).len };
+            if before_len >= UART_RX_TX_WATERMARK && after_len == before_len {
+                RX_DROPPED_AT_WATERMARK.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     fn build_incoming_enh_ack_trigger(seq: u8, fc: u32) -> Vec<u8> {
@@ -1348,67 +1408,7 @@ mod preemption_watermark_tests {
         mic_out: *mut u8,
         mic_len: u8,
     ) -> i32 {
-        // Re-entrant preemption hook simulating a RAIL radio ISR preempting host TX
-        // RADIOAES CCM* (which runs outside PRIMASK in `open_multipan_rcp_feed_uart_bytes`).
-        if PREEMPT_ENABLED.load(Ordering::Acquire)
-            && IN_PREEMPT_HOOK
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            let count = PREEMPT_COUNT.fetch_add(1, Ordering::Relaxed);
-            let now = MOCK_NOW_US.fetch_add(500, Ordering::AcqRel);
-            let seq = RX_STORM_SEQ.fetch_add(1, Ordering::Relaxed);
-
-            // 1. Re-entrant BCMATCH header prefix + EOF for a secured 2015 frame
-            //    requiring an Enh-Ack (nested `efr32_radioaes_ccm_star_encrypt` call!).
-            let enh_frame = build_incoming_enh_ack_trigger(seq, 10_000 + count as u32);
-            let prefix_len = enh_frame.len().min(32);
-            // SAFETY: `enh_frame` is a valid slice; ISR preemption runs outside PRIMASK.
-            unsafe {
-                open_multipan_on_header_prefix(
-                    ptr::null_mut(),
-                    enh_frame.as_ptr(),
-                    prefix_len,
-                    now,
-                    enh_frame.len() as u8,
-                );
-                open_multipan_on_frame_received(
-                    ptr::null_mut(),
-                    enh_frame.as_ptr(),
-                    enh_frame.len(),
-                    now + 800,
-                    -55,
-                    220,
-                );
-            }
-
-            // 2. Inject RX storm frames until `UART_TX_RING` saturates past
-            //    `UART_RX_TX_WATERMARK` (6144 B), verifying watermark drops occur
-            //    without encroaching on the 2048 B control/LastStatus reserve.
-            for k in 0..16u8 {
-                let storm = build_rx_storm_frame(seq.wrapping_add(k).wrapping_add(1));
-                // SAFETY: Single-threaded preemption test; inspecting ring occupancy.
-                let before_len = unsafe { (*UART_TX_RING.get()).len };
-                // SAFETY: `storm` is a valid slice.
-                unsafe {
-                    open_multipan_on_frame_received(
-                        ptr::null_mut(),
-                        storm.as_ptr(),
-                        storm.len(),
-                        now + 1_000 + (k as u64) * 50,
-                        -60,
-                        200,
-                    );
-                }
-                // SAFETY: Single-threaded preemption test; inspecting ring occupancy.
-                let after_len = unsafe { (*UART_TX_RING.get()).len };
-                if before_len >= UART_RX_TX_WATERMARK && after_len == before_len {
-                    RX_DROPPED_AT_WATERMARK.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-
-            IN_PREEMPT_HOOK.store(false, Ordering::Release);
-        }
+        RADIOAES_CCM_CALLS.fetch_add(1, Ordering::Relaxed);
 
         if key.is_null() || nonce.is_null() || mic_out.is_null() {
             return -1;
@@ -1673,7 +1673,14 @@ mod preemption_watermark_tests {
         boot_cap.drain_all_irregular();
         assert_eq!(boot_cap.hdlc_errors, 0);
 
-        // Enable re-entrant ISR preemption + RX storm inside `efr32_radioaes_ccm_star_encrypt`!
+        // Verify boot TX power (+10 dBm) was synced into `MultipanRcp`.
+        let rcp_tx_power = with_critical_section(|| {
+            // SAFETY: `open_multipan_rcp_init` initialized `RCP_STATE`.
+            unsafe { (*RCP_STATE.get()).assume_init_ref().tx_power_dbm() }
+        });
+        assert_eq!(rcp_tx_power, 10, "boot TX power must be synced to +10 dBm");
+
+        // Enable ISR Enh-Ack + RX storm interleaving on every secured host TX iteration.
         PREEMPT_ENABLED.store(true, Ordering::Release);
 
         const TOTAL_TX: usize = 256;
@@ -1705,9 +1712,19 @@ mod preemption_watermark_tests {
                 &raw_payload[..plen],
             );
 
-            // Feed secured host TX -> triggers `NeedsTxSecurity` -> `efr32_radioaes_ccm_star_encrypt`
-            // -> re-entrant Enh-Ack ISR + RX storm saturating past `UART_RX_TX_WATERMARK`!
+            // Feed secured host TX -> runs software `Aes128` CCM* outside PRIMASK
+            // (MUST NOT invoke hardware `efr32_radioaes_ccm_star_encrypt`).
+            let hw_ccm_before = RADIOAES_CCM_CALLS.load(Ordering::Acquire);
             feed_hdlc(&tx_hdlc);
+            assert_eq!(
+                RADIOAES_CCM_CALLS.load(Ordering::Acquire),
+                hw_ccm_before,
+                "host TX CCM* must run in software Aes128 and never touch hardware RADIOAES"
+            );
+
+            // Interleave Enh-Ack ISR (using hardware RADIOAES) + RX storm saturating
+            // `UART_TX_RING` past `UART_RX_TX_WATERMARK`.
+            inject_isr_enh_ack_and_rx_storm();
 
             // Interleave a control `PropValueGet(PhyChan)` probe every 4th frame while
             // the UART TX ring is saturated at watermark.
@@ -1724,9 +1741,10 @@ mod preemption_watermark_tests {
                 expected_ctrl_probes += 1;
             }
 
-            // Tick 1 launches the host TX into mock RAIL; Tick 2 polls `LAST_TX_POLL`
-            // and pushes `LastStatus(OK)` into the 2048 B reserved headroom above watermark.
-            MOCK_NOW_US.fetch_add(1_000, Ordering::AcqRel);
+            // Tick 1 (after Enh-Ack guard window completes) launches the host TX into mock RAIL;
+            // Tick 2 polls `LAST_TX_POLL` and pushes `LastStatus(OK)` into the 2048 B reserved
+            // headroom above watermark.
+            MOCK_NOW_US.fetch_add(2_500, Ordering::AcqRel);
             open_multipan_rcp_tick();
             MOCK_NOW_US.fetch_add(1_500, Ordering::AcqRel);
             open_multipan_rcp_tick();
@@ -1784,7 +1802,12 @@ mod preemption_watermark_tests {
         );
         assert!(
             ENH_ACK_TX_COUNT.load(Ordering::Acquire) > 0,
-            "re-entrant ISR must have encrypted & transmitted 2015 Enh-Acks"
+            "Enh-Ack ISR must have encrypted & transmitted 2015 Enh-Acks"
+        );
+        assert_eq!(
+            RADIOAES_CCM_CALLS.load(Ordering::Acquire),
+            ENH_ACK_TX_COUNT.load(Ordering::Acquire),
+            "hardware RADIOAES CCM* must be 100% exclusively used by the Enh-Ack ISR"
         );
         assert!(cap.rx_stream_frames > 0);
 

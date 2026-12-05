@@ -900,10 +900,10 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         self.active_ack_until_us = 0;
     }
 
-    /// Explicitly marks the current TX/ACK exchange as complete (e.g., on TX_DONE/ACK_RX ISR).
+    /// Explicitly marks the current outbound TX/ACK exchange as complete (e.g., on TX_DONE/ACK_RX ISR)
+    /// without clearing any active RX-ACK guard window.
     pub fn mark_tx_complete(&mut self) {
         self.active_tx = None;
-        self.active_ack_until_us = 0;
     }
 
     /// Returns `true` if an active TX/ACK exchange or RX-ACK is still in progress at `now_us`.
@@ -1752,5 +1752,26 @@ mod tests {
             ArbiterDecision::Transmit(req) => assert_eq!(req.tid, 3),
             other => panic!("expected non-CSMA Thread::Normal to fit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mark_tx_complete_preserves_active_ack_guard_window() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        arb.mark_tx_started(Iid::Thread, 2_000);
+        arb.mark_ack_tx_started(5_000);
+        assert!(arb.is_busy(1_000));
+
+        // Completing outbound host TX must NOT clobber the active RX-ACK guard window.
+        arb.mark_tx_complete();
+        assert_eq!(arb.active_tx_iid_at(1_000), None);
+        assert!(arb.is_busy(1_000));
+        assert!(arb.is_busy(4_999));
+        assert!(!arb.is_busy(5_000));
+
+        // Explicit `mark_ack_tx_complete()` clears the RX-ACK guard window.
+        arb.mark_ack_tx_started(9_000);
+        assert!(arb.is_busy(6_000));
+        arb.mark_ack_tx_complete();
+        assert!(!arb.is_busy(6_000));
     }
 }

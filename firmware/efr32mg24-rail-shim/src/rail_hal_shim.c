@@ -202,8 +202,10 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
              * g_ack_tx_in_flight for the newly scheduled ACK. */
             g_ignore_next_tx_abort = false;
         } else if (g_ack_tx_in_flight) {
+            g_ignore_next_tx_abort = false;
             g_ack_tx_in_flight = false;
         } else if (g_host_tx_in_flight) {
+            g_ignore_next_tx_abort = false;
             g_host_tx_in_flight = false;
             g_tx_poll_state = RAIL_HAL_TX_COMPLETE_FAULT;
         }
@@ -313,6 +315,9 @@ after_bcmatch:
     /* 4. Complete packet received (EOF): synchronously process the newest
      *    completed RX packet and let RAIL auto-release on ISR return. */
     if ((events & RAIL_EVENT_RX_PACKET_RECEIVED) != 0u) {
+        g_rx_in_progress = false;
+        g_bcmatch_fired = false;
+        g_bcmatch_stage = 0u;
         RAIL_RxPacketInfo_t pkt_info;
         RAIL_RxPacketHandle_t pkt_handle = RAIL_GetRxPacketInfo(
             handle,
@@ -361,9 +366,6 @@ after_bcmatch:
                 g_callbacks.on_rx_abort(g_callbacks.ctx);
             }
         }
-        g_rx_in_progress = false;
-        g_bcmatch_fired = false;
-        g_bcmatch_stage = 0u;
     }
 
     /* 5. RX abort / frame error / FIFO overflow: cancel any pending BCMATCH ACK plan. */
@@ -749,15 +751,40 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
         g_ack_tx_in_flight = false;
         g_ignore_next_tx_abort = false;
     }
-    if (tx_time_us <= now
-        || (tx_time_us - now) < RAIL_HAL_MIN_SCHEDULE_LEAD_US
-        || (tx_time_us - now) >= 0x80000000ULL) {
+    bool ack_immediate_fallback = false;
+    if (tx_time_us > now && (tx_time_us - now) >= 0x80000000ULL) {
         CORE_EXIT_ATOMIC();
         return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
     }
+    if (tx_time_us <= now || (tx_time_us - now) < RAIL_HAL_MIN_SCHEDULE_LEAD_US) {
+        if (is_ack_tx && now < tx_time_us + 300ULL) {
+            ack_immediate_fallback = true;
+        } else {
+            CORE_EXIT_ATOMIC();
+            return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
+        }
+    }
+    RAIL_RadioState_t rstate = RAIL_GetRadioState(g_rail_handle);
+    if (is_ack_tx && g_host_tx_in_flight && !g_ack_tx_in_flight) {
+        bool tx_active = (rstate & RAIL_RF_STATE_TX_ACTIVE) == RAIL_RF_STATE_TX_ACTIVE;
+        if (!tx_active) {
+            RAIL_Status_t stop_st = RAIL_StopTx(
+                g_rail_handle,
+                RAIL_STOP_MODE_ACTIVE | RAIL_STOP_MODE_PENDING);
+            g_host_tx_in_flight = false;
+            g_tx_poll_state = RAIL_HAL_TX_COMPLETE_PREEMPTED;
+            g_ignore_next_tx_abort = (stop_st == RAIL_STATUS_NO_ERROR);
+            rstate = RAIL_GetRadioState(g_rail_handle);
+            if ((rstate & RAIL_RF_STATE_TX) != 0u) {
+                g_ignore_next_tx_abort = false;
+                CORE_EXIT_ATOMIC();
+                return RAIL_HAL_ERR_RADIO_BUSY;
+            }
+        }
+    }
     if (g_ack_tx_in_flight
         || g_host_tx_in_flight
-        || (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX) != 0u) {
+        || (rstate & RAIL_RF_STATE_TX) != 0u) {
         CORE_EXIT_ATOMIC();
         return RAIL_HAL_ERR_RADIO_BUSY;
     }
@@ -766,12 +793,28 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
         CORE_EXIT_ATOMIC();
         return st;
     }
-    RAIL_Status_t rst = RAIL_StartScheduledTx(
-        g_rail_handle,
-        g_active_channel,
-        RAIL_TX_OPTIONS_DEFAULT,
-        &sched,
-        NULL);
+    RAIL_Status_t rst;
+    if (ack_immediate_fallback) {
+        rst = RAIL_StartTx(
+            g_rail_handle,
+            g_active_channel,
+            RAIL_TX_OPTIONS_DEFAULT,
+            NULL);
+    } else {
+        rst = RAIL_StartScheduledTx(
+            g_rail_handle,
+            g_active_channel,
+            RAIL_TX_OPTIONS_DEFAULT,
+            &sched,
+            NULL);
+        if (rst == RAIL_STATUS_SCHED_ERROR && is_ack_tx && now < tx_time_us + 300ULL) {
+            rst = RAIL_StartTx(
+                g_rail_handle,
+                g_active_channel,
+                RAIL_TX_OPTIONS_DEFAULT,
+                NULL);
+        }
+    }
     if (rst == RAIL_STATUS_NO_ERROR) {
         if (is_ack_tx) {
             g_ack_tx_in_flight = true;
@@ -972,6 +1015,9 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
     uint64_t now = rail_hal_now_us_locked();
     /* Anti-wedge watchdogs (Found on real ZBT-2 hardware 2026-12-05):
      * Never let a missed/swallowed RAIL TX event stall OTBR into a 2 s radio tx timeout. */
+    if (g_rx_in_progress && (now - g_rx_start_us) > RAIL_HAL_RX_IN_PROGRESS_WATCHDOG_US) {
+        g_rx_in_progress = false;
+    }
     if (g_ack_tx_in_flight && (now - g_ack_tx_started_us) > RAIL_HAL_ACK_TX_WATCHDOG_US) {
         g_ack_tx_in_flight = false;
         g_ignore_next_tx_abort = false;
@@ -997,10 +1043,10 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
         && allow_cal
         && g_cal_needed
         && !g_bcmatch_fired
+        && !g_rx_in_progress
         && !g_ack_tx_in_flight
         && !g_host_tx_in_flight
-        && ((rstate & RAIL_RF_STATE_TX) == 0u)
-        && ((rstate & RAIL_RF_STATE_RX_ACTIVE) != RAIL_RF_STATE_RX_ACTIVE);
+        && ((rstate & RAIL_RF_STATE_TX) == 0u);
     CORE_EXIT_ATOMIC();
 
     if (run_cal) {

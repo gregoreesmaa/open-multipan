@@ -312,7 +312,7 @@ pub fn run_multipan_rcp_smoke<H: RadioHal>(hal: H) -> MultipanRcp<H> {
     rcp.hal_mut().on_rx_frame_end();
 
     // Mark ACK TX complete and verify Thread StreamRaw TX succeeds via poll_tx.
-    rcp.arbiter_mut().mark_tx_complete();
+    rcp.arbiter_mut().mark_ack_tx_complete();
     let n = encode_cmd(
         Iid::Thread,
         9,

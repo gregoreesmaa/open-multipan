@@ -1062,6 +1062,13 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         self.tx_power_dbm
     }
 
+    /// Sets the cached radio TX power in dBm (e.g., to sync boot-time hardware
+    /// initialization into `SPINEL_PROP_PHY_TX_POWER` without triggering a HAL write).
+    #[inline]
+    pub fn set_tx_power_dbm(&mut self, dbm: i8) {
+        self.tx_power_dbm = dbm;
+    }
+
     /// Returns the configured CCA energy detection threshold in dBm (`SPINEL_PROP_PHY_CCA_THRESHOLD`).
     #[inline]
     pub const fn cca_threshold_dbm(&self) -> i8 {
@@ -1138,7 +1145,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     fn effective_ack_timeout_us(&self, is_2015: bool) -> u64 {
         if self.ack_timeout_us == DEFAULT_ACK_TIMEOUT_US {
             if is_2015 {
-                2_000
+                DEFAULT_ACK_TIMEOUT_US
             } else {
                 1_000
             }
@@ -1680,6 +1687,9 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         if prefix.fcf.frame_type == FrameType::Ack {
             if let Some(wait) = self.pending_ack_wait {
                 if self.ack_matches_pending_wait(&prefix, &wait) {
+                    if !wait.tx_sent {
+                        self.hal.abort_tx();
+                    }
                     self.clear_pending_ack();
                     self.pending_ack_wait = None;
                     self.active_tx_req = None;
@@ -1757,24 +1767,22 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
 
         let (iid, is_unicast) = matches[0].unwrap();
 
-        // Found on real ZBT-2 hardware (2026-12-05): When `H::ASYNC_TX` is true and
-        // `self.pending_ack_wait.is_none()`, an incoming stray Imm-Ack/Enh-Ack MUST NOT
-        // clear `self.active_tx_req` (otherwise an in-flight `AckReq=0` broadcast
-        // permanently loses its Spinel `LastStatus` -> 5 s `otbr-agent` `radio tx timeout`).
+        // Found on real ZBT-2 hardware (2026-12-05): Never allow a stray (unmatched)
+        // Imm-Ack/Enh-Ack to clobber `active_tx_req` or `arbiter` when `pending_ack_wait`
+        // is active or `H::ASYNC_TX` is true (otherwise an in-flight `AckReq=0` broadcast
+        // or active `PendingAckWait` loses its Spinel `LastStatus` -> 5 s `otbr-agent` timeout).
         if prefix.fcf.frame_type == FrameType::Ack
-            && !(H::ASYNC_TX && self.pending_ack_wait.is_none())
+            && self.pending_ack_wait.is_none()
+            && !H::ASYNC_TX
         {
             let is_addrless_imm_ack =
                 prefix.dst_pan_id.is_none() && matches!(prefix.dst_addr, Addr::None);
             // S-05: an addressless 2006 Imm-Ack MUST match the active TX's sequence number
-            // (`pending_ack_wait` or `last_tx_seq_num`) before clearing `active_tx`, so a
-            // stray neighbor Imm-Ack cannot prematurely terminate our TX/ACK window.
-            let imm_ack_seq_matches = match self.pending_ack_wait {
-                Some(ref wait) => prefix.seq_num == wait.seq_num,
-                None => self
-                    .last_tx_seq_num
-                    .is_some_and(|seq| prefix.seq_num == Some(seq)),
-            };
+            // (`last_tx_seq_num`) before clearing `active_tx`, so a stray neighbor Imm-Ack
+            // cannot prematurely terminate our TX/ACK window.
+            let imm_ack_seq_matches = self
+                .last_tx_seq_num
+                .is_some_and(|seq| prefix.seq_num == Some(seq));
             for entry in matches[..count].iter().flatten() {
                 let addressed_to_iid = entry.1
                     || (is_addrless_imm_ack
@@ -5989,5 +5997,111 @@ mod tests {
         ));
         assert!(s4.is_none());
         assert_eq!(rcp.hal().tx_launches, 2);
+    }
+
+    #[test]
+    fn exp02_exp04_enh_ack_timeout_abort_tx_stray_ack_and_tx_power_sync() {
+        struct AsyncAbortHal {
+            now_us: u64,
+            abort_calls: usize,
+            pending_done: Option<Result<(), HalError>>,
+        }
+        impl RadioHal for AsyncAbortHal {
+            const HW_FCS: bool = true;
+            const ASYNC_TX: bool = true;
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _ch: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn abort_tx(&mut self) {
+                self.abort_calls += 1;
+            }
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _f: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_at(&mut self, _t: u64, _f: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn poll_tx_complete(&mut self) -> Option<Result<(), HalError>> {
+                self.pending_done.take()
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(AsyncAbortHal {
+            now_us: 10_000,
+            abort_calls: 0,
+            pending_done: None,
+        });
+
+        // 1. Verify `effective_ack_timeout_us(true)` is restored to `DEFAULT_ACK_TIMEOUT_US` (4000 us).
+        assert_eq!(rcp.effective_ack_timeout_us(true), DEFAULT_ACK_TIMEOUT_US);
+        assert_eq!(rcp.effective_ack_timeout_us(true), 4_000);
+        assert_eq!(rcp.effective_ack_timeout_us(false), 1_000);
+
+        // 2. Verify `set_tx_power_dbm(10)` syncs cached `tx_power_dbm`.
+        rcp.set_tx_power_dbm(10);
+        assert_eq!(rcp.tx_power_dbm(), 10);
+
+        // Configure Thread PAN for ACK correlation.
+        let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+        pan.enabled = true;
+        pan.phy_enabled = true;
+        pan.stream_raw_ot_metadata = true;
+        pan.pan_id = 0xB18F;
+        pan.short_addr = 0x1111;
+
+        // 3. Enqueue an AckReq=1 2015 frame (seq=0x42) and launch it on ASYNC_TX HAL.
+        //    `wait.tx_sent` is `false` until `poll_tx_complete()` reports `Ok(())`.
+        let tx_frame = [
+            0x61u8, 0xA8,
+            0x42, // FCF: Data, AckReq=1, PanComp=1, 2015, Short dst/src; seq=0x42
+            0x8F, 0xB1, 0x22, 0x22, 0x11, 0x11, // PAN 0xB18F, dst 0x2222, src 0x1111
+            0xAA, 0xBB, 0x00, 0x00, // payload + 2B FCS placeholder
+        ];
+        rcp.arbiter_mut()
+            .enqueue_raw_with_meta_and_retries(
+                Iid::Thread,
+                TxPriority::Normal,
+                &tx_frame,
+                None,
+                7,
+                true,
+                4,
+                1,
+                false,
+                0,
+                0,
+            )
+            .unwrap();
+        let mut out = [0u8; MAX_SPINEL_PACKET_LEN];
+        let _ = rcp.poll_tx_with_spinel(&mut out);
+        assert!(rcp.has_pending_ack_wait());
+        assert!(rcp.active_tx_req.is_some());
+
+        // 4. Incoming stray addressed Enh-Ack (wrong seq=0x99) MUST NOT clobber
+        //    `active_tx_req` or `pending_ack_wait` or `arbiter`.
+        let stray_enh_ack = [
+            0x42u8, 0xA8, 0x99, // FCF: Ack, PanComp=1, 2015, Short dst/src; seq=0x99
+            0x8F, 0xB1, 0x11, 0x11, 0x22, 0x22, // addressed to us
+            0x00, 0x00,
+        ];
+        let _ = rcp.on_frame_received_with_rssi(&stray_enh_ack, 10_500, -50, 255);
+        assert!(rcp.has_pending_ack_wait());
+        assert!(rcp.active_tx_req.is_some());
+        assert_eq!(rcp.hal().abort_calls, 0);
+
+        // 5. Matching ACK arriving while `!wait.tx_sent` MUST call `self.hal.abort_tx()`.
+        let matching_ack = [
+            0x42u8, 0xA8, 0x42, // seq=0x42 matches PendingAckWait
+            0x8F, 0xB1, 0x11, 0x11, 0x22, 0x22, 0x00, 0x00,
+        ];
+        let _ = rcp.on_frame_received_with_rssi(&matching_ack, 10_800, -50, 255);
+        assert!(!rcp.has_pending_ack_wait());
+        assert!(rcp.active_tx_req.is_none());
+        assert_eq!(rcp.hal().abort_calls, 1);
     }
 }

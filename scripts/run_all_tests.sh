@@ -74,12 +74,15 @@ run_gate() {
 
 tier1_rust() {
     cargo fmt --all -- --check
+    cargo fmt --manifest-path firmware/efr32mg24-rail-shim/Cargo.toml -- --check
     cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --manifest-path firmware/efr32mg24-rail-shim/Cargo.toml --tests -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
     cargo check -p ieee802154-core -p esp32s3-bridge -p multipan-rcp --no-default-features
     cargo test --workspace
     cargo test --workspace --all-features
     cargo test -p ieee802154-core --features small-crc
+    cargo test --manifest-path firmware/efr32mg24-rail-shim/Cargo.toml
     cargo run --release -p virtual-rf-sim
 }
 
@@ -92,7 +95,7 @@ tier2_c99_host() {
                 -I/workspace/firmware/efr32mg24-rail-shim/include \
                 -c /workspace/firmware/efr32mg24-rail-shim/src/rail_hal_shim.c -o /tmp/rail_hal_shim.o
             test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c " T ")" -eq 18
-            cc -std=c99 -Wall -Wextra -Werror -DEFR32MG24_GSDK_PRESENT \
+            cc -std=c99 -Wall -Wextra -Werror -DEFR32MG24_GSDK_PRESENT -DRAIL_HAL_HOST_TEST \
                 -I/workspace/firmware/efr32mg24-rail-shim/include \
                 -I/workspace/firmware/efr32mg24-rail-shim/tests/mocks \
                 /workspace/firmware/efr32mg24-rail-shim/tests/test_rail_hal_shim.c -o /tmp/test_rail_hal_shim
@@ -122,7 +125,7 @@ tier2_c99_host() {
         -c firmware/efr32mg24-rail-shim/src/rail_hal_shim.c -o "${tmp_dir}/rail_hal_shim.o"
     test "$(nm -g --defined-only "${tmp_dir}/rail_hal_shim.o" | grep -c ' T ')" -eq 18
 
-    "${cc_bin}" -std=c99 -Wall -Wextra -Werror -DEFR32MG24_GSDK_PRESENT \
+    "${cc_bin}" -std=c99 -Wall -Wextra -Werror -DEFR32MG24_GSDK_PRESENT -DRAIL_HAL_HOST_TEST \
         -Ifirmware/efr32mg24-rail-shim/include \
         -Ifirmware/efr32mg24-rail-shim/tests/mocks \
         firmware/efr32mg24-rail-shim/tests/test_rail_hal_shim.c -o "${tmp_dir}/test_rail_hal_shim"
@@ -155,126 +158,7 @@ tier3_tooling() {
     for f in docker/*.sh scripts/*.sh firmware/efr32mg24-rail-shim/zbt2_app/build_gbl.sh firmware/zbt2-stock-multipan/efr32mg24/build_mg24_gbl.sh; do
         bash -n "$f"
     done
-    "${py_bin}" -c '
-import pathlib, re, sys
-
-# 1. LF / zero-CR hygiene across scripts, workflows, udev rules, YAML/SLCP, and Python tools
-globs = [
-    "docker/*.sh",
-    "docker/*.py",
-    "scripts/*.sh",
-    "scripts/*.py",
-    ".github/workflows/*.yml",
-    "udev/*.rules",
-    "firmware/efr32mg24-rail-shim/zbt2_app/*.sh",
-    "firmware/efr32mg24-rail-shim/zbt2_app/*.slcp",
-    "firmware/zbt2-stock-multipan/efr32mg24/build_mg24_gbl.sh",
-    "firmware/zbt2-stock-multipan/efr32mg24/*.yaml",
-]
-bad = [str(p) for g in globs for p in pathlib.Path(".").glob(g) if b"\r" in p.read_bytes()]
-if bad:
-    print("ERROR: CR bytes found in:", bad, file=sys.stderr)
-    sys.exit(1)
-
-# 2. OSS & ZBT-2 Hardware Regression Gate: SLCP + VCOM config + build_gbl.sh
-slcp_text = pathlib.Path("firmware/efr32mg24-rail-shim/zbt2_app/open_multipan_zbt2.slcp").read_text(encoding="utf-8")
-build_gbl_text = pathlib.Path("firmware/efr32mg24-rail-shim/zbt2_app/build_gbl.sh").read_text(encoding="utf-8")
-vcom_h_text = pathlib.Path("firmware/efr32mg24-rail-shim/zbt2_app/config/sl_iostream_eusart_vcom_config.h").read_text(encoding="utf-8")
-
-def require_cfg(name, expected):
-    pat = rf"-\s+name:\s*{re.escape(name)}\s*\n\s+value:\s*{re.escape(expected)}(?=\s|$)"
-    if not re.search(pat, slcp_text):
-        raise SystemExit(f"SLCP regression: expected {name} == {expected}")
-
-require_cfg("SL_RAIL_UTIL_PA_VOLTAGE_MV", "\"3300\"")
-require_cfg("SL_STACK_SIZE", "\"8192\"")
-require_cfg("SL_HEAP_SIZE", "\"0\"")
-require_cfg("SL_CLOCK_MANAGER_HFXO_FREQ", "\"39000000\"")
-require_cfg("SL_CLOCK_MANAGER_HFXO_CTUNE", "\"108\"")
-require_cfg("SL_IOSTREAM_EUSART_VCOM_BAUDRATE", "\"460800\"")
-require_cfg("SL_IOSTREAM_EUSART_VCOM_RX_BUFFER_SIZE", "\"2048\"")
-require_cfg("CORE_ATOMIC_BASE_PRIORITY_LEVEL", "\"1\"")
-require_cfg("SL_IOSTREAM_EUSART_VCOM_FLOW_CONTROL_TYPE", "SL_IOSTREAM_EUSART_UART_FLOW_CTRL_NONE")
-require_cfg("SL_IOSTREAM_EUSART_VCOM_CONVERT_BY_DEFAULT_LF_TO_CRLF", "\"0\"")
-
-for comp in ("device_init_emu", "sli_protocol_crypto"):
-    if not re.search(rf"-\s+id:\s*{re.escape(comp)}\b", slcp_text):
-        raise SystemExit(f"SLCP regression: missing component {comp}")
-for forbidden in ("se_manager", "nvm3"):
-    if re.search(rf"-\s+id:\s*.*{re.escape(forbidden)}", slcp_text):
-        raise SystemExit(f"SLCP regression: forbidden component matching {forbidden}")
-
-sdk_m = re.search(r"sdk:\s*\n(?:[ \t]+.*\n)*?[ \t]+version:\s*([0-9.]+)", slcp_text)
-gbl_m = re.search(r"simplicity_sdk_([0-9.]+)", build_gbl_text)
-if not sdk_m or not gbl_m or sdk_m.group(1) != gbl_m.group(1):
-    raise SystemExit(f"SDK version mismatch between SLCP ({sdk_m and sdk_m.group(1)}) and build_gbl.sh ({gbl_m and gbl_m.group(1)})")
-
-for macro, val in [
-    ("SL_IOSTREAM_EUSART_VCOM_BAUDRATE", "460800"),
-    ("SL_IOSTREAM_EUSART_VCOM_RX_BUFFER_SIZE", "2048"),
-    ("SL_IOSTREAM_EUSART_VCOM_FLOW_CONTROL_TYPE", "SL_IOSTREAM_EUSART_UART_FLOW_CTRL_NONE"),
-    ("SL_IOSTREAM_EUSART_VCOM_CONVERT_BY_DEFAULT_LF_TO_CRLF", "0"),
-    ("SL_IOSTREAM_EUSART_VCOM_TX_PORT", "SL_GPIO_PORT_A"),
-    ("SL_IOSTREAM_EUSART_VCOM_TX_PIN", "8"),
-    ("SL_IOSTREAM_EUSART_VCOM_RX_PORT", "SL_GPIO_PORT_A"),
-    ("SL_IOSTREAM_EUSART_VCOM_RX_PIN", "7"),
-    ("SL_IOSTREAM_EUSART_VCOM_CTS_PORT", "SL_GPIO_PORT_A"),
-    ("SL_IOSTREAM_EUSART_VCOM_CTS_PIN", "5"),
-    ("SL_IOSTREAM_EUSART_VCOM_RTS_PORT", "SL_GPIO_PORT_A"),
-    ("SL_IOSTREAM_EUSART_VCOM_RTS_PIN", "0"),
-]:
-    if not re.search(rf"#define\s+{re.escape(macro)}\s+{re.escape(val)}\b", vcom_h_text):
-        raise SystemExit(f"VCOM header regression: expected #define {macro} {val}")
-
-# 3. OSS & ZBT-2 Hardware Regression Gate: udev/70-open-multipan-zbt2.rules
-udev_text = pathlib.Path("udev/70-open-multipan-zbt2.rules").read_text(encoding="utf-8")
-for required_tok in (
-    "ACTION==\"remove\", GOTO=\"open_multipan_end\"",
-    "LABEL=\"open_multipan_end\"",
-    "ACTION==\"add|change|move|bind\"",
-    "ENV{ID_MM_DEVICE_IGNORE}=\"1\"",
-    "ENV{ID_MM_PORT_IGNORE}=\"1\"",
-):
-    if required_tok not in udev_text:
-        raise SystemExit(f"udev regression: missing {required_tok!r}")
-
-# Join backslash-continued udev rules to validate VID:PID pairs and forbid ATTRS{idVendor}+ATTRS{bInterfaceNumber}
-joined_rules = []
-buf = ""
-for raw_line in udev_text.splitlines():
-    stripped = raw_line.strip()
-    if not stripped or stripped.startswith("#"):
-        continue
-    if stripped.endswith("\\"):
-        buf += " " + stripped[:-1].strip()
-    else:
-        joined_rules.append((buf + " " + stripped).strip())
-        buf = ""
-if buf:
-    joined_rules.append(buf.strip())
-
-for rule in joined_rules:
-    if "ATTRS{idVendor}" in rule and "ATTRS{bInterfaceNumber}" in rule:
-        raise SystemExit(f"udev regression: forbidden combined ATTRS{{idVendor}} + ATTRS{{bInterfaceNumber}} in rule: {rule}")
-    if "SUBSYSTEM==\"usb\"" in rule:
-        if "ACTION==\"add|change|move|bind\"" not in rule:
-            raise SystemExit(f"udev regression: SUBSYSTEM==\"usb\" rule missing ACTION==\"add|change|move|bind\": {rule}")
-        if "ENV{ID_MM_DEVICE_IGNORE}=\"1\"" not in rule:
-            raise SystemExit(f"udev regression: SUBSYSTEM==\"usb\" rule missing ENV{{ID_MM_DEVICE_IGNORE}}=\"1\": {rule}")
-    if "SUBSYSTEM==\"tty\"" in rule:
-        if "ENV{ID_MM_PORT_IGNORE}=\"1\"" not in rule:
-            raise SystemExit(f"udev regression: SUBSYSTEM==\"tty\" rule missing ENV{{ID_MM_PORT_IGNORE}}=\"1\": {rule}")
-
-# Includes 303a:0009 (ESP32-S3 USB-OTG ROM Download Mode, found on real ZBT-2 hardware 2026-12-05)
-for vid, pid in [("303a", "831a"), ("303a", "4001"), ("303a", "8001"), ("303a", "1001"), ("303a", "0009"), ("10c4", "ea60")]:
-    if not any(
-        (f"ATTR{{idVendor}}==\"{vid}\"" in r or f"ATTRS{{idVendor}}==\"{vid}\"" in r)
-        and (f"ATTR{{idProduct}}==\"{pid}\"" in r or f"ATTRS{{idProduct}}==\"{pid}\"" in r)
-        for r in joined_rules
-    ):
-        raise SystemExit(f"udev regression: missing VID:PID rule for {vid}:{pid}")
-print("PASS: OSS & ZBT-2 Hardware Regression Gate (SLCP, VCOM config, udev, LF hygiene)")
-'
+    "${py_bin}" scripts/check_hw_invariants.py
 }
 
 tier4_firmware() {
@@ -310,7 +194,7 @@ tier5_docker_e2e() {
 
 run_gate "Tier 1: Rust Workspace, no_std, small-crc & Sim" tier1_rust
 if [[ "${RUN_TIER2_C99}" -eq 1 ]]; then
-    run_gate "Tier 2: C99 RAIL (21) + ESP32 (22) + UART460k (4) + ABI (18)" tier2_c99_host
+    run_gate "Tier 2: C99 RAIL (24) + ESP32 (24) + UART460k (4) + ABI (18)" tier2_c99_host
 fi
 run_gate "Tier 3: Z2M (30), Canary (29), Backups (11), ELF/OSS Gate" tier3_tooling
 if [[ "${RUN_TIER4_FIRMWARE}" -eq 1 ]]; then
