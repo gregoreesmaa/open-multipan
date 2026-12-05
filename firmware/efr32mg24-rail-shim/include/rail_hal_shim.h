@@ -10,7 +10,7 @@
  *   address filtering bypassed. `multipan_rcp::MultipanRcp` owns all Multi-PAN
  *   filtering, 256-entry O(1) `SourceMatchTable` FPB lookup, and Imm-Ack /
  *   encrypted Thread 2015 Enh-Ack construction.
- * - `RAIL_EVENT_RX_FIFO_ALMOST_FULL` (threshold = 24 bytes) acts as the
+ * - `RAIL_EVENT_RX_FIFO_ALMOST_FULL` (threshold = 18 bytes + 1 B PHR = 19 B) acts as the
  *   `BCMATCH` pre-EOF trigger, invoking `on_header_prefix` so ACK assembly and
  *   CRYPTOACC AES-128-CCM* MIC generation finish inside the 152 us CPU budget
  *   (`MAX_ACK_GEN_BUDGET_US`), leaving 40 us for RX->TX ramp inside the 192 us
@@ -38,10 +38,11 @@ extern "C" {
 
 /**
  * Pre-EOF header prefix threshold in bytes (`BCMATCH` equivalent).
- * 24 bytes covers PHR (1) + FCF (2) + Seq (1) + Dst PAN (2) + Dst Ext (8) +
- * Src Ext (8) + AuxSec Ctrl (1) + KeyId peek (1).
+ * 18 bytes (FIFO threshold 18 + 1 = 19 bytes including PHR) fires pre-EOF on
+ * 22-byte Thread SED Data Polls while still containing the full 15-17 B MHR
+ * + AuxSec header (FCF 2 + Seq 1 + Dst PAN 2 + Dst/Src addr + AuxSec).
  */
-#define RAIL_HAL_BCMATCH_THRESHOLD_BYTES 24u
+#define RAIL_HAL_BCMATCH_THRESHOLD_BYTES 18u
 
 /**
  * Status codes mapped 1-to-1 to `multipan_rcp::HalError`.

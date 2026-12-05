@@ -126,7 +126,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build and run host C99 spinel_iid_mux unit tests
+      - name: Build and run host C99 spinel_iid_mux and UART saturation unit tests
         run: |
           cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 \
             -Ifirmware/zbt2-stock-multipan/esp32s3/main \
@@ -136,6 +136,12 @@ jobs:
             firmware/zbt2-stock-multipan/esp32s3/tests/test_spinel_iid_mux.c \
             -o /tmp/test_spinel_iid_mux
           /tmp/test_spinel_iid_mux
+          cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 \
+            -Ifirmware/zbt2-stock-multipan/esp32s3/main \
+            firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
+            firmware/zbt2-stock-multipan/esp32s3/tests/test_uart_460800_saturation.c \
+            -o /tmp/test_uart_460800_saturation
+          /tmp/test_uart_460800_saturation
 
       - name: Cache ESP-IDF ccache
         uses: actions/cache@v4

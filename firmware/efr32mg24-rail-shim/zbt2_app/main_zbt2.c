@@ -51,6 +51,40 @@ static void zbt2_drain_uart_tx_bounded(void)
     }
 }
 
+static void zbt2_wdog_init(void)
+{
+    /* Enable WDOG0 bus clock and select always-on 1 kHz ULFRCO clock source. */
+    CMU->CLKEN0_SET = CMU_CLKEN0_WDOG0;
+    CMU->WDOG0CLKCTRL = CMU_WDOG0CLKCTRL_CLKSEL_ULFRCO;
+
+    /* Skip reconfiguration if the watchdog is already locked. */
+    if ((WDOG0->STATUS & _WDOG_STATUS_LOCK_MASK) == WDOG_STATUS_LOCK_LOCKED) {
+        return;
+    }
+    if ((WDOG0->EN & WDOG_EN_EN) != 0u) {
+        while (WDOG0->SYNCBUSY != 0u) {
+        }
+        WDOG0->EN_CLR = WDOG_EN_EN;
+        while ((WDOG0->EN & WDOG_EN_DISABLING) != 0u) {
+        }
+    }
+
+    /* ~2.05 s timeout (wdogPeriod_2k = 2049 cycles on 1 kHz ULFRCO), reset enabled
+     * (WDOGRSTDIS=0), software clear (CLRSRC=0), run in EM1, pause on debugger halt. */
+    WDOG0->CFG = WDOG_CFG_PERSEL_SEL8 | WDOG_CFG_EM1RUN_ENABLE;
+    WDOG0->EN_SET = WDOG_EN_EN;
+}
+
+static void zbt2_wdog_feed(void)
+{
+    /* Guard SYNCBUSY_CMD: issuing WDOG_CMD_CLEAR while a previous clear is still
+     * synchronizing into the 1 kHz ULFRCO domain causes a BusFault on EFR32MG24. */
+    if ((WDOG0->EN & WDOG_EN_EN) != 0u
+        && (WDOG0->SYNCBUSY & WDOG_SYNCBUSY_CMD) == 0u) {
+        WDOG0->CMD = WDOG_CMD_CLEAR;
+    }
+}
+
 void app_init(void)
 {
     /* In bare-metal Simplicity SDK builds, sl_iostream_read() on EUSART0 VCOM
@@ -59,12 +93,18 @@ void app_init(void)
 
     /* Initialize Rust MultipanRcp<Efr32RailHal>, HDLC decoder, TX ring, and RAIL. */
     open_multipan_rcp_init();
+
+    /* Arm hardware WDOG0 (~2 s timeout on ULFRCO) after radio/UART init. */
+    zbt2_wdog_init();
 }
 
 void app_process_action(void)
 {
     uint8_t rx_buf[ZBT2_UART_RX_CHUNK_BYTES];
     size_t bytes_read = 0u;
+
+    /* 0. Feed hardware WDOG0 on every main-loop iteration. */
+    zbt2_wdog_feed();
 
     /* 1. Non-blocking EUSART0 RX -> Rust HDLC/Spinel decoder. */
     if (sl_iostream_read(sl_iostream_vcom_handle, rx_buf, sizeof(rx_buf), &bytes_read)

@@ -26,16 +26,18 @@ extern "C" {
 #define BRIDGE_CTRL_MAGIC_TIMEOUT_US    ((uint64_t)5000000ULL)
 
 /* Action bitmask flags returned by control-plane transition functions */
-#define BRIDGE_ACT_NONE                 ((uint32_t)0U)
-#define BRIDGE_ACT_ENTER_CMD_MODE       ((uint32_t)(1U << 0))
-#define BRIDGE_ACT_CLEAR_USB_TX         ((uint32_t)(1U << 1))
-#define BRIDGE_ACT_RESET_CDC0_DECODER   ((uint32_t)(1U << 2))
-#define BRIDGE_ACT_RESET_CDC1_DECODER   ((uint32_t)(1U << 3))
-#define BRIDGE_ACT_INJECT_ZIGBEE_RESET  ((uint32_t)(1U << 4))
-#define BRIDGE_ACT_APPLY_UART_CODING    ((uint32_t)(1U << 5))
-#define BRIDGE_ACT_EXIT_BOOT_TO_MULTIPAN ((uint32_t)(1U << 6))
-#define BRIDGE_ACT_RESET_CMD_PARSER     ((uint32_t)(1U << 7))
-#define BRIDGE_ACT_RESET_UART_DECODER   ((uint32_t)(1U << 8))
+#define BRIDGE_ACT_NONE                     ((uint32_t)0U)
+#define BRIDGE_ACT_ENTER_CMD_MODE           ((uint32_t)(1U << 0))
+#define BRIDGE_ACT_CLEAR_USB_TX             ((uint32_t)(1U << 1))
+#define BRIDGE_ACT_RESET_CDC0_DECODER       ((uint32_t)(1U << 2))
+#define BRIDGE_ACT_RESET_CDC1_DECODER       ((uint32_t)(1U << 3))
+#define BRIDGE_ACT_SEND_ZIGBEE_RESET_STACK  ((uint32_t)(1U << 4))
+#define BRIDGE_ACT_INJECT_ZIGBEE_RESET      BRIDGE_ACT_SEND_ZIGBEE_RESET_STACK
+#define BRIDGE_ACT_APPLY_UART_CODING        ((uint32_t)(1U << 5))
+#define BRIDGE_ACT_EXIT_BOOT_TO_MULTIPAN    ((uint32_t)(1U << 6))
+#define BRIDGE_ACT_RESET_CMD_PARSER         ((uint32_t)(1U << 7))
+#define BRIDGE_ACT_RESET_UART_DECODER       ((uint32_t)(1U << 8))
+#define BRIDGE_ACT_SEND_THREAD_RESET_STACK  ((uint32_t)(1U << 9))
 
 typedef struct {
     bool cmd_mode_enabled;

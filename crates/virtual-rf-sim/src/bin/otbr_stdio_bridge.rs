@@ -546,6 +546,10 @@ impl StdioBridgeState {
         let medium = Rc::new(RefCell::new(VirtualRfMedium::new()));
         let hal = SimRadioHal::new(Rc::clone(&medium), SHARED_CHANNEL);
         let mut rcp = MultipanRcp::new(hal);
+        // The multi-container TCP RF-hub simulator tracks per-node ACK waits
+        // across asynchronous TCP links; disable RCP-local ACK wait here while
+        // bare-metal EFR32MG24 hardware keeps `rcp_ack_wait = true` by default.
+        rcp.set_rcp_ack_wait(false);
         rcp.set_hw_addr(Iid::Thread, t_hw_addr);
         rcp.set_hw_addr(Iid::Zigbee, z_hw_addr);
 

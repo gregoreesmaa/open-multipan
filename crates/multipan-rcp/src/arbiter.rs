@@ -80,6 +80,8 @@ pub struct TxRequest {
     pub csma_retries: u8,
     /// Maximum hardware CCA retries before reporting `ChannelAccessFailure`.
     pub max_csma_retries: u8,
+    /// Maximum MAC frame retransmissions on `NO_ACK` (`StreamRawTxMeta::max_frame_retries`).
+    pub max_frame_retries: u8,
     /// Whether CSMA-CA / CCA is enabled for this transmission (`true` by default).
     pub csma_ca_enabled: bool,
     /// Whether the RCP updated the MAC header (e.g., stamped a frame counter) during TX preparation.
@@ -102,6 +104,7 @@ impl TxRequest {
         len: 0,
         csma_retries: 0,
         max_csma_retries: DEFAULT_MAX_CSMA_RETRIES,
+        max_frame_retries: 0,
         csma_ca_enabled: true,
         header_updated: false,
         tx_key_id: 0,
@@ -135,6 +138,7 @@ impl TxRequest {
             len: raw_frame.len() as u8,
             csma_retries: 0,
             max_csma_retries: DEFAULT_MAX_CSMA_RETRIES,
+            max_frame_retries: 0,
             csma_ca_enabled: true,
             header_updated: false,
             tx_key_id: 0,
@@ -199,6 +203,7 @@ impl PartialEq for TxRequest {
             && self.backoff_until_us == other.backoff_until_us
             && self.csma_retries == other.csma_retries
             && self.max_csma_retries == other.max_csma_retries
+            && self.max_frame_retries == other.max_frame_retries
             && self.csma_ca_enabled == other.csma_ca_enabled
             && self.header_updated == other.header_updated
             && self.tx_key_id == other.tx_key_id
@@ -326,6 +331,7 @@ impl<const N: usize> BoundedTxQueue<N> {
         tid: u8,
         csma_ca_enabled: bool,
         max_csma_retries: u8,
+        max_frame_retries: u8,
         header_updated: bool,
         tx_key_id: u8,
         tx_frame_counter: u32,
@@ -345,6 +351,7 @@ impl<const N: usize> BoundedTxQueue<N> {
         slot.len = raw_frame.len() as u8;
         slot.csma_retries = 0;
         slot.max_csma_retries = max_csma_retries;
+        slot.max_frame_retries = max_frame_retries;
         slot.csma_ca_enabled = csma_ca_enabled;
         slot.header_updated = header_updated;
         slot.tx_key_id = tx_key_id;
@@ -649,6 +656,38 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         tx_key_id: u8,
         tx_frame_counter: u32,
     ) -> Result<(), ArbiterError> {
+        self.enqueue_raw_with_meta_and_retries(
+            iid,
+            priority,
+            raw_frame,
+            tx_time_us,
+            tid,
+            csma_ca_enabled,
+            max_csma_retries,
+            0,
+            header_updated,
+            tx_key_id,
+            tx_frame_counter,
+        )
+    }
+
+    /// Enqueues a raw IEEE 802.15.4 frame directly into the target bounded queue slot
+    /// with explicit per-frame CSMA-CA settings, `max_frame_retries`, and security metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_raw_with_meta_and_retries(
+        &mut self,
+        iid: Iid,
+        priority: TxPriority,
+        raw_frame: &[u8],
+        tx_time_us: Option<u64>,
+        tid: u8,
+        csma_ca_enabled: bool,
+        max_csma_retries: u8,
+        max_frame_retries: u8,
+        header_updated: bool,
+        tx_key_id: u8,
+        tx_frame_counter: u32,
+    ) -> Result<(), ArbiterError> {
         if raw_frame.is_empty() {
             return Err(ArbiterError::EmptyFrame);
         }
@@ -664,6 +703,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 tid,
                 csma_ca_enabled,
                 max_csma_retries,
+                max_frame_retries,
                 header_updated,
                 tx_key_id,
                 tx_frame_counter,
@@ -676,6 +716,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 tid,
                 csma_ca_enabled,
                 max_csma_retries,
+                max_frame_retries,
                 header_updated,
                 tx_key_id,
                 tx_frame_counter,
@@ -688,6 +729,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 tid,
                 csma_ca_enabled,
                 max_csma_retries,
+                max_frame_retries,
                 header_updated,
                 tx_key_id,
                 tx_frame_counter,

@@ -10,6 +10,7 @@ OTBR_IMAGE="${OTBR_IMAGE:-open-multipan-otbr-test}"
 ZOH_IMAGE="${ZOH_IMAGE:-open-multipan-zoh-client}"
 ZHA_IMAGE="${ZHA_IMAGE:-open-multipan-zha-client}"
 ORACLE_IMAGE="${ORACLE_IMAGE:-open-multipan-wireshark-oracle}"
+FLASHER_IMAGE="${FLASHER_IMAGE:-open-multipan-flasher-test}"
 
 mpan_repo_root() {
     local script_dir

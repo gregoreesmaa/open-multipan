@@ -11,9 +11,9 @@ Host (Pi 5 / Linux / HAOS)
   ├── /dev/open-multipan-thread  (USB CDC-ACM 0, iface 00 -> otbr-agent, IID 0)
   └── /dev/open-multipan-zigbee  (USB CDC-ACM 1, iface 02 -> zigbee-herdsman zoh / ZHA, IID 1)
             │
-     [ESP32-S3 Bridge]  esp-hal + embassy-usb + esp32s3-bridge::DualCdcBridge::split()
+     [ESP32-S3 Bridge]  firmware/zbt2-stock-multipan/esp32s3 (ESP-IDF v5.4.1 C, TinyUSB dual CDC-ACM)
             │  UART1 (460,800 bps, 8N1, FLOW_CTRL_NONE — see ZBT2_HARDWARE_REFERENCE.md, HDLC-Lite Multi-IID Spinel)
-     [EFR32MG24 RCP]    multipan-rcp::MultipanRcp<RailRadioHal> + thin RAIL C shim
+     [EFR32MG24 RCP]    multipan-rcp::MultipanRcp<RailRadioHal> + thin RAIL C shim (open_multipan_zbt2.gbl)
 ```
 
 Install [`udev/70-open-multipan-zbt2.rules`](../udev/70-open-multipan-zbt2.rules) on the host first so ModemManager (`ID_MM_DEVICE_IGNORE=1`) never injects `AT\r` probes into either CDC endpoint and both `/dev/open-multipan-*` symlinks stay stable across reboots.
@@ -65,54 +65,87 @@ IEEE 802.15.4 mandates `A_TURNAROUND_TIME_US = 192 us` (`MAX_ACK_GEN_BUDGET_US =
   }
   ```
 - **Build and package as `.gbl` (never raw `.bin` over SWD for routine updates):**
-  ```bash
-  bash firmware/efr32mg24-rail-shim/zbt2_app/build_gbl.sh
-  ```
-  This builds the Cortex-M33 `open-multipan` firmware linked at `0x08006000`, runs the ELF symbol gates, and packages `open_multipan_zbt2.gbl`.
+  1. Build the `#![no_std]` Cortex-M33 Rust staticlib (`libefr32mg24_rail_shim.a`):
+     ```bash
+     cargo build \
+       --manifest-path firmware/efr32mg24-rail-shim/Cargo.toml \
+       --release \
+       --target thumbv8m.main-none-eabihf
+     ```
+  2. Link against Simplicity SDK (`simplicity_sdk_2026.6.1`), run the ELF symbol & RAM/Flash budget gates, and package `firmware/efr32mg24-rail-shim/zbt2_app/dist/open_multipan_zbt2.gbl` inside the official Nabu Casa builder image:
+     ```bash
+     docker run --rm \
+       --entrypoint bash \
+       -v "$PWD:/workspace" \
+       -w /workspace \
+       ghcr.io/nabucasa/silabs-firmware-builder:latest \
+       -euo pipefail -c 'bash firmware/efr32mg24-rail-shim/zbt2_app/build_gbl.sh'
+     ```
+  This links `open_multipan_zbt2.elf` at `0x08006000`, enforces `0` `__rust_alloc`, `0` `nvm3_`, `0` software AES (`fixslice`), `0` `sl_se_aes_crypt_ecb`, and required `RAIL_*` / `sli_aes_crypt_ecb_radio` symbols, and emits CRC32-validated `firmware/efr32mg24-rail-shim/zbt2_app/dist/open_multipan_zbt2.gbl`.
 - **Flash via Gecko Bootloader (XMODEM):**
   ```bash
-  universal-silabs-flasher --device /dev/ttyACM0 flash --firmware open_multipan_zbt2.gbl
+  universal-silabs-flasher --device /dev/ttyACM0 flash \
+      --firmware firmware/efr32mg24-rail-shim/zbt2_app/dist/open_multipan_zbt2.gbl
   ```
 
 ---
 
-## 3. ESP32-S3 Bridge (`esp-hal` + `embassy-usb` + UART GDMA)
+## 3. ESP32-S3 Dual-CDC Bridge (`firmware/zbt2-stock-multipan/esp32s3`, ESP-IDF v5.4.1)
 
-The ESP32-S3 replaces host-side `cpcd` by running `esp32s3-bridge::DualCdcBridge` (`no_std`, zero heap allocation) across its two Xtensa LX7 cores with zero mutexes:
+The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-IDF v5.4.1 C firmware (`firmware/zbt2-stock-multipan/esp32s3` -> `build/zbt2_multipan_bridge.bin`, verified by `test_spinel_iid_mux.c` and `test_uart_460800_saturation.c`):
 
-1. **Dual-Core Split (`DualCdcBridge::split()`):**
-   - Call `let (usb_half, radio_half) = bridge.split();` at startup (`crates/esp32s3-bridge/src/mux.rs`).
-   - Pin `UsbCoreHalf` (`Send`, `!Sync`) to **Core 0** (USB OTG task) and `RadioCoreHalf` (`Send`, `!Sync`) to **Core 1** (UART GDMA task). Cache-line-aligned `CachePadded` SPSC rings (`64 B` alignment) eliminate false sharing.
-2. **Composite Dual CDC-ACM (`embassy-usb`):**
-   - Instantiate two `CdcAcmClass` functions on one `embassy_usb::Builder`:
-     - **Function 0 (Interfaces `00`/`01`):** `HostPort::Thread` (`IID 0`) -> `/dev/open-multipan-thread`
-     - **Function 1 (Interfaces `02`/`03`):** `HostPort::Zigbee` (`IID 1`) -> `/dev/open-multipan-zigbee`
-   - **USB OUT NAK Backpressure:** Before calling `cdc.read_packet(...)` on a port, check `usb_half.should_nak_usb_out(port)`. When `true`, defer reading that endpoint so the USB OTG hardware automatically NAKs the stalled host without dropping bytes or starving the sibling port.
-   - **Stack-Isolated Crash Recovery:** Watch CDC control-line `DTR`/`RTS` falling edges in `embassy-usb`. On a disconnect of `HostPort::Zigbee` (e.g., Zigbee2MQTT crash or HAOS add-on restart), inject `HostPort::Zigbee.soft_reset_frame()` (`SPINEL_CMD_RESET` + `SPINEL_RESET_STACK = 0x02`) via `DualCdcBridge` so `MultipanRcp` clears only `IID 1` state while `IID 0` (Thread) loses zero packets.
-3. **UART Link to EFR32MG24 (`460,800 bps`, 8N1, `FLOW_CTRL_NONE`):**
-   - Configure `UART1` (`GPIO14` TX / `GPIO13` RX) at `460,800 bps` (8N1) with `FLOW_CTRL_NONE` (`UART_HW_FLOWCTRL_DISABLE`) matching stock ZBT-2 pinout until the unverified ESP32-S3 RTS/CTS GPIOs are confirmed on the PCB (see [`ZBT2_HARDWARE_REFERENCE.md`](ZBT2_HARDWARE_REFERENCE.md)). Never rely on software XON/XOFF; HDLC-Lite escapes `0x11`/`0x13` as defense-in-depth.
-   - Expose a GPIO bootloader-entry sequence (assert EFR32MG24 `BOOT` + pulse `nRESET`) triggered by a dedicated control command or 1200 bps touch so `.gbl` firmware updates and rollbacks work without opening the enclosure.
+1. **Composite Dual CDC-ACM (TinyUSB) & Spinel IID Mux (`spinel_iid_mux.c`):**
+   - Exposes two independent USB CDC-ACM interfaces on VID:PID `0x303A:0x831A`:
+     - **CDC 0 (Interfaces `00`/`01`):** Thread (`IID 0`) -> `/dev/open-multipan-thread`
+     - **CDC 1 (Interfaces `02`/`03`):** Zigbee (`IID 1`) -> `/dev/open-multipan-zigbee`
+   - Multiplexes both host ports over HDLC-Lite Multi-IID Spinel onto `UART1` (`GPIO14` TX / `GPIO13` RX, `460,800 bps`, 8N1, `FLOW_CTRL_NONE` / `UART_HW_FLOWCTRL_DISABLE`, matching stock ZBT-2 pinout until ESP32-S3 RTS/CTS GPIOs are verified on the PCB — see [`ZBT2_HARDWARE_REFERENCE.md`](ZBT2_HARDWARE_REFERENCE.md)).
+   - **Stack-Isolated Crash Recovery (`bridge_ctrl_fsm.c`):** Watches CDC control-line `DTR`/`RTS` transitions so a disconnect of the Zigbee host (`IID 1`) injects `SPINEL_CMD_RESET` (`SPINEL_RESET_STACK = 0x02`) for `IID 1` only, leaving Thread (`IID 0`) uninterrupted.
+2. **Build (`espressif/idf:v5.4.1`):**
+   ```bash
+   docker run --rm \
+     -v "$PWD:/workspace" \
+     -w /workspace/firmware/zbt2-stock-multipan/esp32s3 \
+     espressif/idf:v5.4.1 \
+     bash -euo pipefail -c 'idf.py set-target esp32s3 && idf.py build'
+   ```
+   Output artifact: `firmware/zbt2-stock-multipan/esp32s3/build/zbt2_multipan_bridge.bin` (plus `build/bootloader/bootloader.bin` and `build/partition_table/partition-table.bin`).
+3. **Flash via `esptool.py` (ESP32-S3 ROM Download Bootloader):**
+   ```bash
+   cd firmware/zbt2-stock-multipan/esp32s3
+   esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
+     write_flash --flash_mode dio --flash_size 2MB --flash_freq 80m \
+     0x0 build/bootloader/bootloader.bin \
+     0x8000 build/partition_table/partition-table.bin \
+     0x10000 build/zbt2_multipan_bridge.bin
+   ```
+4. **Unbrickable `150 -> 300 -> 1200` Magic Baudrate Recovery (`cmd_mode_parser.c`):**
+   - Opening CDC 0 with baudrate sequence **`150 -> 300 -> 1200`** within `5 s` enters command mode without opening the enclosure:
+     - Send `bz` -> holds MG24 `PA06` (`ESP GPIO10`) `LOW` and pulses `RESETn` (`ESP GPIO4`) to drop the EFR32MG24 into XMODEM Gecko Bootloader (`115,200 bps`) for `.gbl` flashing or rollback.
+     - Send `be` -> sets `RTC_CNTL_FORCE_DOWNLOAD_BOOT` and reboots the ESP32-S3 into its ROM USB Download Bootloader (`303a:1001`) for `esptool.py write_flash` recovery.
 
 ---
 
 ## 4. Pre-Flash Backups (Mandatory Before Touching Production)
 
-Archive all three items to an off-host backup directory with `sha256sum` verification before flashing any dongle:
+Archive all three items to an off-host backup directory and validate them offline with [`scripts/verify_backups.sh`](../scripts/verify_backups.sh) before flashing any dongle:
 
-1. **Thread Active Operational Dataset (`thread.datasets`):**
-   - Copy `/config/.storage/thread.datasets` from Home Assistant (contains active channel, PAN ID, Extended PAN ID, Network Key, and mesh-local prefix).
-   - Also record `ot-ctl dataset active -x` from the OTBR add-on if accessible.
-2. **Zigbee Coordinator Backup (`coordinator_backup.json` / ZHA backup):**
-   - **Zigbee2MQTT:** Copy `data/coordinator_backup.json` and `data/database.db` (contains NWK key, PAN ID, Extended PAN ID, coordinator IEEE address, and `frame_counter`).
-   - **ZHA:** Download the network backup JSON via *Settings -> Devices & Services -> ZHA -> Configure -> Download backup* and copy `/config/zigbee.db`.
-3. **Stock ZBT-2 Firmware Images:**
-   - Download and store the exact stock Nabu Casa ZBT-2 EFR32MG24 `.gbl` (OpenThread RCP / EmberZNet) and stock ESP32-S3 USB bridge binary locally so rollback requires zero internet access.
+1. **Thread Active Operational Dataset (`thread_dataset.hex`):**
+   - Export the active TLV hex via `ot-ctl dataset active -x > thread_dataset.hex` from the OTBR add-on (and also archive `/config/.storage/thread.datasets` from Home Assistant).
+2. **Zigbee Coordinator Backup (`coordinator_backup.json`):**
+   - **Zigbee2MQTT:** Copy `data/coordinator_backup.json` and `data/database.db` (contains `coordinator_ieee`, `pan_id`, `extended_pan_id`, `channel`, `network_key`, and `frame_counter`).
+   - **ZHA:** Download the network backup JSON via *Settings -> Devices & Services -> ZHA -> Configure -> Download backup* as `coordinator_backup.json` and copy `/config/zigbee.db`.
+3. **Stock ZBT-2 Firmware Images + `SHA256SUMS`:**
+   - Store the exact stock Nabu Casa ZBT-2 EFR32MG24 `.gbl` (OpenThread RCP / EmberZNet) and stock ESP32-S3 bridge binary locally so rollback requires zero internet access.
 
 ```bash
-mkdir -p ~/zbt2-backup-$(date +%F) && cd ~/zbt2-backup-$(date +%F)
-# Example: copy HA storage & Z2M backup, then record checksums
-sha256sum thread.datasets coordinator_backup.json stock-zbt2-*.gbl > SHA256SUMS
+BACKUP_DIR=~/zbt2-backup-$(date +%F)
+mkdir -p "$BACKUP_DIR" && cd "$BACKUP_DIR"
+# Populate thread_dataset.hex, coordinator_backup.json, and stock-zbt2-*.gbl, then:
+sha256sum stock-zbt2-*.gbl > SHA256SUMS
+bash /path/to/open-multipan/scripts/verify_backups.sh "$BACKUP_DIR"
 ```
+
+Do not proceed to flashing unless `scripts/verify_backups.sh` exits `0`.
 
 ---
 
@@ -123,11 +156,16 @@ Never flash the primary production ZBT-2 first. Validate in two stages:
 ### Stage A — Virtual-RF 24h Burn-In (Pre-Hardware Gate)
 ```bash
 SOAK_DURATION_S=86400 ./docker/run_soak.sh
+python3 scripts/zbt2_canary_check.py --min-duration-s 7200 target/soak_metrics.csv
 ```
-Confirm `PASS`, `0` deadlocks, `u32` wraparound crossed cleanly (`--sim-time-offset-us 4234967295`), bounded `VmRSS`, and `0` FD runaway in `target/soak_metrics.csv`.
+Confirm `GO` (exit `0`), `0` deadlocks/dropouts, `u32` wraparound crossed cleanly (`--sim-time-offset-us 4234967295`), bounded `VmRSS` slope (`< 64 KB/hr`), FD delta `<= 2`, and `p99 RTT < 150 ms` in `target/soak_metrics.csv`.
 
 ### Stage B — 48-Hour Spare ZBT-2 Canary Soak
-Flash a **spare** ZBT-2 on a test Pi (or isolated test VLAN) running stock `otbr-agent` on `/dev/open-multipan-thread` and stock `zigbee-herdsman` (`adapter: zoh`) on `/dev/open-multipan-zigbee` on the same channel (e.g., Channel 15) with at least 2 Thread SEDs, 1 Thread FTD, and 5+ Zigbee bulbs/routers.
+Flash a **spare** ZBT-2 on a test Pi (or isolated test VLAN) running stock `otbr-agent` on `/dev/open-multipan-thread` and stock `zigbee-herdsman` (`adapter: zoh`) on `/dev/open-multipan-zigbee` on the same channel (e.g., Channel 15) with at least 2 Thread SEDs, 1 Thread FTD, and 5+ Zigbee bulbs/routers. Evaluate the captured canary CSV with:
+
+```bash
+python3 scripts/zbt2_canary_check.py --min-duration-s 7200 target/canary_metrics.csv
+```
 
 | Gate | Requirement (48h Continuous) | Pass/Fail |
 | :--- | :--- | :--- |
@@ -136,14 +174,51 @@ Flash a **spare** ZBT-2 on a test Pi (or isolated test VLAN) running stock `otbr
 | Enh-Ack Turnaround (802.15.4 Sniffer) | Every Imm-Ack & Enh-Ack starts at `rx_end + 192 us` (`+/- 16 us`) | 100% within spec |
 | ZoH `SIGKILL` Isolation | `>= 10` hard `SIGKILL` restarts of Zigbee host; Thread stays `leader`, SEDs stay `child`, `0` ping loss | `0` Thread drops |
 | Keysequence Rotation | `>= 2` Thread `keysequence` rotations with all SEDs surviving | 100% survival |
-| Host & Bridge Resource Stability | `0` FD runaway; flat `VmRSS` after warm-up; `0` UART framing/CRC errors | Bounded |
+| Pi 5 RP1 xHCI 64 B MPS / ZLP Sweep (`AUDIT-10`) | Sweep `62..66 B` and `126..130 B` HDLC/Spinel frames (exact 64 B / 128 B multiples) under concurrent Thread + Zigbee load with `usbmon`: `0` URB gaps `> 5 ms`, explicit 0-byte Bulk IN ZLPs, `0` dropped frames over 10,000+ frames | Must pass |
+| Host & Bridge Resource Stability | `zbt2_canary_check.py --min-duration-s 7200` returns `GO` (`0` dropouts, `VmRSS` slope `< 64 KB/hr`, FD delta `<= 2`, `p99 RTT < 150 ms`); `0` UART framing/CRC errors | Bounded |
 | Unexplained Device Dropouts | `0` permanent Thread or Zigbee dropouts requiring power-cycle | Must be `0` |
 
 **Go/No-Go Rule:** Any single failed gate is a **NO-GO** for primary home migration.
 
 ---
 
-## 6. `< 30 s` Rollback Procedure
+## 6. Audited Production Safety Boundaries (`RUNBOOK_OR_BOUNDARY`)
+
+The 30-item deep audit ([`DEEP_AUDIT_30_RESOLUTIONS.md`](DEEP_AUDIT_30_RESOLUTIONS.md)) identified **12 physical, RF, and ecosystem boundaries** that cannot be solved in software alone and must be enforced operationally before deploying Open-MultiPAN on a single ZBT-2:
+
+1. **Apple HomePod Mini Ch 25 vs. HA/Zigbee Ch 15 Immutable Channel Lock (`AUDIT-01`):**
+   - A single-synthesizer EFR32MG24 cannot run Thread on Apple's Ch 25 and Zigbee on Ch 15 simultaneously. `multipan-rcp` enforces an immutable sibling-IID `PhyChan` lock that rejects `15 -> 25` transitions while Zigbee is active.
+   - **Rule:** On single-radio MultiPAN, pin OTBR to the HA Ch 15 dataset, keep BR-to-BR dataset sync and automatic Matter 1.4 Apple credential adoption disabled, and commission Thread devices strictly to Ch 15. Whenever Thread must join an Apple HomePod Mini Ch 25 fabric, use **separate physical radios** (e.g., ZBT-2 for Thread Ch 25 + dedicated coordinator/bridge for Zigbee Ch 15).
+2. **SRP/mDNS Advertising Proxy Coherency & OTBR TREL (`AUDIT-02`):**
+   - **Rule:** Keep OTBR TREL **disabled** unless all Border Routers are wired Ethernet on a single unified Thread mesh (never across Wi-Fi or split Ch 15 / Ch 25 meshes). Pair `StormShaper` (`extensions/z2m-storm-shaper/storm_shaper.mjs`) with Z2M reporting/polling interval caps. Monitor `ot-ctl counters mac` (`TxErrCca`, `TxErrNoAck`) and `ot-ctl srp server lease` churn during canary runs; split to a dedicated Thread-only RCP if thresholds trip.
+3. **Wi-Fi (HomePod) vs. Ethernet (OTBR) IPv6 RA/RIO/PREF64 Coexistence (`AUDIT-03`):**
+   - **Rule:** On the Raspberry Pi 5 / HAOS uplink, verify `sysctl net.ipv6.conf.<uplink>.accept_ra` == `2` and `accept_ra_rt_info_max_plen` == `64`. Verify AP MLD snooping/M2U does not drop ICMPv6 NS/NA multicast across Wi-Fi DTIM sleep, and confirm via `ip -6 route show` / `rdisc6` that OTBR and HomePod RIOs do not advertise conflicting `PREF64` NAT64 prefixes.
+4. **Philips Hue Green Power (ZGP) `< 20 ms` `RxOffset` Boundary (`AUDIT-05`):**
+   - Energy-harvested ZGP kinetic switches require `< 20 ms` commissioning/response timing that single-radio TDM and host-round-trip latency cannot guarantee directly at the coordinator.
+   - **Rule:** Commission and receive ZGP switches strictly via a nearby mains-powered **Zigbee 3.0 Green Power Proxy Basic (GPPB)** router (verified via ZCL cluster `0x0021` GP Commissioning Notification) or a dedicated Hue Bridge / single-PAN coordinator.
+5. **Same-Channel Half-Duplex Contention with Sonoff/IKEA Routers & Tuya Commissioning (`AUDIT-06`):**
+   - Local `TxArbiter` prevents coordinator-originated collisions, but cannot eliminate half-duplex deaf windows while the single PHY is transmitting Thread frames — causing Link Status misses on chatty Sonoff/IKEA routers or Tuya magic-spell commissioning timeouts under heavy Thread bursts.
+   - **Rule:** For production networks with dense COTS Sonoff/IKEA routers or Tuya devices, split Thread and Zigbee onto separate physical radios and non-overlapping 802.15.4 channels (e.g., Thread Ch 15 + Zigbee Ch 20/25).
+6. **Pi 5 RP1 xHCI 64-Byte MPS & ZLP Framing Gate (`AUDIT-10`):**
+   - USB Full-Speed Bulk endpoints use a 64-byte Max Packet Size (MPS); exact 64 B / 128 B HDLC/Spinel transfers without a trailing Zero-Length Packet (ZLP) can stall `cdc_acm` URBs on Pi 5 RP1 xHCI.
+   - **Rule:** Pass the Stage B `62..66 B` and `126..130 B` `usbmon` ZLP sweep gate on spare ZBT-2 hardware before production cutover.
+7. **2.4 GHz Wi-Fi Channel Plan & Coexistence (`AUDIT-16`):**
+   - **Rule:** Enforce **20 MHz-only** 2.4 GHz Wi-Fi channel width on all APs; never overlap Wi-Fi and 802.15.4 channels (keep Wi-Fi off Ch 1/6 when 802.15.4 is Ch 15; keep Wi-Fi off Ch 11 when 802.15.4 is Ch 25). Maintain `>= 1.5 m` physical separation from Wi-Fi APs and HomePods, forbid CS-only CCA workarounds, and triage per-PAN `tx_err_cca` vs `rx_err_fcs` before adjusting ED thresholds.
+8. **Pi 5 USB 3.0 Broadband 2.4 GHz EMI & Antenna Placement (`AUDIT-17`):**
+   - **Rule:** Always connect ZBT-2 via a **shielded 1.5–2 m USB 2.0-only extension cable** (with ferrite choke) plugged into a Pi 5 **USB 2.0 (black)** port, physically separated from USB 3.0 ports and USB 3.0 SSDs. Mount ZBT-2 vertically in free air clear of metallic cases/heatsinks and confirm `<= 3 dB` idle noise-floor rise under sustained USB 3.0 I/O.
+9. **RSSI/LQI Calibration & Noise-Floor Baselining (`AUDIT-18`):**
+   - **Rule:** Verify `RAIL_SetRssiOffset()` on ZBT-2 hardware, capture a Ch 11–26 idle noise-floor scan (`ot-ctl channel monitor` / RAIL ED scan) before locking `PhyChan`, gate canary health on MAC TX-retry/CCA/PER counters rather than raw LQI/RSSI, and maintain dense mains-powered routers/REEDs for failover.
+10. **Hard Single-Radio Operating Envelope (`< 35–40` Devices) (`AUDIT-28`):**
+    - **Rule:** Treat `< 35–40` aggregate Thread + Zigbee devices (`< 5 msg/s` combined, clean 2.4 GHz floor) as the hard single-radio ceiling. Migrate to dual-radio (ZBT-2 for Thread + dedicated PoE SLZB-06 / Sonoff coordinator for Zigbee) whenever CCA failures exceed `5%`, any FPB indirect drops occur, or p99 actuation latency exceeds `250 ms`.
+11. **Coupled Failure Blast Radius, Two-Phase Dual-Chip OTA & Spare ZBT-2 (`AUDIT-29`):**
+    - Per-IID `SoftResetIid`, RAM-stateless RCP, and `StormShaper` isolate software faults, but both protocols still share one EFR32MG24 watchdog/RAIL RX FIFO, one ESP32-S3 USB-CDC link, and simultaneous firmware-update downtime.
+    - **Rule:** Keep a **spare ZBT-2** on hand for `< 30 s` hot-swap recovery. Perform firmware upgrades strictly as a **two-phase dual-chip OTA**: (a) stop HA OTBR and Z2M/ZHA add-ons so containers release `/dev/open-multipan-*`; (b) **Phase 1:** flash EFR32MG24 `.gbl` via XMODEM through the known-good ESP32-S3 bridge and verify live Spinel `PROP_PROTOCOL_VERSION`; (c) **Phase 2:** flash ESP32-S3 `zbt2_multipan_bridge.bin`, wait for CDC re-enumeration, and re-verify Spinel before restarting add-ons. Use dedicated dual-radio hardware for critical deployments (thermostats, locks, or `> 40` devices).
+12. **Same-Channel Fate Sharing vs. Orthogonal Dual-Radio / PoE Topology (`AUDIT-30`):**
+    - **Rule:** Run a real 2.4 GHz energy scan (Ch 11–26) at the final ZBT-2 mount point checking Wi-Fi 1/6/11 sidelobes and ETSI/FCC Ch 25/26 TX caps, and verify all Thread and legacy Zigbee (Aqara/IKEA) devices can migrate onto the single shared channel. Abort MultiPAN and deploy spatially decoupled dual radios on orthogonal channels (e.g., ZBT-2 Thread Ch 15 + PoE SLZB-06 Zigbee Ch 25) whenever two clean channels exist, channel lock-in prevents unification, or PoE placement is needed for RF coverage/EMI isolation.
+
+---
+
+## 7. `< 30 s` Rollback Procedure
 
 Keep the untouched **stock ZBT-2** (or pre-verified stock `.gbl` + `universal-silabs-flasher`) physically next to the Raspberry Pi 5 during cutover.
 

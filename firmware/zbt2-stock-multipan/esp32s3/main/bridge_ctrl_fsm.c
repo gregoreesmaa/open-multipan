@@ -87,10 +87,10 @@ uint32_t bridge_ctrl_on_line_state(
         if (!fsm->in_boot) {
             if (itf == 0U) {
                 if (!fsm->cmd_mode_enabled) {
-                    act |= BRIDGE_ACT_RESET_CDC0_DECODER;
+                    act |= BRIDGE_ACT_RESET_CDC0_DECODER | BRIDGE_ACT_SEND_THREAD_RESET_STACK;
                 }
             } else {
-                act |= BRIDGE_ACT_RESET_CDC1_DECODER | BRIDGE_ACT_INJECT_ZIGBEE_RESET;
+                act |= BRIDGE_ACT_RESET_CDC1_DECODER | BRIDGE_ACT_SEND_ZIGBEE_RESET_STACK;
             }
         }
     }

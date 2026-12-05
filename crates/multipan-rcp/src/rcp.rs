@@ -39,6 +39,28 @@ pub const MAX_ACK_LEN: usize = 64;
 /// `RcpEnableCsl` enables a non-zero CSL period.
 pub const CSL_DEFAULT_SAMPLE_WINDOW_US: u64 = 2_000;
 
+/// Default IEEE 802.15.4 ACK wait timeout after TX frame end (us).
+///
+/// Covers `aTurnaroundTime` (192 us) plus worst-case secured IEEE 802.15.4-2015
+/// Enh-Ack with CSL IE and hardware/turnaround margin.
+pub const DEFAULT_ACK_TIMEOUT_US: u64 = 4_000;
+
+/// Extracts the IEEE 802.15.4 MAC sequence number from a raw PSDU, respecting
+/// IEEE 802.15.4-2015 sequence number suppression (FCF byte 1 bit 0).
+#[inline]
+fn extract_tx_seq_num(frame: &[u8]) -> Option<u8> {
+    if frame.len() < 3 {
+        return None;
+    }
+    let frame_version = (frame[1] >> 4) & 0x03;
+    let seq_suppressed = frame_version == 2 && (frame[1] & 0x01) != 0;
+    if seq_suppressed {
+        None
+    } else {
+        Some(frame[2])
+    }
+}
+
 /// Maximum signed 32-bit time offset (us) accepted by `SPINEL_PROP_MAC_RX_AT`
 /// (matching upstream OpenThread `NcpBase::HandlePropertySet<SPINEL_PROP_MAC_RX_AT>`).
 const MAC_RX_AT_MAX_TIME_OFFSET_US: u64 = 0x7FFF_FFFF;
@@ -749,6 +771,20 @@ impl<C> Drop for CachedCipher<C> {
     }
 }
 
+/// In-flight `AckReq=1` TX awaiting an over-the-air Imm-Ack or IEEE 802.15.4-2015 Enh-Ack.
+#[derive(Clone, Copy, Debug)]
+struct PendingAckWait {
+    iid: Iid,
+    tid: u8,
+    seq_num: Option<u8>,
+    deadline_us: u64,
+    retries_remaining: u8,
+    header_updated: bool,
+    tx_key_id: u8,
+    tx_frame_counter: u32,
+    tx_req: TxRequest,
+}
+
 /// Multi-PAN IEEE 802.15.4 Radio Co-Processor state machine.
 ///
 /// # Embedded ISR vs Main-Loop Concurrency Boundary
@@ -774,6 +810,7 @@ pub struct MultipanRcp<H: RadioHal, C: KeyedAes128Cipher = Aes128> {
     channel: u8,
     tx_power_dbm: i8,
     cca_threshold_dbm: i8,
+    last_rx_rssi_dbm: i8,
     region_code: u16,
     hw_addrs: [u64; 2],
     pans: [PanConfig; 2],
@@ -783,6 +820,12 @@ pub struct MultipanRcp<H: RadioHal, C: KeyedAes128Cipher = Aes128> {
     pending_ack: PendingAckPlan,
     pending_ack_valid: bool,
     pending_hdr_cache: PendingHeaderCache,
+    rcp_ack_wait: bool,
+    ack_timeout_us: u64,
+    last_tx_seq_num: Option<u8>,
+    active_tx_req: Option<TxRequest>,
+    pending_ack_wait: Option<PendingAckWait>,
+    pending_tx_done: Option<SpinelPacket>,
     last_tx_header_updated: bool,
     last_tx_key_id: u8,
     last_tx_frame_counter: u32,
@@ -804,6 +847,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             channel: 15,
             tx_power_dbm: 0,
             cca_threshold_dbm: -75,
+            last_rx_rssi_dbm: -90,
             region_code: 0,
             hw_addrs: [0, 0],
             pans: [PanConfig::new(), PanConfig::new()],
@@ -813,6 +857,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             pending_ack: PendingAckPlan::EMPTY,
             pending_ack_valid: false,
             pending_hdr_cache: PendingHeaderCache::EMPTY,
+            rcp_ack_wait: true,
+            ack_timeout_us: DEFAULT_ACK_TIMEOUT_US,
+            last_tx_seq_num: None,
+            active_tx_req: None,
+            pending_ack_wait: None,
+            pending_tx_done: None,
             last_tx_header_updated: false,
             last_tx_key_id: 0,
             last_tx_frame_counter: 0,
@@ -845,6 +895,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             core::ptr::addr_of_mut!((*dst).channel).write(15);
             core::ptr::addr_of_mut!((*dst).tx_power_dbm).write(0);
             core::ptr::addr_of_mut!((*dst).cca_threshold_dbm).write(-75);
+            core::ptr::addr_of_mut!((*dst).last_rx_rssi_dbm).write(-90);
             core::ptr::addr_of_mut!((*dst).region_code).write(0);
             core::ptr::addr_of_mut!((*dst).hw_addrs).write([0, 0]);
             core::ptr::addr_of_mut!((*dst).pans).write([PanConfig::new(), PanConfig::new()]);
@@ -854,6 +905,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             core::ptr::addr_of_mut!((*dst).pending_ack).write(PendingAckPlan::EMPTY);
             core::ptr::addr_of_mut!((*dst).pending_ack_valid).write(false);
             core::ptr::addr_of_mut!((*dst).pending_hdr_cache).write(PendingHeaderCache::EMPTY);
+            core::ptr::addr_of_mut!((*dst).rcp_ack_wait).write(true);
+            core::ptr::addr_of_mut!((*dst).ack_timeout_us).write(DEFAULT_ACK_TIMEOUT_US);
+            core::ptr::addr_of_mut!((*dst).last_tx_seq_num).write(None);
+            core::ptr::addr_of_mut!((*dst).active_tx_req).write(None);
+            core::ptr::addr_of_mut!((*dst).pending_ack_wait).write(None);
+            core::ptr::addr_of_mut!((*dst).pending_tx_done).write(None);
             core::ptr::addr_of_mut!((*dst).last_tx_header_updated).write(false);
             core::ptr::addr_of_mut!((*dst).last_tx_key_id).write(0);
             core::ptr::addr_of_mut!((*dst).last_tx_frame_counter).write(0);
@@ -901,6 +958,52 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     #[inline]
     pub const fn region_code(&self) -> u16 {
         self.region_code
+    }
+
+    /// Returns the RSSI (dBm) of the most recently received valid-FCS frame
+    /// (`SPINEL_PROP_PHY_RSSI`, default `-90`).
+    #[inline]
+    pub const fn last_rx_rssi_dbm(&self) -> i8 {
+        self.last_rx_rssi_dbm
+    }
+
+    /// Returns whether in-RCP ACK-window correlation and `max_frame_retries`
+    /// (`PendingAckWait`) is enabled for `ot_meta == true` `AckReq == 1` TX frames.
+    #[inline]
+    pub const fn rcp_ack_wait(&self) -> bool {
+        self.rcp_ack_wait
+    }
+
+    /// Enables or disables in-RCP ACK-window correlation (`PendingAckWait`) in
+    /// [`poll_tx_with_spinel`](Self::poll_tx_with_spinel).
+    ///
+    /// Defaults to `true`. External RF bridges that implement their own transport-scale
+    /// ACK correlation may disable this with `set_rcp_ack_wait(false)`.
+    #[inline]
+    pub fn set_rcp_ack_wait(&mut self, enabled: bool) {
+        self.rcp_ack_wait = enabled;
+        if !enabled {
+            self.pending_ack_wait = None;
+            self.pending_tx_done = None;
+        }
+    }
+
+    /// Returns the configured post-TX ACK wait timeout in microseconds.
+    #[inline]
+    pub const fn ack_timeout_us(&self) -> u64 {
+        self.ack_timeout_us
+    }
+
+    /// Sets the post-TX ACK wait timeout in microseconds (default [`DEFAULT_ACK_TIMEOUT_US`]).
+    #[inline]
+    pub fn set_ack_timeout_us(&mut self, timeout_us: u64) {
+        self.ack_timeout_us = timeout_us;
+    }
+
+    /// Returns `true` if an `AckReq == 1` TX is currently awaiting an over-the-air ACK.
+    #[inline]
+    pub const fn has_pending_ack_wait(&self) -> bool {
+        self.pending_ack_wait.is_some()
     }
 
     /// Returns a snapshot reference to [`RcpTelemetry`].
@@ -1028,6 +1131,25 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         ack_psdu: Option<&[u8]>,
         header_sec: Option<(u8, u32)>,
     ) -> Option<SpinelPacket> {
+        self.build_tx_done_spinel_with_meta(iid, tid, status, ack_psdu, 0, 0, 0, 0, header_sec)
+    }
+
+    /// Variant of [`build_tx_done_spinel`](Self::build_tx_done_spinel) that populates
+    /// real ACK radio metadata (`rssi`, `noise_floor`, `lqi`, `timestamp_us`) when
+    /// `status == SPINEL_STATUS_OK`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_tx_done_spinel_with_meta(
+        &self,
+        iid: Iid,
+        tid: u8,
+        status: u8,
+        ack_psdu: Option<&[u8]>,
+        rssi: i8,
+        noise_floor: i8,
+        lqi: u8,
+        timestamp_us: u64,
+        header_sec: Option<(u8, u32)>,
+    ) -> Option<SpinelPacket> {
         let mut status_buf = [0u8; 3];
         let status_len = encode_uint21(u32::from(status), &mut status_buf).ok()?;
         let frame_pending = ack_psdu.is_some_and(|ack| ack.len() >= 2 && (ack[0] & (1 << 4)) != 0);
@@ -1066,12 +1188,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
 
         if status == SPINEL_STATUS_OK {
             let ack_meta = StreamRawRxMeta {
-                rssi: 0,
-                noise_floor: 0,
+                rssi,
+                noise_floor,
                 flags: 0,
                 channel: self.channel,
-                lqi: 0,
-                timestamp_us: 0,
+                lqi,
+                timestamp_us,
                 rx_error: 0,
                 ack_key_id: 0,
                 ack_frame_counter: 0,
@@ -1169,6 +1291,24 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         if self.pending_ack_valid && self.pending_ack.iid == iid {
             self.clear_pending_ack();
         }
+        if self.pending_ack_wait.is_some_and(|w| w.iid == iid) {
+            self.pending_ack_wait = None;
+            self.last_tx_seq_num = None;
+        }
+        if self.active_tx_req.is_some_and(|r| r.iid == iid) {
+            self.active_tx_req = None;
+            self.last_tx_seq_num = None;
+        }
+        if let Some(ref pkt) = self.pending_tx_done {
+            if pkt
+                .as_bytes()
+                .first()
+                .and_then(|&b| SpinelHeader::from_byte(b).ok())
+                .is_some_and(|h| h.iid == iid)
+            {
+                self.pending_tx_done = None;
+            }
+        }
         self.telemetry.soft_resets += 1;
     }
 
@@ -1241,7 +1381,25 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     /// EOF RX handler: verifies FCS, fires the pre-built Imm-Ack or Enh-Ack at exact
     /// hardware timestamp `rx_end_us + 192` us (`A_TURNAROUND_TIME_US`), and emits one or
     /// more Spinel `PROP_STREAM_RAW` `PropValueIs` frames tagged with each matching `Iid`.
+    ///
+    /// Wrapper around [`on_frame_received_with_rssi`](Self::on_frame_received_with_rssi)
+    /// using default `rssi_dbm = -50` and `lqi = 255`.
     pub fn on_frame_received(&mut self, raw_frame: &[u8], rx_end_us: u64) -> RxOutcome {
+        self.on_frame_received_with_rssi(raw_frame, rx_end_us, -50, 255)
+    }
+
+    /// EOF RX handler with explicit radio `rssi_dbm` and `lqi` metadata:
+    /// verifies FCS, updates [`last_rx_rssi_dbm`](Self::last_rx_rssi_dbm) for
+    /// `SPINEL_PROP_PHY_RSSI`, correlates incoming ACKs against any active
+    /// `PendingAckWait`, fires any pre-built Imm-Ack/Enh-Ack at `rx_end_us + 192` us,
+    /// and propagates real `rssi_dbm`/`lqi` into `StreamRawRxMeta`.
+    pub fn on_frame_received_with_rssi(
+        &mut self,
+        raw_frame: &[u8],
+        rx_end_us: u64,
+        rssi_dbm: i8,
+        lqi: u8,
+    ) -> RxOutcome {
         if raw_frame.len() > MAX_PSDU_LEN {
             self.clear_pending_ack();
             return RxOutcome::DroppedInvalidFrame;
@@ -1257,6 +1415,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             return RxOutcome::DroppedFcs;
         }
 
+        self.last_rx_rssi_dbm = rssi_dbm;
         let body = &raw_frame[..raw_frame.len() - 2];
 
         // BCMATCH -> EOF fast path: skip redundant `parse_header_prefix`, `match_pan`, and
@@ -1344,6 +1503,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     ot_meta,
                     raw_frame,
                     rx_end_us,
+                    rssi_dbm,
+                    lqi,
                     ack_sent,
                     ack_sec,
                     plan_frame_pending,
@@ -1367,6 +1528,78 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             return RxOutcome::DroppedInvalidFrame;
         };
 
+        // Correlate incoming Imm-Ack / 2015 Enh-Ack against an in-flight `PendingAckWait`.
+        if prefix.fcf.frame_type == FrameType::Ack {
+            if let Some(wait) = self.pending_ack_wait {
+                if self.ack_matches_pending_wait(&prefix, &wait) {
+                    self.clear_pending_ack();
+                    self.pending_ack_wait = None;
+                    self.active_tx_req = None;
+                    self.last_tx_seq_num = None;
+                    if self.arbiter.active_tx_iid_at(rx_end_us) == Some(wait.iid) {
+                        self.arbiter.mark_tx_complete();
+                    }
+                    self.last_tx_header_updated = wait.header_updated;
+                    self.last_tx_key_id = wait.tx_key_id;
+                    self.last_tx_frame_counter = wait.tx_frame_counter;
+                    let header_sec = if wait.header_updated {
+                        Some((wait.tx_key_id, wait.tx_frame_counter))
+                    } else {
+                        None
+                    };
+                    let ack_ts = rx_end_us.saturating_sub(32u64 + (raw_frame.len() as u64) * 32u64);
+                    self.pending_tx_done = self.build_tx_done_spinel_with_meta(
+                        wait.iid,
+                        wait.tid,
+                        SPINEL_STATUS_OK,
+                        Some(raw_frame),
+                        rssi_dbm,
+                        -95,
+                        lqi,
+                        ack_ts,
+                        header_sec,
+                    );
+
+                    // Deliver to a promiscuous sibling observer if enabled, but do NOT
+                    // duplicate our own matched ACK as an unsolicited StreamRaw RX on `wait.iid`.
+                    let mut packets = [None; 2];
+                    let mut count = 0usize;
+                    let sibling_idx = 1 - ((wait.iid as usize) & 1);
+                    let sibling_iid = if sibling_idx == 0 {
+                        Iid::Thread
+                    } else {
+                        Iid::Zigbee
+                    };
+                    if self.pans[sibling_idx].phy_enabled
+                        && self.pans[sibling_idx].promiscuous_mode != 0
+                    {
+                        if let Ok(pkt) = self.build_rx_stream_raw_packet(
+                            sibling_iid,
+                            raw_frame,
+                            rx_end_us,
+                            rssi_dbm,
+                            lqi,
+                            false,
+                            None,
+                            false,
+                        ) {
+                            packets[0] = Some(pkt);
+                            count = 1;
+                        }
+                    }
+                    self.telemetry.rx_frames += 1;
+                    return RxOutcome::Received {
+                        iid: wait.iid,
+                        ack_sent: false,
+                        ack_was_enh: false,
+                        ack_tx_time_us: None,
+                        packets,
+                        count,
+                    };
+                }
+            }
+        }
+
         let (matches, count) = self.match_pan(&prefix, rx_end_us);
         if count == 0 {
             self.clear_pending_ack();
@@ -1379,11 +1612,24 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         if prefix.fcf.frame_type == FrameType::Ack {
             let is_addrless_imm_ack =
                 prefix.dst_pan_id.is_none() && matches!(prefix.dst_addr, Addr::None);
+            // S-05: an addressless 2006 Imm-Ack MUST match the active TX's sequence number
+            // (`pending_ack_wait` or `last_tx_seq_num`) before clearing `active_tx`, so a
+            // stray neighbor Imm-Ack cannot prematurely terminate our TX/ACK window.
+            let imm_ack_seq_matches = match self.pending_ack_wait {
+                Some(ref wait) => prefix.seq_num == wait.seq_num,
+                None => self
+                    .last_tx_seq_num
+                    .is_some_and(|seq| prefix.seq_num == Some(seq)),
+            };
             for entry in matches[..count].iter().flatten() {
-                let addressed_to_iid =
-                    entry.1 || (is_addrless_imm_ack && self.pans[(entry.0 as usize) & 1].enabled);
+                let addressed_to_iid = entry.1
+                    || (is_addrless_imm_ack
+                        && imm_ack_seq_matches
+                        && self.pans[(entry.0 as usize) & 1].enabled);
                 if addressed_to_iid && self.arbiter.active_tx_iid_at(rx_end_us) == Some(entry.0) {
                     self.arbiter.mark_tx_complete();
+                    self.last_tx_seq_num = None;
+                    self.active_tx_req = None;
                 }
             }
         }
@@ -1546,6 +1792,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 entry.0,
                 raw_frame,
                 rx_end_us,
+                rssi_dbm,
+                lqi,
                 is_acked_iid,
                 if is_acked_iid { ack_sec } else { None },
                 is_acked_iid && ack_frame_pending,
@@ -1568,7 +1816,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
 
     /// Polls the cross-stack TX arbiter and executes CCA + radio TX via [`RadioHal`].
     pub fn poll_tx(&mut self) -> TxPollOutcome {
-        self.poll_tx_inner()
+        self.poll_tx_inner(false)
     }
 
     /// Returns `(header_updated, tx_key_id, tx_frame_counter)` from the most recent
@@ -1582,15 +1830,203 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         )
     }
 
-    /// Polls the cross-stack TX arbiter, executes CCA + radio TX via [`RadioHal`], and when a
-    /// TX reaches a terminal completion (`Transmitted`, `ChannelAccessFailure`, or non-retryable
-    /// `HalError`), encodes the `PropValueIs(LastStatus, ...)` TX-done Spinel frame into
-    /// `out_spinel` via [`build_tx_done_spinel`](Self::build_tx_done_spinel).
+    /// Writes a Spinel TX-done `PropValueIs(LastStatus, ...)` (without ACK PSDU) into
+    /// `out_spinel` using `self.last_tx_*` header security metadata.
+    fn write_tx_done_status(
+        &self,
+        iid: Iid,
+        tid: u8,
+        status: u8,
+        out_spinel: &mut [u8],
+    ) -> Option<usize> {
+        let required_len =
+            6 + if status == SPINEL_STATUS_OK {
+                STREAM_RAW_RX_META_OVERHEAD
+            } else {
+                0
+            } + if self.last_tx_header_updated { 5 } else { 0 };
+        if out_spinel.len() < required_len {
+            return None;
+        }
+
+        out_spinel[0] = SpinelHeader::new(iid, tid).to_byte();
+        out_spinel[1] = SpinelCmd::PropValueIs as u8;
+        out_spinel[2] = SpinelProp::LastStatus.to_u32() as u8;
+        out_spinel[3] = status;
+        out_spinel[4] = 0; // frame_pending
+        out_spinel[5] = self.last_tx_header_updated as u8;
+        let mut end = 6;
+        if status == SPINEL_STATUS_OK {
+            let empty_ack = StreamRawRxMeta {
+                rssi: 0,
+                noise_floor: 0,
+                flags: 0,
+                channel: self.channel,
+                lqi: 0,
+                timestamp_us: 0,
+                rx_error: 0,
+                ack_key_id: 0,
+                ack_frame_counter: 0,
+            };
+            let meta_len = encode_stream_raw_rx(&[], &empty_ack, &mut out_spinel[end..]).ok()?;
+            end += meta_len;
+        }
+        if self.last_tx_header_updated {
+            if end + 5 > out_spinel.len() {
+                return None;
+            }
+            out_spinel[end] = self.last_tx_key_id;
+            out_spinel[end + 1..end + 5].copy_from_slice(&self.last_tx_frame_counter.to_le_bytes());
+            end += 5;
+        }
+        Some(end)
+    }
+
+    /// Polls the cross-stack TX arbiter, executes CCA + radio TX via [`RadioHal`], tracks
+    /// `PendingAckWait` timeouts and `max_frame_retries` retransmissions, polls async HAL
+    /// completion (`hal.poll_tx_complete()`), and when a TX reaches a terminal completion,
+    /// encodes the `PropValueIs(LastStatus, ...)` TX-done Spinel frame into `out_spinel`.
     ///
     /// Returns `(outcome, Some(len))` when a TX-done Spinel frame was written to `out_spinel`,
-    /// or `(outcome, None)` when no TX completed or `out_spinel` was too small.
+    /// or `(outcome, None)` when no TX completed (including while awaiting an ACK) or
+    /// `out_spinel` was too small.
     pub fn poll_tx_with_spinel(&mut self, out_spinel: &mut [u8]) -> (TxPollOutcome, Option<usize>) {
-        let outcome = self.poll_tx_inner();
+        // 1. Drain any completed TX-done packet produced by an incoming matched ACK.
+        if let Some(pkt) = self.pending_tx_done {
+            let len = pkt.len();
+            if out_spinel.len() < len {
+                return (TxPollOutcome::Busy, None);
+            }
+            self.pending_tx_done = None;
+            out_spinel[..len].copy_from_slice(pkt.as_bytes());
+            let (iid, tid) = pkt
+                .as_bytes()
+                .first()
+                .and_then(|&b| SpinelHeader::from_byte(b).ok())
+                .map_or((Iid::Thread, 0), |h| (h.iid, h.tid));
+            return (TxPollOutcome::Transmitted { iid, tid }, Some(len));
+        }
+
+        // 2. Poll asynchronous DMA HAL TX completion / async CCA failure.
+        if let Some(async_res) = self.hal.poll_tx_complete() {
+            match async_res {
+                Ok(()) => {
+                    self.active_tx_req = None;
+                    if self.pending_ack_wait.is_none() {
+                        self.last_tx_seq_num = None;
+                        self.arbiter.mark_tx_complete();
+                    }
+                }
+                Err(err) => {
+                    let failed_req = self
+                        .pending_ack_wait
+                        .take()
+                        .map(|w| w.tx_req)
+                        .or_else(|| self.active_tx_req.take());
+                    self.active_tx_req = None;
+                    self.last_tx_seq_num = None;
+                    self.arbiter.mark_tx_complete();
+                    if let Some(req) = failed_req {
+                        let now = self.hal.now_us();
+                        if matches!(err, HalError::ChannelBusy) {
+                            match self.arbiter.on_cca_failure_at(req, now) {
+                                CcaFailureOutcome::RetryQueued { retries } => {
+                                    return (
+                                        TxPollOutcome::CcaRetryQueued {
+                                            iid: req.iid,
+                                            retries,
+                                        },
+                                        None,
+                                    );
+                                }
+                                CcaFailureOutcome::RetriesExhausted { iid, tid } => {
+                                    self.record_tx_header_metadata(&req);
+                                    let written = self.write_tx_done_status(
+                                        iid,
+                                        tid,
+                                        SPINEL_STATUS_CCA_FAILURE,
+                                        out_spinel,
+                                    );
+                                    return (
+                                        TxPollOutcome::ChannelAccessFailure { iid, tid },
+                                        written,
+                                    );
+                                }
+                            }
+                        } else if matches!(err, HalError::RadioBusy) {
+                            let _ = self.arbiter.requeue_front(req);
+                            return (
+                                TxPollOutcome::HalError {
+                                    iid: req.iid,
+                                    tid: req.tid,
+                                    err,
+                                },
+                                None,
+                            );
+                        } else {
+                            self.record_tx_header_metadata(&req);
+                            let written = self.write_tx_done_status(
+                                req.iid,
+                                req.tid,
+                                SPINEL_STATUS_FAILURE,
+                                out_spinel,
+                            );
+                            return (
+                                TxPollOutcome::HalError {
+                                    iid: req.iid,
+                                    tid: req.tid,
+                                    err,
+                                },
+                                written,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Enforce active `PendingAckWait` deadline and `max_frame_retries`.
+        if let Some(wait) = self.pending_ack_wait {
+            let now = self.hal.now_us();
+            if now < wait.deadline_us {
+                return (TxPollOutcome::Busy, None);
+            }
+            self.pending_ack_wait = None;
+            self.active_tx_req = None;
+            self.last_tx_seq_num = None;
+            self.arbiter.mark_tx_complete();
+
+            if wait.retries_remaining > 0 {
+                let mut retry_req = wait.tx_req;
+                retry_req.max_frame_retries = wait.retries_remaining - 1;
+                retry_req.csma_retries = 0;
+                retry_req.has_tx_time = false;
+                retry_req.tx_time_us = 0;
+                retry_req.backoff_until_us = 0;
+                let _ = self.arbiter.requeue_front(retry_req);
+            } else {
+                self.last_tx_header_updated = wait.header_updated;
+                self.last_tx_key_id = wait.tx_key_id;
+                self.last_tx_frame_counter = wait.tx_frame_counter;
+                let written =
+                    self.write_tx_done_status(wait.iid, wait.tid, SPINEL_STATUS_NO_ACK, out_spinel);
+                return (
+                    TxPollOutcome::Transmitted {
+                        iid: wait.iid,
+                        tid: wait.tid,
+                    },
+                    written,
+                );
+            }
+        }
+
+        let outcome = self.poll_tx_inner(self.rcp_ack_wait);
+
+        // If `poll_tx_inner` armed `PendingAckWait`, defer TX-done until ACK RX or timeout.
+        if matches!(outcome, TxPollOutcome::Transmitted { .. }) && self.pending_ack_wait.is_some() {
+            return (outcome, None);
+        }
+
         if out_spinel.len() < 6 {
             return (outcome, None);
         }
@@ -1611,56 +2047,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             _ => return (outcome, None),
         };
 
-        let required_len =
-            6 + if status == SPINEL_STATUS_OK {
-                STREAM_RAW_RX_META_OVERHEAD
-            } else {
-                0
-            } + if self.last_tx_header_updated { 5 } else { 0 };
-        if out_spinel.len() < required_len {
-            return (outcome, None);
-        }
-
-        // Direct PropValueIs(LastStatus, [status, frame_pending=0, header_updated, ...])
-        // encoding matching upstream OpenThread `NcpBase::HandleTransmitDone`
-        // (`ncp_base_radio.cpp:285-298`):
-        // - If and only if `status == SPINEL_STATUS_OK`, emit the ACK `ParseRadioFrame`
-        //   (`dccSt(CCX)t(i)t(CL)`, with `psdu_len = 0` when no ACK was received).
-        // - If `header_updated == true`, append `C L` (`tx_key_id`, `tx_frame_counter`)
-        //   immediately after (so on `status != OK`, `(key_id, fc)` sits at offset 6).
-        out_spinel[0] = SpinelHeader::new(iid, tid).to_byte();
-        out_spinel[1] = SpinelCmd::PropValueIs as u8;
-        out_spinel[2] = SpinelProp::LastStatus.to_u32() as u8;
-        out_spinel[3] = status;
-        out_spinel[4] = 0; // frame_pending
-        out_spinel[5] = self.last_tx_header_updated as u8;
-        let mut end = 6;
-        if status == SPINEL_STATUS_OK {
-            let empty_ack = StreamRawRxMeta {
-                rssi: 0,
-                noise_floor: 0,
-                flags: 0,
-                channel: self.channel,
-                lqi: 0,
-                timestamp_us: 0,
-                rx_error: 0,
-                ack_key_id: 0,
-                ack_frame_counter: 0,
-            };
-            let Ok(meta_len) = encode_stream_raw_rx(&[], &empty_ack, &mut out_spinel[end..]) else {
-                return (outcome, None);
-            };
-            end += meta_len;
-        }
-        if self.last_tx_header_updated {
-            if end + 5 > out_spinel.len() {
-                return (outcome, None);
-            }
-            out_spinel[end] = self.last_tx_key_id;
-            out_spinel[end + 1..end + 5].copy_from_slice(&self.last_tx_frame_counter.to_le_bytes());
-            end += 5;
-        }
-        (outcome, Some(end))
+        let written = self.write_tx_done_status(iid, tid, status, out_spinel);
+        (outcome, written)
     }
 
     #[inline]
@@ -1676,7 +2064,42 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     }
 
     #[inline]
-    fn poll_tx_inner(&mut self) -> TxPollOutcome {
+    fn ack_matches_pending_wait(&self, prefix: &HeaderPrefix, wait: &PendingAckWait) -> bool {
+        if prefix.fcf.frame_type != FrameType::Ack {
+            return false;
+        }
+        if prefix.seq_num != wait.seq_num {
+            return false;
+        }
+        let is_addrless = prefix.dst_pan_id.is_none() && matches!(prefix.dst_addr, Addr::None);
+        if is_addrless && wait.seq_num.is_none() {
+            return false;
+        }
+        if let Some(cfg) = self.pan_config(wait.iid) {
+            if let Some(ack_pan) = prefix.dst_pan_id {
+                if cfg.pan_id != 0xFFFF && cfg.pan_id != ack_pan {
+                    return false;
+                }
+            }
+            match prefix.dst_addr {
+                Addr::Short(s) => {
+                    if cfg.short_addr != 0xFFFF && s != cfg.short_addr {
+                        return false;
+                    }
+                }
+                Addr::Extended(e) => {
+                    if cfg.ext_addr != 0 && e != cfg.ext_addr {
+                        return false;
+                    }
+                }
+                Addr::None => {}
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn poll_tx_inner(&mut self, arm_ack_wait: bool) -> TxPollOutcome {
         let now = self.hal.now_us();
         match self.arbiter.poll_next(now) {
             ArbiterDecision::Idle => TxPollOutcome::Idle,
@@ -1707,13 +2130,42 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 match tx_res {
                     Ok(()) => {
                         let start = req.tx_time_us().map_or(now, |ts| ts.max(now));
-                        let until = start.saturating_add(
+                        let mut until = start.saturating_add(
                             TxArbiter::<DEFAULT_QUEUE_CAP>::airtime_us_for_frame(
                                 req.len as usize,
                                 req.ack_requested(),
                                 req.is_2015_frame(),
                             ),
                         );
+                        let seq_num = extract_tx_seq_num(req.frame_bytes());
+                        self.last_tx_seq_num = seq_num;
+                        self.active_tx_req = Some(req);
+
+                        let ot_meta = self
+                            .pan_config(req.iid)
+                            .is_some_and(|p| p.stream_raw_ot_metadata);
+                        let is_ack_frame = req.len >= 1 && (req.frame_bytes()[0] & 0x07) == 0x02;
+                        if arm_ack_wait && ot_meta && req.ack_requested() && !is_ack_frame {
+                            let tx_end_us = start
+                                .saturating_add(192)
+                                .saturating_add((req.len as u64) * 32);
+                            let deadline_us = tx_end_us.saturating_add(self.ack_timeout_us);
+                            if deadline_us > until {
+                                until = deadline_us;
+                            }
+                            self.pending_ack_wait = Some(PendingAckWait {
+                                iid: req.iid,
+                                tid: req.tid,
+                                seq_num,
+                                deadline_us,
+                                retries_remaining: req.max_frame_retries,
+                                header_updated: req.header_updated,
+                                tx_key_id: req.tx_key_id,
+                                tx_frame_counter: req.tx_frame_counter,
+                                tx_req: req,
+                            });
+                        }
+
                         self.arbiter.mark_tx_started(req.iid, until);
                         self.telemetry.tx_frames += 1;
                         self.record_tx_header_metadata(&req);
@@ -1905,7 +2357,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 SpinelProp::PhyCcaThreshold,
                 &[self.cca_threshold_dbm as u8],
             ),
-            SpinelProp::PhyRssi => self.reply_prop(iid, tid, SpinelProp::PhyRssi, &[(-90i8) as u8]),
+            SpinelProp::PhyRssi => self.reply_prop(
+                iid,
+                tid,
+                SpinelProp::PhyRssi,
+                &[self.last_rx_rssi_dbm as u8],
+            ),
             SpinelProp::PhyRxSensitivity => {
                 self.reply_prop(iid, tid, SpinelProp::PhyRxSensitivity, &[(-100i8) as u8])
             }
@@ -3018,7 +3475,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             self.clear_pending_ack();
         }
 
-        match self.arbiter.enqueue_raw_with_meta(
+        match self.arbiter.enqueue_raw_with_meta_and_retries(
             iid,
             priority,
             &tx_buf[..len],
@@ -3026,6 +3483,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             tid,
             meta.csma_ca_enabled,
             meta.max_csma_backoffs,
+            meta.max_frame_retries,
             header_updated,
             stamped_key_id,
             stamped_fc,
@@ -3150,11 +3608,14 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn build_rx_stream_raw_packet(
         &self,
         iid: Iid,
         raw_frame: &[u8],
         rx_end_us: u64,
+        rssi_dbm: i8,
+        lqi: u8,
         ack_sent: bool,
         ack_sec: Option<(u8, u32)>,
         ack_frame_pending: bool,
@@ -3167,6 +3628,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             ot_meta,
             raw_frame,
             rx_end_us,
+            rssi_dbm,
+            lqi,
             ack_sent,
             ack_sec,
             ack_frame_pending,
@@ -3181,6 +3644,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         ot_meta: bool,
         raw_frame: &[u8],
         rx_end_us: u64,
+        rssi_dbm: i8,
+        lqi: u8,
         ack_sent: bool,
         ack_sec: Option<(u8, u32)>,
         ack_frame_pending: bool,
@@ -3201,11 +3666,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 (0, 0)
             };
             let meta = StreamRawRxMeta {
-                rssi: -50,
+                rssi: rssi_dbm,
                 noise_floor: -95,
                 flags,
                 channel: self.channel,
-                lqi: 255,
+                lqi,
                 // Per OpenThread `radio.h:450-453`, RX timestamp is end-of-SFD (start of PHR):
                 // subtract 1-byte PHR (32 us) + PSDU duration (`raw_frame.len() * 32` us).
                 timestamp_us: rx_end_us.saturating_sub(32u64 + (raw_frame.len() as u64) * 32u64),

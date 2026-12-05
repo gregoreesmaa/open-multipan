@@ -3819,10 +3819,10 @@ mod tests {
         }
         h.step_to(t + 10_000);
         t += 10_000;
-        for i in 0..5 {
-            assert_eq!(h.thread_nodes[i].enh_acks_verified, 1);
-            assert_eq!(h.thread_nodes[i].replay_drops, 0);
-            assert_eq!(h.thread_nodes[i].crypto_errors, 0);
+        for node in &h.thread_nodes[..5] {
+            assert_eq!(node.enh_acks_verified, 1);
+            assert_eq!(node.replay_drops, 0);
+            assert_eq!(node.crypto_errors, 0);
         }
 
         // 2. Interleave downlink -> uplink (Enh-Ack) -> downlink -> uplink (Enh-Ack) on nodes 0..5.

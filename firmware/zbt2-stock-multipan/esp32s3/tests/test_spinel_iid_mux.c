@@ -513,6 +513,20 @@ static void test_dtr_reset_stack_builder(void)
     ASSERT_EQ_U(decoded[1], SPINEL_CMD_RESET);
     ASSERT_EQ_U(decoded[2], SPINEL_RESET_STACK);
 
+    /* Thread (IID 0) RESET_STACK produces [0x80, 0x01, 0x02] */
+    enc_len = spinel_mux_build_reset_stack(SPINEL_MUX_IID_THREAD, hdlc, sizeof(hdlc));
+    ASSERT_TRUE(enc_len > 0U);
+    spinel_hdlc_decoder_init(&dec);
+    last = SPINEL_HDLC_RESULT_INCOMPLETE;
+    for (size_t i = 0U; i < enc_len; i++) {
+        last = spinel_hdlc_decoder_feed(&dec, hdlc[i], decoded, sizeof(decoded), &dec_len);
+    }
+    ASSERT_EQ_U(last, SPINEL_HDLC_RESULT_FRAME_OK);
+    ASSERT_EQ_U(dec_len, 3U);
+    ASSERT_EQ_U(decoded[0], 0x80U); /* FLG=10, IID=00, TID=0 */
+    ASSERT_EQ_U(decoded[1], SPINEL_CMD_RESET);
+    ASSERT_EQ_U(decoded[2], SPINEL_RESET_STACK);
+
     /* Invalid IID returns 0 */
     ASSERT_EQ_U(spinel_mux_build_reset_stack(2U, hdlc, sizeof(hdlc)), 0U);
 }
@@ -1722,11 +1736,11 @@ static void test_bridge_ctrl_dtr_and_umount(void)
     ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 2U, false), BRIDGE_ACT_NONE);
     ASSERT_EQ_U(bridge_ctrl_on_umount(NULL), BRIDGE_ACT_NONE);
 
-    /* 1) Normal mode: DTR 0->1 does nothing; DTR 1->0 clears TX + resets decoder (+ Zigbee RESET_STACK on CDC 1) */
+    /* 1) Normal mode: DTR 0->1 does nothing; DTR 1->0 clears TX + resets decoder + sends RESET_STACK on both ports */
     ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 0U, true), BRIDGE_ACT_NONE);
     ASSERT_EQ_U(
         bridge_ctrl_on_line_state(&fsm, 0U, false),
-        BRIDGE_ACT_CLEAR_USB_TX | BRIDGE_ACT_RESET_CDC0_DECODER
+        BRIDGE_ACT_CLEAR_USB_TX | BRIDGE_ACT_RESET_CDC0_DECODER | BRIDGE_ACT_SEND_THREAD_RESET_STACK
     );
     /* Repeated DTR=0 does not re-fire */
     ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 0U, false), BRIDGE_ACT_NONE);
@@ -1734,10 +1748,10 @@ static void test_bridge_ctrl_dtr_and_umount(void)
     ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 1U, true), BRIDGE_ACT_NONE);
     ASSERT_EQ_U(
         bridge_ctrl_on_line_state(&fsm, 1U, false),
-        BRIDGE_ACT_CLEAR_USB_TX | BRIDGE_ACT_RESET_CDC1_DECODER | BRIDGE_ACT_INJECT_ZIGBEE_RESET
+        BRIDGE_ACT_CLEAR_USB_TX | BRIDGE_ACT_RESET_CDC1_DECODER | BRIDGE_ACT_SEND_ZIGBEE_RESET_STACK
     );
 
-    /* 2) Command mode: CDC 0 DTR 1->0 MUST suppress CLEAR_USB_TX so "cmd> " is never wiped! */
+    /* 2) Command mode: CDC 0 DTR 1->0 MUST suppress CLEAR_USB_TX AND SEND_THREAD_RESET_STACK so "cmd> " is never wiped! */
     ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 0U, true), BRIDGE_ACT_NONE);
     ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 1U, true), BRIDGE_ACT_NONE);
     ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 100ULL), BRIDGE_ACT_NONE);
@@ -1750,10 +1764,10 @@ static void test_bridge_ctrl_dtr_and_umount(void)
     /* Meanwhile CDC 1 is still in normal MultiPAN mode (in_boot == false) */
     ASSERT_EQ_U(
         bridge_ctrl_on_line_state(&fsm, 1U, false),
-        BRIDGE_ACT_CLEAR_USB_TX | BRIDGE_ACT_RESET_CDC1_DECODER | BRIDGE_ACT_INJECT_ZIGBEE_RESET
+        BRIDGE_ACT_CLEAR_USB_TX | BRIDGE_ACT_RESET_CDC1_DECODER | BRIDGE_ACT_SEND_ZIGBEE_RESET_STACK
     );
 
-    /* 3) Bootloader mode: CDC 0 DTR 1->0 MUST suppress CLEAR_USB_TX so Gecko banner is never wiped;
+    /* 3) Bootloader mode: CDC 0 DTR 1->0 MUST suppress CLEAR_USB_TX AND SEND_THREAD_RESET_STACK so Gecko banner is never wiped;
      *    CDC 1 DTR 1->0 clears stale TX but does NOT inject RESET_STACK while MG24 is in bootloader. */
     bridge_ctrl_enter_boot(&fsm);
     ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 0U, true), BRIDGE_ACT_NONE);

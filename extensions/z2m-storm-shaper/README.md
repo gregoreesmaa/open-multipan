@@ -8,8 +8,13 @@ Zero-dependency Zigbee2MQTT external extension that eliminates Zigbee unicast st
    ```text
    /config/zigbee2mqtt/external_extensions/storm_shaper.mjs
    ```
-2. Ensure your room lights belong to a **Zigbee2MQTT Group** (Settings → Groups).
-3. Restart Zigbee2MQTT; verify `StormShaper extension started` in the Z2M logs.
+2. On Zigbee2MQTT **v2.11+**, enable external JavaScript extensions in `configuration.yaml`:
+   ```yaml
+   advanced:
+     enable_external_js: true
+   ```
+3. Ensure your room lights belong to a **Zigbee2MQTT Group** (Settings → Groups).
+4. Restart Zigbee2MQTT; verify `StormShaper extension started` in the Z2M logs.
 
 ## Configuration (Optional)
 
@@ -23,7 +28,7 @@ storm_shaper:
   staggerMs: 25             # Spacing between per-bulb genOnOff.onOff reads (ms)
   retryDelayMs: 150         # Wait before re-verifying after a corrective unicast (ms)
   maxRetries: 2             # Max corrective confirmed unicasts per stubborn bulb
-  requireFullGroupMatch: false # Set true to groupcast only when all group members match
+  requireFullGroupMatch: true # Safe default: only groupcast when all group members are commanded (set false to allow partial-group groupcasts)
 ```
 
 ## Verify Locally

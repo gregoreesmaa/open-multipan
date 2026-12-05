@@ -29,6 +29,7 @@ DEFAULT_MAX_DROPOUTS = 0
 DEFAULT_MAX_RSS_SLOPE_KB_PER_HR = 64.0
 DEFAULT_MAX_FD_DELTA = 2
 DEFAULT_MAX_P99_RTT_MS = 150.0
+DEFAULT_MIN_DURATION_S = 0.0
 
 HEALTHY_THREAD_STATES = frozenset({"leader", "router", "child"})
 HEALTHY_PING_OK_VALUES = frozenset({"1", "true", "yes", "ok", "pass", "up"})
@@ -104,6 +105,7 @@ class Thresholds:
     max_rss_slope_kb_per_hr: float = DEFAULT_MAX_RSS_SLOPE_KB_PER_HR
     max_fd_delta: int = DEFAULT_MAX_FD_DELTA
     max_p99_rtt_ms: float = DEFAULT_MAX_P99_RTT_MS
+    min_duration_s: float = DEFAULT_MIN_DURATION_S
 
 
 @dataclasses.dataclass(frozen=True)
@@ -112,6 +114,7 @@ class EvaluationResult:
     sample_count: int
     duration_seconds: float
     duration_hours: float
+    duration_pass: bool
     # Thread dropouts
     thread_dropouts: int
     dropout_details: List[str]
@@ -249,6 +252,7 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
             sample_count=0,
             duration_seconds=0.0,
             duration_hours=0.0,
+            duration_pass=False,
             thread_dropouts=0,
             dropout_details=[],
             dropouts_pass=False,
@@ -282,6 +286,7 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
                 sample_count=0,
                 duration_seconds=0.0,
                 duration_hours=0.0,
+                duration_pass=False,
                 thread_dropouts=0,
                 dropout_details=[],
                 dropouts_pass=False,
@@ -429,6 +434,13 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
         timestamps[i] > timestamps[i + 1] for i in range(len(timestamps) - 1)
     ):
         reasons.append("Non-monotonic/decreasing timestamps detected")
+    duration_pass = duration_seconds > 0.0 and (
+        thresholds.min_duration_s <= 0.0 or duration_seconds >= thresholds.min_duration_s
+    )
+    if thresholds.min_duration_s > 0.0 and duration_seconds < thresholds.min_duration_s:
+        reasons.append(
+            f"Duration {duration_seconds:.1f} s < minimum required {thresholds.min_duration_s:.1f} s"
+        )
 
     # 1. Thread dropouts
     dropout_details: List[str] = []
@@ -528,7 +540,7 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
 
     go = (
         sample_count >= 2
-        and duration_seconds > 0.0
+        and duration_pass
         and dropouts_pass
         and rss_pass
         and fd_pass
@@ -541,6 +553,7 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
         sample_count=sample_count,
         duration_seconds=duration_seconds,
         duration_hours=duration_hours,
+        duration_pass=duration_pass,
         thread_dropouts=thread_dropouts,
         dropout_details=dropout_details,
         dropouts_pass=dropouts_pass,
@@ -598,10 +611,16 @@ def format_markdown_report(result: EvaluationResult, thresholds: Thresholds = Th
         f"| VmRSS slope | `{rss_str}` | `< {thresholds.max_rss_slope_kb_per_hr:.1f} KB/hr` | **{_status(result.rss_pass)}** |",
         f"| Open FD delta | `{fd_str}` | `<= {thresholds.max_fd_delta}` | **{_status(result.fd_pass)}** |",
         f"| p99 RTT | `{rtt_str}` | `< {thresholds.max_p99_rtt_ms:.1f} ms` | **{_status(result.rtt_pass)}** |",
+    ]
+    if thresholds.min_duration_s > 0.0:
+        lines.append(
+            f"| Min duration | `{result.duration_seconds:.1f} s` | `>= {thresholds.min_duration_s:.1f} s` | **{_status(result.duration_pass)}** |"
+        )
+    lines.extend([
         "",
         "## Telemetry Summary",
         "",
-    ]
+    ])
 
     if result.dropout_details:
         lines.append(f"- **Thread health:** {', '.join(result.dropout_details)}")
@@ -960,6 +979,23 @@ def run_self_test() -> int:
             f"rc={rc_out}, exists={out_md.exists()}",
         )
 
+        # 21. --min-duration-s gate: exact boundary passes, shorter run fails NO-GO
+        res_min_ok = evaluate_csv(go_csv, Thresholds(min_duration_s=7200.0))
+        res_min_fail = evaluate_csv(go_csv, Thresholds(min_duration_s=7201.0))
+        rc_min_ok = main([str(go_csv), "--min-duration-s", "7200"])
+        rc_min_fail = main([str(go_csv), "--min-duration-s", "7201"])
+        check(
+            "min_duration_s_boundary_pass_and_short_nogo",
+            res_min_ok.go is True
+            and res_min_ok.duration_pass is True
+            and rc_min_ok == 0
+            and res_min_fail.go is False
+            and res_min_fail.duration_pass is False
+            and any("minimum required" in r for r in res_min_fail.reasons)
+            and rc_min_fail == 1,
+            f"ok_go={res_min_ok.go}, fail_go={res_min_fail.go}, rc_ok={rc_min_ok}, rc_fail={rc_min_fail}",
+        )
+
     if failures:
         print(f"\nSelf-test FAILED ({len(failures)} failure(s)).", file=sys.stderr)
         return 1
@@ -1009,6 +1045,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Strict upper bound for p99 RTT in ms (default: {DEFAULT_MAX_P99_RTT_MS}).",
     )
     parser.add_argument(
+        "--min-duration-s",
+        type=float,
+        default=DEFAULT_MIN_DURATION_S,
+        help=(
+            f"Minimum required soak duration in seconds (default: {DEFAULT_MIN_DURATION_S:g}; "
+            "0 disables the minimum-duration gate)."
+        ),
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run built-in self-tests against synthetic GO/NO-GO CSV logs and exit.",
@@ -1025,12 +1070,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.csv_file is None:
         parser.error("csv_file is required unless --self-test is specified")
+    if args.min_duration_s < 0:
+        parser.error("--min-duration-s must be >= 0")
 
     thresholds = Thresholds(
         max_dropouts=args.max_dropouts,
         max_rss_slope_kb_per_hr=args.max_rss_slope,
         max_fd_delta=args.max_fd_delta,
         max_p99_rtt_ms=args.max_p99_rtt,
+        min_duration_s=args.min_duration_s,
     )
     result = evaluate_csv(args.csv_file, thresholds)
     report = format_markdown_report(result, thresholds)

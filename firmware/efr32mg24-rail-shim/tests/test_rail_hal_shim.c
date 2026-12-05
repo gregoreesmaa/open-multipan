@@ -864,7 +864,23 @@ static void test_g_p0_1_rx_fifo_threshold_disarm_and_rearm(void)
 
     /* Next frame SYNC1_DETECT re-arms the threshold cleanly. */
     mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
-    assert(mock_set_rx_fifo_threshold_last == (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u));
+    assert(RAIL_HAL_BCMATCH_THRESHOLD_BYTES == 18u);
+    assert(mock_set_rx_fifo_threshold_last == 19u);
+
+    /* 22-byte Thread SED Data Poll (PHR=22, 23 bytes total on air):
+     * 19-byte FIFO threshold (1 B PHR + 18 B MHR/AuxSec) fires pre-EOF with
+     * 4 bytes (128 us) still on air and delivers the full 18-byte header prefix. */
+    mock_rx_fifo_avail = 19u;
+    mock_peek_len = 19u;
+    mock_peek_buf[0] = 22u; /* PHR = 22-byte SED Data Poll PSDU */
+    for (uint8_t i = 1u; i < 19u; i++) {
+        mock_peek_buf[i] = (uint8_t)(0xA0u + i);
+    }
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_ALMOST_FULL);
+    assert(mock_set_rx_fifo_threshold_last == RAIL_FIFO_THRESHOLD_DISABLED);
+    assert(cb_header_prefix_last_phr == 22u);
+    assert(cb_header_prefix_last_len == 18u);
+    assert(cb_header_prefix_last[0] == 0xA1u && cb_header_prefix_last[17] == 0xB2u);
 
     printf("[PASS] test_g_p0_1_rx_fifo_threshold_disarm_and_rearm\n");
 }

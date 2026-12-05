@@ -12,7 +12,8 @@ using GNU binutils (`arm-none-eabi-objdump`, `arm-none-eabi-nm`,
   3. Exact Flash (`.text` + `.rodata`, total `text + data`) and static RAM
      (`.data` + `.bss`) utilization from `arm-none-eabi-size`.
   4. Hard fail-loud budget gates (non-zero exit on any violation):
-       - Worst-case ISR call-graph stack depth < 3072 B (>= 1 KiB headroom in 4096 B SL_STACK_SIZE)
+       - Worst-case ISR call-graph stack depth < 3072 B
+       - Combined bare-metal preemption stack  < 6144 B (max_thread + max_isr + 32 B HW exc out of 8192 B SL_STACK_SIZE)
        - Static RAM (.data + .bss)             < 65536 B (of 256 KiB SRAM)
        - Total Flash (text + data)             < 163840 B (of 1536 KiB Flash)
 
@@ -44,11 +45,18 @@ ENH_ACK_AES_BLOCKS = 4
 
 # Cortex-M33 basic hardware exception stacking frame (R0-R3, R12, LR, PC, xPSR).
 CORTEX_M33_HW_EXC_FRAME_BYTES = 32
-SL_STACK_SIZE_BYTES = 4096
+SL_STACK_SIZE_BYTES = 8192
 
 DEFAULT_MAX_ISR_STACK_BYTES = 3072
+DEFAULT_MAX_COMBINED_STACK_BYTES = 6144
 DEFAULT_MAX_RAM_BYTES = 65536
 DEFAULT_MAX_FLASH_BYTES = 163840
+
+THREAD_STACK_FUNCTIONS = (
+    "app_process_action",
+    "open_multipan_rcp_tick",
+    "open_multipan_rcp_feed_uart_bytes",
+)
 
 DOCKER_TOOLCHAIN_BIN = "/opt/toolchains/gcc-arm-none-eabi/bin"
 
@@ -650,6 +658,7 @@ def analyze_elf(
     size_bin: str,
     nm_bin: str,
     max_isr_stack: int = DEFAULT_MAX_ISR_STACK_BYTES,
+    max_combined_stack: int = DEFAULT_MAX_COMBINED_STACK_BYTES,
     max_ram: int = DEFAULT_MAX_RAM_BYTES,
     max_flash: int = DEFAULT_MAX_FLASH_BYTES,
 ) -> Tuple[Dict[str, object], bool]:
@@ -780,6 +789,18 @@ def analyze_elf(
     isr_callgraph_bytes = int(stack_results["rail_event_handler"]["max_callgraph_bytes"] or 0)
     isr_total_with_hw_exc = isr_callgraph_bytes + CORTEX_M33_HW_EXC_FRAME_BYTES
 
+    thread_candidates: Dict[str, int] = {}
+    for fn_name in THREAD_STACK_FUNCTIONS:
+        if fn_name in stack_results and stack_results[fn_name]["present"]:
+            thread_candidates[fn_name] = int(stack_results[fn_name]["max_callgraph_bytes"] or 0)
+        elif fn_name in functions:
+            d, _, _ = compute_max_stack_depth(fn_name, functions)
+            thread_candidates[fn_name] = d
+    max_thread_stack_bytes = max(thread_candidates.values()) if thread_candidates else 0
+    combined_stack_bytes = (
+        max_thread_stack_bytes + isr_callgraph_bytes + CORTEX_M33_HW_EXC_FRAME_BYTES
+    )
+
     gates = [
         {
             "name": "ISR worst-case stack depth (rail_event_handler -> Rust callbacks + 32B HW exc)",
@@ -791,6 +812,20 @@ def analyze_elf(
             "passed": (
                 stack_results["rail_event_handler"]["present"]
                 and isr_total_with_hw_exc < max_isr_stack
+            ),
+        },
+        {
+            "name": "Combined bare-metal preemption stack (max_thread + max_isr + 32B HW exc)",
+            "measured": combined_stack_bytes,
+            "max_thread_stack": max_thread_stack_bytes,
+            "max_isr_stack": isr_callgraph_bytes,
+            "limit": max_combined_stack,
+            "sl_stack_size": SL_STACK_SIZE_BYTES,
+            "headroom_in_sl_stack": SL_STACK_SIZE_BYTES - combined_stack_bytes,
+            "passed": (
+                stack_results["rail_event_handler"]["present"]
+                and bool(thread_candidates)
+                and combined_stack_bytes < max_combined_stack
             ),
         },
         {
@@ -911,7 +946,12 @@ def print_human_report(report: Dict[str, object]) -> None:
     for g in report["gates"]:
         status = "PASS" if g["passed"] else "FAIL"
         extra = ""
-        if "headroom_in_sl_stack" in g:
+        if "max_thread_stack" in g:
+            extra = (
+                f" [thread={g['max_thread_stack']}B + isr={g['max_isr_stack']}B + 32B HW exc; "
+                f"headroom={g['headroom_in_sl_stack']}B in {g['sl_stack_size']}B SL_STACK_SIZE]"
+            )
+        elif "headroom_in_sl_stack" in g:
             extra = (
                 f" [callgraph={g['callgraph_only']}B + 32B HW exc; "
                 f"headroom={g['headroom_in_sl_stack']}B in {g['sl_stack_size']}B SL_STACK_SIZE]"
@@ -995,7 +1035,7 @@ SYNTHETIC_SIZE_SYSV = """
 synthetic.elf  :
 section                        size        addr
 .vectors                        368   134242304
-.stack                         4096   536870920
+.stack                         8192   536870920
 .bss                          17644   536875016
 .text                        102220   134242672
 .rodata                         512   134344892
@@ -1067,13 +1107,16 @@ def run_self_test() -> int:
     )
     assert _is_crypto_path_symbol("efr32_cryptoacc_aes128_ecb_encrypt_blocks")
 
-    # 7. `arm-none-eabi-size` parsing
+    # 7. `arm-none-eabi-size` parsing & combined preemption stack gate constants
     sz = parse_size_outputs(SYNTHETIC_SIZE_SYSV, SYNTHETIC_SIZE_BERKELEY)
     assert sz.text_plus_rodata == 102220 + 512
     assert sz.static_ram_bytes == 192 + 17644
     assert sz.total_flash_bytes == 103100 + 204
-    assert sz.stack_bytes == 4096
+    assert sz.stack_bytes == 8192
     assert sz.heap_bytes == 240204
+    assert SL_STACK_SIZE_BYTES == 8192
+    assert DEFAULT_MAX_COMBINED_STACK_BYTES == 6144
+    assert (1024 + d_reh + CORTEX_M33_HW_EXC_FRAME_BYTES) < DEFAULT_MAX_COMBINED_STACK_BYTES
 
     print("SELF-TEST PASSED (7/7 assertions verified on synthetic Thumb-2 fixtures)")
     return 0
@@ -1101,6 +1144,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         type=int,
         default=DEFAULT_MAX_ISR_STACK_BYTES,
         help=f"Max allowed ISR stack depth in bytes (default: {DEFAULT_MAX_ISR_STACK_BYTES}).",
+    )
+    parser.add_argument(
+        "--max-combined-stack",
+        type=int,
+        default=DEFAULT_MAX_COMBINED_STACK_BYTES,
+        help=(
+            "Max allowed combined bare-metal preemption stack (max_thread + max_isr + 32B) "
+            f"in bytes (default: {DEFAULT_MAX_COMBINED_STACK_BYTES})."
+        ),
     )
     parser.add_argument(
         "--max-ram",
@@ -1138,6 +1190,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         size_bin=size_bin,
         nm_bin=nm_bin,
         max_isr_stack=args.max_isr_stack,
+        max_combined_stack=args.max_combined_stack,
         max_ram=args.max_ram,
         max_flash=args.max_flash,
     )

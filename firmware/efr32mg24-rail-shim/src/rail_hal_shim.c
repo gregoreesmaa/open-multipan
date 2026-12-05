@@ -366,7 +366,7 @@ rail_hal_status_t rail_hal_init(
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
 
-    /* Arm BCMATCH pre-EOF threshold (1 byte PHR + 24 bytes header prefix). */
+    /* Arm BCMATCH pre-EOF threshold (1 byte PHR + 18 bytes header prefix = 19 B). */
     (void)RAIL_SetRxFifoThreshold(g_rail_handle, RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u);
 
     RAIL_Events_t mask =

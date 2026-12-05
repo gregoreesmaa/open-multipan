@@ -343,5 +343,13 @@ if (( RSS_GROWTH_KB > SOAK_MAX_RSS_GROWTH_KB )); then
     mpan_die "Unbounded VmRSS growth detected: delta=${RSS_GROWTH_KB}kB exceeds limit ${SOAK_MAX_RSS_GROWTH_KB}kB (base=${BASELINE_RSS_KB}kB, final=${LAST_RSS_KB}kB)"
 fi
 
+if command -v python3 >/dev/null 2>&1; then
+    mpan_log "Running canary Go/No-Go evaluation (scripts/zbt2_canary_check.py)..."
+    python3 "${REPO_ROOT}/scripts/zbt2_canary_check.py" "$SOAK_CSV" || \
+        mpan_die "Canary Go/No-Go evaluation failed for ${SOAK_CSV}"
+else
+    mpan_log "WARN: python3 not found; skipping scripts/zbt2_canary_check.py evaluation."
+fi
+
 FAILED=0
 mpan_log "PASS: Soak test completed cleanly (${SOAK_DURATION_S}s, 0 deadlocks, leader=leader, sed1/sed2=child, bounded RSS/FDs). Metrics: ${SOAK_CSV}"

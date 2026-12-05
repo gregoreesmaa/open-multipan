@@ -15,7 +15,7 @@
  *      'bz' = MG24 XMODEM Gecko Bootloader @ 115200, 're'/'rz' = reboot, 'x' = exit)
  *
  * Adds Dual-CDC Spinel Multi-IID HDLC-Lite multiplexing:
- *   - TINYUSB_CDC_ACM_0 -> Thread (Spinel IID 0)
+ *   - TINYUSB_CDC_ACM_0 -> Thread (Spinel IID 0, DTR falling edge injects IID 0 RESET_STACK)
  *   - TINYUSB_CDC_ACM_1 -> Zigbee (Spinel IID 1, CMD_RESET normalized to RESET_STACK,
  *                          DTR falling edge injects IID 1 RESET_STACK)
  */
@@ -69,8 +69,9 @@ static const char *TAG = "ZBT2_MPAN";
 #define USB_RX_BUF_SIZE             CONFIG_USB_RX_BUF_SIZE
 #define USB_TX_BUF_SIZE             CONFIG_USB_TX_BUF_SIZE
 
-/* Atomic frame ringbuffer for UART TX (holds multiple max-size HDLC frames) */
+/* Atomic frame ringbuffer per port for UART TX (holds multiple max-size HDLC frames) */
 #define UART_TX_FRAME_RINGBUF_SIZE  4096
+#define UART_TX_THREAD_BURST_LIMIT  4U
 #define BOOT_RAW_CHUNK_SIZE         512
 #define RX_SCRATCH_BUF_SIZE         256
 
@@ -92,6 +93,8 @@ static _Atomic bool s_cmd_mode_enabled = false;
 static _Atomic bool s_in_boot = false;
 static _Atomic bool s_reset_uart_decoder = false;
 static _Atomic bool s_shutting_down = false;
+static _Atomic bool s_pending_reset_stack[SPINEL_MUX_NUM_PORTS] = {false, false};
+static _Atomic bool s_usb_tx_flush_req[SPINEL_MUX_NUM_PORTS] = {false, false};
 
 typedef enum {
     CTRL_ACTION_NONE = 0,
@@ -102,10 +105,11 @@ typedef enum {
 } ctrl_action_t;
 
 static RingbufHandle_t s_usb_tx_ringbuf[SPINEL_MUX_NUM_PORTS] = {NULL, NULL};
-static RingbufHandle_t s_uart_tx_ringbuf = NULL;
+static RingbufHandle_t s_uart_tx_ringbuf[SPINEL_MUX_NUM_PORTS] = {NULL, NULL};
 static QueueHandle_t s_ctrl_action_queue = NULL;
 static SemaphoreHandle_t s_uart_cfg_mutex = NULL;
 static TaskHandle_t s_usb_tx_handle[SPINEL_MUX_NUM_PORTS] = {NULL, NULL};
+static TaskHandle_t s_uart_tx_handle = NULL;
 
 /* Per-CDC streaming HDLC decoders, control FSM, and command-mode parser (TinyUSB task context only) */
 static spinel_hdlc_decoder_t s_cdc_decoders[SPINEL_MUX_NUM_PORTS];
@@ -179,14 +183,29 @@ static void usb_tx_enqueue(uint8_t port_iid, const uint8_t *data, size_t len)
     }
 }
 
-static void uart_tx_enqueue_frame(const uint8_t *data, size_t len)
+static void uart_tx_enqueue_frame(uint8_t port_iid, const uint8_t *data, size_t len)
 {
-    if (len == 0U) {
+    if ((port_iid >= SPINEL_MUX_NUM_PORTS) || (len == 0U)) {
         return;
     }
-    BaseType_t res = xRingbufferSend(s_uart_tx_ringbuf, data, len, 0);
-    if (res != pdTRUE) {
-        ESP_LOGE(TAG, "UART TX ringbuf full, dropped %u bytes", (unsigned)len);
+    BaseType_t res = xRingbufferSend(s_uart_tx_ringbuf[port_iid], data, len, 0);
+    if (res == pdTRUE) {
+        if (s_uart_tx_handle != NULL) {
+            xTaskNotifyGive(s_uart_tx_handle);
+        }
+    } else {
+        ESP_LOGE(TAG, "UART TX ringbuf[%u] full, dropped %u bytes", (unsigned)port_iid, (unsigned)len);
+    }
+}
+
+static void uart_tx_request_reset_stack(uint8_t port_iid)
+{
+    if (port_iid >= SPINEL_MUX_NUM_PORTS) {
+        return;
+    }
+    atomic_store_explicit(&s_pending_reset_stack[port_iid], true, memory_order_release);
+    if (s_uart_tx_handle != NULL) {
+        xTaskNotifyGive(s_uart_tx_handle);
     }
 }
 
@@ -408,7 +427,7 @@ static void on_cdc_rx_frame(uint8_t *frame, size_t len, void *ctx)
             frame, stamped_len, c->encoded_frame, c->encoded_cap
         );
         if (enc_len > 0U) {
-            uart_tx_enqueue_frame(c->encoded_frame, enc_len);
+            uart_tx_enqueue_frame(c->port_iid, c->encoded_frame, enc_len);
         }
     }
 }
@@ -450,7 +469,7 @@ static void tinyusb_cdc_rx_callback(int itf, cdcacm_event_t *event)
                 size_t offset = 0U;
                 while (offset < rx_size) {
                     size_t chunk = MIN(rx_size - offset, (size_t)BOOT_RAW_CHUNK_SIZE);
-                    uart_tx_enqueue_frame(rx_buf + offset, chunk);
+                    uart_tx_enqueue_frame(SPINEL_MUX_IID_THREAD, rx_buf + offset, chunk);
                     offset += chunk;
                 }
                 continue;
@@ -485,7 +504,11 @@ static void tinyusb_cdc_line_state_changed_callback(int itf, cdcacm_event_t *eve
 
     uint32_t act = bridge_ctrl_on_line_state(&s_ctrl_fsm, (uint8_t)itf, dtr);
     if ((act & BRIDGE_ACT_CLEAR_USB_TX) != 0U) {
-        (void)tud_cdc_n_write_clear((uint8_t)itf);
+        /* Defer ringbuf drain + tud_cdc_n_write_clear to owning usb_tx_task (avoids dual-core TinyUSB FIFO race) */
+        atomic_store_explicit(&s_usb_tx_flush_req[itf], true, memory_order_release);
+        if (s_usb_tx_handle[itf] != NULL) {
+            xTaskNotifyGive(s_usb_tx_handle[itf]);
+        }
     }
     if ((act & BRIDGE_ACT_RESET_CDC0_DECODER) != 0U) {
         spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
@@ -493,15 +516,13 @@ static void tinyusb_cdc_line_state_changed_callback(int itf, cdcacm_event_t *eve
     if ((act & BRIDGE_ACT_RESET_CDC1_DECODER) != 0U) {
         spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
     }
-    if ((act & BRIDGE_ACT_INJECT_ZIGBEE_RESET) != 0U) {
-        uint8_t reset_hdlc[16];
-        size_t enc_len = spinel_mux_build_reset_stack(
-            SPINEL_MUX_IID_ZIGBEE, reset_hdlc, sizeof(reset_hdlc)
-        );
-        if (enc_len > 0U) {
-            ESP_LOGI(TAG, "CDC1 DTR fell: injecting IID 1 CMD_RESET(RESET_STACK)");
-            uart_tx_enqueue_frame(reset_hdlc, enc_len);
-        }
+    if ((act & BRIDGE_ACT_SEND_THREAD_RESET_STACK) != 0U) {
+        ESP_LOGI(TAG, "CDC0 DTR fell: scheduling IID 0 CMD_RESET(RESET_STACK)");
+        uart_tx_request_reset_stack(SPINEL_MUX_IID_THREAD);
+    }
+    if ((act & BRIDGE_ACT_SEND_ZIGBEE_RESET_STACK) != 0U) {
+        ESP_LOGI(TAG, "CDC1 DTR fell: scheduling IID 1 CMD_RESET(RESET_STACK)");
+        uart_tx_request_reset_stack(SPINEL_MUX_IID_ZIGBEE);
     }
 }
 
@@ -571,6 +592,23 @@ static inline bool usb_cdc_host_ready(tinyusb_cdcacm_itf_t itf)
     );
 }
 
+static void usb_tx_handle_flush_req(tinyusb_cdcacm_itf_t itf)
+{
+    if (atomic_exchange_explicit(&s_usb_tx_flush_req[itf], false, memory_order_acq_rel)) {
+        while (1) {
+            size_t stale_size = 0U;
+            uint8_t *stale = (uint8_t *)xRingbufferReceiveUpTo(
+                s_usb_tx_ringbuf[itf], &stale_size, 0, USB_TX_BUF_SIZE
+            );
+            if (stale == NULL) {
+                break;
+            }
+            vRingbufferReturnItem(s_usb_tx_ringbuf[itf], (void *)stale);
+        }
+        (void)tud_cdc_n_write_clear((uint8_t)itf);
+    }
+}
+
 static void usb_tx_task(void *arg)
 {
     tinyusb_cdcacm_itf_t itf = (tinyusb_cdcacm_itf_t)(intptr_t)arg;
@@ -584,6 +622,8 @@ static void usb_tx_task(void *arg)
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
 
         while (!atomic_load_explicit(&s_shutting_down, memory_order_acquire)) {
+            usb_tx_handle_flush_req(itf);
+
             size_t tx_data_size = 0U;
             uint8_t *data = (uint8_t *)xRingbufferReceiveUpTo(
                 s_usb_tx_ringbuf[itf], &tx_data_size, 0, USB_TX_BUF_SIZE
@@ -608,7 +648,8 @@ static void usb_tx_task(void *arg)
             const TickType_t start_ticks = xTaskGetTickCount();
             const TickType_t timeout_ticks = pdMS_TO_TICKS(75);
             while ((tx_data_size > 0U) && !atomic_load_explicit(&s_shutting_down, memory_order_acquire)) {
-                if (!usb_cdc_host_ready(itf)) {
+                if (atomic_load_explicit(&s_usb_tx_flush_req[itf], memory_order_acquire) ||
+                    !usb_cdc_host_ready(itf)) {
                     break;
                 }
                 size_t queued = tinyusb_cdcacm_write_queue(itf, data_head, tx_data_size);
@@ -742,23 +783,75 @@ static void uart_rx_task(void *arg)
     }
 }
 
+static void uart_tx_write_bytes(const uint8_t *data, size_t len)
+{
+    int xfer_size = uart_write_bytes(BOARD_UART_PORT, data, len);
+    if (xfer_size != (int)len) {
+        ESP_LOGW(TAG, "UART write short (%d/%u)", xfer_size, (unsigned)len);
+    }
+}
+
+static bool uart_tx_drain_one_port(uint8_t port_iid)
+{
+    size_t item_size = 0U;
+    uint8_t *item = (uint8_t *)xRingbufferReceive(s_uart_tx_ringbuf[port_iid], &item_size, 0);
+    if (item == NULL) {
+        return false;
+    }
+
+    uart_tx_write_bytes(item, item_size);
+    vRingbufferReturnItem(s_uart_tx_ringbuf[port_iid], (void *)item);
+    return true;
+}
+
 static void uart_tx_task(void *arg)
 {
     (void)arg;
+    uint8_t thread_burst = 0U;
 
     while (1) {
-        size_t item_size = 0U;
-        uint8_t *item = (uint8_t *)xRingbufferReceive(s_uart_tx_ringbuf, &item_size, portMAX_DELAY);
-        if (item == NULL) {
-            continue;
-        }
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
 
-        int xfer_size = uart_write_bytes(BOARD_UART_PORT, item, item_size);
-        if (xfer_size != (int)item_size) {
-            ESP_LOGW(TAG, "UART write short (%d/%u)", xfer_size, (unsigned)item_size);
-        }
+        while (1) {
+            /* 1) Always drain atomic RESET_STACK mailboxes first (never dropped even under ring saturation) */
+            bool sent_reset = false;
+            for (uint8_t iid = 0U; iid < SPINEL_MUX_NUM_PORTS; iid++) {
+                if (atomic_exchange_explicit(&s_pending_reset_stack[iid], false, memory_order_acq_rel)) {
+                    uint8_t reset_hdlc[16];
+                    size_t enc_len = spinel_mux_build_reset_stack(iid, reset_hdlc, sizeof(reset_hdlc));
+                    if (enc_len > 0U) {
+                        uart_tx_write_bytes(reset_hdlc, enc_len);
+                    }
+                    sent_reset = true;
+                }
+            }
+            if (sent_reset) {
+                continue;
+            }
 
-        vRingbufferReturnItem(s_uart_tx_ringbuf, (void *)item);
+            /* 2) Drain Thread (IID 0) with 4:1 anti-starvation yield to Zigbee (IID 1) */
+            if (thread_burst < UART_TX_THREAD_BURST_LIMIT) {
+                if (uart_tx_drain_one_port(SPINEL_MUX_IID_THREAD)) {
+                    thread_burst++;
+                    continue;
+                }
+                thread_burst = 0U;
+                if (uart_tx_drain_one_port(SPINEL_MUX_IID_ZIGBEE)) {
+                    continue;
+                }
+            } else {
+                thread_burst = 0U;
+                if (uart_tx_drain_one_port(SPINEL_MUX_IID_ZIGBEE)) {
+                    continue;
+                }
+                if (uart_tx_drain_one_port(SPINEL_MUX_IID_THREAD)) {
+                    thread_burst = 1U;
+                    continue;
+                }
+            }
+
+            break;
+        }
     }
 }
 
@@ -848,10 +941,10 @@ void app_main(void)
     for (uint8_t i = 0U; i < SPINEL_MUX_NUM_PORTS; i++) {
         s_usb_tx_ringbuf[i] = xRingbufferCreate(USB_TX_BUF_SIZE, RINGBUF_TYPE_BYTEBUF);
         assert(s_usb_tx_ringbuf[i] != NULL);
-    }
 
-    s_uart_tx_ringbuf = xRingbufferCreate(UART_TX_FRAME_RINGBUF_SIZE, RINGBUF_TYPE_NOSPLIT);
-    assert(s_uart_tx_ringbuf != NULL);
+        s_uart_tx_ringbuf[i] = xRingbufferCreate(UART_TX_FRAME_RINGBUF_SIZE, RINGBUF_TYPE_NOSPLIT);
+        assert(s_uart_tx_ringbuf[i] != NULL);
+    }
 
     /* Determine MAC address and use it as USB serial number (static so pointers stay valid after app_main returns) */
     uint8_t mac[8];
@@ -923,7 +1016,7 @@ void app_main(void)
 
     xTaskCreate(usb_tx_task, "usb_tx0", stack_size, (void *)(intptr_t)TINYUSB_CDC_ACM_0, 4, &s_usb_tx_handle[0]);
     xTaskCreate(usb_tx_task, "usb_tx1", stack_size, (void *)(intptr_t)TINYUSB_CDC_ACM_1, 4, &s_usb_tx_handle[1]);
-    xTaskCreate(uart_tx_task, "uart_tx", stack_size, NULL, 4, NULL);
+    xTaskCreate(uart_tx_task, "uart_tx", stack_size, NULL, 4, &s_uart_tx_handle);
     xTaskCreate(bootloader_reset_task, "bootloader_reset", 4096, NULL, 4, NULL);
 
     vTaskDelay(pdMS_TO_TICKS(500));

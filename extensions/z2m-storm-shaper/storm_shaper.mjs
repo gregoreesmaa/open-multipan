@@ -16,7 +16,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     staggerMs: 25,
     retryDelayMs: 150,
     maxRetries: 2,
-    requireFullGroupMatch: false,
+    requireFullGroupMatch: true,
     groupCacheTtlMs: 5000,
 });
 
@@ -54,10 +54,11 @@ export function normalizeState(value) {
 export class StormShaperCore {
     /**
      * @param {object} transport
-     * @param {(groupId: string, targetState: 'ON' | 'OFF') => Promise<void>} transport.sendGroupcast
+     * @param {(groupId: string, targetState: 'ON' | 'OFF', memberIds?: string[]) => Promise<void>} transport.sendGroupcast
      * @param {(deviceId: string, targetState: 'ON' | 'OFF') => Promise<void>} transport.sendUnicast
      * @param {(deviceId: string) => Promise<'ON' | 'OFF' | null>} transport.readState
      * @param {(groupId: string) => string[] | undefined} [transport.getGroupMembers]
+     * @param {(deviceId: string, targetState: 'ON' | 'OFF') => Promise<void> | void} [transport.onHealed]
      * @param {Partial<typeof DEFAULT_CONFIG>} [config]
      * @param {{ setTimeout: typeof setTimeout, clearTimeout: typeof clearTimeout }} [timers]
      * @param {{ debug?: Function, info?: Function, warn?: Function, error?: Function }} [logger]
@@ -486,7 +487,11 @@ export class StormShaperCore {
         try {
             if (this._stopped) return;
             try {
-                await this.transport.sendGroupcast(groupId, targetState);
+                await this.transport.sendGroupcast(
+                    groupId,
+                    targetState,
+                    members.map((m) => m.deviceId),
+                );
                 this._stats.groupcastsSent += 1;
                 this.logger.debug(
                     `StormShaper: groupcast ${targetState} -> group "${groupId}" (${members.length} devices)`,
@@ -565,6 +570,15 @@ export class StormShaperCore {
                     this.logger.info(
                         `StormShaper: healed "${deviceId}" -> ${targetState} after ${attempt} corrective unicast(s)`,
                     );
+                    if (typeof this.transport.onHealed === 'function') {
+                        try {
+                            await this.transport.onHealed(deviceId, targetState);
+                        } catch (err) {
+                            this.logger.warn(
+                                `StormShaper: onHealed hook for "${deviceId}" failed: ${err?.message ?? err}`,
+                            );
+                        }
+                    }
                 }
                 return;
             }
@@ -644,10 +658,12 @@ export class StormShaperExtension {
 
         this.core = new StormShaperCore(
             {
-                sendGroupcast: (groupId, targetState) => this._sendGroupcast(groupId, targetState),
+                sendGroupcast: (groupId, targetState, memberIds) =>
+                    this._sendGroupcast(groupId, targetState, memberIds),
                 sendUnicast: (deviceId, targetState) => this._sendUnicast(deviceId, targetState),
                 readState: (deviceId) => this._readState(deviceId),
                 getGroupMembers: (groupId) => this._getGroupMembers(groupId),
+                onHealed: (deviceId, targetState) => this._publishDeviceState(deviceId, targetState),
             },
             userConfig,
             globalThis,
@@ -837,7 +853,7 @@ export class StormShaperExtension {
 
         if (isPureOnOff && normalized !== null) {
             const groupIds = this._getDeviceGroups(deviceId, entity);
-            if (groupIds.length > 0) {
+            if (groupIds.length > 0 && this._findOnOffEndpoint(entity)) {
                 return this.core.enqueue(deviceId, normalized, groupIds);
             }
         }
@@ -879,23 +895,51 @@ export class StormShaperExtension {
         return entity;
     }
 
+    _findOnOffEndpoint(entity) {
+        if (!entity) return undefined;
+        if (typeof entity.endpoint === 'function') {
+            const endpoint = entity.endpoint();
+            if (!endpoint) return undefined;
+            if (
+                typeof endpoint.supportsInputCluster === 'function' &&
+                !endpoint.supportsInputCluster('genOnOff')
+            ) {
+                return undefined;
+            }
+            return endpoint;
+        }
+        const zh = entity.zh ?? entity;
+        if (Array.isArray(zh.endpoints)) {
+            return zh.endpoints.find((e) =>
+                e && (typeof e.supportsInputCluster === 'function'
+                    ? e.supportsInputCluster('genOnOff')
+                    : true),
+            );
+        }
+        if (typeof zh.getEndpoint === 'function') {
+            const endpoint = zh.getEndpoint(1);
+            if (!endpoint) return undefined;
+            if (
+                typeof endpoint.supportsInputCluster === 'function' &&
+                !endpoint.supportsInputCluster('genOnOff')
+            ) {
+                return undefined;
+            }
+            return endpoint;
+        }
+        return undefined;
+    }
+
     _resolveOnOffEndpoint(deviceId) {
         const entity = this.zigbee?.resolveEntity?.(deviceId);
         if (!entity) {
             throw new Error(`Z2M device "${deviceId}" not found`);
         }
-        if (typeof entity.endpoint === 'function') {
-            return entity.endpoint();
+        const endpoint = this._findOnOffEndpoint(entity);
+        if (!endpoint) {
+            throw new Error(`No genOnOff endpoint found for "${deviceId}"`);
         }
-        const zh = entity.zh ?? entity;
-        if (Array.isArray(zh.endpoints)) {
-            const ep = zh.endpoints.find((e) => e.supportsInputCluster?.('genOnOff')) ?? zh.endpoints[0];
-            if (ep) return ep;
-        }
-        if (typeof zh.getEndpoint === 'function') {
-            return zh.getEndpoint(1);
-        }
-        throw new Error(`No genOnOff endpoint found for "${deviceId}"`);
+        return endpoint;
     }
 
     _invalidateTopologyCache() {
@@ -1058,17 +1102,35 @@ export class StormShaperExtension {
         return [...names];
     }
 
-    async _sendGroupcast(groupId, targetState) {
+    async _publishDeviceState(deviceName, targetState) {
+        if (typeof this.publishEntityState !== 'function') return;
+        try {
+            await this.publishEntityState(deviceName, { state: targetState });
+        } catch (err) {
+            this.logger.warn?.(
+                `StormShaper: publishEntityState("${deviceName}", { state: "${targetState}" }) failed: ${err?.message ?? err}`,
+            );
+        }
+    }
+
+    async _sendGroupcast(groupId, targetState, memberIds) {
         const group = this._resolveGroup(groupId);
         const cmd = targetState === 'ON' ? 'on' : 'off';
         const target = typeof group.command === 'function' ? group : group.zh;
         await target.command('genOnOff', cmd, {}, { disableDefaultResponse: true });
+        const devicesToPublish = Array.isArray(memberIds) && memberIds.length > 0
+            ? memberIds
+            : (this._getGroupMembers(groupId) ?? []);
+        for (const deviceName of devicesToPublish) {
+            await this._publishDeviceState(deviceName, targetState);
+        }
     }
 
     async _sendUnicast(deviceId, targetState) {
         const endpoint = this._resolveOnOffEndpoint(deviceId);
         const cmd = targetState === 'ON' ? 'on' : 'off';
         await endpoint.command('genOnOff', cmd, {});
+        await this._publishDeviceState(deviceId, targetState);
     }
 
     async _readState(deviceId) {

@@ -29,9 +29,9 @@ pub use hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US, MAX_ACK_GEN_
 pub use rcp::{
     next_mac_key_id, prev_mac_key_id, resolve_tx_delay_time_us, MultipanRcp, PanConfig,
     PendingAckPlan, RcpTelemetry, RxOutcome, SpinelPacket, TxPollOutcome,
-    CSL_DEFAULT_SAMPLE_WINDOW_US, MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN, NCP_VERSION_STRING,
-    PHY_CHANNELS_24GHZ, RCP_API_VERSION, RCP_MIN_HOST_API_VERSION, RCP_RADIO_CAPS,
-    SPINEL_CAP_802_15_4_2450MHZ_OQPSK, SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW,
+    CSL_DEFAULT_SAMPLE_WINDOW_US, DEFAULT_ACK_TIMEOUT_US, MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN,
+    NCP_VERSION_STRING, PHY_CHANNELS_24GHZ, RCP_API_VERSION, RCP_MIN_HOST_API_VERSION,
+    RCP_RADIO_CAPS, SPINEL_CAP_802_15_4_2450MHZ_OQPSK, SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW,
     SPINEL_CAP_RCP_API_VERSION, SPINEL_CAP_RCP_MIN_HOST_API_VERSION,
     SPINEL_INTERFACE_TYPE_802_15_4, SPINEL_RCP_API_VERSION, SPINEL_RESET_STACK,
     SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_FAILURE, SPINEL_STATUS_INVALID_ARGUMENT,
@@ -3753,7 +3753,7 @@ mod tests {
             initial_fc + 1
         );
 
-        let mut tx_done = [0u8; 64];
+        let mut tx_done = [0u8; 96];
         let (outcome, written) = rcp.poll_tx_with_spinel(&mut tx_done);
         assert_eq!(
             outcome,
@@ -3762,7 +3762,20 @@ mod tests {
                 tid: 7,
             }
         );
-        let n = written.expect("Transmitted must emit TX-done Spinel frame");
+        // AckReq=1 frame arms PendingAckWait; TX-done is emitted once matching ACK arrives.
+        assert!(written.is_none());
+        let tx_seq = rcp.hal().tx_log[0].frame[2];
+        let ack = ieee802154_core::frame::build_imm_ack(tx_seq, false);
+        let _ = rcp.on_frame_received(&ack, 51_000);
+        let (done_outcome, done_written) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            done_outcome,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 7,
+            }
+        );
+        let n = done_written.expect("Matched ACK must emit TX-done Spinel frame");
         let done_dec = decode_spinel_frame(&tx_done[..n]).unwrap();
         assert_eq!(done_dec.header.iid, Iid::Thread);
         assert_eq!(done_dec.header.tid, 7);
@@ -4042,7 +4055,7 @@ mod tests {
             .unwrap();
         assert!(set_resp.is_none());
 
-        let mut tx_done = [0u8; 64];
+        let mut tx_done = [0u8; 96];
         let (outcome, written) = rcp.poll_tx_with_spinel(&mut tx_done);
         assert_eq!(
             outcome,
@@ -4051,7 +4064,18 @@ mod tests {
                 tid: 6,
             }
         );
-        assert!(written.is_some());
+        assert!(written.is_none());
+        let ack = ieee802154_core::frame::build_imm_ack(0x17, false);
+        let _ = rcp.on_frame_received(&ack, 61_000);
+        let (done_out, done_written) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            done_out,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 6,
+            }
+        );
+        assert!(done_written.is_some());
 
         let tx = &rcp.hal().tx_log[0].frame;
         assert!(verify_ieee802154_fcs(tx));
@@ -4351,10 +4375,11 @@ mod tests {
                 assert!(resp.is_none());
 
                 let before_tx = rcp.hal().tx_log.len();
-                let mut tx_done = [0u8; 64];
+                let mut tx_done = [0u8; 96];
                 let (outcome, _) = rcp.poll_tx_with_spinel(&mut tx_done);
                 assert!(matches!(outcome, TxPollOutcome::Transmitted { .. }));
                 let on_air = &rcp.hal().tx_log[before_tx].frame;
+                let tx_seq = on_air[2];
                 let parsed = parse_frame(on_air).unwrap();
                 let aux = parsed.aux_security.unwrap();
                 assert_eq!(aux.key_id, KeyIdentifier::KeyIndex(key_id));
@@ -4371,6 +4396,12 @@ mod tests {
                 )
                 .expect("TX frame must decrypt under expected rotation key");
                 assert_eq!(decrypted.as_slice(), plaintext);
+                // Complete PendingAckWait with matching ACK and drain TX-done before next TX.
+                let ack = ieee802154_core::frame::build_imm_ack(tx_seq, false);
+                let ack_ts = rcp.hal().now_us() + 1_000;
+                let _ = rcp.on_frame_received(&ack, ack_ts);
+                let (_, ack_done) = rcp.poll_tx_with_spinel(&mut tx_done);
+                assert!(ack_done.is_some());
                 // Advance mock clock past active TX airtime before next TX.
                 rcp.hal_mut().now_us += 10_000;
             };
@@ -6544,11 +6575,36 @@ mod tests {
         let _ = rcp.on_frame_received(&ack_buf[..ack_len2], 12_000);
         assert_eq!(rcp.arbiter().active_tx_iid_at(12_100), None);
 
-        // Address-less Imm-Ack while Thread is active TX and enabled -> completes TX.
+        // S-05: address-less Imm-Ack without a matching dispatched TX seq_num MUST NOT clear active_tx.
         rcp.arbiter_mut().mark_tx_started(Iid::Thread, 80_000);
-        let imm = ieee802154_core::frame::build_imm_ack(0x14, false);
-        let _ = rcp.on_frame_received(&imm, 60_000);
-        assert_eq!(rcp.arbiter().active_tx_iid_at(60_100), None);
+        let stray_imm = ieee802154_core::frame::build_imm_ack(0x14, false);
+        let _ = rcp.on_frame_received(&stray_imm, 60_000);
+        assert_eq!(rcp.arbiter().active_tx_iid_at(60_100), Some(Iid::Thread));
+
+        // Once a real Thread TX with seq_num=0x14 is dispatched, matching Imm-Ack(0x14) completes TX.
+        rcp.arbiter_mut().mark_tx_complete();
+        rcp.hal_mut().now_us = 81_000;
+        let tx_frame = [
+            0x61u8, 0x88, 0x14, 0x8F, 0xB1, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00,
+        ];
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            9,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &tx_frame,
+        ))
+        .unwrap();
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 9,
+            }
+        );
+        assert_eq!(rcp.arbiter().active_tx_iid_at(81_100), Some(Iid::Thread));
+        let _ = rcp.on_frame_received(&stray_imm, 81_200);
+        assert_eq!(rcp.arbiter().active_tx_iid_at(81_300), None);
     }
 
     #[test]
@@ -7989,5 +8045,663 @@ mod tests {
         let sent = &hw_rcp.hal().inner.tx_log.last().unwrap().frame;
         assert_eq!(sent.len(), len);
         assert_eq!(&sent[len - 2..len], &[0, 0]);
+    }
+
+    #[test]
+    fn ack_wait_matches_imm_ack_fp1_and_2015_enh_ack_with_real_rssi_lqi_and_header_sec() {
+        use ieee802154_core::frame::{build_enh_ack, build_imm_ack, EnhAckParams};
+        use ieee802154_core::spinel::{
+            decode_stream_raw_rx, encode_stream_raw_tx, StreamRawTxMeta,
+        };
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(100_000));
+        let key = [0x42u8; 16];
+        let ext_addr = 0x0011_2233_4455_6677u64;
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.ext_addr = ext_addr;
+            pan.enabled = true;
+            pan.security_key = Some(key);
+            pan.key_index = 4;
+            pan.frame_counter = 0x0000_0100;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        // 1. Send secured AckReq=1 frame -> waits for matching Imm-Ack with FP=1.
+        let payload_with_mic = [0xAAu8, 0xBB, 0xCC, 0xDD, 0, 0, 0, 0];
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x5A),
+            dst_pan_id: Some(0xB18F),
+            dst_addr: Addr::Short(0x1234),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x0400),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(4),
+                frame_counter: Some(0),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: &payload_with_mic,
+        };
+        let mut raw_tx = [0u8; 127];
+        let raw_len = build_frame(&fb, &mut raw_tx).unwrap();
+        let tx_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 2,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: false,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut sp = [0u8; 160];
+        let sp_len = encode_stream_raw_tx(&raw_tx[..raw_len], &tx_meta, &mut sp).unwrap();
+        assert!(rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                11,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &sp[..sp_len],
+            ))
+            .unwrap()
+            .is_none());
+
+        let mut tx_done = [0u8; MAX_SPINEL_PACKET_LEN];
+        let (out1, w1) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            out1,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 11,
+            }
+        );
+        assert!(w1.is_none(), "AckReq=1 TX must wait for ACK");
+        assert!(rcp.has_pending_ack_wait());
+
+        // Polling again before ACK arrives or deadline expires must return Busy, None.
+        rcp.hal_mut().now_us = 100_500;
+        assert_eq!(
+            rcp.poll_tx_with_spinel(&mut tx_done),
+            (TxPollOutcome::Busy, None)
+        );
+
+        // Feed matching Imm-Ack with FP=1 and explicit RSSI=-58, LQI=224.
+        let imm_ack = build_imm_ack(0x5A, true);
+        let rx_out = rcp.on_frame_received_with_rssi(&imm_ack, 101_200, -58, 224);
+        assert!(matches!(
+            rx_out,
+            RxOutcome::Received {
+                iid: Iid::Thread,
+                count: 0,
+                ..
+            }
+        ));
+        assert!(!rcp.has_pending_ack_wait());
+        assert!(!rcp.arbiter().is_busy(101_200));
+
+        // Next poll_tx_with_spinel emits LastStatus(OK) with FP=1, real ACK PSDU, RSSI, LQI, and (key_id=4, fc=0x100).
+        let (done_out, done_len) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            done_out,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 11,
+            }
+        );
+        let n = done_len.expect("matched Imm-Ack must emit TX-done packet");
+        let dec = decode_spinel_frame(&tx_done[..n]).unwrap();
+        assert_eq!(dec.header.iid, Iid::Thread);
+        assert_eq!(dec.header.tid, 11);
+        assert_eq!(dec.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(dec.payload[0], SPINEL_STATUS_OK);
+        assert_eq!(dec.payload[1], 1, "FP=1 must propagate from Imm-Ack FCF");
+        assert_eq!(dec.payload[2], 1, "header_updated must be 1");
+        let (ack_psdu, ack_meta) =
+            decode_stream_raw_rx(&dec.payload[3..dec.payload.len() - 5]).unwrap();
+        assert_eq!(ack_psdu, &imm_ack);
+        assert_eq!(ack_meta.rssi, -58);
+        assert_eq!(ack_meta.lqi, 224);
+        assert_eq!(ack_meta.channel, 15);
+        assert_eq!(dec.payload[dec.payload.len() - 5], 4);
+        assert_eq!(
+            &dec.payload[dec.payload.len() - 4..],
+            &0x0000_0100u32.to_le_bytes()
+        );
+
+        // 2. Send IEEE 802.15.4-2015 AckReq=1 frame -> waits for matching 2015 Enh-Ack.
+        rcp.hal_mut().now_us = 110_000;
+        let fb_2015 = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x7C),
+            dst_pan_id: Some(0xB18F),
+            dst_addr: Addr::Short(0x1234),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x0400),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(4),
+                frame_counter: Some(0),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: &payload_with_mic,
+        };
+        let raw_len2 = build_frame(&fb_2015, &mut raw_tx).unwrap();
+        let sp_len2 = encode_stream_raw_tx(&raw_tx[..raw_len2], &tx_meta, &mut sp).unwrap();
+        assert!(rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                12,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &sp[..sp_len2],
+            ))
+            .unwrap()
+            .is_none());
+        let (_, w2) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert!(w2.is_none());
+
+        let mut enh_buf = [0u8; 64];
+        let enh_len = build_enh_ack(
+            &EnhAckParams {
+                seq_num: Some(0x7C),
+                frame_pending: true,
+                dst_pan_id: Some(0xB18F),
+                dst_addr: Addr::Short(0x0400),
+                csl_ie: None,
+                security: None,
+                payload: &[],
+            },
+            &mut enh_buf,
+        )
+        .unwrap();
+        let _ = rcp.on_frame_received_with_rssi(&enh_buf[..enh_len], 111_500, -44, 240);
+
+        let (done2_out, done2_len) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            done2_out,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 12,
+            }
+        );
+        let n2 = done2_len.expect("matched 2015 Enh-Ack must emit TX-done packet");
+        let dec2 = decode_spinel_frame(&tx_done[..n2]).unwrap();
+        assert_eq!(dec2.payload[0], SPINEL_STATUS_OK);
+        assert_eq!(dec2.payload[1], 1, "FP=1 must propagate from Enh-Ack FCF");
+        assert_eq!(dec2.payload[2], 1);
+        let (enh_psdu, enh_meta) =
+            decode_stream_raw_rx(&dec2.payload[3..dec2.payload.len() - 5]).unwrap();
+        assert_eq!(enh_psdu, &enh_buf[..enh_len]);
+        assert_eq!(enh_meta.rssi, -44);
+        assert_eq!(enh_meta.lqi, 240);
+        assert_eq!(dec2.payload[dec2.payload.len() - 5], 4);
+        assert_eq!(
+            &dec2.payload[dec2.payload.len() - 4..],
+            &0x0000_0101u32.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn ack_wait_timeout_retries_max_frame_retries_then_emits_no_ack_with_offset6_sec() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.ext_addr = 0xDEAD_BEEF_CAFE_0001;
+            pan.enabled = true;
+            pan.security_key = Some([0x77u8; 16]);
+            pan.key_index = 6;
+            pan.frame_counter = 0x0000_0555;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        let payload_with_mic = [0x11u8, 0x22, 0x33, 0x44, 0, 0, 0, 0];
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x31),
+            dst_pan_id: Some(0xB18F),
+            dst_addr: Addr::Short(0x9999),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x0400),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(6),
+                frame_counter: Some(0),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: &payload_with_mic,
+        };
+        let mut raw_tx = [0u8; 127];
+        let raw_len = build_frame(&fb, &mut raw_tx).unwrap();
+        let tx_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 2,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: false,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut sp = [0u8; 160];
+        let sp_len = encode_stream_raw_tx(&raw_tx[..raw_len], &tx_meta, &mut sp).unwrap();
+        assert!(rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                5,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &sp[..sp_len],
+            ))
+            .unwrap()
+            .is_none());
+
+        let mut tx_done = [0u8; MAX_SPINEL_PACKET_LEN];
+        // Initial transmission (attempt 1 of 3).
+        let (out0, w0) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            out0,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 5,
+            }
+        );
+        assert!(w0.is_none());
+        assert_eq!(rcp.hal().tx_log.len(), 1);
+
+        // Timeout 1 -> triggers retry #1 (attempt 2 of 3).
+        rcp.hal_mut().now_us += DEFAULT_ACK_TIMEOUT_US + 5_000;
+        let (out1, w1) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            out1,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 5,
+            }
+        );
+        assert!(w1.is_none());
+        assert_eq!(rcp.hal().tx_log.len(), 2);
+
+        // Timeout 2 -> triggers retry #2 (attempt 3 of 3).
+        rcp.hal_mut().now_us += DEFAULT_ACK_TIMEOUT_US + 5_000;
+        let (out2, w2) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            out2,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 5,
+            }
+        );
+        assert!(w2.is_none());
+        assert_eq!(rcp.hal().tx_log.len(), 3);
+        // All 3 transmissions must carry the identical frame (no extra frame counter burn).
+        assert_eq!(rcp.hal().tx_log[0].frame, rcp.hal().tx_log[1].frame);
+        assert_eq!(rcp.hal().tx_log[0].frame, rcp.hal().tx_log[2].frame);
+        assert_eq!(
+            rcp.pan_config(Iid::Thread).unwrap().frame_counter,
+            0x0000_0556
+        );
+
+        // Timeout 3 -> retries exhausted -> emits SPINEL_STATUS_NO_ACK with offset-6 (key_id=6, fc=0x555).
+        rcp.hal_mut().now_us += DEFAULT_ACK_TIMEOUT_US + 5_000;
+        let (out3, w3) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            out3,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 5,
+            }
+        );
+        let n = w3.expect("exhausted retries must emit SPINEL_STATUS_NO_ACK");
+        assert_eq!(
+            n, 11,
+            "NO_ACK + header_updated=1 must be 11 bytes (key_id/fc at offset 6)"
+        );
+        assert_eq!(tx_done[3], SPINEL_STATUS_NO_ACK);
+        assert_eq!(tx_done[4], 0); // frame_pending
+        assert_eq!(tx_done[5], 1); // header_updated
+        assert_eq!(tx_done[6], 6); // key_id at offset 6
+        assert_eq!(&tx_done[7..11], &0x0000_0555u32.to_le_bytes());
+        assert!(!rcp.has_pending_ack_wait());
+        assert_eq!(rcp.hal().tx_log.len(), 3);
+    }
+
+    #[test]
+    fn stray_neighbor_imm_ack_wrong_seq_does_not_satisfy_ack_wait_or_clear_active_tx() {
+        use ieee802154_core::frame::build_imm_ack;
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(20_000));
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.enabled = true;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        let psdu = [
+            0x61u8, 0x88, 0x42, // Data | AckReq | PanIdComp, seq = 0x42
+            0x8F, 0xB1, 0x01, 0x00, 0x00, 0x04, 0xDE, 0xAD, 0x00, 0x00,
+        ];
+        let tx_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut sp = [0u8; 64];
+        let sp_len = encode_stream_raw_tx(&psdu, &tx_meta, &mut sp).unwrap();
+        assert!(rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                3,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &sp[..sp_len],
+            ))
+            .unwrap()
+            .is_none());
+
+        let mut tx_done = [0u8; MAX_SPINEL_PACKET_LEN];
+        let (_, w) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert!(w.is_none());
+        assert!(rcp.has_pending_ack_wait());
+        assert_eq!(rcp.arbiter().active_tx_iid_at(20_500), Some(Iid::Thread));
+
+        // Stray neighbor Imm-Ack with wrong seq_num = 0x99 MUST NOT satisfy pending_ack_wait or clear active_tx!
+        let stray_ack = build_imm_ack(0x99, false);
+        let _ = rcp.on_frame_received_with_rssi(&stray_ack, 20_600, -70, 180);
+        assert!(rcp.has_pending_ack_wait());
+        assert_eq!(rcp.arbiter().active_tx_iid_at(20_700), Some(Iid::Thread));
+        assert_eq!(
+            rcp.poll_tx_with_spinel(&mut tx_done),
+            (TxPollOutcome::Busy, None)
+        );
+
+        // Matching Imm-Ack with seq_num = 0x42 DOES satisfy pending_ack_wait and clears active_tx.
+        let good_ack = build_imm_ack(0x42, false);
+        let _ = rcp.on_frame_received_with_rssi(&good_ack, 20_800, -52, 230);
+        assert!(!rcp.has_pending_ack_wait());
+        assert_eq!(rcp.arbiter().active_tx_iid_at(20_900), None);
+        let (done_out, done_len) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            done_out,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 3,
+            }
+        );
+        assert!(done_len.is_some());
+        assert_eq!(tx_done[3], SPINEL_STATUS_OK);
+    }
+
+    #[test]
+    fn rx_with_rssi_propagates_real_rssi_lqi_and_updates_phy_rssi_get() {
+        use ieee802154_core::spinel::decode_stream_raw_rx;
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.enabled = true;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        // Default PhyRssi GET before any RX must be -90 dBm.
+        let rssi0 = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                1,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::PhyRssi),
+                &[],
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(rssi0.as_bytes()).unwrap().payload,
+            &[(-90i8) as u8]
+        );
+
+        // Build a valid Data frame addressed to Thread (0xB18F, 0x0400).
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x11),
+            dst_pan_id: Some(0xB18F),
+            dst_addr: Addr::Short(0x0400),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x1234),
+            aux_security: None,
+            header_ies: &[],
+            payload: b"rssi-test",
+        };
+        let mut raw = [0u8; 64];
+        let len = build_frame(&fb, &mut raw).unwrap();
+
+        let outcome = rcp.on_frame_received_with_rssi(&raw[..len], 12_000, -63, 198);
+        let pkt = outcome
+            .iter_packets()
+            .next()
+            .expect("must emit StreamRaw RX");
+        let sp = decode_spinel_frame(pkt.as_bytes()).unwrap();
+        assert_eq!(sp.prop, Some(SpinelProp::StreamRaw));
+        let (rx_psdu, rx_meta) = decode_stream_raw_rx(sp.payload).unwrap();
+        assert_eq!(rx_psdu, &raw[..len]);
+        assert_eq!(rx_meta.rssi, -63);
+        assert_eq!(rx_meta.lqi, 198);
+
+        // PhyRssi GET must now report -63 dBm.
+        let rssi1 = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                2,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::PhyRssi),
+                &[],
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(rssi1.as_bytes()).unwrap().payload,
+            &[(-63i8) as u8]
+        );
+
+        // Bad-FCS frame must NOT overwrite last_rx_rssi_dbm.
+        let mut bad = raw;
+        bad[len - 1] ^= 0xFF;
+        assert_eq!(
+            rcp.on_frame_received_with_rssi(&bad[..len], 13_000, -20, 255),
+            RxOutcome::DroppedFcs
+        );
+        assert_eq!(rcp.last_rx_rssi_dbm(), -63);
+    }
+
+    #[test]
+    fn async_hal_poll_tx_complete_cca_failure_triggers_retry_and_spinel_cca_failure() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        struct AsyncCcaFailHal {
+            now_us: u64,
+            pending_result: Option<Result<(), HalError>>,
+            tx_starts: usize,
+        }
+        impl RadioHal for AsyncCcaFailHal {
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                self.tx_starts += 1;
+                self.pending_result = Some(Err(HalError::ChannelBusy));
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                self.tx_starts += 1;
+                self.pending_result = Some(Err(HalError::ChannelBusy));
+                Ok(())
+            }
+            fn poll_tx_complete(&mut self) -> Option<Result<(), HalError>> {
+                self.pending_result.take()
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(AsyncCcaFailHal {
+            now_us: 1_000,
+            pending_result: None,
+            tx_starts: 0,
+        });
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.enabled = true;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        let psdu = [
+            0x61u8, 0x88, 0x22, 0x8F, 0xB1, 0x01, 0x00, 0x00, 0x04, 0xAA, 0xBB, 0x00, 0x00,
+        ];
+        let tx_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 1, // 1 retry, then exhaust on 2nd failure
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut sp = [0u8; 64];
+        let sp_len = encode_stream_raw_tx(&psdu, &tx_meta, &mut sp).unwrap();
+        assert!(rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                8,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &sp[..sp_len],
+            ))
+            .unwrap()
+            .is_none());
+
+        let mut tx_done = [0u8; MAX_SPINEL_PACKET_LEN];
+        // Start async TX #1 -> returns (Transmitted, None) and arms PendingAckWait.
+        let (out1, w1) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            out1,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 8,
+            }
+        );
+        assert!(w1.is_none());
+        assert!(rcp.has_pending_ack_wait());
+
+        // Next poll observes async HalError::ChannelBusy -> cancels PendingAckWait & queues CSMA retry #1.
+        let (out2, w2) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            out2,
+            TxPollOutcome::CcaRetryQueued {
+                iid: Iid::Thread,
+                retries: 1,
+            }
+        );
+        assert!(w2.is_none());
+        assert!(!rcp.has_pending_ack_wait());
+
+        // Advance past CSMA backoff -> starts async TX #2.
+        rcp.hal_mut().now_us = rcp.arbiter().backoff_until_us() + 1;
+        let (out3, w3) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            out3,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 8,
+            }
+        );
+        assert!(w3.is_none());
+        assert_eq!(rcp.hal().tx_starts, 2);
+
+        // Next poll observes 2nd async ChannelBusy -> exhausts CSMA retries and emits SPINEL_STATUS_CCA_FAILURE!
+        let (out4, w4) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            out4,
+            TxPollOutcome::ChannelAccessFailure {
+                iid: Iid::Thread,
+                tid: 8,
+            }
+        );
+        let n = w4.expect("async CCA exhaustion must emit SPINEL_STATUS_CCA_FAILURE");
+        assert_eq!(n, 6);
+        assert_eq!(tx_done[3], SPINEL_STATUS_CCA_FAILURE);
     }
 }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { StormShaperCore, StormShaperExtension } from './storm_shaper.mjs';
+import { DEFAULT_CONFIG, StormShaperCore, StormShaperExtension } from './storm_shaper.mjs';
 
 /**
  * Deterministic virtual timer scheduler for testing StormShaperCore without wall-clock sleeps.
@@ -209,6 +209,7 @@ test('corrective unicasts are strictly bounded by maxRetries on unreachable bulb
             async readState(deviceId) {
                 return radioState.get(deviceId);
             },
+            getGroupMembers: () => bulbs,
         },
         { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, retryDelayMs: 150, maxRetries: 2 },
         clock,
@@ -245,6 +246,7 @@ test('newer opposite command cancels pending verification and retries (zero rubb
             async readState(deviceId) {
                 return radioState.get(deviceId);
             },
+            getGroupMembers: () => bulbs,
         },
         { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, retryDelayMs: 150, maxRetries: 2 },
         clock,
@@ -288,6 +290,7 @@ test('in-flight readState superseded by slider drag does not rubber-band', async
                 }
                 return Promise.resolve('OFF');
             },
+            getGroupMembers: () => ['bulb_01', 'bulb_02'],
         },
         { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, maxRetries: 2 },
         clock,
@@ -436,6 +439,13 @@ test('stop() mid-flush prevents remaining groupcasts and OFF polarity pass from 
             async readState() {
                 return 'ON';
             },
+            getGroupMembers(groupId) {
+                if (groupId === 'group_a') return ['a1', 'a2'];
+                if (groupId === 'group_b') return ['b1', 'b2'];
+                if (groupId === 'group_c') return ['c1', 'c2'];
+                if (groupId === 'group_solo') return ['solo'];
+                return [];
+            },
         },
         { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, maxRetries: 2 },
         clock,
@@ -488,6 +498,12 @@ test('superseding members mid-flush prevents stale subsequent groupcasts and OFF
             },
             async readState() {
                 return 'ON';
+            },
+            getGroupMembers(groupId) {
+                if (groupId === 'group_a') return ['a1', 'a2'];
+                if (groupId === 'group_b') return ['b1', 'b2'];
+                if (groupId === 'group_c') return ['c1', 'c2'];
+                return [];
             },
         },
         { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, maxRetries: 2 },
@@ -671,7 +687,13 @@ test('StormShaperExtension intercepts emitMQTTMessage before Z2M Publish and pas
     const settings = {
         get: () => ({
             mqtt: { base_topic: 'zigbee2mqtt' },
-            storm_shaper: { coalesceWindowMs: 20, verifyDelayMs: 30, staggerMs: 5, retryDelayMs: 20 },
+            storm_shaper: {
+                coalesceWindowMs: 20,
+                verifyDelayMs: 30,
+                staggerMs: 5,
+                retryDelayMs: 20,
+                requireFullGroupMatch: false,
+            },
         }),
     };
 
@@ -1234,6 +1256,7 @@ test('emitMQTTMessage fail-open, this-preservation, start() idempotency, stop->s
                 async readState(id) {
                     return radioState.get(id);
                 },
+                getGroupMembers: (groupId) => (groupId === 'g1' ? ['b1', 'b2'] : ['solo']),
             },
             { coalesceWindowMs: 50, verifyDelayMs: 100, staggerMs: 10, retryDelayMs: 50, maxRetries: 1 },
             clock,
@@ -1294,6 +1317,7 @@ test('sendGroupcast rejection triggers verification/unicast recovery and in-flig
                 async readState(deviceId) {
                     return radioState.get(deviceId);
                 },
+                getGroupMembers: () => ['bulb_01', 'bulb_02'],
             },
             { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, retryDelayMs: 150, maxRetries: 2 },
             clock,
@@ -1338,6 +1362,7 @@ test('sendGroupcast rejection triggers verification/unicast recovery and in-flig
                     readCount += 1;
                     return deviceId === 'bulb_01' ? 'ON' : 'OFF';
                 },
+                getGroupMembers: () => ['bulb_01', 'bulb_02'],
             },
             { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, retryDelayMs: 150, maxRetries: 2 },
             clock,
@@ -2307,7 +2332,14 @@ test('slow sendGroupcast (> coalesceWindowMs) serializes _flushBatch and prevent
                 return [];
             },
         },
-        { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, retryDelayMs: 150, maxRetries: 2 },
+        {
+            coalesceWindowMs: 100,
+            verifyDelayMs: 200,
+            staggerMs: 25,
+            retryDelayMs: 150,
+            maxRetries: 2,
+            requireFullGroupMatch: false,
+        },
         clock,
     );
 
@@ -2586,4 +2618,354 @@ test('direct group command via numeric group ID hits topology cache, supersedes 
         { debug() {}, info() {}, warn() {}, error() {} },
     );
     assert.deepEqual(uncachedExt._getGroupMembers('1'), ['desk_1', 'desk_2']);
+});
+
+
+test('DEFAULT_CONFIG.requireFullGroupMatch is true and partial-group burst falls back to unicasts without clobbering uncommanded members', async () => {
+    assert.equal(DEFAULT_CONFIG.requireFullGroupMatch, true);
+
+    const clock = new FakeClock();
+    const radioState = new Map([
+        ['bulb_01', 'ON'],
+        ['bulb_02', 'ON'],
+        ['bulb_03', 'ON'], // uncommanded member of the same group
+    ]);
+    const groupcasts = [];
+    const unicasts = [];
+
+    const core = new StormShaperCore(
+        {
+            async sendGroupcast(groupId, targetState) {
+                groupcasts.push({ groupId, targetState });
+                for (const id of radioState.keys()) radioState.set(id, targetState);
+            },
+            async sendUnicast(deviceId, targetState) {
+                unicasts.push({ deviceId, targetState });
+                radioState.set(deviceId, targetState);
+            },
+            async readState(deviceId) {
+                return radioState.get(deviceId);
+            },
+            getGroupMembers: () => ['bulb_01', 'bulb_02', 'bulb_03'],
+        },
+        { coalesceWindowMs: 100 },
+        clock,
+    );
+
+    assert.equal(core.config.requireFullGroupMatch, true);
+
+    // Command only 2 of 3 members in the group.
+    core.enqueue('bulb_01', 'OFF', ['living_room']);
+    core.enqueue('bulb_02', 'OFF', ['living_room']);
+
+    await clock.advance(100);
+
+    assert.equal(groupcasts.length, 0, 'partial-group burst must NOT fire a groupcast under default config');
+    assert.deepEqual(unicasts, [
+        { deviceId: 'bulb_01', targetState: 'OFF' },
+        { deviceId: 'bulb_02', targetState: 'OFF' },
+    ]);
+    assert.equal(radioState.get('bulb_01'), 'OFF');
+    assert.equal(radioState.get('bulb_02'), 'OFF');
+    assert.equal(radioState.get('bulb_03'), 'ON', 'uncommanded member bulb_03 must NEVER be toggled');
+    assert.equal(clock.pendingCount, 0);
+});
+
+test('StormShaperExtension invokes publishEntityState after groupcast, unicast fallback, and corrective unicast heal (and fails open on error)', async () => {
+    // 1. Groupcast + corrective unicast heal + unicast fallback
+    {
+        const published = [];
+        const deviceStates = new Map([
+            ['desk_1', 1],
+            ['desk_2', 1],
+            ['desk_3', 1],
+        ]);
+        const makeDevice = (name, ieeeAddr) => ({
+            name,
+            ieeeAddr,
+            endpoint: () => ({
+                supportsInputCluster: (c) => c === 'genOnOff',
+                async command(_cluster, cmd) {
+                    deviceStates.set(name, cmd === 'on' ? 1 : 0);
+                },
+                async read() {
+                    return { onOff: deviceStates.get(name) };
+                },
+            }),
+        });
+        const devices = new Map([
+            ['desk_1', makeDevice('desk_1', '0x0001')],
+            ['desk_2', makeDevice('desk_2', '0x0002')],
+            ['desk_3', makeDevice('desk_3', '0x0003')],
+        ]);
+        const officeGroup = {
+            name: 'office_lights',
+            isGroup: () => true,
+            zh: {
+                members: [
+                    { deviceIeeeAddress: '0x0001', name: 'desk_1' },
+                    { deviceIeeeAddress: '0x0002', name: 'desk_2' },
+                    { deviceIeeeAddress: '0x0003', name: 'desk_3' },
+                ],
+                async command(_cluster, cmd) {
+                    // desk_2 drops the groupcast (stays ON) and must be healed by corrective unicast.
+                    deviceStates.set('desk_1', cmd === 'on' ? 1 : 0);
+                    deviceStates.set('desk_3', cmd === 'on' ? 1 : 0);
+                },
+            },
+        };
+        const zigbee = {
+            resolveEntity(id) {
+                if (id === 'office_lights') return officeGroup;
+                return devices.get(id) ?? [...devices.values()].find((d) => d.ieeeAddr === id) ?? null;
+            },
+            groupsIterator: () => [officeGroup],
+        };
+        const eventBus = { emitMQTTMessage() {} };
+        const publishEntityState = async (entity, payload) => {
+            published.push({ entity, payload });
+        };
+        const settings = {
+            get: () => ({
+                mqtt: { base_topic: 'zigbee2mqtt' },
+                storm_shaper: { coalesceWindowMs: 15, verifyDelayMs: 25, staggerMs: 5, retryDelayMs: 20 },
+            }),
+        };
+
+        const ext = new StormShaperExtension(
+            zigbee,
+            null,
+            null,
+            publishEntityState,
+            eventBus,
+            settings,
+            { debug() {}, info() {}, warn() {}, error() {} },
+        );
+        await ext.start();
+
+        // Full-group burst -> groupcast + corrective unicast heal for desk_2
+        eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_1/set', message: '{"state":"OFF"}' });
+        eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_2/set', message: '{"state":"OFF"}' });
+        eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_3/set', message: '{"state":"OFF"}' });
+
+        await new Promise((r) => setTimeout(r, 140));
+
+        assert.equal(ext.core.getStats().groupcastsSent, 1);
+        assert.equal(ext.core.getStats().correctiveUnicastsSent, 1);
+        assert.equal(ext.core.getStats().healed, 1);
+
+        const desk1Off = published.filter((p) => p.entity === 'desk_1' && p.payload.state === 'OFF');
+        const desk2Off = published.filter((p) => p.entity === 'desk_2' && p.payload.state === 'OFF');
+        const desk3Off = published.filter((p) => p.entity === 'desk_3' && p.payload.state === 'OFF');
+        assert.equal(desk1Off.length >= 1, true, 'desk_1 state must be published after groupcast');
+        assert.equal(desk3Off.length >= 1, true, 'desk_3 state must be published after groupcast');
+        assert.equal(
+            desk2Off.length >= 2,
+            true,
+            'desk_2 state must be published after groupcast and after corrective unicast/heal',
+        );
+
+        // Partial-group burst (1 of 3) -> unicast fallback dispatch publishes state
+        published.length = 0;
+        eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_1/set', message: '{"state":"ON"}' });
+        await new Promise((r) => setTimeout(r, 60));
+
+        assert.deepEqual(published, [{ entity: 'desk_1', payload: { state: 'ON' } }]);
+        await ext.stop();
+    }
+
+    // 2. publishEntityState throwing/rejecting fails open without breaking groupcast or healing
+    {
+        const warnings = [];
+        const deviceStates = new Map([
+            ['desk_1', 1],
+            ['desk_2', 1],
+        ]);
+        const makeDevice = (name, ieeeAddr) => ({
+            name,
+            ieeeAddr,
+            endpoint: () => ({
+                async command(_cluster, cmd) {
+                    deviceStates.set(name, cmd === 'on' ? 1 : 0);
+                },
+                async read() {
+                    return { onOff: deviceStates.get(name) };
+                },
+            }),
+        });
+        const devices = new Map([
+            ['desk_1', makeDevice('desk_1', '0x0001')],
+            ['desk_2', makeDevice('desk_2', '0x0002')],
+        ]);
+        const officeGroup = {
+            name: 'office_lights',
+            isGroup: () => true,
+            zh: {
+                members: [
+                    { deviceIeeeAddress: '0x0001', name: 'desk_1' },
+                    { deviceIeeeAddress: '0x0002', name: 'desk_2' },
+                ],
+                async command() {
+                    // desk_1 succeeds, desk_2 drops groupcast
+                    deviceStates.set('desk_1', 0);
+                },
+            },
+        };
+        const zigbee = {
+            resolveEntity(id) {
+                if (id === 'office_lights') return officeGroup;
+                return devices.get(id) ?? [...devices.values()].find((d) => d.ieeeAddr === id) ?? null;
+            },
+            groupsIterator: () => [officeGroup],
+        };
+        const eventBus = { emitMQTTMessage() {} };
+        const throwingPublish = async () => {
+            throw new Error('MQTT_DISCONNECTED');
+        };
+        const settings = {
+            get: () => ({
+                mqtt: { base_topic: 'zigbee2mqtt' },
+                storm_shaper: { coalesceWindowMs: 15, verifyDelayMs: 25, staggerMs: 5, retryDelayMs: 20 },
+            }),
+        };
+
+        const ext = new StormShaperExtension(
+            zigbee,
+            null,
+            null,
+            throwingPublish,
+            eventBus,
+            settings,
+            {
+                debug() {},
+                info() {},
+                warn(msg) {
+                    warnings.push(msg);
+                },
+                error() {},
+            },
+        );
+        await ext.start();
+
+        eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_1/set', message: '{"state":"OFF"}' });
+        eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_2/set', message: '{"state":"OFF"}' });
+
+        await new Promise((r) => setTimeout(r, 140));
+
+        assert.equal(ext.core.getStats().groupcastsSent, 1, 'throwing publishEntityState must not abort groupcast');
+        assert.equal(ext.core.getStats().healed, 1, 'throwing publishEntityState must not prevent corrective heal');
+        assert.equal(deviceStates.get('desk_2'), 0);
+        assert.equal(warnings.some((w) => w.includes('publishEntityState')), true);
+        await ext.stop();
+    }
+});
+
+test('missing entity.endpoint() or non-genOnOff device passes through cleanly to Z2M Publish without throwing', async () => {
+    const publishCalls = [];
+    const errors = [];
+    const groupCommands = [];
+
+    const missingEndpointDev = {
+        name: 'broken_dev',
+        ieeeAddr: '0x0010',
+        endpoint: () => undefined,
+    };
+    const nonOnOffDev = {
+        name: 'curtain_motor',
+        ieeeAddr: '0x0011',
+        endpoint: () => ({
+            supportsInputCluster: (cluster) => cluster === 'closuresWindowCovering',
+            async command() {},
+            async read() {
+                return {};
+            },
+        }),
+    };
+    const normalLight = {
+        name: 'good_light',
+        ieeeAddr: '0x0012',
+        endpoint: () => ({
+            supportsInputCluster: (cluster) => cluster === 'genOnOff',
+            async command() {},
+            async read() {
+                return { onOff: 0 };
+            },
+        }),
+    };
+
+    const devices = new Map([
+        ['broken_dev', missingEndpointDev],
+        ['curtain_motor', nonOnOffDev],
+        ['good_light', normalLight],
+    ]);
+
+    const mixedGroup = {
+        name: 'mixed_group',
+        isGroup: () => true,
+        zh: {
+            members: [
+                { deviceIeeeAddress: '0x0010', name: 'broken_dev' },
+                { deviceIeeeAddress: '0x0011', name: 'curtain_motor' },
+                { deviceIeeeAddress: '0x0012', name: 'good_light' },
+            ],
+            async command(cluster, cmd) {
+                groupCommands.push({ cluster, cmd });
+            },
+        },
+    };
+
+    const zigbee = {
+        resolveEntity(id) {
+            if (id === 'mixed_group') return mixedGroup;
+            return devices.get(id) ?? [...devices.values()].find((d) => d.ieeeAddr === id) ?? null;
+        },
+        groupsIterator: () => [mixedGroup],
+    };
+
+    const eventBus = {
+        emitMQTTMessage(data) {
+            publishCalls.push(data);
+        },
+    };
+
+    const settings = {
+        get: () => ({
+            mqtt: { base_topic: 'zigbee2mqtt' },
+            storm_shaper: { coalesceWindowMs: 15, verifyDelayMs: 25, staggerMs: 5 },
+        }),
+    };
+
+    const ext = new StormShaperExtension(zigbee, null, null, null, eventBus, settings, {
+        debug() {},
+        info() {},
+        warn() {},
+        error(msg) {
+            errors.push(msg);
+        },
+    });
+    await ext.start();
+
+    const brokenMsg = { topic: 'zigbee2mqtt/broken_dev/set', message: '{"state":"OFF"}' };
+    const curtainMsg = { topic: 'zigbee2mqtt/curtain_motor/set', message: '{"state":"OFF"}' };
+    const goodMsg = { topic: 'zigbee2mqtt/good_light/set', message: '{"state":"OFF"}' };
+
+    eventBus.emitMQTTMessage(brokenMsg);
+    eventBus.emitMQTTMessage(curtainMsg);
+    eventBus.emitMQTTMessage(goodMsg);
+
+    assert.equal(errors.length, 0, 'missing endpoint or non-genOnOff device must not throw');
+    assert.deepEqual(
+        publishCalls,
+        [brokenMsg, curtainMsg],
+        'missing endpoint and non-genOnOff devices must pass through cleanly to Z2M Publish',
+    );
+    assert.equal(ext.core.getStats().enqueued, 1, 'only genOnOff-capable good_light should be enqueued');
+
+    // Direct _resolveOnOffEndpoint must throw a clear error (not return undefined) for invalid devices
+    assert.throws(() => ext._resolveOnOffEndpoint('broken_dev'), /No genOnOff endpoint found/);
+    assert.throws(() => ext._resolveOnOffEndpoint('curtain_motor'), /No genOnOff endpoint found/);
+
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(groupCommands.length, 0, 'partial group with skipped devices must not groupcast');
+    await ext.stop();
 });

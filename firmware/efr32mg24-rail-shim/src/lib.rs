@@ -21,7 +21,7 @@ use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::ptr;
 use core::slice;
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU8, Ordering};
 
 use ieee802154_core::aes_ccm::{Aes128BlockCipher, KeyedAes128Cipher};
 use ieee802154_core::crc::{hdlc_fcs_update, HDLC_FCS_INIT};
@@ -35,6 +35,21 @@ use multipan_rcp::{
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+    #[cfg(target_arch = "arm")]
+    {
+        // Trigger a clean Cortex-M33 system reset via SCB->AIRCR
+        // (VECTKEY = 0x05FA, SYSRESETREQ = bit 2 -> 0x05FA_0004) so a
+        // transient fault recovers in <20 ms instead of wedging the dongle.
+        const SCB_AIRCR: *mut u32 = 0xE000_ED0C as *mut u32;
+        const AIRCR_SYSRESETREQ: u32 = 0x05FA_0004;
+        // SAFETY: Writing VECTKEY + SYSRESETREQ to SCB->AIRCR in privileged
+        // Cortex-M33 mode initiates an immediate NVIC system reset.
+        unsafe {
+            core::arch::asm!("cpsid i", "dsb", options(nomem, nostack, preserves_flags));
+            ptr::write_volatile(SCB_AIRCR, AIRCR_SYSRESETREQ);
+            core::arch::asm!("dsb", options(nomem, nostack, preserves_flags));
+        }
+    }
     loop {
         core::hint::spin_loop();
     }
@@ -192,6 +207,8 @@ impl Efr32RailHal {
     }
 }
 
+static LAST_TX_POLL: AtomicU8 = AtomicU8::new(RailHalTxPoll::InFlight as u8);
+
 impl RadioHal for Efr32RailHal {
     /// EFR32MG24 RAIL validates RX CRC-16 in hardware (`RAIL_RX_PACKET_READY_SUCCESS`)
     /// and strips/appends TX CRC-16 in hardware (`load_tx_fifo` strips the 2 trailing bytes).
@@ -268,13 +285,17 @@ impl RadioHal for Efr32RailHal {
 
     #[inline]
     fn poll_tx_complete(&mut self) -> Option<Result<(), HalError>> {
-        // SAFETY: Single-owner non-blocking status read.
-        match unsafe { rail_hal_poll_tx_complete() } {
-            RailHalTxPoll::InFlight => None,
-            RailHalTxPoll::CompleteOk => Some(Ok(())),
-            RailHalTxPoll::CompleteChannelBusy => Some(Err(HalError::ChannelBusy)),
-            RailHalTxPoll::CompleteFault => Some(Err(HalError::HardwareFault)),
+        let latched = LAST_TX_POLL.swap(RailHalTxPoll::InFlight as u8, Ordering::AcqRel);
+        if latched == RailHalTxPoll::CompleteOk as u8 {
+            return Some(Ok(()));
         }
+        if latched == RailHalTxPoll::CompleteChannelBusy as u8 {
+            return Some(Err(HalError::ChannelBusy));
+        }
+        if latched == RailHalTxPoll::CompleteFault as u8 {
+            return Some(Err(HalError::HardwareFault));
+        }
+        None
     }
 }
 
@@ -738,12 +759,16 @@ pub extern "C" fn open_multipan_rcp_tick() {
 
     // Service deferred radio TX-completion state and pending RAIL calibrations
     // (`RAIL_EVENT_CAL_NEEDED`) in thread mode with IRQs enabled (never inside
-    // the radio ISR or PRIMASK critical section).
+    // the radio ISR or PRIMASK critical section), latching any TX completion
+    // for `Efr32RailHal::poll_tx_complete()` inside `poll_tx_with_spinel()`.
     // SAFETY: `RCP_INITIALIZED` is true and `rail_hal_poll_tx_complete` is
     // designed for thread-mode polling.
-    let _ = unsafe { rail_hal_poll_tx_complete() };
+    let polled = unsafe { rail_hal_poll_tx_complete() };
+    if polled != RailHalTxPoll::InFlight {
+        LAST_TX_POLL.store(polled as u8, Ordering::Release);
+    }
 
-    let mut spinel_buf = [0u8; 40];
+    let mut spinel_buf = [0u8; MAX_SPINEL_PACKET_LEN];
     let maybe_len = with_critical_section(|| {
         if !RCP_INITIALIZED.load(Ordering::Acquire) {
             return None;
@@ -755,7 +780,7 @@ pub extern "C" fn open_multipan_rcp_tick() {
         maybe_len
     });
     if let Some(n) = maybe_len {
-        let mut hdlc_buf = [0u8; 2 * 40 + 6];
+        let mut hdlc_buf = [0u8; 2 * MAX_SPINEL_PACKET_LEN + 6];
         if let Ok(hdlc_len) = encode_hdlc(&spinel_buf[..n], &mut hdlc_buf) {
             with_critical_section(|| {
                 // SAFETY: PRIMASK critical section serializes `UART_TX_RING` access.
@@ -836,8 +861,8 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
     psdu: *const u8,
     psdu_len: usize,
     rx_end_us: u64,
-    _rssi_dbm: i8,
-    _lqi: u8,
+    rssi_dbm: i8,
+    lqi: u8,
 ) {
     if psdu.is_null() || psdu_len == 0 {
         return;
@@ -852,7 +877,7 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
     // thread-mode callers hold PRIMASK while accessing `RCP_STATE`/`UART_TX_RING`.
     let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
     let tx_ring = unsafe { &mut *UART_TX_RING.get() };
-    let outcome = rcp.on_frame_received(bytes, rx_end_us);
+    let outcome = rcp.on_frame_received_with_rssi(bytes, rx_end_us, rssi_dbm, lqi);
     rcp.hal_mut().on_rx_frame_end();
     for pkt in outcome.iter_packets() {
         enqueue_spinel_hdlc(tx_ring, pkt.as_bytes());

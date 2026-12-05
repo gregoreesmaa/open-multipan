@@ -51,7 +51,7 @@
    - Opening the USB CDC port with baudrate sequence **`150 → 300 → 1200`** within `5 s` enters command mode:
      - `be` → sets `RTC_CNTL_FORCE_DOWNLOAD_BOOT` and calls `esp_restart()` into the **ESP32-S3 ROM USB Download Bootloader** (no physical boot button needed!).
      - `bz` → resets EFR32MG24 into XMODEM Gecko Bootloader.
-   - **Rule for `firmware/esp32s3-dual-cdc/`:** Always keep this `150 → 300 → 1200` escape hatch compiled into CDC 0 so a software bug can never lock you out of re-flashing stock firmware.
+   - **Rule for `firmware/zbt2-stock-multipan/esp32s3/`:** Always keep this `150 → 300 → 1200` escape hatch compiled into CDC 0 so a software bug can never lock you out of re-flashing stock firmware.
 
 ---
 

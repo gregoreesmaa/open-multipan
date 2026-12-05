@@ -41,7 +41,7 @@
 
 /* Hardware RX ring sizes matching real ZBT-2 firmware */
 #define MG24_LDMA_RX_RING_SIZE  ((size_t)512U)  /* SL_IOSTREAM_EUSART_VCOM_RX_BUFFER_SIZE */
-#define ESP32_UART_RX_RING_SIZE ((size_t)4096U) /* ESP32-S3 uart_driver_install RX ring */
+#define ESP32_UART_RX_RING_SIZE ((size_t)2048U) /* ESP32-S3 CONFIG_UART_RX_BUF_SIZE (Kconfig.projbuild) */
 
 /* Static TX wire FIFO capacity per direction */
 #define WIRE_TX_FIFO_CAP        ((size_t)65536U)
@@ -920,7 +920,7 @@ static void test_scenario_d_200frame_bidirectional_dual_stack_burst(void)
     printf("  [Scenario D | 200-frame bidirectional sustained burst (100 Th + 100 ZB each way)]:\n"
            "    Host->MG24: bytes=%" PRIu64 " wire=%.2f ms mg24_512B_peak=%zu/%zu B (%.2f%%) "
            "dropped=%" PRIu64 " fcs_err=%u frames=%u+%u\n"
-           "    MG24->Host: bytes=%" PRIu64 " wire=%.2f ms esp32_4096B_peak=%zu/%zu B (%.2f%%) "
+           "    MG24->Host: bytes=%" PRIu64 " wire=%.2f ms esp32_2048B_peak=%zu/%zu B (%.2f%%) "
            "dropped=%" PRIu64 " fcs_err=%u frames=%u+%u\n",
            g_sim.h2m_tx.total_sent, h2m_ms,
            g_sim.mg24_rx_ring.peak_count, MG24_LDMA_RX_RING_SIZE,

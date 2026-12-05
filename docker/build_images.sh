@@ -13,9 +13,9 @@ if [[ "${SKIP_BUILD:-0}" == "1" ]]; then
 fi
 
 if [[ "${INCLUDE_ZHA:-0}" == "1" ]]; then
-    mpan_log "Building ${OTBR_IMAGE}, ${ZOH_IMAGE}, ${ORACLE_IMAGE}, and ${ZHA_IMAGE} in parallel..."
+    mpan_log "Building ${OTBR_IMAGE}, ${ZOH_IMAGE}, ${ORACLE_IMAGE}, ${FLASHER_IMAGE}, and ${ZHA_IMAGE} in parallel..."
 else
-    mpan_log "Building ${OTBR_IMAGE}, ${ZOH_IMAGE}, and ${ORACLE_IMAGE} in parallel..."
+    mpan_log "Building ${OTBR_IMAGE}, ${ZOH_IMAGE}, ${ORACLE_IMAGE}, and ${FLASHER_IMAGE} in parallel..."
 fi
 
 (
@@ -36,6 +36,12 @@ pid_zoh=$!
 ) &
 pid_oracle=$!
 
+(
+    mpan_log "Building ${FLASHER_IMAGE} from docker/Dockerfile.flasher-test..."
+    docker build -f "${REPO_ROOT}/docker/Dockerfile.flasher-test" -t "${FLASHER_IMAGE}" "${REPO_ROOT}"
+) &
+pid_flasher=$!
+
 pid_zha=""
 if [[ "${INCLUDE_ZHA:-0}" == "1" ]]; then
     (
@@ -49,6 +55,7 @@ rc=0
 wait "$pid_otbr" || rc=$?
 wait "$pid_zoh" || rc=$?
 wait "$pid_oracle" || rc=$?
+wait "$pid_flasher" || rc=$?
 if [[ -n "$pid_zha" ]]; then
     wait "$pid_zha" || rc=$?
 fi
