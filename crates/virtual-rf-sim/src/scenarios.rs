@@ -3306,6 +3306,38 @@ struct SixLowpanReassembly {
     aborted: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MatterBurstParams {
+    config: crate::medium::RailBugConfig,
+    cycles: u16,
+    enable_no_ack_retry_backoff: bool,
+    ack_timeout_us: Option<u64>,
+    peer_busy_bulb_idx: Option<usize>,
+    peer_busy_duration_us: u64,
+}
+
+/// Runs a deterministic 1-cycle 4-bulb Hallway Matter burst where 1 bulb (`target_bulb_idx = 2`,
+/// i.e. `koridor_3`) experiences a transient `busy_duration_us` peer-busy / co-channel blackout
+/// starting on the first frame arriving at that bulb.
+///
+/// Reuses the full Scenario 12 (`12_matter_200_light_mrp_coex`) harness (`AsyncSimRadioHal`,
+/// `RailBugConfig::FIXED_V3_6`, `rcp_ack_wait = true`, `stream_raw_ot_metadata = true`,
+/// `max_frame_retries = 3`) with `rcp.set_no_ack_retry_backoff_enabled(enable_no_ack_retry_backoff)`
+/// and IEEE 802.15.4-2015 `macAckWaitDuration` (`2_000 us` Enh-Ack timeout).
+pub fn run_matter_4bulb_peer_busy_burst(
+    busy_duration_us: u64,
+    enable_no_ack_retry_backoff: bool,
+) -> MatterBurstReport {
+    run_matter_burst_internal(MatterBurstParams {
+        config: crate::medium::RailBugConfig::FIXED_V3_6,
+        cycles: 1,
+        enable_no_ack_retry_backoff,
+        ack_timeout_us: Some(2_000),
+        peer_busy_bulb_idx: Some(2),
+        peer_busy_duration_us: busy_duration_us,
+    })
+}
+
 /// Runs the unified >200-light Matter-over-Thread + Dual-Stack + 6LoWPAN + Coexistence
 /// simulation with the supplied [`crate::medium::RailBugConfig`].
 ///
@@ -3322,6 +3354,18 @@ struct SixLowpanReassembly {
 pub fn run_matter_200_light_burst_with_config(
     config: crate::medium::RailBugConfig,
 ) -> MatterBurstReport {
+    run_matter_burst_internal(MatterBurstParams {
+        config,
+        cycles: 50,
+        enable_no_ack_retry_backoff: true,
+        ack_timeout_us: None,
+        peer_busy_bulb_idx: None,
+        peer_busy_duration_us: 0,
+    })
+}
+
+fn run_matter_burst_internal(params: MatterBurstParams) -> MatterBurstReport {
+    let config = params.config;
     use std::collections::{HashMap, VecDeque};
 
     use ieee802154_core::aes_ccm::{Aes128, SecurityLevel};
@@ -3345,6 +3389,7 @@ pub fn run_matter_200_light_burst_with_config(
     let mut rcp = MultipanRcp::new(hal);
     rcp.set_rcp_ack_wait(true);
     rcp.set_stream_raw_ot_metadata(Iid::Thread, true);
+    rcp.set_no_ack_retry_backoff_enabled(params.enable_no_ack_retry_backoff);
 
     let mut bridge: DualCdcBridge<4096, 4096, 512> = DualCdcBridge::new();
     bridge.on_control_line_state(HostPort::Thread, true, true);
@@ -3367,7 +3412,7 @@ pub fn run_matter_200_light_burst_with_config(
 
     // 4 Hallway Thread/Matter bulbs (0x2001..=0x2004).
     const HALLWAY_BULBS: usize = 4;
-    const CYCLES: u16 = 50;
+    let cycles: u16 = params.cycles;
     let bulb_exts: [u64; HALLWAY_BULBS] = [
         0x1122_3344_5566_0001,
         0x1122_3344_5566_0002,
@@ -3486,6 +3531,10 @@ pub fn run_matter_200_light_burst_with_config(
     // Ensure OT metadata stays enabled after init.
     rcp.set_stream_raw_ot_metadata(Iid::Thread, true);
     rcp.set_rcp_ack_wait(true);
+    rcp.set_no_ack_retry_backoff_enabled(params.enable_no_ack_retry_backoff);
+    if let Some(ack_timeout_us) = params.ack_timeout_us {
+        rcp.set_ack_timeout_us(ack_timeout_us);
+    }
 
     // Event scheduling state.
     let mut scheduled_device_tx: BinaryHeap<Reverse<ScheduledDeviceTx>> = BinaryHeap::new();
@@ -3589,9 +3638,10 @@ pub fn run_matter_200_light_burst_with_config(
 
     let mut last_zb_tick_us: u64 = 0;
     let mut rcp_poll_ready_us: u64 = 0;
+    let mut bulb_busy_until_us: Option<u64> = None;
 
-    // Run 50 cycles of 4-bulb Hallway bursts + interleaved 6LoWPAN + MLE + Zigbee + SEDs.
-    for cycle in 0..CYCLES {
+    // Run `cycles` of 4-bulb Hallway bursts + interleaved 6LoWPAN + MLE + Zigbee + SEDs.
+    for cycle in 0..cycles {
         let cycle_start_us = medium.borrow().now_us().max(10_000);
         medium.borrow_mut().advance_to(cycle_start_us);
 
@@ -4265,6 +4315,18 @@ pub fn run_matter_200_light_burst_with_config(
                                 .borrow()
                                 .can_node_receive(nid, SHARED_CHANNEL, &frame)
                             {
+                                if params.peer_busy_bulb_idx == Some(b_idx)
+                                    && params.peer_busy_duration_us > 0
+                                {
+                                    let busy_until = *bulb_busy_until_us.get_or_insert(
+                                        frame
+                                            .tx_end_us
+                                            .saturating_add(params.peer_busy_duration_us),
+                                    );
+                                    if frame.tx_end_us < busy_until {
+                                        continue;
+                                    }
+                                }
                                 if let Ok(pt) = decrypt_parsed_thread_frame(
                                     &frame.bytes,
                                     &parsed,
@@ -4948,12 +5010,15 @@ pub fn run_matter_200_light_burst_with_config(
 
     let light_on_ops: u64 = bulb_on_transitions.iter().sum();
     let light_off_ops: u64 = bulb_off_transitions.iter().sum();
-    // Final state convergence: all 4 Hallway bulbs must end OFF after 50 ON/OFF cycles,
-    // and all 4 Zigbee bulbs must converge to the last Zigbee command state (cycle 48 -> target_on = true).
+    // Final state convergence: all 4 Hallway bulbs must end OFF after `cycles` ON/OFF cycles,
+    // and all 4 Zigbee bulbs must converge to the last Zigbee command state.
+    let expected_light_ops = u64::from(cycles) * (HALLWAY_BULBS as u64);
+    let last_zb_cycle = (cycles.saturating_sub(1) / 2) * 2;
+    let expected_zb_on = (last_zb_cycle / 2).is_multiple_of(2);
     let final_state_converged = bulb_on.iter().all(|&on| !on)
-        && zb_bulbs.iter().all(|b| b.on)
-        && light_on_ops == 200
-        && light_off_ops == 200;
+        && zb_bulbs.iter().all(|b| b.on == expected_zb_on)
+        && light_on_ops == expected_light_ops
+        && light_off_ops == expected_light_ops;
 
     rpc_latencies_us.sort_unstable();
     let p50_latency_us = if rpc_latencies_us.is_empty() {
@@ -6027,6 +6092,51 @@ mod tests {
             seen_coord_fcs.len() >= expected_min_frames,
             "expected at least {expected_min_frames} unique coordinator FCs, saw {}",
             seen_coord_fcs.len()
+        );
+    }
+
+    #[test]
+    fn test_matter_4bulb_15ms_peer_busy_without_retry_backoff_stalls_mrp() {
+        let report = run_matter_4bulb_peer_busy_burst(15_000, false);
+        assert!(
+            report.tx_err_no_ack >= 1,
+            "without NO_ACK retry backoff, 15 ms peer-busy must exhaust MAC retries (tx_err_no_ack={})",
+            report.tx_err_no_ack
+        );
+        assert!(
+            report.mrp_retransmissions >= 1,
+            "without NO_ACK retry backoff, 15 ms peer-busy must trigger Matter MRP retransmission (mrp_retransmissions={})",
+            report.mrp_retransmissions
+        );
+        assert!(
+            report.max_4bulb_spread_us >= 2_000_000,
+            "without NO_ACK retry backoff, 15 ms peer-busy must hit >=2000 ms Matter MRP stall (max_4bulb_spread_us={})",
+            report.max_4bulb_spread_us
+        );
+    }
+
+    #[test]
+    fn test_matter_4bulb_15ms_peer_busy_with_retry_backoff_zero_mrp_stall() {
+        let report = run_matter_4bulb_peer_busy_burst(15_000, true);
+        assert_eq!(
+            report.tx_err_no_ack, 0,
+            "with NO_ACK retry backoff, 15 ms peer-busy must recover within 3 MAC retries"
+        );
+        assert_eq!(
+            report.mrp_retransmissions, 0,
+            "with NO_ACK retry backoff, 15 ms peer-busy must incur 0 Matter MRP retransmissions"
+        );
+        assert!(
+            report.max_4bulb_spread_us < 45_000,
+            "with NO_ACK retry backoff, 4-bulb spread must stay <45 ms (max_4bulb_spread_us={})",
+            report.max_4bulb_spread_us
+        );
+        assert_eq!(report.radio_tx_timeouts, 0);
+        assert_eq!(report.unmatched_tid_count, 0);
+        assert_eq!(report.spinel_failure_count, 0);
+        assert!(
+            report.final_state_converged,
+            "all 4 hallway bulbs and Zigbee bulbs must converge cleanly"
         );
     }
 }

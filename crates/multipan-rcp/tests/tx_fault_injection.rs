@@ -1198,3 +1198,310 @@ fn exhaustive_256_frame_fault_injection_no_lost_status() {
     );
     assert!(ledger.max_latency_us < MAX_ALLOWED_TX_LATENCY_US);
 }
+
+#[test]
+fn fault_5_no_ack_retry_backoff_survives_15ms_peer_busy_window() {
+    const START_US: u64 = 100_000;
+    const PEER_BUSY_WINDOW_US: u64 = 15_000;
+
+    let run_scenario = |backoff_enabled: bool| -> (u8, u64, u64) {
+        let mut rcp = MultipanRcp::new(FaultInjectingRailHal::new(START_US));
+        rcp.hal_mut().default_tx_duration_us = 1_000;
+        rcp.set_ack_timeout_us(2_000);
+        rcp.set_no_ack_retry_backoff_enabled(backoff_enabled);
+        configure_pan(
+            &mut rcp,
+            Iid::Thread,
+            THREAD_PAN_ID,
+            THREAD_SHORT_ADDR,
+            THREAD_EXT_ADDR,
+            15,
+        );
+        let mut ledger = TxLedger::new();
+
+        let thread_unicast = build_data_psdu(
+            FrameVersion::Ieee2015,
+            true,
+            0xA5,
+            THREAD_PAN_ID,
+            THREAD_PEER_SHORT,
+            THREAD_SHORT_ADDR,
+            b"busy-peer-15ms",
+        );
+        assert!(
+            submit_stream_raw_tx(&mut rcp, &mut ledger, Iid::Thread, 1, &thread_unicast, 3)
+                .is_none()
+        );
+
+        let peer_ready_at = START_US + PEER_BUSY_WINDOW_US;
+        let mut final_status = None;
+        let mut elapsed_us = 0u64;
+
+        for _ in 0..400 {
+            let done = RailTickDriver::tick(&mut rcp, &mut ledger);
+            if let Some(d) = done
+                .into_iter()
+                .find(|d| d.iid == Iid::Thread && d.tid == 1)
+            {
+                final_status = Some(d.status);
+                elapsed_us = rcp.hal().now_us().saturating_sub(START_US);
+                break;
+            }
+
+            // Once the 15 ms peer busy window ends and the TX is on-air awaiting its Enh-Ack,
+            // the peer responds with a genuine IEEE 802.15.4-2015 Enh-Ack.
+            let now = rcp.hal().now_us();
+            if now >= peer_ready_at
+                && rcp.has_pending_ack_wait()
+                && rcp.hal().in_flight_hw_tx.is_none()
+            {
+                let enh_ack = build_enh_ack(0xA5, THREAD_PAN_ID, THREAD_SHORT_ADDR);
+                let _ = rcp.on_frame_received(&enh_ack, now);
+                let done = RailTickDriver::tick(&mut rcp, &mut ledger);
+                if let Some(d) = done
+                    .into_iter()
+                    .find(|d| d.iid == Iid::Thread && d.tid == 1)
+                {
+                    final_status = Some(d.status);
+                    elapsed_us = rcp.hal().now_us().saturating_sub(START_US);
+                    break;
+                }
+            }
+
+            rcp.hal_mut().advance_us(250);
+        }
+
+        ledger.assert_all_accounted_for();
+        (
+            final_status.expect("Thread TX must reach terminal status"),
+            elapsed_us,
+            rcp.hal().tx_launches,
+        )
+    };
+
+    // Negative control: with NO_ACK retry backoff disabled, all 3 retries burn out in < 15 ms
+    // and emit SPINEL_STATUS_NO_ACK before the peer wakes up.
+    let (status_off, elapsed_off, launches_off) = run_scenario(false);
+    assert_eq!(status_off, SPINEL_STATUS_NO_ACK);
+    assert_eq!(launches_off, 4);
+    assert!(
+        elapsed_off < PEER_BUSY_WINDOW_US,
+        "backoff=false should burn out all 3 retries in < 15 ms, took {elapsed_off} us"
+    );
+
+    // Production default: with NO_ACK retry backoff enabled, retries outlive the 15 ms window
+    // and complete SPINEL_STATUS_OK in < 35 ms.
+    let (status_on, elapsed_on, launches_on) = run_scenario(true);
+    assert_eq!(status_on, SPINEL_STATUS_OK);
+    assert_eq!(launches_on, 4);
+    assert!(
+        (PEER_BUSY_WINDOW_US..35_000).contains(&elapsed_on),
+        "backoff=true should outlive 15 ms window and complete < 35 ms, took {elapsed_on} us"
+    );
+}
+
+#[test]
+fn fault_6_cross_pan_zigbee_transmits_immediately_during_thread_no_ack_backoff() {
+    let mut rcp = MultipanRcp::new(FaultInjectingRailHal::new(10_000));
+    rcp.hal_mut().default_tx_duration_us = 800;
+    rcp.set_ack_timeout_us(2_000);
+    configure_pan(
+        &mut rcp,
+        Iid::Thread,
+        THREAD_PAN_ID,
+        THREAD_SHORT_ADDR,
+        THREAD_EXT_ADDR,
+        15,
+    );
+    configure_pan(
+        &mut rcp,
+        Iid::Zigbee,
+        ZIGBEE_PAN_ID,
+        ZIGBEE_SHORT_ADDR,
+        ZIGBEE_EXT_ADDR,
+        15,
+    );
+    let mut ledger = TxLedger::new();
+
+    let thread_unicast = build_data_psdu(
+        FrameVersion::Ieee2015,
+        true,
+        0xB1,
+        THREAD_PAN_ID,
+        THREAD_PEER_SHORT,
+        THREAD_SHORT_ADDR,
+        b"th-backoff-yield",
+    );
+    let zigbee_unicast = build_data_psdu(
+        FrameVersion::Ieee2006,
+        true,
+        0xC2,
+        ZIGBEE_PAN_ID,
+        ZIGBEE_PEER_SHORT,
+        ZIGBEE_SHORT_ADDR,
+        b"zb-during-backoff",
+    );
+
+    // Launch Thread attempt 1 (800 us TX) and let its ACK timeout expire so it enters NO_ACK backoff.
+    rcp.hal_mut().async_outcomes.push_back((800, Ok(())));
+    assert!(
+        submit_stream_raw_tx(&mut rcp, &mut ledger, Iid::Thread, 1, &thread_unicast, 2).is_none()
+    );
+    let _ = RailTickDriver::tick(&mut rcp, &mut ledger);
+    assert_eq!(rcp.hal().tx_launches, 1);
+
+    rcp.hal_mut().advance_us(1_000);
+    let _ = RailTickDriver::tick(&mut rcp, &mut ledger); // TX_PACKET_SENT -> arms PendingAckWait
+    assert!(rcp.has_pending_ack_wait());
+
+    // Expire Thread's ACK timeout -> Thread enters NO_ACK backoff (>= 1_024 us).
+    rcp.hal_mut().advance_us(2_500);
+    let d_timeout = RailTickDriver::tick(&mut rcp, &mut ledger);
+    assert!(d_timeout.is_empty());
+    assert!(
+        !rcp.has_pending_ack_wait(),
+        "Thread must be waiting in NO_ACK backoff, not PendingAckWait"
+    );
+    assert_eq!(
+        rcp.hal().tx_launches,
+        1,
+        "Thread retry must NOT launch immediately before backoff expires"
+    );
+
+    // While Thread is in NO_ACK backoff, submit a Zigbee frame (400 us TX + Imm-Ack) and prove
+    // it launches and completes SPINEL_STATUS_OK before Thread's retry fires.
+    rcp.hal_mut().async_outcomes.push_back((400, Ok(())));
+    assert!(
+        submit_stream_raw_tx(&mut rcp, &mut ledger, Iid::Zigbee, 2, &zigbee_unicast, 0).is_none()
+    );
+    let _ = RailTickDriver::tick(&mut rcp, &mut ledger);
+    assert_eq!(
+        rcp.hal().tx_launches,
+        2,
+        "Zigbee must launch immediately during Thread NO_ACK backoff"
+    );
+
+    // Complete Zigbee TX + Imm-Ack at +500 us (still strictly inside Thread's >= 1_024 us backoff).
+    rcp.hal_mut().advance_us(500);
+    let _ = RailTickDriver::tick(&mut rcp, &mut ledger); // Zigbee TX_PACKET_SENT -> PendingAckWait
+    let zb_ack = build_imm_ack(0xC2);
+    let now = rcp.hal().now_us();
+    let _ = rcp.on_frame_received(&zb_ack, now);
+    let d_zb = RailTickDriver::tick(&mut rcp, &mut ledger);
+    assert_eq!(d_zb.len(), 1);
+    assert_eq!(d_zb[0].iid, Iid::Zigbee);
+    assert_eq!(d_zb[0].tid, 2);
+    assert_eq!(d_zb[0].status, SPINEL_STATUS_OK);
+    assert!(
+        ledger.is_in_flight(Iid::Thread, 1),
+        "Thread retry must still be pending while Zigbee completes"
+    );
+    assert_eq!(
+        rcp.hal().tx_launches,
+        2,
+        "Thread retry must still be in backoff at +500 us"
+    );
+
+    // Advance past Thread's [1_024..2_047] us backoff window so Thread's retry launches cleanly.
+    let mut thread_retried = false;
+    for _ in 0..20 {
+        rcp.hal_mut().advance_us(200);
+        let _ = RailTickDriver::tick(&mut rcp, &mut ledger);
+        if rcp.hal().tx_launches == 3 {
+            thread_retried = true;
+            break;
+        }
+    }
+    assert!(
+        thread_retried,
+        "Thread retry must launch promptly once NO_ACK backoff expires"
+    );
+
+    // Complete Thread retry TX and deliver its genuine 2015 Enh-Ack -> SPINEL_STATUS_OK.
+    rcp.hal_mut().advance_us(1_000);
+    let _ = RailTickDriver::tick(&mut rcp, &mut ledger); // TX_PACKET_SENT -> PendingAckWait
+    let th_ack = build_enh_ack(0xB1, THREAD_PAN_ID, THREAD_SHORT_ADDR);
+    let now = rcp.hal().now_us();
+    let _ = rcp.on_frame_received(&th_ack, now);
+    let d_th = RailTickDriver::tick(&mut rcp, &mut ledger);
+    assert_eq!(d_th.len(), 1);
+    assert_eq!(d_th[0].iid, Iid::Thread);
+    assert_eq!(d_th[0].tid, 1);
+    assert_eq!(d_th[0].status, SPINEL_STATUS_OK);
+
+    ledger.assert_all_accounted_for();
+}
+
+#[test]
+fn fault_7_zigbee_2006_imm_ack_never_matches_thread_2015_pending_ack_wait() {
+    let mut rcp = MultipanRcp::new(FaultInjectingRailHal::new(10_000));
+    configure_pan(
+        &mut rcp,
+        Iid::Thread,
+        THREAD_PAN_ID,
+        THREAD_SHORT_ADDR,
+        THREAD_EXT_ADDR,
+        15,
+    );
+    configure_pan(
+        &mut rcp,
+        Iid::Zigbee,
+        ZIGBEE_PAN_ID,
+        ZIGBEE_SHORT_ADDR,
+        ZIGBEE_EXT_ADDR,
+        15,
+    );
+    let mut ledger = TxLedger::new();
+
+    const SHARED_SEQ: u8 = 0x55;
+    let thread_2015 = build_data_psdu(
+        FrameVersion::Ieee2015,
+        true,
+        SHARED_SEQ,
+        THREAD_PAN_ID,
+        THREAD_PEER_SHORT,
+        THREAD_SHORT_ADDR,
+        b"th-2015-enh-ack",
+    );
+
+    rcp.hal_mut().async_outcomes.push_back((1_000, Ok(())));
+    assert!(submit_stream_raw_tx(&mut rcp, &mut ledger, Iid::Thread, 1, &thread_2015, 1).is_none());
+
+    // Launch Thread 2015 TX and advance to TX_PACKET_SENT -> PendingAckWait armed.
+    let _ = RailTickDriver::tick(&mut rcp, &mut ledger);
+    assert_eq!(rcp.hal().tx_launches, 1);
+    rcp.hal_mut().advance_us(1_500);
+    let _ = RailTickDriver::tick(&mut rcp, &mut ledger);
+    assert!(rcp.has_pending_ack_wait());
+
+    // Inject a concurrent Zigbee 2006 addressless Imm-Ack with the exact same sequence number.
+    let zigbee_imm_ack = build_imm_ack(SHARED_SEQ);
+    let now = rcp.hal().now_us();
+    let _ = rcp.on_frame_received(&zigbee_imm_ack, now);
+
+    // The 2006 Imm-Ack MUST NOT match or abort Thread's 2015 PendingAckWait!
+    let d_spurious = RailTickDriver::tick(&mut rcp, &mut ledger);
+    assert!(
+        d_spurious.is_empty(),
+        "Zigbee 2006 Imm-Ack must NEVER fake SPINEL_STATUS_OK for a Thread 2015 TX"
+    );
+    assert!(
+        rcp.has_pending_ack_wait(),
+        "Thread 2015 PendingAckWait must remain active after stray 2006 Imm-Ack"
+    );
+    assert!(ledger.is_in_flight(Iid::Thread, 1));
+
+    // Now deliver the genuine IEEE 802.15.4-2015 Enh-Ack -> completes SPINEL_STATUS_OK.
+    rcp.hal_mut().advance_us(500);
+    let thread_enh_ack = build_enh_ack(SHARED_SEQ, THREAD_PAN_ID, THREAD_SHORT_ADDR);
+    let now = rcp.hal().now_us();
+    let _ = rcp.on_frame_received(&thread_enh_ack, now);
+    let d_ok = RailTickDriver::tick(&mut rcp, &mut ledger);
+    assert_eq!(d_ok.len(), 1);
+    assert_eq!(d_ok[0].iid, Iid::Thread);
+    assert_eq!(d_ok[0].tid, 1);
+    assert_eq!(d_ok[0].status, SPINEL_STATUS_OK);
+    assert!(!rcp.has_pending_ack_wait());
+
+    ledger.assert_all_accounted_for();
+}

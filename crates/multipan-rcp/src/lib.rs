@@ -3766,8 +3766,21 @@ mod tests {
         // AckReq=1 frame arms PendingAckWait; TX-done is emitted once matching ACK arrives.
         assert!(written.is_none());
         let tx_seq = rcp.hal().tx_log[0].frame[2];
-        let ack = ieee802154_core::frame::build_imm_ack(tx_seq, false);
-        let _ = rcp.on_frame_received(&ack, 51_000);
+        let mut ack_buf = [0u8; 64];
+        let ack_len = ieee802154_core::frame::build_enh_ack(
+            &ieee802154_core::frame::EnhAckParams {
+                seq_num: Some(tx_seq),
+                frame_pending: false,
+                dst_pan_id: Some(0xB18F),
+                dst_addr: Addr::Extended(src_ext),
+                csl_ie: None,
+                security: None,
+                payload: &[],
+            },
+            &mut ack_buf,
+        )
+        .unwrap();
+        let _ = rcp.on_frame_received(&ack_buf[..ack_len], 51_000);
         let (done_outcome, done_written) = rcp.poll_tx_with_spinel(&mut tx_done);
         assert_eq!(
             done_outcome,
@@ -4397,10 +4410,23 @@ mod tests {
                 )
                 .expect("TX frame must decrypt under expected rotation key");
                 assert_eq!(decrypted.as_slice(), plaintext);
-                // Complete PendingAckWait with matching ACK and drain TX-done before next TX.
-                let ack = ieee802154_core::frame::build_imm_ack(tx_seq, false);
+                // Complete PendingAckWait with matching 2015 Enh-Ack and drain TX-done before next TX.
+                let mut ack_buf = [0u8; 64];
+                let ack_len = ieee802154_core::frame::build_enh_ack(
+                    &ieee802154_core::frame::EnhAckParams {
+                        seq_num: Some(tx_seq),
+                        frame_pending: false,
+                        dst_pan_id: Some(pan_id),
+                        dst_addr: Addr::Extended(coord_ext),
+                        csl_ie: None,
+                        security: None,
+                        payload: &[],
+                    },
+                    &mut ack_buf,
+                )
+                .unwrap();
                 let ack_ts = rcp.hal().now_us() + 1_000;
-                let _ = rcp.on_frame_received(&ack, ack_ts);
+                let _ = rcp.on_frame_received(&ack_buf[..ack_len], ack_ts);
                 let (_, ack_done) = rcp.poll_tx_with_spinel(&mut tx_done);
                 assert!(ack_done.is_some());
                 // Advance mock clock past active TX airtime before next TX.
@@ -8359,8 +8385,19 @@ mod tests {
         assert!(w0.is_none());
         assert_eq!(rcp.hal().tx_log.len(), 1);
 
-        // Timeout 1 -> triggers retry #1 (attempt 2 of 3).
+        // Timeout 1 -> arms jittered retry backoff, then triggers retry #1 (attempt 2 of 3).
         rcp.hal_mut().now_us += DEFAULT_ACK_TIMEOUT_US + 5_000;
+        let (wait1, w1_wait) = rcp.poll_tx_with_spinel(&mut tx_done);
+        let tx_time1 = match wait1 {
+            TxPollOutcome::ScheduledWait {
+                iid: Iid::Thread,
+                tx_time_us,
+            } => tx_time_us,
+            other => panic!("expected ScheduledWait after ACK timeout 1, got {other:?}"),
+        };
+        assert!(w1_wait.is_none());
+        assert_eq!(rcp.hal().tx_log.len(), 1);
+        rcp.hal_mut().now_us = tx_time1;
         let (out1, w1) = rcp.poll_tx_with_spinel(&mut tx_done);
         assert_eq!(
             out1,
@@ -8372,8 +8409,19 @@ mod tests {
         assert!(w1.is_none());
         assert_eq!(rcp.hal().tx_log.len(), 2);
 
-        // Timeout 2 -> triggers retry #2 (attempt 3 of 3).
+        // Timeout 2 -> arms jittered retry backoff, then triggers retry #2 (attempt 3 of 3).
         rcp.hal_mut().now_us += DEFAULT_ACK_TIMEOUT_US + 5_000;
+        let (wait2, w2_wait) = rcp.poll_tx_with_spinel(&mut tx_done);
+        let tx_time2 = match wait2 {
+            TxPollOutcome::ScheduledWait {
+                iid: Iid::Thread,
+                tx_time_us,
+            } => tx_time_us,
+            other => panic!("expected ScheduledWait after ACK timeout 2, got {other:?}"),
+        };
+        assert!(w2_wait.is_none());
+        assert_eq!(rcp.hal().tx_log.len(), 2);
+        rcp.hal_mut().now_us = tx_time2;
         let (out2, w2) = rcp.poll_tx_with_spinel(&mut tx_done);
         assert_eq!(
             out2,

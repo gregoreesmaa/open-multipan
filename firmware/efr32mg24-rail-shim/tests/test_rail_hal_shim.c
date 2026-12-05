@@ -78,6 +78,7 @@ static RAIL_ScheduleTxConfig_t mock_last_sched_tx_cfg;
 static int mock_reset_fifo_calls = 0;
 static int mock_write_tx_fifo_calls = 0;
 static int mock_start_tx_calls = 0;
+static RAIL_Status_t mock_start_tx_ret = RAIL_STATUS_NO_ERROR;
 static int mock_start_sched_tx_calls = 0;
 static RAIL_Status_t mock_start_sched_tx_ret = RAIL_STATUS_NO_ERROR;
 static int mock_start_csma_tx_calls = 0;
@@ -123,6 +124,7 @@ static size_t cb_rx_last_len = 0u;
 static uint64_t cb_rx_last_end_us = 0u;
 static bool cb_rx_in_progress_inside_cb = true;
 static int cb_rx_abort_calls = 0;
+static int cb_rx_abort_atomic_depth = -1;
 
 /* SIM-02: NVIC priority tracking + opt-in CSMA/PROTIMER preemption simulation.
  * Disabled by default (`mock_csma_sim_enabled = false`) so existing tests run
@@ -252,6 +254,7 @@ static void reset_mocks(void)
     mock_reset_fifo_calls = 0;
     mock_write_tx_fifo_calls = 0;
     mock_start_tx_calls = 0;
+    mock_start_tx_ret = RAIL_STATUS_NO_ERROR;
     mock_start_sched_tx_calls = 0;
     mock_start_sched_tx_ret = RAIL_STATUS_NO_ERROR;
     mock_start_csma_tx_calls = 0;
@@ -297,6 +300,7 @@ static void reset_mocks(void)
     cb_rx_last_end_us = 0u;
     cb_rx_in_progress_inside_cb = true;
     cb_rx_abort_calls = 0;
+    cb_rx_abort_atomic_depth = -1;
 
     reset_nvic_and_csma_mocks();
 }
@@ -494,7 +498,7 @@ RAIL_Status_t RAIL_StartTx(RAIL_Handle_t handle, uint16_t channel, RAIL_TxOption
     (void)options;
     (void)schedulerInfo;
     mock_start_tx_calls++;
-    return RAIL_STATUS_NO_ERROR;
+    return mock_start_tx_ret;
 }
 
 RAIL_Status_t RAIL_StartScheduledTx(
@@ -745,6 +749,7 @@ static void on_test_rx_abort(void *ctx)
 {
     (void)ctx;
     cb_rx_abort_calls++;
+    cb_rx_abort_atomic_depth = mock_atomic_depth;
 }
 
 static rail_hal_rx_callbacks_t make_test_callbacks(void)
@@ -939,24 +944,29 @@ static void test_e_scheduled_tx_deadline_and_wraparound_guards(void)
     const rail_hal_csma_t nocca = { .max_backoffs = 0u, .min_be = 0u, .max_be = 0u, .cca_enabled = false };
     uint64_t now = rail_hal_now_us();
 
-    /* Past deadline for ACK TX beyond 300 us late-ACK grace window -> TX_DEADLINE_MISSED. */
-    assert(rail_hal_transmit_at(now - 300u, frame, sizeof(frame)) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
-    assert(rail_hal_transmit_at(now - 301u, frame, sizeof(frame)) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
+    /* Past deadline for ACK TX beyond 320 us late-ACK grace window (512 us > 500 us) -> TX_DEADLINE_MISSED. */
+    assert(rail_hal_transmit_at(now - 320u, frame, sizeof(frame)) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
+    assert(rail_hal_transmit_at(now - 321u, frame, sizeof(frame)) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
 
-    /* Past/tight deadline for ACK TX within 300 us grace window -> immediate fallback (RAIL_StartTx). */
+    /* Past/tight deadline for ACK TX within 320 us grace window -> immediate fallback (RAIL_StartTx). */
     int start_tx_before = mock_start_tx_calls;
-    assert(rail_hal_transmit_at(now - 1u, frame, sizeof(frame)) == RAIL_HAL_OK);
+    assert(rail_hal_transmit_at(now - 319u, frame, sizeof(frame)) == RAIL_HAL_OK);
     assert(mock_start_tx_calls == start_tx_before + 1);
     assert(g_ack_tx_in_flight == true && g_host_tx_in_flight == false);
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
 
-    assert(rail_hal_transmit_at(now, frame, sizeof(frame)) == RAIL_HAL_OK);
+    assert(rail_hal_transmit_at(now - 1u, frame, sizeof(frame)) == RAIL_HAL_OK);
     assert(mock_start_tx_calls == start_tx_before + 2);
     assert(g_ack_tx_in_flight == true && g_host_tx_in_flight == false);
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
 
-    assert(rail_hal_transmit_at(now + RAIL_HAL_MIN_SCHEDULE_LEAD_US - 1u, frame, sizeof(frame)) == RAIL_HAL_OK);
+    assert(rail_hal_transmit_at(now, frame, sizeof(frame)) == RAIL_HAL_OK);
     assert(mock_start_tx_calls == start_tx_before + 3);
+    assert(g_ack_tx_in_flight == true && g_host_tx_in_flight == false);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    assert(rail_hal_transmit_at(now + RAIL_HAL_MIN_SCHEDULE_LEAD_US - 1u, frame, sizeof(frame)) == RAIL_HAL_OK);
+    assert(mock_start_tx_calls == start_tx_before + 4);
     assert(g_ack_tx_in_flight == true && g_host_tx_in_flight == false);
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
 
@@ -2119,6 +2129,67 @@ static void test_y_diag_counters_preempt_late_fallback_and_rx_watchdog(void)
     printf("[PASS] test_y_diag_counters_preempt_late_fallback_and_rx_watchdog\n");
 }
 
+static void test_z_ack_fallback_320us_ignore_abort_clear_and_rx_watchdog_callback(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 8) == RAIL_HAL_OK);
+
+    const uint8_t frame[12] = { 0x61, 0x88, 0x01, 0x34, 0x12, 0xFF, 0xFF, 0x01, 0x02, 0x00, 0x00, 0x00 };
+    const uint8_t ack[5] = { 0x02, 0x00, 0x01, 0x00, 0x00 };
+    const rail_hal_csma_t csma = { .max_backoffs = 4u, .min_be = 3u, .max_be = 5u, .cca_enabled = true };
+
+    /* 1. 320 us immediate ACK fallback window covers 500 us (> 492 us, up to 511 us). */
+    mock_time_us = 20000u;
+    assert(rail_hal_transmit_at(20000u - 308u, ack, sizeof(ack)) == RAIL_HAL_OK); /* 192 + 308 = 500 us */
+    assert(g_ack_tx_in_flight == true);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(g_ack_tx_in_flight == false);
+    assert(rail_hal_transmit_at(20000u - 320u, ack, sizeof(ack)) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
+
+    /* 2. If both RAIL_StartScheduledTx and its immediate RAIL_StartTx fallback fail after
+     *    preempting a paused CSMA host TX, g_ignore_next_tx_abort MUST be cleared (no leak). */
+    mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    assert(g_host_tx_in_flight == true);
+    mock_start_sched_tx_ret = RAIL_STATUS_SCHED_ERROR;
+    mock_start_tx_ret = RAIL_STATUS_INVALID_STATE;
+    assert(rail_hal_transmit_at(20000u + 192u, ack, sizeof(ack)) == RAIL_HAL_ERR_RADIO_BUSY);
+    assert(g_ack_tx_in_flight == false);
+    assert(g_ignore_next_tx_abort == false);
+    assert(g_tx_poll_state == RAIL_HAL_TX_COMPLETE_PREEMPTED);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_PREEMPTED);
+    mock_start_sched_tx_ret = RAIL_STATUS_NO_ERROR;
+    mock_start_tx_ret = RAIL_STATUS_NO_ERROR;
+
+    /* 3. Stuck-RX 5 ms watchdog in rail_hal_poll_tx_complete_ex(false) runs even when
+     *    completely idle (g_cal_needed == false, no TX in flight) and invokes on_rx_abort
+     *    OUTSIDE CORE_ENTER_ATOMIC() so Rust RX_IN_PROGRESS cannot wedge. */
+    mock_time_us = 40000u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    assert(g_rx_in_progress == true);
+    assert(g_cal_needed == false);
+    assert(g_host_tx_in_flight == false);
+    assert(g_ack_tx_in_flight == false);
+
+    /* At exact 5000 us boundary: fast-path skips atomic, RX stays in progress, no abort callback. */
+    int aborts_before = cb_rx_abort_calls;
+    mock_time_us = (RAIL_Time_t)(g_rx_start_us + 5000ULL);
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_IN_FLIGHT);
+    assert(g_rx_in_progress == true);
+    assert(cb_rx_abort_calls == aborts_before);
+
+    /* At 5001 us: watchdog resets g_rx_in_progress and invokes on_rx_abort outside atomic. */
+    mock_time_us = (RAIL_Time_t)(g_rx_start_us + 5001ULL);
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_IN_FLIGHT);
+    assert(g_rx_in_progress == false);
+    assert(cb_rx_abort_calls == aborts_before + 1);
+    assert(cb_rx_abort_atomic_depth == 0);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_z_ack_fallback_320us_ignore_abort_clear_and_rx_watchdog_callback\n");
+}
+
 int main(void)
 {
     test_a_init_configures_pa_and_tx_power();
@@ -2146,6 +2217,7 @@ int main(void)
     test_w_250_back_to_back_tx_rx_bursts_zero_watchdog_zero_flattening();
     test_x_cca_rssi_rx_deferral_5ms_and_256_cycles();
     test_y_diag_counters_preempt_late_fallback_and_rx_watchdog();
-    printf("ALL 25 C99 REGRESSION TESTS PASSED\n");
+    test_z_ack_fallback_320us_ignore_abort_clear_and_rx_watchdog_callback();
+    printf("ALL 26 C99 REGRESSION TESTS PASSED\n");
     return 0;
 }

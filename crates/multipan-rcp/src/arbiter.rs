@@ -80,6 +80,8 @@ pub struct TxRequest {
     pub csma_retries: u8,
     /// Maximum hardware CCA retries before reporting `ChannelAccessFailure`.
     pub max_csma_retries: u8,
+    /// Number of MAC frame retransmissions (`NO_ACK`) already consumed by this frame.
+    pub frame_retries: u8,
     /// Maximum MAC frame retransmissions on `NO_ACK` (`StreamRawTxMeta::max_frame_retries`).
     pub max_frame_retries: u8,
     /// Whether CSMA-CA / CCA is enabled for this transmission (`true` by default).
@@ -104,6 +106,7 @@ impl TxRequest {
         len: 0,
         csma_retries: 0,
         max_csma_retries: DEFAULT_MAX_CSMA_RETRIES,
+        frame_retries: 0,
         max_frame_retries: 0,
         csma_ca_enabled: true,
         header_updated: false,
@@ -138,6 +141,7 @@ impl TxRequest {
             len: raw_frame.len() as u8,
             csma_retries: 0,
             max_csma_retries: DEFAULT_MAX_CSMA_RETRIES,
+            frame_retries: 0,
             max_frame_retries: 0,
             csma_ca_enabled: true,
             header_updated: false,
@@ -211,6 +215,7 @@ impl PartialEq for TxRequest {
             && self.backoff_until_us == other.backoff_until_us
             && self.csma_retries == other.csma_retries
             && self.max_csma_retries == other.max_csma_retries
+            && self.frame_retries == other.frame_retries
             && self.max_frame_retries == other.max_frame_retries
             && self.csma_ca_enabled == other.csma_ca_enabled
             && self.header_updated == other.header_updated
@@ -359,6 +364,7 @@ impl<const N: usize> BoundedTxQueue<N> {
         slot.len = raw_frame.len() as u8;
         slot.csma_retries = 0;
         slot.max_csma_retries = max_csma_retries;
+        slot.frame_retries = 0;
         slot.max_frame_retries = max_frame_retries;
         slot.csma_ca_enabled = csma_ca_enabled;
         slot.header_updated = header_updated;
@@ -1071,6 +1077,41 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     #[inline]
     pub fn on_cca_failure(&mut self, req: TxRequest) -> CcaFailureOutcome {
         self.on_cca_failure_at(req, 0)
+    }
+
+    /// Re-queues a frame after a `NO_ACK` timeout at timestamp `now_us`, applying capped
+    /// exponential random backoff (`[1..2]`, `[2..4]`, `[4..8]` ms) when `backoff_enabled`
+    /// is `true` so retries survive transient peer busy windows and allow the sibling PAN
+    /// to transmit during the backoff gap.
+    ///
+    /// Also demotes `TxPriority::High` retries to `TxPriority::Normal` (when `thread_normal`
+    /// has capacity) so a `NO_ACK` retry can never head-of-line shadow a scheduled CSL frame
+    /// in `thread_high`.
+    pub fn on_no_ack_retry_at(
+        &mut self,
+        mut req: TxRequest,
+        now_us: u64,
+        backoff_enabled: bool,
+    ) -> Result<u8, ArbiterError> {
+        req.frame_retries = req.frame_retries.saturating_add(1);
+        req.csma_retries = 0;
+        req.has_tx_time = false;
+        req.tx_time_us = 0;
+        if backoff_enabled {
+            let shift = (req.frame_retries - 1).min(2); // 0, 1, 2 -> [1..2], [2..4], [4..8] ms
+            let half_us = 1_024u64 << shift; // 1024, 2048, 4096 us
+            let jitter_us = (self.next_rand() as u64) & (half_us - 1);
+            let backoff_until = now_us.saturating_add(half_us + jitter_us);
+            req.backoff_until_us = backoff_until;
+            self.backoff_until_us = backoff_until;
+        } else {
+            req.backoff_until_us = 0;
+        }
+        if req.priority == TxPriority::High && self.thread_normal.len() < QCAP {
+            req.priority = TxPriority::Normal;
+        }
+        self.requeue_front(req)?;
+        Ok(req.frame_retries)
     }
 
     /// Polls the arbiter at hardware timestamp `now_us` for the next scheduling decision.
@@ -1927,6 +1968,101 @@ mod tests {
             // Drain the requeued frame so the next iteration starts cleanly.
             now = arb.backoff_until_us();
             assert!(matches!(arb.poll_next(now), ArbiterDecision::Transmit(_)));
+        }
+    }
+
+    #[test]
+    fn tx_request_size_unchanged_with_frame_retries() {
+        // `frame_retries: u8` fits in existing trailing padding of `TxRequest` (160 bytes).
+        assert_eq!(core::mem::size_of::<TxRequest>(), 160);
+    }
+
+    #[test]
+    fn no_ack_retry_backoff_ranges_demotion_and_disable() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        let frame = [0x61u8; 20];
+        let mut req =
+            TxRequest::new(Iid::Thread, TxPriority::High, &frame, Some(5_000), 3).unwrap();
+        req.csma_retries = 2;
+        req.max_frame_retries = 4;
+
+        let expected_ranges: [(u64, u64); 4] = [
+            (1_024, 2_047), // retry 1 -> shift 0
+            (2_048, 4_095), // retry 2 -> shift 1
+            (4_096, 8_191), // retry 3 -> shift 2
+            (4_096, 8_191), // retry 4 -> capped at shift 2
+        ];
+
+        let mut now = 10_000u64;
+        for (idx, &(min_us, max_us)) in expected_ranges.iter().enumerate() {
+            let expected_retry = (idx + 1) as u8;
+            let got_retry = arb.on_no_ack_retry_at(req, now, true).unwrap();
+            assert_eq!(got_retry, expected_retry);
+
+            let backoff_until = arb.backoff_until_us();
+            let delay = backoff_until - now;
+            assert!(
+                (min_us..=max_us).contains(&delay),
+                "retry {expected_retry}: delay {delay} us outside [{min_us}..={max_us}]"
+            );
+
+            // While in backoff, arbiter reports ScheduledWait and does not transmit early.
+            assert_eq!(
+                arb.poll_next(backoff_until - 1),
+                ArbiterDecision::ScheduledWait {
+                    iid: Iid::Thread,
+                    tx_time_us: backoff_until,
+                }
+            );
+
+            // At `backoff_until`, frame is dispatched with reset CSMA/tx_time and High->Normal demotion.
+            req = match arb.poll_next(backoff_until) {
+                ArbiterDecision::Transmit(r) => r,
+                other => panic!("retry {expected_retry}: expected Transmit, got {other:?}"),
+            };
+            assert_eq!(req.frame_retries, expected_retry);
+            assert_eq!(req.csma_retries, 0);
+            assert!(!req.has_tx_time);
+            assert_eq!(req.tx_time_us, 0);
+            assert_eq!(req.priority, TxPriority::Normal);
+            now = backoff_until;
+        }
+
+        // Verify High->Normal demotion prevents HoL-shadowing a scheduled CSL frame in `thread_high`.
+        let mut arb_csl: TxArbiter<4> = TxArbiter::new();
+        let high_retry =
+            TxRequest::new(Iid::Thread, TxPriority::High, &frame, Some(20_000), 4).unwrap();
+        // Scheduled CSL frame due at t = 21_000.
+        arb_csl
+            .enqueue_raw(Iid::Thread, TxPriority::High, &frame, Some(21_000), 5)
+            .unwrap();
+        // Retry enters backoff at t = 20_500 (earliest retry >= 21_524 > 21_000) and demotes to Normal.
+        arb_csl
+            .on_no_ack_retry_at(high_retry, 20_500, true)
+            .unwrap();
+        // At t = 21_000, the scheduled CSL frame in `thread_high` MUST transmit immediately.
+        match arb_csl.poll_next(21_000) {
+            ArbiterDecision::Transmit(r) => {
+                assert_eq!(r.tid, 5);
+                assert_eq!(r.priority, TxPriority::High);
+            }
+            other => panic!("expected scheduled CSL frame (tid=5) to transmit, got {other:?}"),
+        }
+
+        // Verify `backoff_enabled = false` sets `backoff_until_us = 0` and dispatches immediately.
+        let mut arb_nobackoff: TxArbiter<4> = TxArbiter::new();
+        let req_nb = TxRequest::new(Iid::Thread, TxPriority::Normal, &frame, None, 6).unwrap();
+        assert_eq!(
+            arb_nobackoff.on_no_ack_retry_at(req_nb, 30_000, false),
+            Ok(1)
+        );
+        match arb_nobackoff.poll_next(30_000) {
+            ArbiterDecision::Transmit(r) => {
+                assert_eq!(r.tid, 6);
+                assert_eq!(r.frame_retries, 1);
+                assert_eq!(r.backoff_until_us, 0);
+            }
+            other => panic!("expected immediate Transmit with backoff disabled, got {other:?}"),
         }
     }
 }

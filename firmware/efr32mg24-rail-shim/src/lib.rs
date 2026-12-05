@@ -714,6 +714,7 @@ static UART_TX_RING: SyncCell<ByteRing<UART_TX_RING_CAP>> = SyncCell::new(ByteRi
 static UART_TX_NON_EMPTY: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_ACK_WAIT: AtomicBool = AtomicBool::new(false);
 static TX_POLL_NEEDED: AtomicBool = AtomicBool::new(false);
+static RX_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 /// Executes `f` inside a nested-safe Cortex-M33 PRIMASK interrupt critical section.
 #[inline]
@@ -801,6 +802,7 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
             UART_TX_NON_EMPTY.store(false, Ordering::Release);
             HAS_PENDING_ACK_WAIT.store(false, Ordering::Release);
             TX_POLL_NEEDED.store(false, Ordering::Release);
+            RX_IN_PROGRESS.store(false, Ordering::Release);
             LAST_TX_POLL.store(RailHalTxPoll::InFlight as u8, Ordering::Release);
 
             let rcp_slot = RCP_STATE.get();
@@ -845,7 +847,7 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
     });
 
     let callbacks = RailHalRxCallbacks {
-        on_rx_frame_start: None,
+        on_rx_frame_start: Some(open_multipan_on_rx_frame_start),
         on_header_prefix: Some(open_multipan_on_header_prefix),
         on_frame_received: Some(open_multipan_on_frame_received),
         on_rx_abort: Some(open_multipan_on_rx_abort),
@@ -983,12 +985,15 @@ pub extern "C" fn open_multipan_rcp_tick() {
     }
 
     // Lock-free calibration gate: updated under PRIMASK on every `pending_ack_wait`
-    // transition so idle ticks avoid a `PRIMASK` toggle.
-    let allow_cal = !HAS_PENDING_ACK_WAIT.load(Ordering::Acquire);
+    // transition so idle ticks avoid a `PRIMASK` toggle. Also suppress calibration
+    // whenever `TX_POLL_NEEDED` is armed so `RAIL_Calibrate` never fires mid-burst.
+    let allow_cal =
+        !HAS_PENDING_ACK_WAIT.load(Ordering::Acquire) && !TX_POLL_NEEDED.load(Ordering::Acquire);
 
     // Service deferred radio TX-completion state and pending RAIL calibrations
     // (`RAIL_EVENT_CAL_NEEDED`) in thread mode with IRQs enabled (never inside
-    // the radio ISR or PRIMASK critical section), gated on `!has_pending_ack_wait()`.
+    // the radio ISR or PRIMASK critical section), gated on `!has_pending_ack_wait()`
+    // and `!TX_POLL_NEEDED`.
     // Found on real ZBT-2 hardware (2026-12-05): Only load a new completion into
     // `LAST_TX_POLL` if the previous slot was already consumed (`InFlight`), and
     // run up to 2 `poll_tx_with_spinel` passes so an early `pending_tx_done` drain
@@ -1011,6 +1016,15 @@ pub extern "C" fn open_multipan_rcp_tick() {
         return;
     }
 
+    // Avoid pulsing `PRIMASK` in a tight spin-loop while an incoming packet is
+    // actively being received (SYNC1..EOF) and we are not waiting for an ACK:
+    // `open_multipan_on_frame_received` / `open_multipan_on_rx_abort` (including
+    // the C shim's 5 ms stuck-RX watchdog invoked from `rail_hal_poll_tx_complete_ex`)
+    // will clear `RX_IN_PROGRESS` while keeping `TX_POLL_NEEDED` armed.
+    if RX_IN_PROGRESS.load(Ordering::Acquire) && !HAS_PENDING_ACK_WAIT.load(Ordering::Acquire) {
+        return;
+    }
+
     let mut spinel_buf = [0u8; MAX_SPINEL_PACKET_LEN];
     for _ in 0..2 {
         let maybe_len = with_critical_section(|| {
@@ -1027,8 +1041,13 @@ pub extern "C" fn open_multipan_rcp_tick() {
             }
             let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
             let (outcome, maybe_len) = rcp.poll_tx_with_spinel(&mut spinel_buf);
-            HAS_PENDING_ACK_WAIT.store(rcp.has_pending_ack_wait(), Ordering::Release);
-            if matches!(outcome, TxPollOutcome::Idle) && maybe_len.is_none() {
+            let ack_wait = rcp.has_pending_ack_wait();
+            HAS_PENDING_ACK_WAIT.store(ack_wait, Ordering::Release);
+            if matches!(outcome, TxPollOutcome::Idle)
+                && maybe_len.is_none()
+                && rcp.arbiter().total_pending() == 0
+                && !ack_wait
+            {
                 TX_POLL_NEEDED.store(false, Ordering::Release);
             }
             maybe_len
@@ -1050,16 +1069,15 @@ pub extern "C" fn open_multipan_rcp_tick() {
 /// hold PRIMASK when accessing `RCP_STATE`, so no `cpsid i` is needed here
 /// (avoiding global IRQ blackout on EUSART0 LDMA).
 #[no_mangle]
+#[cfg_attr(target_arch = "arm", link_section = "text_application_ram")]
 pub unsafe extern "C" fn open_multipan_on_rx_frame_start(_ctx: *mut c_void) {
-    compiler_fence(Ordering::SeqCst);
     if !RCP_INITIALIZED.load(Ordering::Acquire) {
         return;
     }
-    // SAFETY: `RCP_INITIALIZED` is true; RAIL IRQs are non-reentrant and
-    // thread-mode callers hold PRIMASK while accessing `RCP_STATE`.
-    let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-    rcp.hal_mut().on_rx_frame_start();
-    compiler_fence(Ordering::SeqCst);
+    RX_IN_PROGRESS.store(true, Ordering::Release);
+    // SAFETY: `rail_hal_on_rx_frame_start` is an ISR-safe lifecycle hook that does
+    // not touch `RCP_STATE`, avoiding any `PRIMASK` toggle or aliasing risk.
+    unsafe { rail_hal_on_rx_frame_start() };
 }
 
 /// RAIL ISR callback for `RAIL_EVENT_RX_FIFO_ALMOST_FULL` (`BCMATCH` pre-EOF trigger).
@@ -1116,6 +1134,7 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
     rssi_dbm: i8,
     lqi: u8,
 ) {
+    RX_IN_PROGRESS.store(false, Ordering::Release);
     if psdu.is_null() || psdu_len == 0 {
         return;
     }
@@ -1152,6 +1171,7 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
 /// hold PRIMASK when accessing `RCP_STATE`, so no `cpsid i` is needed here.
 #[no_mangle]
 pub unsafe extern "C" fn open_multipan_on_rx_abort(_ctx: *mut c_void) {
+    RX_IN_PROGRESS.store(false, Ordering::Release);
     with_critical_section(|| {
         if !RCP_INITIALIZED.load(Ordering::Acquire) {
             return;
@@ -2092,6 +2112,12 @@ mod preemption_watermark_tests {
         assert!(TX_POLL_NEEDED.load(Ordering::Acquire));
 
         // Tick 3 drains pending_tx_done (pass 0) and reaches Idle (pass 1) -> TX_POLL_NEEDED = false.
+        // Because TX_POLL_NEEDED was still armed on entry, allow_cal stays false during Tick 3.
+        open_multipan_rcp_tick();
+        assert!(!LAST_ALLOW_CAL.load(Ordering::Acquire));
+        assert!(!TX_POLL_NEEDED.load(Ordering::Acquire));
+
+        // Tick 4 (fully idle) re-enables calibration.
         open_multipan_rcp_tick();
         assert!(LAST_ALLOW_CAL.load(Ordering::Acquire));
         assert!(!TX_POLL_NEEDED.load(Ordering::Acquire));
@@ -2199,5 +2225,221 @@ mod preemption_watermark_tests {
         assert_eq!(ring.pop_slice(&mut all), 14);
         assert_eq!(all, [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]);
         assert_eq!(ring.free_space(), 16);
+    }
+
+    #[test]
+    fn no_ack_retry_backoff_keeps_tx_poll_needed_armed_until_wakeup() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_mock_state();
+        setup_thread_pan_for_tx_tests();
+
+        // Part 1: Deterministic backoff/delayed TX (TxPollOutcome::Idle with arbiter.total_pending() > 0)
+        // must keep TX_POLL_NEEDED armed and allow_cal == false across intermediate ticks until wakeup.
+        let now0 = MOCK_NOW_US.load(Ordering::Acquire);
+        let delayed_psdu = build_unsecured_tx_psdu(0x31, false);
+        let delayed_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 10_000,
+            tx_delay_base_time_us: now0 as u32,
+        };
+        let mut raw_payload = [0u8; MAX_SPINEL_PACKET_LEN];
+        let plen = encode_stream_raw_tx(&delayed_psdu, &delayed_meta, &mut raw_payload).unwrap();
+        let delayed_hdlc = encode_spinel_hdlc(
+            Iid::Thread,
+            6,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &raw_payload[..plen],
+        );
+        feed_hdlc(&delayed_hdlc);
+        assert!(TX_POLL_NEEDED.load(Ordering::Acquire));
+
+        // Intermediate ticks before wakeup: arbiter returns Idle, but total_pending() == 1 ->
+        // TX_POLL_NEEDED MUST stay true and allow_cal MUST stay false.
+        for _ in 0..4 {
+            MOCK_NOW_US.fetch_add(1_000, Ordering::AcqRel);
+            open_multipan_rcp_tick();
+            assert!(
+                TX_POLL_NEEDED.load(Ordering::Acquire),
+                "TX_POLL_NEEDED must stay armed while a delayed/backed-off TX is queued"
+            );
+            assert!(
+                !LAST_ALLOW_CAL.load(Ordering::Acquire),
+                "allow_cal must stay false while TX_POLL_NEEDED is armed"
+            );
+            assert_eq!(HOST_TX_LAUNCHED.load(Ordering::Acquire), 0);
+        }
+
+        // Advance past tx_delay_us with ZERO new UART/ISR events -> frame launches cleanly.
+        MOCK_NOW_US.fetch_add(7_000, Ordering::AcqRel);
+        open_multipan_rcp_tick();
+        assert_eq!(HOST_TX_LAUNCHED.load(Ordering::Acquire), 1);
+        open_multipan_rcp_tick();
+        assert!(!TX_POLL_NEEDED.load(Ordering::Acquire));
+
+        let mut cap = UartCapture::new();
+        cap.drain_all_irregular();
+        assert_eq!(cap.hdlc_errors, 0);
+        assert_eq!(
+            cap.last_status_frames,
+            std::vec![(Iid::Thread, 6, SPINEL_STATUS_OK)]
+        );
+        cap.last_status_frames.clear();
+
+        // Part 2: PendingAckWait timeout + max_frame_retries=1 -> TX_POLL_NEEDED stays armed
+        // and allow_cal stays false across all intermediate ticks until attempt 2 launches
+        // with ZERO new UART or ISR events.
+        let seq = 0x5Au8;
+        let retry_psdu = build_unsecured_tx_psdu(seq, true);
+        let retry_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 1,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let plen2 = encode_stream_raw_tx(&retry_psdu, &retry_meta, &mut raw_payload).unwrap();
+        let retry_hdlc = encode_spinel_hdlc(
+            Iid::Thread,
+            7,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &raw_payload[..plen2],
+        );
+        feed_hdlc(&retry_hdlc);
+        assert!(TX_POLL_NEEDED.load(Ordering::Acquire));
+
+        // Tick 1 launches attempt 1; Tick 2 polls CompleteOk and arms ACK timeout.
+        open_multipan_rcp_tick();
+        assert_eq!(HOST_TX_LAUNCHED.load(Ordering::Acquire), 2);
+        assert!(HAS_PENDING_ACK_WAIT.load(Ordering::Acquire));
+        open_multipan_rcp_tick();
+        assert!(!LAST_ALLOW_CAL.load(Ordering::Acquire));
+        assert!(HAS_PENDING_ACK_WAIT.load(Ordering::Acquire));
+        assert!(TX_POLL_NEEDED.load(Ordering::Acquire));
+
+        // Advance past DEFAULT_ACK_TIMEOUT_US (4_000 us) with NO incoming ACK -> PendingAckWait expires.
+        MOCK_NOW_US.fetch_add(4_500, Ordering::AcqRel);
+        open_multipan_rcp_tick();
+        assert!(
+            TX_POLL_NEEDED.load(Ordering::Acquire),
+            "TX_POLL_NEEDED must remain armed after NO_ACK timeout while retry is pending/backed-off"
+        );
+        assert!(!LAST_ALLOW_CAL.load(Ordering::Acquire));
+
+        // Step clock forward in 500 us increments with zero UART/ISR events until attempt 2 launches.
+        let mut ticks = 0usize;
+        while HOST_TX_LAUNCHED.load(Ordering::Acquire) < 3 && ticks < 100 {
+            assert!(
+                TX_POLL_NEEDED.load(Ordering::Acquire),
+                "TX_POLL_NEEDED dropped prematurely during NO_ACK retry backoff (tick {ticks})"
+            );
+            MOCK_NOW_US.fetch_add(500, Ordering::AcqRel);
+            open_multipan_rcp_tick();
+            assert!(
+                !LAST_ALLOW_CAL.load(Ordering::Acquire),
+                "allow_cal must remain false while NO_ACK retry backoff is active"
+            );
+            ticks += 1;
+        }
+        assert_eq!(
+            HOST_TX_LAUNCHED.load(Ordering::Acquire),
+            3,
+            "attempt 2 must launch autonomously on wakeup with zero new UART/ISR events"
+        );
+        assert!(HAS_PENDING_ACK_WAIT.load(Ordering::Acquire));
+        assert!(TX_POLL_NEEDED.load(Ordering::Acquire));
+
+        // Poll attempt 2 CompleteOk, then deliver matching Imm-Ack via ISR.
+        open_multipan_rcp_tick();
+        let ack = build_imm_ack_psdu(seq);
+        let now_ack = MOCK_NOW_US.fetch_add(300, Ordering::AcqRel);
+        // SAFETY: `ack` is a valid PSDU slice.
+        unsafe {
+            open_multipan_on_frame_received(
+                ptr::null_mut(),
+                ack.as_ptr(),
+                ack.len(),
+                now_ack + 300,
+                -52,
+                225,
+            );
+        }
+        open_multipan_rcp_tick();
+        assert!(!TX_POLL_NEEDED.load(Ordering::Acquire));
+        // Next idle tick re-enables calibration.
+        open_multipan_rcp_tick();
+        assert!(LAST_ALLOW_CAL.load(Ordering::Acquire));
+
+        cap.drain_all_irregular();
+        assert_eq!(cap.hdlc_errors, 0);
+        assert_eq!(
+            cap.last_status_frames,
+            std::vec![(Iid::Thread, 7, SPINEL_STATUS_OK)]
+        );
+    }
+
+    #[test]
+    fn rx_in_progress_defers_tick_until_eof_or_abort() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_mock_state();
+        setup_thread_pan_for_tx_tests();
+
+        let psdu = build_unsecured_tx_psdu(0x63, false);
+        let meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut raw_payload = [0u8; MAX_SPINEL_PACKET_LEN];
+        let plen = encode_stream_raw_tx(&psdu, &meta, &mut raw_payload).unwrap();
+        let tx_hdlc = encode_spinel_hdlc(
+            Iid::Thread,
+            8,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &raw_payload[..plen],
+        );
+        feed_hdlc(&tx_hdlc);
+        assert!(TX_POLL_NEEDED.load(Ordering::Acquire));
+
+        // Simulate SYNC1_DETECT -> RX_IN_PROGRESS becomes true.
+        // SAFETY: Null ctx is accepted by `open_multipan_on_rx_frame_start`.
+        unsafe { open_multipan_on_rx_frame_start(ptr::null_mut()) };
+        assert!(RX_IN_PROGRESS.load(Ordering::Acquire));
+
+        // Tick while RX is in progress (and no ACK wait): skips critical section / TX launch,
+        // keeps TX_POLL_NEEDED armed and allow_cal == false.
+        open_multipan_rcp_tick();
+        assert_eq!(HOST_TX_LAUNCHED.load(Ordering::Acquire), 0);
+        assert!(TX_POLL_NEEDED.load(Ordering::Acquire));
+        assert!(!LAST_ALLOW_CAL.load(Ordering::Acquire));
+
+        // RX abort (or 5 ms stuck-RX watchdog callback) clears RX_IN_PROGRESS.
+        // SAFETY: Null ctx is accepted by `open_multipan_on_rx_abort`.
+        unsafe { open_multipan_on_rx_abort(ptr::null_mut()) };
+        assert!(!RX_IN_PROGRESS.load(Ordering::Acquire));
+
+        // Next tick immediately launches the queued host TX.
+        open_multipan_rcp_tick();
+        assert_eq!(HOST_TX_LAUNCHED.load(Ordering::Acquire), 1);
+        open_multipan_rcp_tick();
+        assert!(!TX_POLL_NEEDED.load(Ordering::Acquire));
     }
 }

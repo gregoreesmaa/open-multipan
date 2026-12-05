@@ -934,6 +934,7 @@ pub struct MultipanRcp<H: RadioHal, C: KeyedAes128Cipher = Aes128> {
     pending_ack_valid: bool,
     pending_hdr_cache: PendingHeaderCache,
     rcp_ack_wait: bool,
+    no_ack_retry_backoff_enabled: bool,
     ack_timeout_us: u64,
     last_tx_seq_num: Option<u8>,
     active_tx_req: Option<TxRequest>,
@@ -971,6 +972,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             pending_ack_valid: false,
             pending_hdr_cache: PendingHeaderCache::EMPTY,
             rcp_ack_wait: true,
+            no_ack_retry_backoff_enabled: true,
             ack_timeout_us: DEFAULT_ACK_TIMEOUT_US,
             last_tx_seq_num: None,
             active_tx_req: None,
@@ -1020,6 +1022,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             core::ptr::addr_of_mut!((*dst).pending_ack_valid).write(false);
             core::ptr::addr_of_mut!((*dst).pending_hdr_cache).write(PendingHeaderCache::EMPTY);
             core::ptr::addr_of_mut!((*dst).rcp_ack_wait).write(true);
+            core::ptr::addr_of_mut!((*dst).no_ack_retry_backoff_enabled).write(true);
             core::ptr::addr_of_mut!((*dst).ack_timeout_us).write(DEFAULT_ACK_TIMEOUT_US);
             core::ptr::addr_of_mut!((*dst).last_tx_seq_num).write(None);
             core::ptr::addr_of_mut!((*dst).active_tx_req).write(None);
@@ -1107,6 +1110,20 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             self.pending_ack_wait = None;
             self.pending_tx_done = None;
         }
+    }
+
+    /// Returns whether exponential random backoff is enabled on `NO_ACK` frame retries
+    /// (default `true`).
+    #[inline]
+    pub const fn no_ack_retry_backoff_enabled(&self) -> bool {
+        self.no_ack_retry_backoff_enabled
+    }
+
+    /// Enables or disables exponential random backoff on `NO_ACK` frame retries
+    /// (default `true`).
+    #[inline]
+    pub fn set_no_ack_retry_backoff_enabled(&mut self, enabled: bool) {
+        self.no_ack_retry_backoff_enabled = enabled;
     }
 
     /// Returns the configured post-TX ACK wait timeout in microseconds.
@@ -2283,14 +2300,14 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             if wait.retries_remaining > 0 {
                 let mut retry_req = wait.tx_req;
                 retry_req.max_frame_retries = wait.retries_remaining - 1;
-                retry_req.csma_retries = 0;
-                retry_req.has_tx_time = false;
-                retry_req.tx_time_us = 0;
-                retry_req.backoff_until_us = 0;
                 // Found on real ZBT-2 hardware (2026-12-05): Never silently drop
                 // `retry_req` if the queue is full — emit `SPINEL_STATUS_NO_ACK`
                 // so OTBR never stalls into a 2 s `radio tx timeout` -> `RCP recovery`.
-                if self.arbiter.requeue_front(retry_req).is_err() {
+                if self
+                    .arbiter
+                    .on_no_ack_retry_at(retry_req, now, self.no_ack_retry_backoff_enabled)
+                    .is_err()
+                {
                     self.last_tx_header_updated = wait.header_updated;
                     self.last_tx_key_id = wait.tx_key_id;
                     self.last_tx_frame_counter = wait.tx_frame_counter;
@@ -2385,6 +2402,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     #[inline]
     fn ack_matches_pending_wait(&self, prefix: &HeaderPrefix, wait: &PendingAckWait) -> bool {
         if prefix.fcf.frame_type != FrameType::Ack {
+            return false;
+        }
+        // IEEE 802.15.4-2015 frames require a 2015 Enh-Ack; reject addressless 2003/2006
+        // Imm-Acks so a concurrent Zigbee Imm-Ack on the same channel with a 1/256 matching
+        // `seq_num` can never abort an in-flight Thread 2015 TX and fake `SPINEL_STATUS_OK`.
+        if wait.tx_req.is_2015_frame() && prefix.fcf.frame_version != FrameVersion::Ieee2015 {
             return false;
         }
         if prefix.seq_num != wait.seq_num {

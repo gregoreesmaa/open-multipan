@@ -77,7 +77,11 @@ static volatile uint32_t g_diag_enh_ack_preempt_count = 0u;
 static volatile uint32_t g_diag_enh_ack_late_fallback_count = 0u;
 static volatile uint32_t g_diag_rx_watchdog_reset_count = 0u;
 
-#define RAIL_HAL_ACK_TX_WATCHDOG_US  3000ULL
+#define RAIL_HAL_ACK_TX_WATCHDOG_US          3000ULL
+/* Immediate late-ACK fallback window beyond `tx_time_us` (rx_end_us + 192 + 320 = 512 us > 500 us)
+ * so `MultipanRcp::transmit_ack_with_fallback` (<= 500 us) always hits the ACK-classified
+ * `g_ack_tx_in_flight = true` path instead of falling back to host `transmit_immediate`. */
+#define RAIL_HAL_ACK_LATE_FALLBACK_WINDOW_US 320ULL
 /* Found on real ZBT-2 hardware (2026-12-05): Keep host TX watchdog (65 ms)
  * strictly below MultipanRcp's ASYNC_TX_PRE_CSMA_DEADLINE_US (80 ms) while
  * leaving ample headroom above worst-case 5-try IEEE 802.15.4 CSMA (~42 ms),
@@ -766,7 +770,7 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
         return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
     }
     if (tx_time_us <= now || (tx_time_us - now) < RAIL_HAL_MIN_SCHEDULE_LEAD_US) {
-        if (is_ack_tx && now < tx_time_us + 300ULL) {
+        if (is_ack_tx && now < tx_time_us + RAIL_HAL_ACK_LATE_FALLBACK_WINDOW_US) {
             ack_immediate_fallback = true;
         } else {
             CORE_EXIT_ATOMIC();
@@ -800,6 +804,7 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
     }
     rail_hal_status_t st = load_tx_fifo(frame, len);
     if (st != RAIL_HAL_OK) {
+        g_ignore_next_tx_abort = false;
         CORE_EXIT_ATOMIC();
         return st;
     }
@@ -818,7 +823,9 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
             RAIL_TX_OPTIONS_DEFAULT,
             &sched,
             NULL);
-        if (rst == RAIL_STATUS_SCHED_ERROR && is_ack_tx && now < tx_time_us + 300ULL) {
+        if (rst == RAIL_STATUS_SCHED_ERROR
+            && is_ack_tx
+            && now < tx_time_us + RAIL_HAL_ACK_LATE_FALLBACK_WINDOW_US) {
             g_diag_enh_ack_late_fallback_count++;
             rst = RAIL_StartTx(
                 g_rail_handle,
@@ -837,6 +844,8 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
             g_host_tx_deadline_us = tx_time_us + RAIL_HAL_HOST_TX_WATCHDOG_US;
             g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
         }
+    } else {
+        g_ignore_next_tx_abort = false;
     }
     CORE_EXIT_ATOMIC();
     if (rst == RAIL_STATUS_SCHED_ERROR) {
@@ -1015,11 +1024,17 @@ void rail_hal_on_rx_frame_end(void)
 rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
 {
 #ifdef EFR32MG24_GSDK_PRESENT
-    /* Lock-free fast-path: skip PRIMASK critical section when completely idle. */
+    /* Lock-free fast-path: skip PRIMASK critical section when completely idle
+     * (or during normal <5 ms active RX when no TX/cal work is pending). */
+    bool rx_watchdog_due = g_rx_in_progress
+        && g_rail_handle != NULL
+        && ((uint32_t)(RAIL_GetTime() - (uint32_t)g_rx_start_us)
+            > (uint32_t)RAIL_HAL_RX_IN_PROGRESS_WATCHDOG_US);
     if (g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT
         && !g_cal_needed
         && !g_ack_tx_in_flight
-        && !g_host_tx_in_flight) {
+        && !g_host_tx_in_flight
+        && !rx_watchdog_due) {
         return RAIL_HAL_TX_IN_FLIGHT;
     }
 
@@ -1028,9 +1043,11 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
     uint64_t now = rail_hal_now_us_locked();
     /* Anti-wedge watchdogs (Found on real ZBT-2 hardware 2026-12-05):
      * Never let a missed/swallowed RAIL TX event stall OTBR into a 2 s radio tx timeout. */
+    bool rx_watchdog_fired = false;
     if (g_rx_in_progress && (now - g_rx_start_us) > RAIL_HAL_RX_IN_PROGRESS_WATCHDOG_US) {
         g_rx_in_progress = false;
         g_diag_rx_watchdog_reset_count++;
+        rx_watchdog_fired = true;
     }
     if (g_ack_tx_in_flight && (now - g_ack_tx_started_us) > RAIL_HAL_ACK_TX_WATCHDOG_US) {
         g_ack_tx_in_flight = false;
@@ -1062,6 +1079,10 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
         && !g_host_tx_in_flight
         && ((rstate & RAIL_RF_STATE_TX) == 0u);
     CORE_EXIT_ATOMIC();
+
+    if (rx_watchdog_fired && g_callbacks.on_rx_abort != NULL) {
+        g_callbacks.on_rx_abort(g_callbacks.ctx);
+    }
 
     if (run_cal) {
         RAIL_Idle(g_rail_handle, RAIL_IDLE, true);
