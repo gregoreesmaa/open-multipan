@@ -721,7 +721,7 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
                 // SAFETY: `RCP_INITIALIZED` is true and PRIMASK critical section
                 // serializes access against RAIL radio ISRs.
                 let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-                rcp.handle_spinel_frame(spinel_frame).ok()
+                rcp.handle_spinel_frame(spinel_frame).ok().flatten()
             });
             if let Some(resp) = resp {
                 let mut hdlc_buf = [0u8; 2 * MAX_SPINEL_PACKET_LEN + 6];

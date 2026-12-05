@@ -32,6 +32,7 @@ pub use rcp::{
     CSL_DEFAULT_SAMPLE_WINDOW_US, MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN, NCP_VERSION_STRING,
     PHY_CHANNELS_24GHZ, RCP_API_VERSION, RCP_MIN_HOST_API_VERSION, RCP_RADIO_CAPS,
     SPINEL_CAP_802_15_4_2450MHZ_OQPSK, SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW,
+    SPINEL_CAP_RCP_API_VERSION, SPINEL_CAP_RCP_MIN_HOST_API_VERSION,
     SPINEL_INTERFACE_TYPE_802_15_4, SPINEL_RCP_API_VERSION, SPINEL_RESET_STACK,
     SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_FAILURE, SPINEL_STATUS_INVALID_ARGUMENT,
     SPINEL_STATUS_INVALID_STATE, SPINEL_STATUS_NOMEM, SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK,
@@ -459,7 +460,9 @@ mod tests {
         assert!(parsed.prefix.fcf.frame_pending);
         assert!(parsed.prefix.fcf.ie_present);
         assert_eq!(parsed.prefix.seq_num, Some(0x7B));
-        assert_eq!(parsed.prefix.dst_pan_id, Some(0xB18F));
+        // Incoming 2015 Ext+Ext frame omitted PAN IDs (`dst_pan_id=None, src_pan_id=None`),
+        // so Enh-Ack mirrors PAN ID absence per OpenThread `mac_frame.cpp:1028-1035`.
+        assert_eq!(parsed.prefix.dst_pan_id, None);
         assert_eq!(parsed.prefix.dst_addr, Addr::Extended(child_ext));
         assert_eq!(
             parsed.csl_ie,
@@ -638,6 +641,7 @@ mod tests {
         //    must NEVER reset sibling Thread!).
         let resp = rcp
             .handle_spinel_frame(&spinel_cmd(Iid::Zigbee, 5, SpinelCmd::Reset, None, &[]))
+            .unwrap()
             .unwrap();
         let decoded = decode_spinel_frame(resp.as_bytes()).unwrap();
         assert_eq!(decoded.header.iid, Iid::Zigbee);
@@ -670,6 +674,7 @@ mod tests {
                 None,
                 &[Iid::Thread as u8],
             ))
+            .unwrap()
             .unwrap();
         let decoded_cross = decode_spinel_frame(cross_resp.as_bytes()).unwrap();
         assert_eq!(decoded_cross.payload, &[SPINEL_STATUS_INVALID_ARGUMENT]);
@@ -705,6 +710,7 @@ mod tests {
                 None,
                 &[Iid::Zigbee as u8],
             ))
+            .unwrap()
             .unwrap();
         let decoded2 = decode_spinel_frame(resp2.as_bytes()).unwrap();
         assert_eq!(decoded2.header.iid, Iid::Zigbee);
@@ -731,6 +737,7 @@ mod tests {
                 Some(SpinelProp::ProtocolVersion),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(decode_spinel_frame(pv.as_bytes()).unwrap().payload, &[4, 3]);
 
@@ -742,6 +749,7 @@ mod tests {
                 Some(SpinelProp::Caps),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         assert!(!decode_spinel_frame(caps.as_bytes())
             .unwrap()
@@ -787,6 +795,7 @@ mod tests {
                 Some(SpinelProp::MaxChildren),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(decode_spinel_frame(mc.as_bytes()).unwrap().payload, &[64]);
 
@@ -1286,6 +1295,7 @@ mod tests {
                 Some(SpinelProp::MacCslWindowReserve),
                 &win_payload,
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(ok_resp.as_bytes()).unwrap().payload,
@@ -1301,6 +1311,7 @@ mod tests {
                 Some(SpinelProp::MacCslWindowReserve),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(clear_resp.as_bytes()).unwrap().payload,
@@ -1316,6 +1327,7 @@ mod tests {
                 Some(SpinelProp::MacCslWindowReserve),
                 &win_payload,
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(reserve_resp.as_bytes())
@@ -1876,6 +1888,7 @@ mod tests {
         // 1. Reset -> PropValueIs(LastStatus, [SPINEL_STATUS_RESET_SOFTWARE])
         let reset_resp = rcp
             .handle_spinel_frame(&spinel_cmd(Iid::Thread, 0, SpinelCmd::Reset, None, &[]))
+            .unwrap()
             .unwrap();
         let reset_dec = decode_spinel_frame(reset_resp.as_bytes()).unwrap();
         assert_eq!(reset_dec.cmd, SpinelCmd::PropValueIs);
@@ -1891,6 +1904,7 @@ mod tests {
                 Some(SpinelProp::ProtocolVersion),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(decode_spinel_frame(pv.as_bytes()).unwrap().payload, &[4, 3]);
 
@@ -1903,6 +1917,7 @@ mod tests {
                 Some(SpinelProp::InterfaceType),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(itype.as_bytes()).unwrap().payload,
@@ -1918,6 +1933,7 @@ mod tests {
                 Some(SpinelProp::NcpVersion),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(ncp_ver.as_bytes()).unwrap().payload,
@@ -1933,6 +1949,7 @@ mod tests {
                 Some(SpinelProp::RcpApiVersion),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(api_ver.as_bytes()).unwrap().payload,
@@ -1947,6 +1964,7 @@ mod tests {
                 Some(SpinelProp::RcpMinHostApiVersion),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(min_host.as_bytes()).unwrap().payload,
@@ -1962,6 +1980,7 @@ mod tests {
                 Some(SpinelProp::Caps),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         assert!(!decode_spinel_frame(caps.as_bytes())
             .unwrap()
@@ -1977,6 +1996,7 @@ mod tests {
                 Some(SpinelProp::PhyEnabled),
                 &[1],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(phy_set.as_bytes()).unwrap().payload,
@@ -1991,6 +2011,7 @@ mod tests {
                 Some(SpinelProp::MacPromiscuousMode),
                 &[2],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(prom_set.as_bytes()).unwrap().payload,
@@ -2005,6 +2026,7 @@ mod tests {
                 Some(SpinelProp::MacRawStreamEnabled),
                 &[1],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(raw_set.as_bytes()).unwrap().payload,
@@ -2021,6 +2043,7 @@ mod tests {
                 Some(SpinelProp::Unknown(0x3FFF)),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         let unk_dec = decode_spinel_frame(unk.as_bytes()).unwrap();
         assert_eq!(unk_dec.header.iid, Iid::Thread);
@@ -2080,10 +2103,14 @@ mod tests {
         let (rx_psdu, rx_meta) = decode_stream_raw_rx(sp.payload).unwrap();
         assert_eq!(rx_psdu, &raw[..len]);
         assert_eq!(rx_meta.channel, rcp.channel());
-        assert_eq!(rx_meta.timestamp_us, 55_000);
+        assert_eq!(
+            rx_meta.timestamp_us,
+            55_000u64 - (32u64 + (len as u64) * 32u64)
+        );
         assert_ne!(rx_meta.flags & SPINEL_MD_FLAG_ACKED_FP, 0);
 
-        // 2. TX PROP_STREAM_RAW with ot_metadata = true decodes StreamRawTxMeta and schedules TX
+        // 2. TX PROP_STREAM_RAW with ot_metadata = true decodes StreamRawTxMeta, schedules TX,
+        //    and returns `Ok(None)` (deferred async TX-done `LastStatus` from `poll_tx_with_spinel`).
         let tx_meta = StreamRawTxMeta {
             channel: 15,
             max_csma_backoffs: 4,
@@ -2106,9 +2133,9 @@ mod tests {
                 &tx_payload[..tx_n],
             ))
             .unwrap();
-        assert_eq!(
-            decode_spinel_frame(set_resp.as_bytes()).unwrap().payload,
-            &[SPINEL_STATUS_OK]
+        assert!(
+            set_resp.is_none(),
+            "ot_meta StreamRaw TX must defer LastStatus reply to poll_tx_with_spinel"
         );
         rcp.hal_mut().now_us = 70_000;
         assert_eq!(
@@ -2494,6 +2521,7 @@ mod tests {
                 Some(SpinelProp::HwAddr),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         let hw_dec = decode_spinel_frame(hw_resp.as_bytes()).unwrap();
         assert_eq!(hw_dec.prop, Some(SpinelProp::HwAddr));
@@ -2513,6 +2541,7 @@ mod tests {
                 Some(SpinelProp::Mac154Laddr),
                 &laddr_eui.to_be_bytes(),
             ))
+            .unwrap()
             .unwrap();
         let set_dec = decode_spinel_frame(set_resp.as_bytes()).unwrap();
         assert_eq!(set_dec.prop, Some(SpinelProp::Mac154Laddr));
@@ -2530,6 +2559,7 @@ mod tests {
                 Some(SpinelProp::Mac154Laddr),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         let get_dec = decode_spinel_frame(get_resp.as_bytes()).unwrap();
         assert_eq!(get_dec.payload, &laddr_eui.to_be_bytes());
@@ -2545,6 +2575,7 @@ mod tests {
                 Some(SpinelProp::Caps),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         let prop_caps_dec = decode_spinel_frame(prop_caps_resp.as_bytes()).unwrap();
         assert_eq!(prop_caps_dec.prop, Some(SpinelProp::Caps));
@@ -2560,6 +2591,8 @@ mod tests {
             vec![
                 SPINEL_CAP_802_15_4_2450MHZ_OQPSK,
                 SPINEL_CAP_CONFIG_RADIO,
+                SPINEL_CAP_RCP_API_VERSION,
+                SPINEL_CAP_RCP_MIN_HOST_API_VERSION,
                 SPINEL_CAP_MAC_RAW,
             ]
         );
@@ -2574,6 +2607,7 @@ mod tests {
                 Some(SpinelProp::RadioCaps),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         let caps_dec = decode_spinel_frame(caps_resp.as_bytes()).unwrap();
         assert_eq!(caps_dec.prop, Some(SpinelProp::RadioCaps));
@@ -2632,6 +2666,7 @@ mod tests {
 
         let resp = rcp
             .handle_spinel_frame(&spinel_cmd(Iid::Thread, 9, SpinelCmd::Reset, None, &[]))
+            .unwrap()
             .unwrap();
         let dec = decode_spinel_frame(resp.as_bytes()).unwrap();
         assert_eq!(dec.header.iid, Iid::Thread);
@@ -2689,7 +2724,11 @@ mod tests {
         assert_eq!(dec.header.tid, 7);
         assert_eq!(dec.cmd, SpinelCmd::PropValueIs);
         assert_eq!(dec.prop, Some(SpinelProp::LastStatus));
-        assert_eq!(dec.payload, &[SPINEL_STATUS_OK, 0, 0]);
+        assert_eq!(&dec.payload[..3], &[SPINEL_STATUS_OK, 0, 0]);
+        assert_eq!(
+            dec.payload.len(),
+            3 + ieee802154_core::spinel::STREAM_RAW_RX_META_OVERHEAD
+        );
 
         // Also verify CCA failure exhaustion emits SPINEL_STATUS_CCA_FAILURE with matching IID/TID.
         rcp.hal_mut().now_us = 20_000;
@@ -2886,10 +2925,7 @@ mod tests {
                 &tx_payload[..n],
             ))
             .unwrap();
-        assert_eq!(
-            decode_spinel_frame(resp.as_bytes()).unwrap().payload,
-            &[SPINEL_STATUS_OK]
-        );
+        assert!(resp.is_none());
 
         assert_eq!(
             rcp.poll_tx(),
@@ -3328,6 +3364,7 @@ mod tests {
                 Some(SpinelProp::RcpMacKey),
                 &make_rcp_mac_key(5, &key_n),
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -3412,6 +3449,7 @@ mod tests {
                 Some(SpinelProp::RcpMacKey),
                 &make_rcp_mac_key(6, &key_n1),
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp2.as_bytes()).unwrap().payload,
@@ -3608,6 +3646,7 @@ mod tests {
                 Some(SpinelProp::RcpMacKey),
                 &key_payload,
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(key_resp.as_bytes()).unwrap().payload,
@@ -3677,10 +3716,7 @@ mod tests {
                 &spinel_payload[..sp_len],
             ))
             .unwrap();
-        assert_eq!(
-            decode_spinel_frame(set_resp.as_bytes()).unwrap().payload,
-            &[SPINEL_STATUS_OK]
-        );
+        assert!(set_resp.is_none());
         // Frame counter must have advanced monotonically from initial_fc -> initial_fc + 1.
         assert_eq!(
             rcp.pan_config(Iid::Thread).unwrap().frame_counter,
@@ -3817,10 +3853,7 @@ mod tests {
                 &spinel_payload[..sp_len],
             ))
             .unwrap();
-        assert_eq!(
-            decode_spinel_frame(set_resp.as_bytes()).unwrap().payload,
-            &[SPINEL_STATUS_OK]
-        );
+        assert!(set_resp.is_none());
         // Frame counter must NOT be touched when is_security_processed = true.
         assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 100);
 
@@ -3836,9 +3869,13 @@ mod tests {
         let n = written.expect("Transmitted must emit TX-done Spinel frame");
         let done_dec = decode_spinel_frame(&tx_done[..n]).unwrap();
         assert_eq!(
-            done_dec.payload,
+            &done_dec.payload[..3],
             &[SPINEL_STATUS_OK, 0, 0],
             "header_updated must be 0 when security was already processed"
+        );
+        assert_eq!(
+            done_dec.payload.len(),
+            3 + ieee802154_core::spinel::STREAM_RAW_RX_META_OVERHEAD
         );
         assert!(!rcp.last_tx_header_updated());
 
@@ -3973,10 +4010,7 @@ mod tests {
                 &spinel_payload[..sp_len],
             ))
             .unwrap();
-        assert_eq!(
-            decode_spinel_frame(set_resp.as_bytes()).unwrap().payload,
-            &[SPINEL_STATUS_OK]
-        );
+        assert!(set_resp.is_none());
 
         let mut tx_done = [0u8; 64];
         let (outcome, written) = rcp.poll_tx_with_spinel(&mut tx_done);
@@ -4147,6 +4181,7 @@ mod tests {
                     Some(SpinelProp::RcpMacKey),
                     &payload,
                 ))
+                .unwrap()
                 .unwrap();
             assert_eq!(
                 decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -4283,10 +4318,7 @@ mod tests {
                         &sp_buf[..sp_len],
                     ))
                     .unwrap();
-                assert_eq!(
-                    decode_spinel_frame(resp.as_bytes()).unwrap().payload,
-                    &[SPINEL_STATUS_OK]
-                );
+                assert!(resp.is_none());
 
                 let before_tx = rcp.hal().tx_log.len();
                 let mut tx_done = [0u8; 64];
@@ -4381,6 +4413,7 @@ mod tests {
                 Some(SpinelProp::StreamRaw),
                 &sp_bad[..sp_bad_len],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(bad_resp.as_bytes()).unwrap().payload,
@@ -4497,10 +4530,7 @@ mod tests {
                     &sp[..sp_len],
                 ))
                 .unwrap();
-            assert_eq!(
-                decode_spinel_frame(resp.as_bytes()).unwrap().payload,
-                &[SPINEL_STATUS_OK]
-            );
+            assert!(resp.is_none());
         };
 
         // 1. First secured TX succeeds with (key_id=5, fc=0x100) so stale state is non-zero.
@@ -4640,10 +4670,7 @@ mod tests {
                 &sp_th[..sp_th_len],
             ))
             .unwrap();
-        assert_eq!(
-            decode_spinel_frame(resp_th.as_bytes()).unwrap().payload,
-            &[SPINEL_STATUS_OK]
-        );
+        assert!(resp_th.is_none());
 
         // Enqueue a concurrent long (120-byte, ~4.84 ms airtime) immediate Zigbee frame that
         // would overrun Thread's 13_000 us scheduled CSL TX deadline if allowed to transmit at 10_000.
@@ -4658,6 +4685,7 @@ mod tests {
                 Some(SpinelProp::StreamRaw),
                 &zb_frame,
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp_zb.as_bytes()).unwrap().payload,
@@ -4809,10 +4837,7 @@ mod tests {
                 &sp_buf[..sp_len],
             ))
             .unwrap();
-        assert_eq!(
-            decode_spinel_frame(resp.as_bytes()).unwrap().payload,
-            &[SPINEL_STATUS_OK]
-        );
+        assert!(resp.is_none());
 
         // 16-byte buffer is >= 6 but < 6 + STREAM_RAW_RX_META_OVERHEAD + 5:
         // must return (Transmitted, None) and leave out_spinel completely untouched.
@@ -4887,6 +4912,7 @@ mod tests {
                 Some(SpinelProp::MacSecurityKey),
                 &key_payload,
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -4903,6 +4929,7 @@ mod tests {
                 Some(SpinelProp::RcpUpdateCslSampleTime),
                 &sample_time_u32.to_le_bytes(),
             ))
+            .unwrap()
             .unwrap();
         let dec = decode_spinel_frame(resp.as_bytes()).unwrap();
         assert_eq!(dec.prop, Some(SpinelProp::RcpUpdateCslSampleTime));
@@ -4923,6 +4950,7 @@ mod tests {
                 Some(SpinelProp::RcpEnableCsl),
                 &csl_period.to_le_bytes(),
             ))
+            .unwrap()
             .unwrap();
         let dec = decode_spinel_frame(resp.as_bytes()).unwrap();
         assert_eq!(dec.prop, Some(SpinelProp::RcpEnableCsl));
@@ -4938,6 +4966,7 @@ mod tests {
                 Some(SpinelProp::ThreadCslPeriod),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -4951,6 +4980,7 @@ mod tests {
                 Some(SpinelProp::ThreadCslTimeout),
                 &30u32.to_le_bytes(),
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -4964,6 +4994,7 @@ mod tests {
                 Some(SpinelProp::ThreadCslChannel),
                 &[15u8],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -4986,6 +5017,7 @@ mod tests {
                 Some(SpinelProp::MacRxAt),
                 &rx_at_payload,
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -5081,6 +5113,7 @@ mod tests {
                 Some(SpinelProp::StreamRaw),
                 &[0xCC; 100],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -5138,6 +5171,7 @@ mod tests {
                     Some(SpinelProp::MacRxAt),
                     &payload,
                 ))
+                .unwrap()
                 .unwrap();
             assert_eq!(
                 decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -5157,6 +5191,7 @@ mod tests {
                 Some(SpinelProp::StreamRaw),
                 &[0xCC; 100],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -5212,6 +5247,7 @@ mod tests {
                 Some(SpinelProp::RcpEnableCsl),
                 &payload,
             ))
+            .unwrap()
             .unwrap();
         let decoded = decode_spinel_frame(resp.as_bytes()).unwrap();
         assert_eq!(decoded.header.iid, Iid::Thread);
@@ -5313,6 +5349,7 @@ mod tests {
                 Some(SpinelProp::RcpEnableCsl),
                 &disable_payload,
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp_dis.as_bytes()).unwrap().payload,
@@ -5334,6 +5371,7 @@ mod tests {
                 Some(SpinelProp::RcpEnableCsl),
                 &csl_period.to_le_bytes(),
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp_2b.as_bytes()).unwrap().payload,
@@ -5417,6 +5455,7 @@ mod tests {
                     Some(SpinelProp::MacCslWindowReserve),
                     &win_payload,
                 ))
+                .unwrap()
                 .unwrap();
             assert_eq!(
                 decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -5439,6 +5478,7 @@ mod tests {
                 Some(SpinelProp::MacCslWindowReserve),
                 &win9,
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp9.as_bytes()).unwrap().payload,
@@ -5583,10 +5623,7 @@ mod tests {
                 &payload[..pn],
             ))
             .unwrap();
-        assert_eq!(
-            decode_spinel_frame(resp.as_bytes()).unwrap().payload,
-            &[SPINEL_STATUS_OK]
-        );
+        assert!(resp.is_none());
         assert!(
             ENCRYPT_CALLS.load(Ordering::Relaxed) > calls_after_ack,
             "StreamRaw TX security must invoke custom AES backend"
@@ -5867,10 +5904,7 @@ mod tests {
                 &tx_payload[..tx_n],
             ))
             .unwrap();
-        assert_eq!(
-            decode_spinel_frame(resp.as_bytes()).unwrap().payload,
-            &[SPINEL_STATUS_OK]
-        );
+        assert!(resp.is_none());
 
         let outcome = rcp.poll_tx();
         assert_eq!(
@@ -5919,6 +5953,7 @@ mod tests {
                 Some(SpinelProp::RcpEnableCsl),
                 &p12,
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp.as_bytes()).unwrap().prop,
@@ -5942,6 +5977,7 @@ mod tests {
                 Some(SpinelProp::RcpEnableCsl),
                 &600u16.to_le_bytes(),
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp2.as_bytes()).unwrap().prop,
@@ -5962,6 +5998,7 @@ mod tests {
                 Some(SpinelProp::RcpEnableCsl),
                 &p12,
             ))
+            .unwrap()
             .unwrap();
         p12[0..2].copy_from_slice(&0u16.to_le_bytes());
         let _ = rcp
@@ -5972,6 +6009,7 @@ mod tests {
                 Some(SpinelProp::RcpEnableCsl),
                 &p12,
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             rcp.pan_config(Iid::Thread).unwrap().csl_peer_short_addr,
@@ -5994,6 +6032,7 @@ mod tests {
                 Some(SpinelProp::RcpEnableCsl),
                 &500u16.to_le_bytes(),
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp_full.as_bytes()).unwrap().payload,
@@ -6017,6 +6056,7 @@ mod tests {
                 Some(SpinelProp::MacRxAt),
                 &rx_at,
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -6033,6 +6073,7 @@ mod tests {
                     Some(SpinelProp::PhyChan),
                     &[20],
                 ))
+                .unwrap()
                 .unwrap();
             assert_eq!(
                 decode_spinel_frame(resp_ch.as_bytes()).unwrap().payload,
@@ -6066,6 +6107,7 @@ mod tests {
                     Some(SpinelProp::RcpMacKey),
                     &build_mac_key_payload(bad_id),
                 ))
+                .unwrap()
                 .unwrap();
             assert_eq!(
                 decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -6082,6 +6124,7 @@ mod tests {
                     Some(SpinelProp::RcpMacKey),
                     &build_mac_key_payload(good_id),
                 ))
+                .unwrap()
                 .unwrap();
             assert_eq!(
                 decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -6153,6 +6196,7 @@ mod tests {
                 Some(SpinelProp::MacRawStreamEnabled),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(decode_spinel_frame(get0.as_bytes()).unwrap().payload, &[0]);
 
@@ -6165,6 +6209,7 @@ mod tests {
                 Some(SpinelProp::MacRawStreamEnabled),
                 &[1],
             ))
+            .unwrap()
             .unwrap();
         let get1 = rcp
             .handle_spinel_frame(&spinel_cmd(
@@ -6174,6 +6219,7 @@ mod tests {
                 Some(SpinelProp::MacRawStreamEnabled),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(decode_spinel_frame(get1.as_bytes()).unwrap().payload, &[1]);
         assert!(rcp.pan_config(Iid::Thread).unwrap().raw_stream_enabled);
@@ -6188,6 +6234,7 @@ mod tests {
                 Some(SpinelProp::MacRawStreamEnabled),
                 &[0],
             ))
+            .unwrap()
             .unwrap();
         let get2 = rcp
             .handle_spinel_frame(&spinel_cmd(
@@ -6197,6 +6244,7 @@ mod tests {
                 Some(SpinelProp::MacRawStreamEnabled),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(decode_spinel_frame(get2.as_bytes()).unwrap().payload, &[0]);
         assert!(!rcp.pan_config(Iid::Thread).unwrap().raw_stream_enabled);
@@ -6235,6 +6283,7 @@ mod tests {
                 Some(SpinelProp::MacCslConfig),
                 &cfg,
             ))
+            .unwrap()
             .unwrap();
         assert_eq!(
             decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -6493,6 +6542,7 @@ mod tests {
                     Some(prop),
                     payload,
                 ))
+                .unwrap()
                 .unwrap();
             let f = decode_spinel_frame(pkt.as_bytes()).unwrap();
             assert_eq!(f.prop, Some(SpinelProp::LastStatus));
@@ -6511,6 +6561,7 @@ mod tests {
                 Some(SpinelProp::StreamRaw),
                 &[0x41, 0x88, 0x01, 0xAA, 0xBB],
             ))
+            .unwrap()
             .unwrap();
         let f_raw = decode_spinel_frame(pkt_raw.as_bytes()).unwrap();
         assert_eq!(f_raw.prop, Some(SpinelProp::LastStatus));
@@ -6528,6 +6579,7 @@ mod tests {
                 Some(SpinelProp::StreamRawScheduled),
                 &sched_payload,
             ))
+            .unwrap()
             .unwrap();
         let f_sched = decode_spinel_frame(pkt_sched.as_bytes()).unwrap();
         assert_eq!(f_sched.prop, Some(SpinelProp::LastStatus));
@@ -6546,6 +6598,7 @@ mod tests {
                 Some(SpinelProp::PhyChan),
                 &[20],
             ))
+            .unwrap()
             .unwrap();
         // Single-PAN: Zigbee disabled -> Thread sees full 2.4 GHz channel mask.
         {
@@ -6562,6 +6615,7 @@ mod tests {
                 Some(SpinelProp::PhyChanPreferred),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         let f = decode_spinel_frame(pkt.as_bytes()).unwrap();
         assert_eq!(f.prop, Some(SpinelProp::PhyChanPreferred));
@@ -6583,6 +6637,7 @@ mod tests {
                     Some(SpinelProp::PhyChanPreferred),
                     &[],
                 ))
+                .unwrap()
                 .unwrap();
             let f = decode_spinel_frame(pkt.as_bytes()).unwrap();
             assert_eq!(f.prop, Some(SpinelProp::PhyChanPreferred));
@@ -6599,6 +6654,7 @@ mod tests {
                 Some(SpinelProp::PhyChanPreferred),
                 &[],
             ))
+            .unwrap()
             .unwrap();
         let f = decode_spinel_frame(pkt.as_bytes()).unwrap();
         assert_eq!(f.payload, &PHY_CHANNELS_24GHZ);
@@ -6628,6 +6684,7 @@ mod tests {
                 Some(SpinelProp::ThreadCslPeriod),
                 &0u32.to_le_bytes(),
             ))
+            .unwrap()
             .unwrap();
         let f = decode_spinel_frame(pkt.as_bytes()).unwrap();
         assert_eq!(f.prop, Some(SpinelProp::ThreadCslPeriod));
@@ -6862,6 +6919,7 @@ mod tests {
                     Some(SpinelProp::StreamRaw),
                     &spinel_payload[..sp_len],
                 ))
+                .unwrap()
                 .unwrap();
             assert_eq!(
                 decode_spinel_frame(resp.as_bytes()).unwrap().payload,
@@ -6876,5 +6934,356 @@ mod tests {
         }
 
         assert!(rcp.hal().tx_log.is_empty());
+    }
+
+    #[test]
+    fn upstream_parity_caps_nomem_and_mac_scan_properties() {
+        use ieee802154_core::spinel::decode_uint21;
+
+        assert_eq!(SPINEL_CAP_802_15_4_2450MHZ_OQPSK, 24);
+        assert_eq!(SPINEL_CAP_RCP_API_VERSION, 64);
+        assert_eq!(SPINEL_CAP_RCP_MIN_HOST_API_VERSION, 65);
+        assert_eq!(SPINEL_STATUS_NOMEM, 11);
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+
+        // 1. Caps includes 24, 34, 64, 65, 513.
+        let caps_pkt = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                1,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::Caps),
+                &[],
+            ))
+            .unwrap()
+            .unwrap();
+        let caps_dec = decode_spinel_frame(caps_pkt.as_bytes()).unwrap();
+        let mut caps = Vec::new();
+        let mut off = 0;
+        while off < caps_dec.payload.len() {
+            let (v, n) = decode_uint21(&caps_dec.payload[off..]).unwrap();
+            caps.push(v);
+            off += n;
+        }
+        assert!(caps.contains(&24));
+        assert!(caps.contains(&64));
+        assert!(caps.contains(&65));
+
+        // 2. MacScanState(0) SET (as called by OTRCPDriver.resetStack()) -> PropValueIs(MacScanState, &[0]).
+        let scan_set = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Zigbee,
+                2,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacScanState),
+                &[0],
+            ))
+            .unwrap()
+            .unwrap();
+        let scan_dec = decode_spinel_frame(scan_set.as_bytes()).unwrap();
+        assert_eq!(scan_dec.prop, Some(SpinelProp::MacScanState));
+        assert_eq!(scan_dec.payload, &[0]);
+
+        // Invalid MacScanState (> 3) rejected with INVALID_ARGUMENT.
+        let bad_scan = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Zigbee,
+                3,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacScanState),
+                &[4],
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(bad_scan.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_INVALID_ARGUMENT]
+        );
+
+        // 3. MacScanMask GET/SET (array of channels 11..=26) & MacScanPeriod GET/SET (u16 LE).
+        let mask_set = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Zigbee,
+                4,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacScanMask),
+                &[15, 20, 25],
+            ))
+            .unwrap()
+            .unwrap();
+        let mask_dec = decode_spinel_frame(mask_set.as_bytes()).unwrap();
+        assert_eq!(mask_dec.prop, Some(SpinelProp::MacScanMask));
+        assert_eq!(mask_dec.payload, &[15, 20, 25]);
+
+        let mask_get = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Zigbee,
+                5,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::MacScanMask),
+                &[],
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(mask_get.as_bytes()).unwrap().payload,
+            &[15, 20, 25]
+        );
+
+        let period_set = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Zigbee,
+                6,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacScanPeriod),
+                &350u16.to_le_bytes(),
+            ))
+            .unwrap()
+            .unwrap();
+        let period_dec = decode_spinel_frame(period_set.as_bytes()).unwrap();
+        assert_eq!(period_dec.prop, Some(SpinelProp::MacScanPeriod));
+        assert_eq!(period_dec.payload, &350u16.to_le_bytes());
+
+        let period_get = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Zigbee,
+                7,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::MacScanPeriod),
+                &[],
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(period_get.as_bytes()).unwrap().payload,
+            &350u16.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn upstream_parity_deferred_stream_raw_tx_and_poll_tx_status_ne_ok_offset6() {
+        use ieee802154_core::spinel::{
+            encode_stream_raw_tx, StreamRawTxMeta, STREAM_RAW_RX_META_OVERHEAD,
+        };
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        let key = [0x55u8; 16];
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.ext_addr = 0x1122_3344_5566_7788;
+            pan.enabled = true;
+            pan.security_key = Some(key);
+            pan.key_index = 4;
+            pan.frame_counter = 0x1234_5678;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x31),
+            dst_pan_id: Some(0xB18F),
+            dst_addr: Addr::Short(0x1234),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x0400),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(4),
+                frame_counter: Some(0),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: b"test\0\0\0\0",
+        };
+        let mut raw = [0u8; 127];
+        let raw_len = build_frame(&fb, &mut raw).unwrap();
+        let tx_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 0,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: false,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut sp_buf = [0u8; 160];
+        let sp_len = encode_stream_raw_tx(&raw[..raw_len], &tx_meta, &mut sp_buf).unwrap();
+
+        // 1. ot_meta == true accepted StreamRaw TX returns Ok(None) (no immediate LastStatus(OK)).
+        rcp.hal_mut().cca_is_clear = false;
+        let immediate = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                5,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &sp_buf[..sp_len],
+            ))
+            .unwrap();
+        assert!(immediate.is_none());
+
+        // 2. On status != OK (CCA_FAILURE) with header_updated == true:
+        //    NO 28-byte empty ACK metadata; (key_id, fc) sits directly at wire offset 6 (total 11 bytes).
+        let mut out = [0u8; 64];
+        let (outcome, written) = rcp.poll_tx_with_spinel(&mut out);
+        assert_eq!(
+            outcome,
+            TxPollOutcome::ChannelAccessFailure {
+                iid: Iid::Thread,
+                tid: 5,
+            }
+        );
+        let n = written.expect("CCA failure must emit TX-done frame");
+        assert_eq!(
+            n, 11,
+            "status != OK with header_updated must be exactly 11 bytes"
+        );
+        assert_eq!(out[3], SPINEL_STATUS_CCA_FAILURE);
+        assert_eq!(out[4], 0); // frame_pending
+        assert_eq!(out[5], 1); // header_updated
+        assert_eq!(out[6], 4); // tx_key_id at offset 6
+        assert_eq!(&out[7..11], &0x1234_5678u32.to_le_bytes()); // tx_frame_counter at offset 7..11
+
+        // 3. On status == OK with header_updated == false:
+        //    28-byte empty ACK metadata IS emitted (total 6 + 28 = 34 bytes).
+        rcp.hal_mut().cca_is_clear = true;
+        rcp.hal_mut().now_us += 10_000;
+        let legacy_resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Zigbee,
+                6,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &[
+                    0x41, 0x88, 0x01, 0x34, 0x12, 0x00, 0x00, 0x01, 0x00, 0xAA, 0xBB,
+                ],
+            ))
+            .unwrap();
+        assert!(
+            legacy_resp.is_some(),
+            "legacy !ot_meta StreamRaw TX keeps immediate LastStatus(OK)"
+        );
+        let (ok_out, ok_len) = rcp.poll_tx_with_spinel(&mut out);
+        assert_eq!(
+            ok_out,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Zigbee,
+                tid: 6,
+            }
+        );
+        assert_eq!(ok_len, Some(6 + STREAM_RAW_RX_META_OVERHEAD));
+    }
+
+    #[test]
+    fn upstream_parity_csl_rx_end_of_sfd_timestamp_and_enh_ack_pan_id_mirroring() {
+        use ieee802154_core::spinel::decode_stream_raw_rx;
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        let coord_ext = 0xAA11_2233_4455_6677u64;
+        let child_ext = 0xBB88_99AA_BBCC_DDEFu64;
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0001;
+            pan.ext_addr = coord_ext;
+            pan.enabled = true;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        // Case A: Incoming 2015 frame WITH dst_pan_id = Some(0xB18F) -> Enh-Ack mirrors Some(0xB18F),
+        //         and RX timestamp is end-of-SFD = rx_end_us - (32 + raw_frame.len() * 32).
+        let mut with_pan = [0u8; 64];
+        let len_with_pan = build_frame(
+            &FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::Data,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2015,
+                    src_addr_mode: AddrMode::Short,
+                },
+                seq_num: Some(0x11),
+                dst_pan_id: Some(0xB18F),
+                dst_addr: Addr::Short(0x0001),
+                src_pan_id: None,
+                src_addr: Addr::Short(0x0002),
+                aux_security: None,
+                header_ies: &[],
+                payload: &[0xDE, 0xAD],
+            },
+            &mut with_pan,
+        )
+        .unwrap();
+        let rx_end_a = 100_000u64;
+        let out_a = rcp.on_frame_received(&with_pan[..len_with_pan], rx_end_a);
+        let pkt_a = out_a.iter_packets().next().unwrap();
+        let sp_a = decode_spinel_frame(pkt_a.as_bytes()).unwrap();
+        let (_, meta_a) = decode_stream_raw_rx(sp_a.payload).unwrap();
+        assert_eq!(
+            meta_a.timestamp_us,
+            rx_end_a - (32 + (len_with_pan as u64) * 32)
+        );
+        let ack_a = parse_frame(&rcp.hal().tx_log[0].frame).unwrap();
+        assert_eq!(ack_a.prefix.dst_pan_id, Some(0xB18F));
+
+        // Case B: Incoming 2015 Ext+Ext frame WITHOUT PAN IDs -> Enh-Ack mirrors None.
+        let mut no_pan = [0u8; 64];
+        let len_no_pan = build_frame(
+            &FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::Data,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Extended,
+                    frame_version: FrameVersion::Ieee2015,
+                    src_addr_mode: AddrMode::Extended,
+                },
+                seq_num: Some(0x12),
+                dst_pan_id: None,
+                dst_addr: Addr::Extended(coord_ext),
+                src_pan_id: None,
+                src_addr: Addr::Extended(child_ext),
+                aux_security: None,
+                header_ies: &[],
+                payload: &[0xBE, 0xEF],
+            },
+            &mut no_pan,
+        )
+        .unwrap();
+        let rx_end_b = 120_000u64;
+        let out_b = rcp.on_frame_received(&no_pan[..len_no_pan], rx_end_b);
+        let pkt_b = out_b.iter_packets().next().unwrap();
+        let sp_b = decode_spinel_frame(pkt_b.as_bytes()).unwrap();
+        let (_, meta_b) = decode_stream_raw_rx(sp_b.payload).unwrap();
+        assert_eq!(
+            meta_b.timestamp_us,
+            rx_end_b - (32 + (len_no_pan as u64) * 32)
+        );
+        let ack_b = parse_frame(&rcp.hal().tx_log[1].frame).unwrap();
+        assert_eq!(ack_b.prefix.dst_pan_id, None);
     }
 }

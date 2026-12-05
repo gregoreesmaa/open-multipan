@@ -695,25 +695,9 @@ impl StdioBridgeState {
         resp[5] = pending.header_updated;
         let mut len = 6;
         if pending.header_updated != 0 {
-            let empty_ack = StreamRawRxMeta {
-                rssi: 0,
-                noise_floor: 0,
-                flags: 0,
-                channel: self.rcp.channel(),
-                lqi: 0,
-                timestamp_us: 0,
-                rx_error: 0,
-                ack_key_id: 0,
-                ack_frame_counter: 0,
-            };
-            if let Ok(meta_len) = encode_stream_raw_rx(&[], &empty_ack, &mut resp[6..]) {
-                let end = 6 + meta_len;
-                if end + 5 <= resp.len() {
-                    resp[end] = pending.tx_key_id;
-                    resp[end + 1..end + 5].copy_from_slice(&pending.tx_frame_counter.to_le_bytes());
-                    len = end + 5;
-                }
-            }
+            resp[len] = pending.tx_key_id;
+            resp[len + 1..len + 5].copy_from_slice(&pending.tx_frame_counter.to_le_bytes());
+            len += 5;
         }
         self.log_trace(format_args!(
             "[rf-hub ack-timeout] iid={:?} tid={} dsn={}",
@@ -938,16 +922,17 @@ impl StdioBridgeState {
             );
 
             match self.rcp.handle_spinel_frame(raw) {
-                Ok(resp) => {
+                Ok(Some(resp)) => {
                     if let Some((iid, _, SpinelCmd::SoftResetIid | SpinelCmd::Reset, _, _)) =
                         decoded_meta
                     {
                         self.clear_pending_ack_wait(iid);
                     }
-                    // For accepted `StreamRaw` TX commands, suppress the immediate 1-byte
-                    // `SPINEL_STATUS_OK` reply so the host receives the single 3-byte
-                    // TX-done `PropValueIs(LastStatus, [status, fp, hdr_updated])` emitted
-                    // by `poll_tx_with_spinel` when the radio actually completes TX.
+                    // For legacy `!ot_meta` `StreamRaw` TX commands that still return an
+                    // immediate `SPINEL_STATUS_OK`, suppress it so the host receives only
+                    // the single TX-done `PropValueIs(LastStatus, ...)` emitted by
+                    // `poll_tx_with_spinel` when the radio actually completes TX.
+                    // (`ot_meta == true` already returns `Ok(None)`.)
                     let defer_to_tx_done = is_stream_raw_tx
                         && decode_spinel_frame(resp.as_bytes()).is_ok_and(|r| {
                             r.cmd == SpinelCmd::PropValueIs
@@ -972,6 +957,7 @@ impl StdioBridgeState {
                         self.feed_radio_spinel(resp.as_bytes());
                     }
                 }
+                Ok(None) => {}
                 Err(err) => {
                     self.log_trace(format_args!("[spinel rcp err] {err}"));
                 }
@@ -1749,7 +1735,11 @@ mod tests {
         assert_eq!(tx_done.header.iid, Iid::Thread);
         assert_eq!(tx_done.header.tid, 7);
         assert_eq!(tx_done.prop, Some(SpinelProp::LastStatus));
-        assert_eq!(tx_done.payload, &[SPINEL_STATUS_OK, 0, 0]);
+        assert_eq!(&tx_done.payload[..3], &[SPINEL_STATUS_OK, 0, 0]);
+        assert_eq!(
+            tx_done.payload.len(),
+            3 + ieee802154_core::spinel::STREAM_RAW_RX_META_OVERHEAD
+        );
     }
 
     #[test]

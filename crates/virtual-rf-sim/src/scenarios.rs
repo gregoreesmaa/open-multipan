@@ -435,9 +435,11 @@ impl SimHarness {
                     if pending_after > pending_before && !self.rcp_poll_in_backoff {
                         self.rcp_poll_ready_us = 0;
                     }
-                    let rn = HdlcEncoder::encode(reply.as_bytes(), &mut reply_wire)
-                        .expect("HDLC encode rcp->bridge");
-                    self.bridge.feed_radio_bytes(&reply_wire[..rn]);
+                    if let Some(reply) = reply {
+                        let rn = HdlcEncoder::encode(reply.as_bytes(), &mut reply_wire)
+                            .expect("HDLC encode rcp->bridge");
+                        self.bridge.feed_radio_bytes(&reply_wire[..rn]);
+                    }
                 }
             }
         }

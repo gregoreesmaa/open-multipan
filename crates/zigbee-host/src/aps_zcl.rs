@@ -969,7 +969,8 @@ impl TransportLinkKeyCommand {
 }
 
 /// Build an APS-encrypted `Transport-Key` (`0x04` Trust Center Link Key) command frame using
-/// CCM* with the Key-Transport Key derived from `current_tc_link_key`.
+/// CCM* with the Key-Load Key (`HMAC-AES-MMO(current_tc_link_key, 0x02)`) per Zigbee PRO r22
+/// §4.5.1.1.2 / §4.6.3.1 / Table 4.35.
 pub fn build_transport_link_key_aps(
     cmd: &TransportLinkKeyCommand,
     aps_counter: u8,
@@ -981,7 +982,7 @@ pub fn build_transport_link_key_aps(
     let aps_hdr_len = aps_hdr.try_encode_into(&mut aps_hdr_buf)?;
 
     let aux = NwkAuxSecHeader {
-        key_type: ZigbeeKeyType::KeyTransportKey,
+        key_type: ZigbeeKeyType::KeyLoadKey,
         extended_nonce: true,
         frame_counter: aps_frame_counter,
         source_ieee: Some(cmd.src_ieee),
@@ -995,20 +996,20 @@ pub fn build_transport_link_key_aps(
     aad[..aps_hdr_len].copy_from_slice(&aps_hdr_buf[..aps_hdr_len]);
     aad[aps_hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_len]);
 
-    let mut key_transport_key = resolve_key_transport_key(current_tc_link_key);
+    let mut key_load_key = hmac_aes_mmo_byte(current_tc_link_key, 0x02);
     let nonce = build_zigbee_nonce(cmd.src_ieee, aps_frame_counter, aux.sec_ctrl_crypto());
 
     let mut payload = cmd.encode();
     let mut mic = [0u8; 4];
     let enc_res = ccm_star_encrypt(
-        &key_transport_key,
+        &key_load_key,
         &nonce,
         &aad[..aad_len],
         &mut payload,
         SecurityLevel::EncMic32,
         &mut mic,
     );
-    key_transport_key.zeroize();
+    key_load_key.zeroize();
     if let Err(err) = enc_res {
         payload.zeroize();
         return Err(err.into());
@@ -1024,7 +1025,8 @@ pub fn build_transport_link_key_aps(
     Ok(out)
 }
 
-/// Decrypt and parse an APS-encrypted `Transport-Key` (`0x04` Trust Center Link Key) command frame.
+/// Decrypt and parse an APS-encrypted `Transport-Key` (`0x04` Trust Center Link Key) command frame
+/// protected with `ZigbeeKeyType::KeyLoadKey` (`HMAC-AES-MMO(current_tc_link_key, 0x02)`).
 pub fn parse_transport_link_key_aps(
     bytes: &[u8],
     current_tc_link_key: &[u8; 16],
@@ -1038,6 +1040,11 @@ pub fn parse_transport_link_key_aps(
         return Err(ApsZclError::SecurityNotEnabled);
     }
     let (aux, aux_len) = NwkAuxSecHeader::parse(&bytes[hdr_len..])?;
+    if aux.key_type != ZigbeeKeyType::KeyLoadKey {
+        return Err(ApsZclError::Nwk(NwkError::InvalidKeyType(
+            aux.key_type as u8,
+        )));
+    }
     let body_start = hdr_len + aux_len;
     if bytes.len() < body_start + 4 {
         return Err(ApsZclError::TooShort);
@@ -1058,18 +1065,18 @@ pub fn parse_transport_link_key_aps(
     aad[..hdr_len].copy_from_slice(&bytes[..hdr_len]);
     aad[hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_crypto_len]);
 
-    let mut key_transport_key = resolve_key_transport_key(current_tc_link_key);
+    let mut key_load_key = hmac_aes_mmo_byte(current_tc_link_key, 0x02);
     let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
 
     let dec_res = ccm_star_decrypt(
-        &key_transport_key,
+        &key_load_key,
         &nonce,
         &aad[..aad_len],
         &mut plaintext,
         mic,
         SecurityLevel::EncMic32,
     );
-    key_transport_key.zeroize();
+    key_load_key.zeroize();
     if let Err(err) = dec_res {
         plaintext.as_mut_slice().zeroize();
         return Err(err.into());

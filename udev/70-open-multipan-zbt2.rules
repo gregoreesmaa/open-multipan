@@ -1,8 +1,13 @@
 # Open-MultiPAN udev rules for Nabu Casa Connect ZBT-2 / ESP32-S3 Dual-CDC Bridge
 #
-# Install on Linux / Home Assistant OS host:
+# Install on standard Linux host:
 #   sudo cp udev/70-open-multipan-zbt2.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules && sudo udevadm trigger
+#
+# Install on Home Assistant OS (rootfs is read-only SquashFS):
+#   Place this file on a FAT32/ext4 USB drive labeled `CONFIG` at:
+#     CONFIG/udev/70-open-multipan-zbt2.rules
+#   then run `ha os import` (or reboot) to import into HAOS udev config.
 #
 # Verify symlinks:
 #   ls -l /dev/open-multipan-thread /dev/open-multipan-zigbee
@@ -15,19 +20,21 @@
 #   ATTRS{serial}=="<USB_SERIAL>"
 # to the matching rule lines below.
 
+ACTION=="remove", GOTO="open_multipan_end"
+
 # ------------------------------------------------------------------------------
 # 1. Block ModemManager AT probing on the entire composite USB device
 #    (ModemManager sends "AT\r" on newly attached ttyACM devices, corrupting
 #    Spinel/HDLC framing and triggering spurious resets.)
 # ------------------------------------------------------------------------------
 # Nabu Casa Connect ZBT-2 (Espressif ESP32-S3 VID 303a, ZBT-2 PID 831a)
-ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="831a", \
+ACTION=="add|change|move|bind", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="831a", \
     ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
 # Generic Espressif ESP32-S3 Open-MultiPAN development composite PID (303a:4001)
-ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="4001", \
+ACTION=="add|change|move|bind", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="4001", \
     ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
 # Espressif ESP32-S3 Open-MultiPAN composite PID (303a:8001)
-ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="8001", \
+ACTION=="add|change|move|bind", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="8001", \
     ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
 
 # ------------------------------------------------------------------------------
@@ -74,3 +81,5 @@ SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="8001", ENV{ID_USB_
     ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", \
     MODE="0660", GROUP="dialout", TAG+="uaccess", \
     SYMLINK+="open-multipan-zigbee"
+
+LABEL="open_multipan_end"

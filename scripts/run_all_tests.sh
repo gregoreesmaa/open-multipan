@@ -157,7 +157,7 @@ tier4_firmware() {
             test -z "$(printf "%s\n" "${NM_OUT}" | grep -F "__rust_alloc" || true)"
             test -z "$(printf "%s\n" "${NM_OUT}" | grep -E " [TtDdBbRrWw] .*nvm3_" || true)"
             test -z "$(printf "%s\n" "${NM_OUT}" | grep -F "fixslice" || true)"
-            for s in RAIL_ConfigTxPower RAIL_GetRxTimeFrameEndAlt efr32_cryptoacc_aes128_ecb_encrypt_blocks sl_se_aes_crypt_ecb; do
+            for s in RAIL_ConfigTxPower RAIL_GetRxTimeFrameEndAlt RAIL_ConfigCal RAIL_Calibrate efr32_cryptoacc_aes128_ecb_encrypt_blocks sli_aes_crypt_ecb_radio; do
                 printf "%s\n" "${NM_OUT}" | grep -E " [TtWw] ${s}$" >/dev/null
             done
         '
@@ -174,9 +174,9 @@ tier5_docker_e2e() {
 
 run_gate "Tier 1: Rust Workspace, no_std, small-crc & Sim" tier1_rust
 if [[ "${RUN_TIER2_C99}" -eq 1 ]]; then
-    run_gate "Tier 2: C99 RAIL Shim (12) + ESP32-S3 Mux (16) + ABI" tier2_c99_host
+    run_gate "Tier 2: C99 RAIL Shim (14) + ESP32-S3 Mux (16) + ABI" tier2_c99_host
 fi
-run_gate "Tier 3: Z2M JS (20), Canary Py (21), Backups (6), Hygiene" tier3_tooling
+run_gate "Tier 3: Z2M JS (21), Canary Py (21), Backups (6), Hygiene" tier3_tooling
 if [[ "${RUN_TIER4_FIRMWARE}" -eq 1 ]]; then
     run_gate "Tier 4: Real Hardware .gbl + ESP32-S3 .bin + ELF Gates" tier4_firmware
 fi

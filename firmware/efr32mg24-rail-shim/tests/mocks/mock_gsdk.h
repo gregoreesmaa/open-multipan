@@ -30,6 +30,11 @@ typedef uint32_t RAIL_TxOptions_t;
 typedef uint32_t RAIL_RxOptions_t;
 typedef uint32_t RAIL_RadioState_t;
 typedef uintptr_t RAIL_RxPacketHandle_t;
+typedef uint32_t RAIL_CalMask_t;
+
+typedef struct {
+    uint32_t dummy;
+} RAIL_CalValues_t;
 
 typedef enum {
     RAIL_STATUS_NO_ERROR = 0,
@@ -92,6 +97,10 @@ typedef enum {
 #define RAIL_EVENT_TX_BLOCKED              (1ULL << 9)
 #define RAIL_EVENT_TX_UNDERFLOW            (1ULL << 10)
 #define RAIL_EVENT_TX_SCHEDULED_TX_MISSED  (1ULL << 11)
+#define RAIL_EVENT_CAL_NEEDED              (1ULL << 12)
+
+#define RAIL_CAL_ALL                       0xFFFFFFFFu
+#define RAIL_CAL_ALL_PENDING               0x00000000u
 
 typedef void (*RAIL_EventsCallback_t)(RAIL_Handle_t railHandle, RAIL_Events_t events);
 
@@ -173,33 +182,15 @@ typedef struct {
     uint8_t lqi;
 } RAIL_RxPacketDetails_t;
 
-/* ---- sl_se_manager.h / sl_se_manager_cipher.h ---- */
+/* ---- sli_protocol_crypto.h / sl_status.h ---- */
 typedef uint32_t sl_status_t;
-#define SL_STATUS_OK 0u
-#define SL_SE_KEY_TYPE_AES_128 1u
-#define SL_SE_KEY_STORAGE_EXTERNAL_PLAINTEXT 1u
-#define SL_SE_ENCRYPT 0u
+#define SL_STATUS_OK   0u
+#define SL_STATUS_FAIL 1u
 
-typedef struct {
-    int dummy;
-} sl_se_command_context_t;
-
-typedef struct {
-    uint32_t type;
-    size_t size;
-    struct {
-        uint32_t method;
-        struct {
-            struct {
-                uint8_t *pointer;
-                size_t size;
-            } buffer;
-        } location;
-    } storage;
-} sl_se_key_descriptor_t;
-
-/* ---- Mock RAIL / PA / SE API declarations ---- */
+/* ---- Mock RAIL / PA / RADIOAES API declarations ---- */
 RAIL_Handle_t RAIL_Init(RAIL_Config_t *railCfg, void *cb);
+RAIL_Status_t RAIL_ConfigCal(RAIL_Handle_t handle, RAIL_CalMask_t calEnable);
+RAIL_Status_t RAIL_Calibrate(RAIL_Handle_t handle, RAIL_CalValues_t *calValues, RAIL_CalMask_t calForce);
 uint16_t RAIL_SetTxFifo(RAIL_Handle_t handle, uint8_t *addr, uint16_t initLength, uint16_t size);
 RAIL_Status_t RAIL_IEEE802154_Init(RAIL_Handle_t handle, const RAIL_IEEE802154_Config_t *config);
 RAIL_Status_t RAIL_IEEE802154_Config2p4GHzRadio(RAIL_Handle_t handle);
@@ -228,14 +219,11 @@ RAIL_Status_t RAIL_GetRxTimeFrameEndAlt(RAIL_Handle_t handle, RAIL_RxPacketDetai
 void RAIL_CopyRxPacket(uint8_t *pDest, const RAIL_RxPacketInfo_t *pPacketInfo);
 RAIL_Status_t RAIL_ReleaseRxPacket(RAIL_Handle_t handle, RAIL_RxPacketHandle_t packetHandle);
 
-sl_status_t sl_se_init_command_context(sl_se_command_context_t *cmd_ctx);
-sl_status_t sl_se_deinit_command_context(sl_se_command_context_t *cmd_ctx);
-sl_status_t sl_se_aes_crypt_ecb(
-    sl_se_command_context_t *cmd_ctx,
-    const sl_se_key_descriptor_t *key,
-    uint32_t mode,
-    size_t length,
-    const unsigned char *input,
-    unsigned char *output);
+sl_status_t sli_aes_crypt_ecb_radio(
+    bool encrypt,
+    const unsigned char *key,
+    unsigned int keybits,
+    const unsigned char input[16],
+    volatile unsigned char output[16]);
 
 #endif /* OPEN_MULTIPAN_MOCK_GSDK_H */

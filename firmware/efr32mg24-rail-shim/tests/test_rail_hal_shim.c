@@ -34,6 +34,22 @@ static RAIL_EventsCallback_t mock_registered_cb = NULL;
 static RAIL_Time_t mock_time_us = 10000u;
 static RAIL_RadioState_t mock_radio_state = RAIL_RF_STATE_RX;
 
+static int mock_config_cal_calls = 0;
+static RAIL_CalMask_t mock_config_cal_last_mask = 0u;
+static RAIL_Status_t mock_config_cal_ret = RAIL_STATUS_NO_ERROR;
+
+static int mock_calibrate_calls = 0;
+static RAIL_CalValues_t *mock_calibrate_last_values = (RAIL_CalValues_t *)1;
+static RAIL_CalMask_t mock_calibrate_last_force = 0xDEADBEEFu;
+
+static RAIL_IEEE802154_Config_t mock_last_154_cfg;
+static RAIL_Events_t mock_last_events_enabled = 0u;
+
+static int mock_aes_ecb_radio_calls = 0;
+static bool mock_aes_ecb_radio_last_encrypt = false;
+static unsigned int mock_aes_ecb_radio_last_keybits = 0u;
+static int mock_aes_ecb_radio_fail_on_call = 0;
+
 static int mock_config_tx_power_calls = 0;
 static const RAIL_TxPowerConfig_t *mock_config_tx_power_last_cfg = NULL;
 static RAIL_Status_t mock_config_tx_power_ret = RAIL_STATUS_NO_ERROR;
@@ -41,6 +57,7 @@ static RAIL_Status_t mock_config_tx_power_ret = RAIL_STATUS_NO_ERROR;
 static int mock_set_tx_power_dbm_calls = 0;
 static RAIL_TxPower_t mock_set_tx_power_dbm_last = 0;
 static RAIL_Status_t mock_set_tx_power_dbm_ret = RAIL_STATUS_NO_ERROR;
+static RAIL_Status_t mock_config_rx_options_ret = RAIL_STATUS_NO_ERROR;
 
 static int mock_reset_fifo_calls = 0;
 static int mock_write_tx_fifo_calls = 0;
@@ -48,6 +65,7 @@ static int mock_start_tx_calls = 0;
 static int mock_start_sched_tx_calls = 0;
 static int mock_start_csma_tx_calls = 0;
 static int mock_start_sched_csma_tx_calls = 0;
+static RAIL_Time_t mock_last_sched_csma_when = 0u;
 static RAIL_CsmaConfig_t mock_last_csma_cfg;
 
 static int mock_set_rx_fifo_threshold_calls = 0;
@@ -92,6 +110,22 @@ static void reset_mocks(void)
     mock_time_us = 10000u;
     mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
 
+    mock_config_cal_calls = 0;
+    mock_config_cal_last_mask = 0u;
+    mock_config_cal_ret = RAIL_STATUS_NO_ERROR;
+
+    mock_calibrate_calls = 0;
+    mock_calibrate_last_values = (RAIL_CalValues_t *)1;
+    mock_calibrate_last_force = 0xDEADBEEFu;
+
+    memset(&mock_last_154_cfg, 0, sizeof(mock_last_154_cfg));
+    mock_last_events_enabled = 0u;
+
+    mock_aes_ecb_radio_calls = 0;
+    mock_aes_ecb_radio_last_encrypt = false;
+    mock_aes_ecb_radio_last_keybits = 0u;
+    mock_aes_ecb_radio_fail_on_call = 0;
+
     mock_config_tx_power_calls = 0;
     mock_config_tx_power_last_cfg = NULL;
     mock_config_tx_power_ret = RAIL_STATUS_NO_ERROR;
@@ -99,6 +133,7 @@ static void reset_mocks(void)
     mock_set_tx_power_dbm_calls = 0;
     mock_set_tx_power_dbm_last = 0;
     mock_set_tx_power_dbm_ret = RAIL_STATUS_NO_ERROR;
+    mock_config_rx_options_ret = RAIL_STATUS_NO_ERROR;
 
     mock_reset_fifo_calls = 0;
     mock_write_tx_fifo_calls = 0;
@@ -106,6 +141,7 @@ static void reset_mocks(void)
     mock_start_sched_tx_calls = 0;
     mock_start_csma_tx_calls = 0;
     mock_start_sched_csma_tx_calls = 0;
+    mock_last_sched_csma_when = 0u;
     memset(&mock_last_csma_cfg, 0, sizeof(mock_last_csma_cfg));
 
     mock_set_rx_fifo_threshold_calls = 0;
@@ -155,6 +191,23 @@ RAIL_Handle_t RAIL_Init(RAIL_Config_t *railCfg, void *cb)
     return &g_dummy_handle_storage;
 }
 
+RAIL_Status_t RAIL_ConfigCal(RAIL_Handle_t handle, RAIL_CalMask_t calEnable)
+{
+    (void)handle;
+    mock_config_cal_calls++;
+    mock_config_cal_last_mask = calEnable;
+    return mock_config_cal_ret;
+}
+
+RAIL_Status_t RAIL_Calibrate(RAIL_Handle_t handle, RAIL_CalValues_t *calValues, RAIL_CalMask_t calForce)
+{
+    (void)handle;
+    mock_calibrate_calls++;
+    mock_calibrate_last_values = calValues;
+    mock_calibrate_last_force = calForce;
+    return RAIL_STATUS_NO_ERROR;
+}
+
 uint16_t RAIL_SetTxFifo(RAIL_Handle_t handle, uint8_t *addr, uint16_t initLength, uint16_t size)
 {
     (void)handle;
@@ -166,7 +219,9 @@ uint16_t RAIL_SetTxFifo(RAIL_Handle_t handle, uint8_t *addr, uint16_t initLength
 RAIL_Status_t RAIL_IEEE802154_Init(RAIL_Handle_t handle, const RAIL_IEEE802154_Config_t *config)
 {
     (void)handle;
-    (void)config;
+    if (config != NULL) {
+        mock_last_154_cfg = *config;
+    }
     return RAIL_STATUS_NO_ERROR;
 }
 
@@ -209,7 +264,7 @@ RAIL_Status_t RAIL_ConfigRxOptions(RAIL_Handle_t handle, RAIL_RxOptions_t mask, 
     (void)handle;
     (void)mask;
     (void)options;
-    return RAIL_STATUS_NO_ERROR;
+    return mock_config_rx_options_ret;
 }
 
 uint16_t RAIL_SetRxFifoThreshold(RAIL_Handle_t handle, uint16_t threshold)
@@ -224,7 +279,7 @@ RAIL_Status_t RAIL_ConfigEvents(RAIL_Handle_t handle, RAIL_Events_t mask, RAIL_E
 {
     (void)handle;
     (void)mask;
-    (void)events;
+    mock_last_events_enabled = events;
     return RAIL_STATUS_NO_ERROR;
 }
 
@@ -326,8 +381,10 @@ RAIL_Status_t RAIL_StartScheduledCcaCsmaTx(
     (void)handle;
     (void)channel;
     (void)options;
-    (void)scheduleTxConfig;
     (void)schedulerInfo;
+    if (scheduleTxConfig != NULL) {
+        mock_last_sched_csma_when = scheduleTxConfig->when;
+    }
     if (csmaConfig != NULL) {
         mock_last_csma_cfg = *csmaConfig;
     }
@@ -434,32 +491,23 @@ RAIL_Status_t RAIL_ReleaseRxPacket(RAIL_Handle_t handle, RAIL_RxPacketHandle_t p
     return RAIL_STATUS_NO_ERROR;
 }
 
-sl_status_t sl_se_init_command_context(sl_se_command_context_t *cmd_ctx)
+sl_status_t sli_aes_crypt_ecb_radio(
+    bool encrypt,
+    const unsigned char *key,
+    unsigned int keybits,
+    const unsigned char input[16],
+    volatile unsigned char output[16])
 {
-    (void)cmd_ctx;
-    return SL_STATUS_OK;
-}
-
-sl_status_t sl_se_deinit_command_context(sl_se_command_context_t *cmd_ctx)
-{
-    (void)cmd_ctx;
-    return SL_STATUS_OK;
-}
-
-sl_status_t sl_se_aes_crypt_ecb(
-    sl_se_command_context_t *cmd_ctx,
-    const sl_se_key_descriptor_t *key,
-    uint32_t mode,
-    size_t length,
-    const unsigned char *input,
-    unsigned char *output)
-{
-    (void)cmd_ctx;
-    (void)key;
-    (void)mode;
-    (void)length;
-    (void)input;
-    (void)output;
+    mock_aes_ecb_radio_calls++;
+    mock_aes_ecb_radio_last_encrypt = encrypt;
+    mock_aes_ecb_radio_last_keybits = keybits;
+    if (mock_aes_ecb_radio_fail_on_call > 0
+        && mock_aes_ecb_radio_calls == mock_aes_ecb_radio_fail_on_call) {
+        return SL_STATUS_FAIL;
+    }
+    for (size_t i = 0u; i < 16u; i++) {
+        output[i] = (unsigned char)(input[i] ^ key[i]);
+    }
     return SL_STATUS_OK;
 }
 
@@ -547,6 +595,11 @@ static void test_a_init_configures_pa_and_tx_power(void)
     mock_set_tx_power_dbm_ret = RAIL_STATUS_INVALID_STATE;
     assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_ERR_HARDWARE_FAULT);
     assert(mock_set_tx_power_dbm_calls == 1);
+
+    /* Failure in RAIL_ConfigRxOptions (STORE_CRC) must fail init. */
+    reset_mocks();
+    mock_config_rx_options_ret = RAIL_STATUS_INVALID_PARAMETER;
+    assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_ERR_HARDWARE_FAULT);
 
     printf("[PASS] test_a_init_configures_pa_and_tx_power\n");
 }
@@ -685,10 +738,18 @@ static void test_e_scheduled_tx_deadline_and_wraparound_guards(void)
     assert(rail_hal_transmit_with_cca(true, now - 1u, frame, sizeof(frame), &csma) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
     assert(rail_hal_transmit_with_cca(true, now, frame, sizeof(frame), &csma) == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
 
-    /* Lead time < RAIL_HAL_MIN_SCHEDULE_LEAD_US (30 us; also < 200 us). */
+    /* Lead time < RAIL_HAL_MIN_SCHEDULE_LEAD_US (30 us) for non-CCA scheduled TX,
+     * and < RAIL_HAL_MIN_SCHEDULE_LEAD_US + RAIL_HAL_CCA_DURATION_US (158 us) for scheduled CCA TX. */
     assert(rail_hal_transmit_at(now + RAIL_HAL_MIN_SCHEDULE_LEAD_US - 1u, frame, sizeof(frame))
            == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
     assert(rail_hal_transmit_with_cca(true, now + 10u, frame, sizeof(frame), &csma)
+           == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
+    assert(rail_hal_transmit_with_cca(
+               true,
+               now + RAIL_HAL_MIN_SCHEDULE_LEAD_US + RAIL_HAL_CCA_DURATION_US - 1u,
+               frame,
+               sizeof(frame),
+               &csma)
            == RAIL_HAL_ERR_TX_DEADLINE_MISSED);
 
     /* 32-bit wraparound upper bound (>= 0x80000000ULL). */
@@ -703,8 +764,15 @@ static void test_e_scheduled_tx_deadline_and_wraparound_guards(void)
     assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_OK);
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
 
+    /* Valid scheduled CCA TX at exact minimum lead (30 + 128 = 158 us) subtracts 128 us CCA duration. */
+    uint64_t cca_target = now + RAIL_HAL_MIN_SCHEDULE_LEAD_US + RAIL_HAL_CCA_DURATION_US;
+    assert(rail_hal_transmit_with_cca(true, cca_target, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    assert(mock_last_sched_csma_when == (RAIL_Time_t)((cca_target - RAIL_HAL_CCA_DURATION_US) & 0xFFFFFFFFULL));
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
     /* Valid scheduled CCA TX just below 0x80000000ULL succeeds. */
     assert(rail_hal_transmit_with_cca(true, now + 0x7FFFFFFFULL, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    assert(mock_last_sched_csma_when == (RAIL_Time_t)((now + 0x7FFFFFFFULL - RAIL_HAL_CCA_DURATION_US) & 0xFFFFFFFFULL));
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
 
     printf("[PASS] test_e_scheduled_tx_deadline_and_wraparound_guards\n");
@@ -959,6 +1027,69 @@ static void test_l_opt_zero_copy_contiguous_vs_wrapped_rx(void)
     printf("[PASS] test_l_opt_zero_copy_contiguous_vs_wrapped_rx\n");
 }
 
+static void test_m_cal_config_event_and_tx_to_rx_timing(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+
+    assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_OK);
+    assert(mock_config_cal_calls == 1);
+    assert(mock_config_cal_last_mask == RAIL_CAL_ALL);
+    assert(mock_last_154_cfg.timings.txToRx == 182u);
+    assert((mock_last_events_enabled & RAIL_EVENT_CAL_NEEDED) != 0u);
+
+    /* RAIL_EVENT_CAL_NEEDED must invoke RAIL_Calibrate(handle, NULL, RAIL_CAL_ALL_PENDING). */
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_CAL_NEEDED);
+    assert(mock_calibrate_calls == 1);
+    assert(mock_calibrate_last_values == NULL);
+    assert(mock_calibrate_last_force == RAIL_CAL_ALL_PENDING);
+
+    /* Failure in RAIL_ConfigCal must fail init. */
+    reset_mocks();
+    mock_config_cal_ret = RAIL_STATUS_INVALID_PARAMETER;
+    assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_ERR_HARDWARE_FAULT);
+    assert(mock_config_cal_calls == 1);
+
+    printf("[PASS] test_m_cal_config_event_and_tx_to_rx_timing\n");
+}
+
+static void test_n_radioaes_ecb_encrypt_blocks(void)
+{
+    reset_mocks();
+    const uint8_t key[16] = {
+        0x00u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u,
+        0x88u, 0x99u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu
+    };
+    uint8_t blocks[48];
+    for (size_t i = 0u; i < sizeof(blocks); i++) {
+        blocks[i] = (uint8_t)i;
+    }
+
+    assert(efr32_cryptoacc_aes128_ecb_encrypt_blocks(key, blocks, 3u) == RAIL_HAL_OK);
+    assert(mock_aes_ecb_radio_calls == 3);
+    assert(mock_aes_ecb_radio_last_encrypt == true);
+    assert(mock_aes_ecb_radio_last_keybits == 128u);
+    /* Verify in-place mock XOR transformation across all 3 blocks. */
+    for (size_t b = 0u; b < 3u; b++) {
+        for (size_t j = 0u; j < 16u; j++) {
+            assert(blocks[b * 16u + j] == (uint8_t)((b * 16u + j) ^ key[j]));
+        }
+    }
+
+    /* Mid-loop RADIOAES error must abort and return RAIL_HAL_ERR_HARDWARE_FAULT. */
+    reset_mocks();
+    mock_aes_ecb_radio_fail_on_call = 2;
+    assert(efr32_cryptoacc_aes128_ecb_encrypt_blocks(key, blocks, 3u) == RAIL_HAL_ERR_HARDWARE_FAULT);
+    assert(mock_aes_ecb_radio_calls == 2);
+
+    /* NULL / zero-block guards. */
+    assert(efr32_cryptoacc_aes128_ecb_encrypt_blocks(NULL, blocks, 1u) == RAIL_HAL_ERR_HARDWARE_FAULT);
+    assert(efr32_cryptoacc_aes128_ecb_encrypt_blocks(key, NULL, 1u) == RAIL_HAL_ERR_HARDWARE_FAULT);
+    assert(efr32_cryptoacc_aes128_ecb_encrypt_blocks(key, blocks, 0u) == RAIL_HAL_ERR_HARDWARE_FAULT);
+
+    printf("[PASS] test_n_radioaes_ecb_encrypt_blocks\n");
+}
+
 int main(void)
 {
     test_a_init_configures_pa_and_tx_power();
@@ -973,6 +1104,8 @@ int main(void)
     test_j_p1_1_csma_clamping_and_wraparound();
     test_k_p2_newest_peek_spurious_tx_and_null_short_frames();
     test_l_opt_zero_copy_contiguous_vs_wrapped_rx();
-    printf("ALL 12 C99 REGRESSION TESTS PASSED\n");
+    test_m_cal_config_event_and_tx_to_rx_timing();
+    test_n_radioaes_ecb_encrypt_blocks();
+    printf("ALL 14 C99 REGRESSION TESTS PASSED\n");
     return 0;
 }

@@ -1426,9 +1426,10 @@ impl ZigbeeHost {
                             self.maybe_enqueue_aps_ack(src_addr, &aps);
                         }
                         APS_CMD_VERIFY_KEY => {
-                            if !aps.security {
-                                return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
-                            }
+                            // Zigbee PRO r22 §4.6.3.7.1 & BDB §10.2.5: joining Zigbee 3.0 devices
+                            // transmit Verify-Key with NWK security only (`aps.security = false`).
+                            // Allow both `aps.security == false` and `aps.security == true`; the
+                            // payload itself authenticates key possession via HMAC-AES-MMO(TCLK, 0x03).
                             let verify = VerifyKeyCommand::parse(cmd_payload)?;
                             if verify.src_ieee != aps_originator_ieee {
                                 let confirm = ConfirmKeyCommand {
@@ -1794,7 +1795,33 @@ impl ZigbeeHost {
                 }
                 Ok(HostEvent::UpdateDevice(upd))
             }
-            UpdateDeviceStatus::TrustCenterRejoin | UpdateDeviceStatus::StandardSecuredRejoin => {
+            UpdateDeviceStatus::StandardSecuredRejoin => {
+                // Zigbee PRO r22 §4.6.3.2.2: the device already possesses the active network key
+                // and completed a NWK-secured rejoin. Update topology/parent state only without
+                // queuing a Transport-Key (Network Key) frame.
+                if parent_short != COORDINATOR_SHORT_ADDR {
+                    let was_direct_child = self.end_device_children.remove(&upd.device_ieee);
+                    self.current_end_device_children =
+                        self.end_device_children.len().min(u8::MAX as usize) as u8;
+                    if self.indirect_tx_queue.remove(&upd.device_ieee).is_some() {
+                        for frame in self.build_src_match_remove_frames(upd.device_ieee) {
+                            self.immediate_tx.push_back(frame);
+                        }
+                    }
+                    if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
+                        self.source_routes.remove(upd.device_short);
+                        if was_direct_child {
+                            self.neighbors.remove(upd.device_short);
+                            self.neighbor_link_costs.remove(&upd.device_short);
+                        }
+                    }
+                }
+                if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
+                    self.bind_short_to_ieee(upd.device_short, upd.device_ieee);
+                }
+                Ok(HostEvent::UpdateDevice(upd))
+            }
+            UpdateDeviceStatus::TrustCenterRejoin => {
                 let is_known = self.device_link_keys.contains_key(&upd.device_ieee)
                     || self.install_code_keys.contains_key(&upd.device_ieee);
                 if is_known || self.is_permit_join_open(now_us) {

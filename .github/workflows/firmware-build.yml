@@ -88,14 +88,14 @@ jobs:
                 exit 1
               fi
 
-              for req_sym in RAIL_ConfigTxPower RAIL_GetRxTimeFrameEndAlt efr32_cryptoacc_aes128_ecb_encrypt_blocks sl_se_aes_crypt_ecb; do
+              for req_sym in RAIL_ConfigTxPower RAIL_GetRxTimeFrameEndAlt RAIL_ConfigCal RAIL_Calibrate efr32_cryptoacc_aes128_ecb_encrypt_blocks sli_aes_crypt_ecb_radio; do
                 if ! printf "%s\n" "${NM_OUT}" | grep -E " [TtWw] ${req_sym}$" >/dev/null; then
                   echo "ERROR: Expected ${req_sym} symbol missing from ${ELF}" >&2
                   exit 1
                 fi
               done
 
-              echo "Verified: ${GBL} exists, 0 __rust_alloc, 0 nvm3_, 0 soft-AES fixslice, PA/FrameEnd/CRYPTOACC symbols present."
+              echo "Verified: ${GBL} exists, 0 __rust_alloc, 0 nvm3_, 0 soft-AES fixslice, PA/Cal/FrameEnd/RADIOAES symbols present."
             '
 
       - name: Upload open_multipan_zbt2.gbl artifact

@@ -198,7 +198,7 @@ pub fn run_multipan_rcp_smoke<H: RadioHal>(hal: H) -> MultipanRcp<H> {
         &[20],
         &mut buf,
     );
-    let resp = rcp.handle_spinel_frame(&buf[..n]).unwrap();
+    let resp = rcp.handle_spinel_frame(&buf[..n]).unwrap().unwrap();
     let decoded = decode_spinel_frame(resp.as_bytes()).unwrap();
     assert_eq!(decoded.prop, Some(SpinelProp::LastStatus));
     assert_eq!(decoded.payload, &[SPINEL_STATUS_INVALID_ARGUMENT]);
@@ -213,7 +213,7 @@ pub fn run_multipan_rcp_smoke<H: RadioHal>(hal: H) -> MultipanRcp<H> {
         &[15],
         &mut buf,
     );
-    let resp = rcp.handle_spinel_frame(&buf[..n]).unwrap();
+    let resp = rcp.handle_spinel_frame(&buf[..n]).unwrap().unwrap();
     assert_eq!(decode_spinel_frame(resp.as_bytes()).unwrap().payload, &[15]);
     let n = encode_cmd(
         Iid::Zigbee,
@@ -321,7 +321,7 @@ pub fn run_multipan_rcp_smoke<H: RadioHal>(hal: H) -> MultipanRcp<H> {
         &raw[..frame_len],
         &mut buf,
     );
-    let resp = rcp.handle_spinel_frame(&buf[..n]).unwrap();
+    let resp = rcp.handle_spinel_frame(&buf[..n]).unwrap().unwrap();
     assert_eq!(
         decode_spinel_frame(resp.as_bytes()).unwrap().payload,
         &[SPINEL_STATUS_OK]

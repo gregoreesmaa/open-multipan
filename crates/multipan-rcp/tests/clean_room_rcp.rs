@@ -13,7 +13,7 @@ use ieee802154_core::spinel::{
 use multipan_rcp::{
     ArbiterDecision, ArbiterError, HalError, MatchAddr, MultipanRcp, RadioHal, RxOutcome,
     SourceMatchTable, TxArbiter, TxPollOutcome, TxPriority, TxRequest, A_TURNAROUND_TIME_US,
-    SPINEL_STATUS_FAILURE, SPINEL_STATUS_OK, SPINEL_STATUS_RESET_SOFTWARE,
+    SPINEL_STATUS_FAILURE, SPINEL_STATUS_RESET_SOFTWARE,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -682,6 +682,7 @@ fn cr17_cmd_reset_on_iid1_preserves_iid0_live_rx_ack_tx_keys_and_channel() {
     for reset_cmd in [SpinelCmd::Reset, SpinelCmd::SoftResetIid] {
         let resp = rcp
             .handle_spinel_frame(&spinel_cmd(Iid::Zigbee, 0, reset_cmd, None, &[]))
+            .unwrap()
             .unwrap();
         let decoded = decode_spinel_frame(resp.as_bytes()).unwrap();
         assert_eq!(decoded.header.iid, Iid::Zigbee);
@@ -1214,8 +1215,7 @@ fn cr36_mac_raw_stream_sleep_wake_preserves_keys_and_frame_counter() {
                 &raw_payload[..n],
             ))
             .unwrap();
-        let dec = decode_spinel_frame(resp.as_bytes()).unwrap();
-        assert_eq!(dec.payload, &[SPINEL_STATUS_OK]);
+        assert!(resp.is_none());
         assert_eq!(
             rcp.poll_tx(),
             TxPollOutcome::Transmitted {
@@ -1256,6 +1256,7 @@ fn cr36_mac_raw_stream_sleep_wake_preserves_keys_and_frame_counter() {
             Some(SpinelProp::MacRawStreamEnabled),
             &[0],
         ))
+        .unwrap()
         .unwrap();
     assert_eq!(
         decode_spinel_frame(sleep_resp.as_bytes()).unwrap().payload,
@@ -1270,6 +1271,7 @@ fn cr36_mac_raw_stream_sleep_wake_preserves_keys_and_frame_counter() {
             Some(SpinelProp::MacRawStreamEnabled),
             &[1],
         ))
+        .unwrap()
         .unwrap();
     assert_eq!(
         decode_spinel_frame(wake_resp.as_bytes()).unwrap().payload,

@@ -586,18 +586,40 @@ export class StormShaperCore {
  * Install into Zigbee2MQTT `<data>/external_extensions/storm_shaper.mjs`.
  */
 export class StormShaperExtension {
-    constructor(zigbee, mqtt, state, publishEntityState, eventBus, settings, logger) {
+    constructor(
+        zigbee,
+        mqtt,
+        state,
+        publishEntityState,
+        eventBus,
+        enableDisableExtensionOrSettings,
+        restartCallbackOrLogger,
+        addExtension,
+        settings,
+        logger,
+    ) {
+        // Z2M v2.x passes 10 args (enableDisableExtension, restartCallback, addExtension, settings, logger).
+        // Legacy / minimal callers may pass 7 args (..., eventBus, settings, logger).
+        const isV2Signature =
+            arguments.length >= 8 ||
+            typeof enableDisableExtensionOrSettings === 'function';
+        const resolvedSettings = isV2Signature ? settings : enableDisableExtensionOrSettings;
+        const resolvedLogger = isV2Signature ? logger : restartCallbackOrLogger;
+
         this.zigbee = zigbee;
         this.mqtt = mqtt;
         this.state = state;
         this.publishEntityState = publishEntityState;
         this.eventBus = eventBus;
-        this.settings = settings;
-        this.logger = logger ?? console;
+        this.enableDisableExtension = isV2Signature ? enableDisableExtensionOrSettings : undefined;
+        this.restartCallback = isV2Signature ? restartCallbackOrLogger : undefined;
+        this.addExtension = isV2Signature ? addExtension : undefined;
+        this.settings = resolvedSettings;
+        this.logger = resolvedLogger ?? console;
 
         const userConfig =
-            settings?.get?.()?.storm_shaper ??
-            settings?.storm_shaper ??
+            this.settings?.get?.()?.storm_shaper ??
+            this.settings?.storm_shaper ??
             {};
 
         this.core = new StormShaperCore(
@@ -643,6 +665,12 @@ export class StormShaperExtension {
         }
         if (typeof this.eventBus?.onEntityRenamed === 'function') {
             this.eventBus.onEntityRenamed(this, this._boundInvalidateTopologyCache);
+        }
+        if (typeof this.eventBus?.onEntityRemoved === 'function') {
+            this.eventBus.onEntityRemoved(this, this._boundInvalidateTopologyCache);
+        }
+        if (typeof this.eventBus?.onDeviceLeave === 'function') {
+            this.eventBus.onDeviceLeave(this, this._boundInvalidateTopologyCache);
         }
         if (typeof this.eventBus?.onDeviceRemoved === 'function') {
             this.eventBus.onDeviceRemoved(this, this._boundInvalidateTopologyCache);

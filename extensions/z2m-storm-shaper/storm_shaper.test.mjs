@@ -1969,3 +1969,185 @@ test('mid-flush opposite-polarity pending enqueue blocks subsequent groupcast an
         );
     }
 });
+
+test('StormShaperExtension supports Z2M v2.x 10-arg constructor, custom base_topic, logger, and onEntityRemoved/onDeviceLeave cache invalidation', async () => {
+    const publishCalls = [];
+    const groupCommands = [];
+    const logMessages = { debug: [], info: [], warn: [], error: [] };
+    const eventListeners = {
+        groupMembersChanged: [],
+        entityRenamed: [],
+        entityRemoved: [],
+        deviceLeave: [],
+    };
+    let removeListenersOwner = null;
+    let groupsIteratorCalls = 0;
+
+    const deviceStates = new Map([
+        ['desk_1', 1],
+        ['desk_2', 1],
+    ]);
+
+    const makeDevice = (name, ieeeAddr) => ({
+        name,
+        ieeeAddr,
+        endpoint: () => ({
+            async command(_cluster, cmd) {
+                deviceStates.set(name, cmd === 'on' ? 1 : 0);
+            },
+            async read() {
+                return { onOff: deviceStates.get(name) };
+            },
+        }),
+    });
+
+    const devices = new Map([
+        ['desk_1', makeDevice('desk_1', '0x0001')],
+        ['desk_2', makeDevice('desk_2', '0x0002')],
+    ]);
+
+    const officeGroup = {
+        name: 'office_lights',
+        isGroup: () => true,
+        zh: {
+            members: [
+                { deviceIeeeAddress: '0x0001', name: 'desk_1' },
+                { deviceIeeeAddress: '0x0002', name: 'desk_2' },
+            ],
+            async command(cluster, cmd, payload, options) {
+                groupCommands.push({ cluster, cmd, payload, options });
+                for (const key of deviceStates.keys()) {
+                    deviceStates.set(key, cmd === 'on' ? 1 : 0);
+                }
+            },
+        },
+    };
+
+    const zigbee = {
+        resolveEntity(id) {
+            if (id === 'office_lights') return officeGroup;
+            if (devices.has(id)) return devices.get(id);
+            for (const dev of devices.values()) {
+                if (dev.ieeeAddr === id) return dev;
+            }
+            return null;
+        },
+        groupsIterator() {
+            groupsIteratorCalls += 1;
+            return [officeGroup];
+        },
+    };
+
+    const eventBus = {
+        emitMQTTMessage(data) {
+            publishCalls.push(data);
+        },
+        onGroupMembersChanged(_owner, cb) {
+            eventListeners.groupMembersChanged.push(cb);
+        },
+        onEntityRenamed(_owner, cb) {
+            eventListeners.entityRenamed.push(cb);
+        },
+        onEntityRemoved(_owner, cb) {
+            eventListeners.entityRemoved.push(cb);
+        },
+        onDeviceLeave(_owner, cb) {
+            eventListeners.deviceLeave.push(cb);
+        },
+        removeListeners(owner) {
+            removeListenersOwner = owner;
+            for (const list of Object.values(eventListeners)) {
+                list.length = 0;
+            }
+        },
+    };
+
+    const enableDisableExtension = () => {};
+    const restartCallback = () => {};
+    const addExtension = () => {};
+    const settings = {
+        get: () => ({
+            mqtt: { base_topic: 'my_z2m' },
+            storm_shaper: {
+                coalesceWindowMs: 25,
+                verifyDelayMs: 35,
+                staggerMs: 7,
+                retryDelayMs: 20,
+                maxRetries: 3,
+                groupCacheTtlMs: 60000,
+            },
+        }),
+    };
+    const logger = {
+        debug: (msg) => logMessages.debug.push(msg),
+        info: (msg) => logMessages.info.push(msg),
+        warn: (msg) => logMessages.warn.push(msg),
+        error: (msg) => logMessages.error.push(msg),
+    };
+
+    // Instantiate with exact Z2M v2.x 10 positional arguments.
+    const ext = new StormShaperExtension(
+        zigbee,
+        null,
+        null,
+        null,
+        eventBus,
+        enableDisableExtension,
+        restartCallback,
+        addExtension,
+        settings,
+        logger,
+    );
+
+    assert.equal(ext.settings, settings);
+    assert.equal(ext.logger, logger);
+    assert.equal(ext.enableDisableExtension, enableDisableExtension);
+    assert.equal(ext.restartCallback, restartCallback);
+    assert.equal(ext.addExtension, addExtension);
+    assert.equal(ext.core.config.coalesceWindowMs, 25);
+    assert.equal(ext.core.config.verifyDelayMs, 35);
+    assert.equal(ext.core.config.staggerMs, 7);
+    assert.equal(ext.core.config.maxRetries, 3);
+    assert.equal(ext.core.config.groupCacheTtlMs, 60000);
+
+    await ext.start();
+
+    assert.equal(logMessages.info.length, 1, 'start() should log through resolved v2 logger');
+    assert.match(logMessages.info[0], /coalesce=25ms/);
+    assert.equal(eventListeners.groupMembersChanged.length, 1);
+    assert.equal(eventListeners.entityRenamed.length, 1);
+    assert.equal(eventListeners.entityRemoved.length, 1);
+    assert.equal(eventListeners.deviceLeave.length, 1);
+
+    // Default zigbee2mqtt base topic must NOT be intercepted when base_topic is 'my_z2m'.
+    const wrongBaseMsg = { topic: 'zigbee2mqtt/desk_1/set', message: '{"state":"OFF"}' };
+    eventBus.emitMQTTMessage(wrongBaseMsg);
+    assert.equal(publishCalls.length, 1);
+    assert.deepEqual(publishCalls[0], wrongBaseMsg);
+    assert.equal(groupsIteratorCalls, 0);
+
+    // Custom base_topic 'my_z2m' messages are intercepted and populate the topology cache once.
+    eventBus.emitMQTTMessage({ topic: 'my_z2m/desk_1/set', message: '{"state":"OFF"}' });
+    eventBus.emitMQTTMessage({ topic: 'my_z2m/desk_2/set', message: '{"state":"OFF"}' });
+    assert.equal(publishCalls.length, 1, 'my_z2m grouped ON/OFF commands must be intercepted');
+    assert.equal(groupsIteratorCalls, 1, 'topology cache should build once and serve second device from cache');
+
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(groupCommands.length, 1);
+    assert.equal(groupCommands[0].cmd, 'off');
+
+    // Trigger onEntityRemoved -> invalidates topology cache so next lookup rebuilds it.
+    eventListeners.entityRemoved[0]({ id: '0x0002' });
+    assert.deepEqual(ext._getGroupMembers('office_lights'), ['desk_1', 'desk_2']);
+    assert.equal(groupsIteratorCalls, 2, 'onEntityRemoved must invalidate topology cache');
+
+    // Trigger onDeviceLeave -> invalidates topology cache so next lookup rebuilds it.
+    eventListeners.deviceLeave[0]({ ieeeAddr: '0x0002' });
+    assert.deepEqual(ext._getGroupMembers('office_lights'), ['desk_1', 'desk_2']);
+    assert.equal(groupsIteratorCalls, 3, 'onDeviceLeave must invalidate topology cache');
+
+    await ext.stop();
+    assert.equal(removeListenersOwner, ext);
+    assert.equal(logMessages.info.length, 2, 'stop() should log through resolved v2 logger');
+    assert.match(logMessages.info[1], /stopped/);
+});

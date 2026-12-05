@@ -286,6 +286,8 @@ void tud_mount_cb(void)
 
 void tud_umount_cb(void)
 {
+    s_cdc_prev_dtr[0] = false;
+    s_cdc_prev_dtr[1] = false;
     ESP_LOGI(TAG, "USB Unmounted");
 }
 
@@ -452,19 +454,27 @@ static void tinyusb_cdc_line_state_changed_callback(int itf, cdcacm_event_t *eve
     ESP_LOGD(TAG, "CDC%d line state: dtr=%d rts=%d", itf, dtr ? 1 : 0, rts ? 1 : 0);
 
     /*
-     * On CDC 1 (Zigbee) DTR falling edge (host daemon closed/crashed),
-     * reset its HDLC decoder and inject IID 1 CMD_RESET(RESET_STACK) so
-     * Zigbee state is cleanly reset on the MG24 without touching Thread (IID 0).
+     * On DTR falling edge (host daemon closed/crashed), clear any stale outbound
+     * USB TX FIFO bytes on both ports and reset the port's HDLC decoder. For CDC 1
+     * (Zigbee), also inject IID 1 CMD_RESET(RESET_STACK) so Zigbee state is cleanly
+     * reset on the MG24 without touching Thread (IID 0).
      */
-    if ((itf == TINYUSB_CDC_ACM_1) && s_cdc_prev_dtr[1] && !dtr && !s_in_boot) {
-        spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
-        uint8_t reset_hdlc[16];
-        size_t enc_len = spinel_mux_build_reset_stack(
-            SPINEL_MUX_IID_ZIGBEE, reset_hdlc, sizeof(reset_hdlc)
-        );
-        if (enc_len > 0U) {
-            ESP_LOGI(TAG, "CDC1 DTR fell: injecting IID 1 CMD_RESET(RESET_STACK)");
-            uart_tx_enqueue_frame(reset_hdlc, enc_len);
+    if (s_cdc_prev_dtr[itf] && !dtr) {
+        (void)tud_cdc_n_write_clear((uint8_t)itf);
+        if (!s_in_boot) {
+            if (itf == TINYUSB_CDC_ACM_0) {
+                spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
+            } else if (itf == TINYUSB_CDC_ACM_1) {
+                spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
+                uint8_t reset_hdlc[16];
+                size_t enc_len = spinel_mux_build_reset_stack(
+                    SPINEL_MUX_IID_ZIGBEE, reset_hdlc, sizeof(reset_hdlc)
+                );
+                if (enc_len > 0U) {
+                    ESP_LOGI(TAG, "CDC1 DTR fell: injecting IID 1 CMD_RESET(RESET_STACK)");
+                    uart_tx_enqueue_frame(reset_hdlc, enc_len);
+                }
+            }
         }
     }
 
@@ -529,12 +539,36 @@ static void tinyusb_cdc_line_coding_changed_callback(int itf, cdcacm_event_t *ev
      * In normal MultiPAN mode, keep MG24 UART locked at 460800 8N1 so Thread
      * and Zigbee share a stable link. Only apply host line-coding changes
      * while in MG24 Gecko Bootloader raw pass-through mode.
+     *
+     * When the host switches CDC 0 back to BOARD_UART_DEFAULT_BAUD (460800)
+     * while in bootloader mode (e.g. after universal-silabs-flasher launches
+     * the MG24 application via Gecko Bootloader menu '2'), automatically exit
+     * bootloader pass-through and resume MultiPAN mode without a power-cycle.
      */
     if (!s_in_boot) {
         return;
     }
 
+    if (bit_rate == BOARD_UART_DEFAULT_BAUD) {
+        ESP_LOGW(TAG, "CDC0 set to %" PRIu32 " baud in bootloader mode: resuming MultiPAN mode",
+                 bit_rate);
+        spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
+        spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
+        set_uart_line_coding(BOARD_UART_DEFAULT_BAUD, 0U, 0U, 8U);
+        s_reset_uart_decoder = true;
+        s_in_boot = false;
+        return;
+    }
+
     set_uart_line_coding(bit_rate, stop_bits, parity, data_bits);
+}
+
+static inline bool usb_cdc_host_ready(tinyusb_cdcacm_itf_t itf)
+{
+    bool host_ready = ((itf == TINYUSB_CDC_ACM_0) && (s_cmd_mode_enabled || s_in_boot))
+                      ? tud_cdc_n_ready((uint8_t)itf)
+                      : tud_cdc_n_connected((uint8_t)itf);
+    return host_ready;
 }
 
 static void usb_tx_task(void *arg)
@@ -561,7 +595,7 @@ static void usb_tx_task(void *arg)
                 break;
             }
 
-            if (!tud_cdc_n_ready((uint8_t)itf)) {
+            if (!usb_cdc_host_ready(itf)) {
                 /* Skip write_queue/write_flush cleanly while host port is not ready */
                 vRingbufferReturnItem(s_usb_tx_ringbuf[itf], (void *)data);
                 continue;
@@ -574,7 +608,7 @@ static void usb_tx_task(void *arg)
             const TickType_t start_ticks = xTaskGetTickCount();
             const TickType_t timeout_ticks = pdMS_TO_TICKS(75);
             while ((tx_data_size > 0U) && !s_shutting_down) {
-                if (!tud_cdc_n_ready((uint8_t)itf)) {
+                if (!usb_cdc_host_ready(itf)) {
                     break;
                 }
                 size_t queued = tinyusb_cdcacm_write_queue(itf, data_head, tx_data_size);

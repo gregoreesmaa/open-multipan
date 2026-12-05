@@ -22,10 +22,11 @@ component:
   - id: rail_lib
   - id: rail_lib_singleprotocol
   - id: rail_util_pa
-  - id: se_manager
+  - id: sli_protocol_crypto
   - id: bootloader_interface
   - id: emlib_core
   - id: device_init_dcdc
+  - id: device_init_emu
 
 define:
   - name: EFR32MG24_GSDK_PRESENT
@@ -77,4 +78,4 @@ configuration:
   - name: SL_RAIL_UTIL_PA_SELECTION_2P4GHZ
     value: RAIL_TX_POWER_MODE_2P4GIG_HIGHEST
   - name: SL_RAIL_UTIL_PA_VOLTAGE_MV
-    value: "1800"
+    value: "3300"

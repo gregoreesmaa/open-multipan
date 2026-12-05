@@ -187,6 +187,12 @@ pub enum SpinelProp {
     PhyChanPreferred,
     /// `SPINEL_PROP_PHY_REGION_CODE` (`44` / `0x2C`).
     PhyRegionCode,
+    /// `SPINEL_PROP_MAC_SCAN_STATE` (`48` / `0x30`): MAC scan state (`0 = IDLE`, `1 = BEACON`, `2 = ENERGY`, `3 = DISCOVER`).
+    MacScanState,
+    /// `SPINEL_PROP_MAC_SCAN_MASK` (`49` / `0x31`): channel list (`A(C)`) for MAC scan.
+    MacScanMask,
+    /// `SPINEL_PROP_MAC_SCAN_PERIOD` (`50` / `0x32`): scan duration per channel in ms (`S`: `u16 LE`).
+    MacScanPeriod,
     Mac154Laddr,
     Mac154Saddr,
     Mac154PanId,
@@ -272,6 +278,9 @@ impl SpinelProp {
             39 => Self::PhyRxSensitivity,
             41 => Self::PhyChanPreferred,
             44 => Self::PhyRegionCode,
+            48 => Self::MacScanState,
+            49 => Self::MacScanMask,
+            50 => Self::MacScanPeriod,
             52 => Self::Mac154Laddr,
             53 => Self::Mac154Saddr,
             54 => Self::Mac154PanId,
@@ -322,6 +331,9 @@ impl SpinelProp {
             Self::PhyRxSensitivity => 39,
             Self::PhyChanPreferred => 41,
             Self::PhyRegionCode => 44,
+            Self::MacScanState => 48,
+            Self::MacScanMask => 49,
+            Self::MacScanPeriod => 50,
             Self::Mac154Laddr => 52,
             Self::Mac154Saddr => 53,
             Self::Mac154PanId => 54,
@@ -1825,6 +1837,18 @@ mod tests {
                 assert!(used > 0);
                 rem = &rem[used..];
             }
+        }
+    }
+
+    #[test]
+    fn mac_scan_spinel_props_roundtrip() {
+        for (prop, id) in [
+            (SpinelProp::MacScanState, 48u32),
+            (SpinelProp::MacScanMask, 49u32),
+            (SpinelProp::MacScanPeriod, 50u32),
+        ] {
+            assert_eq!(prop.to_u32(), id);
+            assert_eq!(SpinelProp::from_u32(id), prop);
         }
     }
 }

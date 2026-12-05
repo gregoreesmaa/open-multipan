@@ -5,8 +5,9 @@
  *
  * Compile with `-DEFR32MG24_GSDK_PRESENT` inside a Simplicity SDK / Gecko SDK
  * project (Cortex-M33 `thumbv8m.main-none-eabihf`) that links `librail_efr32xg24`
- * and `sl_se_manager`. Without `-DEFR32MG24_GSDK_PRESENT`, the file compiles
- * as a clean diagnostic stub so syntax and ABI checks can run on host toolchains.
+ * and `sli_protocol_crypto` (direct-MMIO RADIOAES). Without `-DEFR32MG24_GSDK_PRESENT`,
+ * the file compiles as a clean diagnostic stub so syntax and ABI checks can run
+ * on host toolchains.
  */
 
 #include "rail_hal_shim.h"
@@ -24,8 +25,7 @@
 #include "rail.h"
 #include "rail_ieee802154.h"
 #include "sl_rail_util_compatible_pa.h"
-#include "sl_se_manager.h"
-#include "sl_se_manager_cipher.h"
+#include "sli_protocol_crypto.h"
 #endif
 
 /** Default IEEE 802.15.4 2.4 GHz CCA energy-detect threshold (-75 dBm). */
@@ -36,6 +36,11 @@
 
 /** Minimum lead time (us) required by RAIL for scheduled TX ramp-up. */
 #define RAIL_HAL_MIN_SCHEDULE_LEAD_US 30u
+
+/** IEEE 802.15.4 2.4 GHz 8-symbol CCA duration (128 us), subtracted from
+ *  scheduled CCA TX timestamps so the preamble starts at `tx_time_us`
+ *  (matching upstream Silicon Labs `ot-efr32/radio.c`). */
+#define RAIL_HAL_CCA_DURATION_US 128u
 
 #ifdef EFR32MG24_GSDK_PRESENT
 #ifndef RAIL_MAX_CSMA_EXPONENT
@@ -260,6 +265,11 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
             g_callbacks.on_rx_abort(g_callbacks.ctx);
         }
     }
+
+    /* 6. Temperature/RF calibration requested by RAIL. */
+    if ((events & RAIL_EVENT_CAL_NEEDED) != 0u) {
+        (void)RAIL_Calibrate(handle, NULL, RAIL_CAL_ALL_PENDING);
+    }
 }
 
 #endif /* EFR32MG24_GSDK_PRESENT */
@@ -292,6 +302,10 @@ rail_hal_status_t rail_hal_init(
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
 
+    if (RAIL_ConfigCal(g_rail_handle, RAIL_CAL_ALL) != RAIL_STATUS_NO_ERROR) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
+
     if (RAIL_SetTxFifo(g_rail_handle, g_tx_fifo, 0u, RAIL_HAL_TX_FIFO_BYTES)
         < RAIL_HAL_TX_FIFO_BYTES) {
         return RAIL_HAL_ERR_HARDWARE_FAULT;
@@ -316,7 +330,9 @@ rail_hal_status_t rail_hal_init(
             .idleToTx = 100u,
             .idleToRx = 100u,
             .rxToTx = RAIL_HAL_A_TURNAROUND_TIME_US,
-            .txToRx = RAIL_HAL_A_TURNAROUND_TIME_US,
+            /* Match Silicon Labs OpenThread radio_interface.cpp (192 - 10 = 182 us)
+             * to give 10 us RX settling margin before a peer's 192 us ACK preamble. */
+            .txToRx = RAIL_HAL_A_TURNAROUND_TIME_US - 10u,
             .rxSearchTimeout = 0u,
             .txToRxSearchTimeout = 0u,
         },
@@ -339,10 +355,12 @@ rail_hal_status_t rail_hal_init(
     (void)RAIL_IEEE802154_SetPromiscuousMode(g_rail_handle, true);
 
     /* Keep raw FCS bytes in RX FIFO so MultipanRcp::on_frame_received verifies FCS-16. */
-    (void)RAIL_ConfigRxOptions(
-        g_rail_handle,
-        RAIL_RX_OPTION_STORE_CRC,
-        RAIL_RX_OPTION_STORE_CRC);
+    if (RAIL_ConfigRxOptions(
+            g_rail_handle,
+            RAIL_RX_OPTION_STORE_CRC,
+            RAIL_RX_OPTION_STORE_CRC) != RAIL_STATUS_NO_ERROR) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
 
     /* Arm BCMATCH pre-EOF threshold (1 byte PHR + 24 bytes header prefix). */
     (void)RAIL_SetRxFifoThreshold(g_rail_handle, RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u);
@@ -359,7 +377,8 @@ rail_hal_status_t rail_hal_init(
         | RAIL_EVENT_TX_ABORTED
         | RAIL_EVENT_TX_BLOCKED
         | RAIL_EVENT_TX_UNDERFLOW
-        | RAIL_EVENT_TX_SCHEDULED_TX_MISSED;
+        | RAIL_EVENT_TX_SCHEDULED_TX_MISSED
+        | RAIL_EVENT_CAL_NEEDED;
     (void)RAIL_ConfigEvents(g_rail_handle, RAIL_EVENTS_ALL, mask);
 
     if (RAIL_SetTxPowerDbm(g_rail_handle, (RAIL_TxPower_t)((int16_t)g_active_tx_power_dbm * 10))
@@ -595,7 +614,7 @@ rail_hal_status_t rail_hal_transmit_with_cca(
     if (has_tx_time) {
         uint64_t now = rail_hal_now_us();
         if (tx_time_us <= now
-            || (tx_time_us - now) < RAIL_HAL_MIN_SCHEDULE_LEAD_US
+            || (tx_time_us - now) < (RAIL_HAL_MIN_SCHEDULE_LEAD_US + RAIL_HAL_CCA_DURATION_US)
             || (tx_time_us - now) >= 0x80000000ULL) {
             return RAIL_HAL_ERR_TX_DEADLINE_MISSED;
         }
@@ -641,7 +660,7 @@ rail_hal_status_t rail_hal_transmit_with_cca(
     }
     if (has_tx_time) {
         RAIL_ScheduleTxConfig_t sched = {
-            .when = (RAIL_Time_t)(tx_time_us & 0xFFFFFFFFULL),
+            .when = (RAIL_Time_t)((tx_time_us - RAIL_HAL_CCA_DURATION_US) & 0xFFFFFFFFULL),
             .mode = RAIL_TIME_ABSOLUTE,
             .txDuringRx = RAIL_SCHEDULED_TX_DURING_RX_POSTPONE_TX,
         };
@@ -720,29 +739,14 @@ rail_hal_status_t efr32_cryptoacc_aes128_ecb_encrypt_blocks(
     }
 
 #ifdef EFR32MG24_GSDK_PRESENT
-    sl_se_command_context_t cmd_ctx;
-    if (sl_se_init_command_context(&cmd_ctx) != SL_STATUS_OK) {
-        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    for (size_t i = 0u; i < num_blocks; i++) {
+        uint8_t *blk = &blocks[i * 16u];
+        sl_status_t st = sli_aes_crypt_ecb_radio(true, key, 128u, blk, blk);
+        if (st != SL_STATUS_OK) {
+            return RAIL_HAL_ERR_HARDWARE_FAULT;
+        }
     }
-
-    sl_se_key_descriptor_t key_desc = {
-        .type = SL_SE_KEY_TYPE_AES_128,
-        .size = 16u,
-        .storage.method = SL_SE_KEY_STORAGE_EXTERNAL_PLAINTEXT,
-        .storage.location.buffer.pointer = (uint8_t *)key,
-        .storage.location.buffer.size = 16u,
-    };
-
-    sl_status_t st = sl_se_aes_crypt_ecb(
-        &cmd_ctx,
-        &key_desc,
-        SL_SE_ENCRYPT,
-        num_blocks * 16u,
-        blocks,
-        blocks);
-
-    (void)sl_se_deinit_command_context(&cmd_ctx);
-    return (st == SL_STATUS_OK) ? RAIL_HAL_OK : RAIL_HAL_ERR_HARDWARE_FAULT;
+    return RAIL_HAL_OK;
 #else
     (void)key;
     (void)blocks;
