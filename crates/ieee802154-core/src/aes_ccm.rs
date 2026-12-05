@@ -26,6 +26,23 @@ pub trait Aes128BlockCipher {
         self.encrypt_block(b0);
         self.encrypt_block(b1);
     }
+
+    /// Optionally perform an entire CCM* encrypt/authenticate operation in hardware.
+    ///
+    /// Returns `true` if handled (having encrypted `payload` in place and written
+    /// `sec_level.mic_len()` bytes into `mic_out`), or `false` to fall back to the
+    /// software CBC-MAC/CTR loop.
+    #[inline]
+    fn ccm_star_encrypt_hw(
+        &self,
+        _nonce: &[u8; 13],
+        _aad: &[u8],
+        _payload: &mut [u8],
+        _mic_out: &mut [u8],
+        _sec_level: SecurityLevel,
+    ) -> bool {
+        false
+    }
 }
 
 /// Keyed AES-128 block cipher backend that can be constructed from a 128-bit key.
@@ -155,6 +172,7 @@ pub enum SecurityLevel {
 
 impl SecurityLevel {
     /// Decode a 3-bit security level (`0..=7`).
+    #[inline(always)]
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Self::None),
@@ -170,6 +188,7 @@ impl SecurityLevel {
     }
 
     /// Length of the Message Integrity Code (MIC) in bytes (`0`, `4`, `8`, or `16`).
+    #[inline(always)]
     pub const fn mic_len(self) -> usize {
         match self {
             Self::None | Self::Enc => 0,
@@ -180,6 +199,7 @@ impl SecurityLevel {
     }
 
     /// Whether payload encryption is enabled.
+    #[inline(always)]
     pub const fn is_encrypted(self) -> bool {
         (self as u8) >= 4
     }
@@ -254,23 +274,36 @@ fn build_a_base(nonce: &[u8; 13]) -> [u8; 16] {
 
 /// Construct `B_0 = [flags, nonce[0..13], msg_len_be]` from `a_base`.
 #[inline(always)]
-fn build_b0(mut b0: [u8; 16], has_aad: bool, mic_len: usize, msg_len: u16) -> [u8; 16] {
-    b0[0] = (if has_aad { 0x40 } else { 0x00 })
-        | (if mic_len > 0 {
-            (((mic_len - 2) / 2) as u8) << 3
-        } else {
-            0
-        })
-        | 0x01;
+fn build_b0(a_base: &[u8; 16], has_aad: bool, mic_len: usize, msg_len: u16) -> [u8; 16] {
+    let mut b0 = *a_base;
+    // Branchless M' for mic_len in {0, 4, 8, 16}: saturating_sub(2) >> 1 yields {0, 1, 3, 7}.
+    let m_prime = ((mic_len as u8).saturating_sub(2) >> 1) << 3;
+    b0[0] = ((has_aad as u8) << 6) | m_prime | 0x01;
     b0[14..16].copy_from_slice(&msg_len.to_be_bytes());
     b0
 }
 
-/// Construct counter block `A_counter` from `a_base` (`L = 2`, big-endian counter).
+/// Write counter block `A_counter` into `dst` from `a_base` (`L = 2`, big-endian counter).
 #[inline(always)]
-fn ctr_block(mut a: [u8; 16], counter: u16) -> [u8; 16] {
-    a[14..16].copy_from_slice(&counter.to_be_bytes());
-    a
+fn set_ctr_block(dst: &mut [u8; 16], a_base: &[u8; 16], counter: u16) {
+    *dst = *a_base;
+    dst[14..16].copy_from_slice(&counter.to_be_bytes());
+}
+
+/// XOR 16 bytes from `src` into `dst` using 4x native-endian `u32` word operations.
+#[inline(always)]
+fn xor_block_u32(dst: &mut [u8; 16], src: &[u8; 16]) {
+    let mut i = 0;
+    while i < 16 {
+        let a = u32::from_ne_bytes([dst[i], dst[i + 1], dst[i + 2], dst[i + 3]]);
+        let b = u32::from_ne_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]);
+        let x = (a ^ b).to_ne_bytes();
+        dst[i] = x[0];
+        dst[i + 1] = x[1];
+        dst[i + 2] = x[2];
+        dst[i + 3] = x[3];
+        i += 4;
+    }
 }
 
 /// XOR `data` into `state` starting at byte `offset`.
@@ -281,63 +314,42 @@ fn xor_into(state: &mut [u8; 16], offset: usize, data: &[u8]) {
     }
 }
 
-/// Encrypt a single 16-byte block by value using a generic [`Aes128BlockCipher`].
-#[inline]
-fn encrypt_block_val<C: Aes128BlockCipher>(cipher: &C, mut block: [u8; 16]) -> [u8; 16] {
-    cipher.encrypt_block(&mut block);
-    block
-}
-
-/// Encrypt two independent 16-byte blocks by value using a generic [`Aes128BlockCipher`].
-#[inline]
-fn encrypt_two_blocks_val<C: Aes128BlockCipher>(
-    cipher: &C,
-    mut b0: [u8; 16],
-    mut b1: [u8; 16],
-) -> ([u8; 16], [u8; 16]) {
-    cipher.encrypt_two_blocks(&mut b0, &mut b1);
-    (b0, b1)
-}
-
-/// Absorb non-empty single-slice `aad` (with 2-byte big-endian length prefix) into `cbc`,
+/// Absorb non-empty single-slice `aad` (with 2-byte big-endian length prefix) into `cbc` in place,
 /// leaving the **final** AAD block XORed into `cbc` but **not yet encrypted**, so the caller
 /// can either encrypt it alone or pair it with `A_1` via `encrypt_two_blocks`.
 #[inline]
-fn cbc_absorb_aad_leave_last<C: Aes128BlockCipher>(
-    cipher: &C,
-    mut cbc: [u8; 16],
-    aad: &[u8],
-) -> [u8; 16] {
+fn cbc_absorb_aad_leave_last<C: Aes128BlockCipher>(cipher: &C, cbc: &mut [u8; 16], aad: &[u8]) {
     let la = (aad.len() as u16).to_be_bytes();
     cbc[0] ^= la[0];
     cbc[1] ^= la[1];
 
     let first = aad.len().min(14);
-    xor_into(&mut cbc, 2, &aad[..first]);
+    xor_into(cbc, 2, &aad[..first]);
     let mut rest = &aad[first..];
     if rest.is_empty() {
-        return cbc;
+        return;
     }
 
-    cipher.encrypt_block(&mut cbc);
+    cipher.encrypt_block(cbc);
     while rest.len() > 16 {
-        let (chunk, next) = rest.split_at(16);
-        xor_into(&mut cbc, 0, chunk);
-        cipher.encrypt_block(&mut cbc);
+        let Some((chunk, next)) = rest.split_first_chunk::<16>() else {
+            unreachable!()
+        };
+        xor_block_u32(cbc, chunk);
+        cipher.encrypt_block(cbc);
         rest = next;
     }
-    xor_into(&mut cbc, 0, rest);
-    cbc
+    xor_into(cbc, 0, rest);
 }
 
 /// Absorb two concatenated AAD slices (`aad1 || aad2`, total > 0) with 2-byte big-endian length
-/// prefix into `cbc`, encrypting all blocks including the final padded block.
+/// prefix into `cbc` in place, encrypting all blocks including the final padded block.
 fn cbc_absorb_two_aad<C: Aes128BlockCipher>(
     cipher: &C,
-    mut cbc: [u8; 16],
+    cbc: &mut [u8; 16],
     aad1: &[u8],
     aad2: &[u8],
-) -> [u8; 16] {
+) {
     let la = ((aad1.len() + aad2.len()) as u16).to_be_bytes();
     cbc[0] ^= la[0];
     cbc[1] ^= la[1];
@@ -346,52 +358,54 @@ fn cbc_absorb_two_aad<C: Aes128BlockCipher>(
     for mut data in [aad1, aad2] {
         while !data.is_empty() {
             let take = (16 - pos).min(data.len());
-            xor_into(&mut cbc, pos, &data[..take]);
+            xor_into(cbc, pos, &data[..take]);
             pos += take;
             data = &data[take..];
             if pos == 16 {
-                cipher.encrypt_block(&mut cbc);
+                cipher.encrypt_block(cbc);
                 pos = 0;
             }
         }
     }
     if pos > 0 {
-        cipher.encrypt_block(&mut cbc);
+        cipher.encrypt_block(cbc);
     }
-    cbc
 }
 
-/// Compute `(cbc_tag, s0)` for authenticated-only CCM* paths (`EncMic*` with empty payload,
+/// Compute `(cbc, s0)` in place for authenticated-only CCM* paths (`EncMic*` with empty payload,
 /// e.g. Thread Enh-Ack, or MIC-only levels `Mic32`/`Mic64`/`Mic128` where `a = aad || payload`).
+#[inline]
 fn cbc_mac_auth_only<C: Aes128BlockCipher>(
     cipher: &C,
-    a_base: [u8; 16],
+    a_base: &[u8; 16],
     aad: &[u8],
     payload: &[u8],
     sec_level: SecurityLevel,
-) -> ([u8; 16], [u8; 16]) {
+    cbc: &mut [u8; 16],
+    s0: &mut [u8; 16],
+) {
     let mic_len = sec_level.mic_len();
     let has_aad = if sec_level.is_encrypted() {
         !aad.is_empty()
     } else {
         !aad.is_empty() || !payload.is_empty()
     };
-    let b0 = build_b0(a_base, has_aad, mic_len, 0);
-    let (mut cbc, s0) = encrypt_two_blocks_val(cipher, b0, a_base);
+    *cbc = build_b0(a_base, has_aad, mic_len, 0);
+    *s0 = *a_base;
+    cipher.encrypt_two_blocks(cbc, s0);
     if sec_level.is_encrypted() {
         if !aad.is_empty() {
-            cbc = cbc_absorb_aad_leave_last(cipher, cbc, aad);
-            cipher.encrypt_block(&mut cbc);
+            cbc_absorb_aad_leave_last(cipher, cbc, aad);
+            cipher.encrypt_block(cbc);
         }
     } else if has_aad {
         if payload.is_empty() {
-            cbc = cbc_absorb_aad_leave_last(cipher, cbc, aad);
-            cipher.encrypt_block(&mut cbc);
+            cbc_absorb_aad_leave_last(cipher, cbc, aad);
+            cipher.encrypt_block(cbc);
         } else {
-            cbc = cbc_absorb_two_aad(cipher, cbc, aad, payload);
+            cbc_absorb_two_aad(cipher, cbc, aad, payload);
         }
     }
-    (cbc, s0)
 }
 
 /// Write `mic_len` (`4`, `8`, or `16`) bytes of `tag ^ s0` directly into `mic_out`.
@@ -405,43 +419,47 @@ fn write_mic(tag: &[u8; 16], s0: &[u8; 16], mic_len: usize, mic_out: &mut [u8]) 
 /// Constant-time verification of `mic.len()` (`4`, `8`, or `16`) bytes of `tag ^ s0` against `mic`.
 #[inline(always)]
 fn verify_mic_ct(tag: &[u8; 16], s0: &[u8; 16], mic: &[u8]) -> bool {
-    let mut expected = [0u8; 16];
-    for i in 0..mic.len() {
-        expected[i] = tag[i] ^ s0[i];
+    let mut diff = 0u8;
+    for ((&m, &t), &s) in mic.iter().zip(tag.iter()).zip(s0.iter()) {
+        diff |= m ^ t ^ s;
     }
-    let ok = bool::from(expected[..mic.len()].ct_eq(mic));
-    expected.zeroize();
-    ok
+    bool::from(diff.ct_eq(&0u8))
 }
 
 /// XOR `data` in place with AES-CTR keystream starting at `counter`, batching
 /// pairs of blocks via [`Aes128BlockCipher::encrypt_two_blocks`].
 fn ctr_crypt_from<C: Aes128BlockCipher>(
     cipher: &C,
-    a_base: [u8; 16],
+    a_base: &[u8; 16],
     mut data: &mut [u8],
     mut counter: u16,
 ) {
     let mut b0 = [0u8; 16];
     let mut b1 = [0u8; 16];
     while data.len() > 16 {
-        b0 = ctr_block(a_base, counter);
-        b1 = ctr_block(a_base, counter.wrapping_add(1));
+        set_ctr_block(&mut b0, a_base, counter);
+        set_ctr_block(&mut b1, a_base, counter.wrapping_add(1));
         cipher.encrypt_two_blocks(&mut b0, &mut b1);
-        let (chunk0, rest0) = data.split_at_mut(16);
-        for (dst, &k) in chunk0.iter_mut().zip(b0.iter()) {
-            *dst ^= k;
+        let Some((chunk0, rest0)) = data.split_first_chunk_mut::<16>() else {
+            unreachable!()
+        };
+        xor_block_u32(chunk0, &b0);
+        if rest0.len() >= 16 {
+            let Some((chunk1, rest1)) = rest0.split_first_chunk_mut::<16>() else {
+                unreachable!()
+            };
+            xor_block_u32(chunk1, &b1);
+            data = rest1;
+        } else {
+            for (dst, &k) in rest0.iter_mut().zip(b1.iter()) {
+                *dst ^= k;
+            }
+            data = &mut [];
         }
-        let take1 = rest0.len().min(16);
-        let (chunk1, rest1) = rest0.split_at_mut(take1);
-        for (dst, &k) in chunk1.iter_mut().zip(b1.iter()) {
-            *dst ^= k;
-        }
-        data = rest1;
         counter = counter.wrapping_add(2);
     }
     if !data.is_empty() {
-        b0 = ctr_block(a_base, counter);
+        set_ctr_block(&mut b0, a_base, counter);
         cipher.encrypt_block(&mut b0);
         for (dst, &k) in data.iter_mut().zip(b0.iter()) {
             *dst ^= k;
@@ -476,21 +494,26 @@ pub fn ccm_star_encrypt_with_backend<C: Aes128BlockCipher>(
         return Ok(0);
     }
 
+    if cipher.ccm_star_encrypt_hw(nonce, aad, payload, &mut mic_out[..mic_len], sec_level) {
+        return Ok(mic_len);
+    }
+
     let a_base = build_a_base(nonce);
 
     // Hot path: EncMic* with non-empty payload — pair CBC-MAC and CTR keystream blocks.
     if sec_level.is_encrypted() && mic_len > 0 && !payload.is_empty() {
-        let b0 = build_b0(a_base, !aad.is_empty(), mic_len, payload.len() as u16);
-        let (mut cbc, mut s0) = encrypt_two_blocks_val(cipher, b0, a_base);
+        let mut cbc = build_b0(&a_base, !aad.is_empty(), mic_len, payload.len() as u16);
+        let mut s0 = a_base;
+        cipher.encrypt_two_blocks(&mut cbc, &mut s0);
 
-        let mut ks = if !aad.is_empty() {
-            cbc = cbc_absorb_aad_leave_last(cipher, cbc, aad);
-            let (next_cbc, ks1) = encrypt_two_blocks_val(cipher, cbc, ctr_block(a_base, 1));
-            cbc = next_cbc;
-            ks1
+        let mut ks = [0u8; 16];
+        set_ctr_block(&mut ks, &a_base, 1);
+        if !aad.is_empty() {
+            cbc_absorb_aad_leave_last(cipher, &mut cbc, aad);
+            cipher.encrypt_two_blocks(&mut cbc, &mut ks);
         } else {
-            encrypt_block_val(cipher, ctr_block(a_base, 1))
-        };
+            cipher.encrypt_block(&mut ks);
+        }
 
         let mut counter = 2u16;
         let mut rem = payload;
@@ -498,15 +521,10 @@ pub fn ccm_star_encrypt_with_backend<C: Aes128BlockCipher>(
             let Some((chunk, next_rem)) = rem.split_first_chunk_mut::<16>() else {
                 unreachable!()
             };
-            for i in 0..16 {
-                let pt = chunk[i];
-                cbc[i] ^= pt;
-                chunk[i] = pt ^ ks[i];
-            }
-            let (next_cbc, next_ks) =
-                encrypt_two_blocks_val(cipher, cbc, ctr_block(a_base, counter));
-            cbc = next_cbc;
-            ks = next_ks;
+            xor_block_u32(&mut cbc, chunk);
+            xor_block_u32(chunk, &ks);
+            set_ctr_block(&mut ks, &a_base, counter);
+            cipher.encrypt_two_blocks(&mut cbc, &mut ks);
             counter = counter.wrapping_add(1);
             rem = next_rem;
         }
@@ -526,7 +544,9 @@ pub fn ccm_star_encrypt_with_backend<C: Aes128BlockCipher>(
     // Authenticated without encrypted payload (EncMic* with empty payload, e.g. Thread Enh-Ack,
     // or MIC-only levels Mic32/Mic64/Mic128).
     if mic_len > 0 {
-        let (mut cbc, mut s0) = cbc_mac_auth_only(cipher, a_base, aad, payload, sec_level);
+        let mut cbc = [0u8; 16];
+        let mut s0 = [0u8; 16];
+        cbc_mac_auth_only(cipher, &a_base, aad, payload, sec_level, &mut cbc, &mut s0);
         write_mic(&cbc, &s0, mic_len, mic_out);
         cbc.zeroize();
         s0.zeroize();
@@ -535,7 +555,7 @@ pub fn ccm_star_encrypt_with_backend<C: Aes128BlockCipher>(
 
     // Enc-only (no MIC).
     if sec_level.is_encrypted() && !payload.is_empty() {
-        ctr_crypt_from(cipher, a_base, payload, 1);
+        ctr_crypt_from(cipher, &a_base, payload, 1);
     }
 
     Ok(mic_len)
@@ -614,17 +634,18 @@ pub fn ccm_star_decrypt_with_backend<C: Aes128BlockCipher>(
 
     // Hot path: EncMic* with non-empty payload — fuse CTR decryption and CBC-MAC authentication.
     if sec_level.is_encrypted() && mic_len > 0 && !payload.is_empty() {
-        let b0 = build_b0(a_base, !aad.is_empty(), mic_len, payload.len() as u16);
-        let (mut cbc, mut s0) = encrypt_two_blocks_val(cipher, b0, a_base);
+        let mut cbc = build_b0(&a_base, !aad.is_empty(), mic_len, payload.len() as u16);
+        let mut s0 = a_base;
+        cipher.encrypt_two_blocks(&mut cbc, &mut s0);
 
-        let mut ks = if !aad.is_empty() {
-            cbc = cbc_absorb_aad_leave_last(cipher, cbc, aad);
-            let (next_cbc, ks1) = encrypt_two_blocks_val(cipher, cbc, ctr_block(a_base, 1));
-            cbc = next_cbc;
-            ks1
+        let mut ks = [0u8; 16];
+        set_ctr_block(&mut ks, &a_base, 1);
+        if !aad.is_empty() {
+            cbc_absorb_aad_leave_last(cipher, &mut cbc, aad);
+            cipher.encrypt_two_blocks(&mut cbc, &mut ks);
         } else {
-            encrypt_block_val(cipher, ctr_block(a_base, 1))
-        };
+            cipher.encrypt_block(&mut ks);
+        }
 
         let mut counter = 2u16;
         let mut rem = &mut payload[..];
@@ -632,15 +653,10 @@ pub fn ccm_star_decrypt_with_backend<C: Aes128BlockCipher>(
             let Some((chunk, next_rem)) = rem.split_first_chunk_mut::<16>() else {
                 unreachable!()
             };
-            for i in 0..16 {
-                let pt = chunk[i] ^ ks[i];
-                cbc[i] ^= pt;
-                chunk[i] = pt;
-            }
-            let (next_cbc, next_ks) =
-                encrypt_two_blocks_val(cipher, cbc, ctr_block(a_base, counter));
-            cbc = next_cbc;
-            ks = next_ks;
+            xor_block_u32(chunk, &ks);
+            xor_block_u32(&mut cbc, chunk);
+            set_ctr_block(&mut ks, &a_base, counter);
+            cipher.encrypt_two_blocks(&mut cbc, &mut ks);
             counter = counter.wrapping_add(1);
             rem = next_rem;
         }
@@ -662,7 +678,9 @@ pub fn ccm_star_decrypt_with_backend<C: Aes128BlockCipher>(
     }
 
     if mic_len > 0 {
-        let (mut cbc, mut s0) = cbc_mac_auth_only(cipher, a_base, aad, payload, sec_level);
+        let mut cbc = [0u8; 16];
+        let mut s0 = [0u8; 16];
+        cbc_mac_auth_only(cipher, &a_base, aad, payload, sec_level, &mut cbc, &mut s0);
         let ok = verify_mic_ct(&cbc, &s0, mic);
         cbc.zeroize();
         s0.zeroize();
@@ -673,7 +691,7 @@ pub fn ccm_star_decrypt_with_backend<C: Aes128BlockCipher>(
     }
 
     if sec_level.is_encrypted() && !payload.is_empty() {
-        ctr_crypt_from(cipher, a_base, payload, 1);
+        ctr_crypt_from(cipher, &a_base, payload, 1);
     }
 
     Ok(())
@@ -1637,5 +1655,135 @@ mod tests {
 
         // Verify the mock backend actually executed AES block operations.
         assert!(hw.block_ops.get() > 0);
+    }
+
+    #[test]
+    fn ccm_star_encrypt_hw_override_dispatch() {
+        struct HwCcmBackend {
+            inner: Aes128,
+            hw_enabled: bool,
+            hw_calls: core::cell::Cell<usize>,
+            sw_block_calls: core::cell::Cell<usize>,
+        }
+
+        impl Aes128BlockCipher for HwCcmBackend {
+            fn encrypt_block(&self, block: &mut [u8; 16]) {
+                self.sw_block_calls.set(self.sw_block_calls.get() + 1);
+                self.inner.encrypt_block(block);
+            }
+
+            fn ccm_star_encrypt_hw(
+                &self,
+                nonce: &[u8; 13],
+                aad: &[u8],
+                payload: &mut [u8],
+                mic_out: &mut [u8],
+                sec_level: SecurityLevel,
+            ) -> bool {
+                self.hw_calls.set(self.hw_calls.get() + 1);
+                if !self.hw_enabled {
+                    return false;
+                }
+                let mic_len = ccm_star_encrypt_with_cipher(
+                    &self.inner,
+                    nonce,
+                    aad,
+                    payload,
+                    sec_level,
+                    mic_out,
+                )
+                .unwrap();
+                assert_eq!(mic_len, mic_out.len());
+                true
+            }
+        }
+
+        let key = [0x42u8; 16];
+        let sw = Aes128::new(&key);
+        let nonce = build_nonce(0x0102_0304_0506_0708, 99, SecurityLevel::EncMic32);
+        let aad = b"enh-ack-mhr-aad";
+
+        // 1) HW override enabled: dispatches directly to ccm_star_encrypt_hw without SW block calls.
+        let hw = HwCcmBackend {
+            inner: Aes128::new(&key),
+            hw_enabled: true,
+            hw_calls: core::cell::Cell::new(0),
+            sw_block_calls: core::cell::Cell::new(0),
+        };
+        let mut hw_payload = *b"hello-hw-ccm-star";
+        let mut hw_mic = [0xAAu8; 8];
+        let mic_len = ccm_star_encrypt_with_backend(
+            &hw,
+            &nonce,
+            aad,
+            &mut hw_payload,
+            SecurityLevel::EncMic32,
+            &mut hw_mic,
+        )
+        .unwrap();
+        assert_eq!(mic_len, 4);
+        assert_eq!(hw.hw_calls.get(), 1);
+        assert_eq!(hw.sw_block_calls.get(), 0);
+        // Trailing bytes beyond mic_len must remain untouched.
+        assert_eq!(&hw_mic[4..], &[0xAA; 4]);
+
+        let mut sw_payload = *b"hello-hw-ccm-star";
+        let mut sw_mic = [0u8; 4];
+        ccm_star_encrypt_with_cipher(
+            &sw,
+            &nonce,
+            aad,
+            &mut sw_payload,
+            SecurityLevel::EncMic32,
+            &mut sw_mic,
+        )
+        .unwrap();
+        assert_eq!(hw_payload, sw_payload);
+        assert_eq!(&hw_mic[..4], &sw_mic);
+
+        // SecurityLevel::None returns early before calling ccm_star_encrypt_hw.
+        assert_eq!(
+            ccm_star_encrypt_with_backend(&hw, &nonce, aad, &mut [], SecurityLevel::None, &mut []),
+            Ok(0)
+        );
+        assert_eq!(hw.hw_calls.get(), 1);
+
+        // BufferTooSmall returns early before calling ccm_star_encrypt_hw.
+        let mut short_mic = [0u8; 3];
+        assert_eq!(
+            ccm_star_encrypt_with_backend(
+                &hw,
+                &nonce,
+                aad,
+                &mut [],
+                SecurityLevel::EncMic32,
+                &mut short_mic,
+            ),
+            Err(CcmError::BufferTooSmall)
+        );
+        assert_eq!(hw.hw_calls.get(), 1);
+
+        // 2) HW override returns false: falls back cleanly to software CBC-MAC/CTR loop.
+        let hw_fallback = HwCcmBackend {
+            inner: Aes128::new(&key),
+            hw_enabled: false,
+            hw_calls: core::cell::Cell::new(0),
+            sw_block_calls: core::cell::Cell::new(0),
+        };
+        let mut fb_payload = *b"hello-hw-ccm-star";
+        let mut fb_mic = [0u8; 4];
+        ccm_star_encrypt_with_backend(
+            &hw_fallback,
+            &nonce,
+            aad,
+            &mut fb_payload,
+            SecurityLevel::EncMic32,
+            &mut fb_mic,
+        )
+        .unwrap();
+        assert_eq!(hw_fallback.hw_calls.get(), 1);
+        assert!(hw_fallback.sw_block_calls.get() > 0);
+        assert_eq!(fb_payload, sw_payload);
+        assert_eq!(fb_mic, sw_mic);
     }
 }

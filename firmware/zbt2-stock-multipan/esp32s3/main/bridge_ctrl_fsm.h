@@ -75,14 +75,16 @@ uint32_t bridge_ctrl_on_line_state(
 /*
  * Handle USB device unmount (`tud_umount_cb`).
  * Clears `cdc_prev_dtr[0..1]`, `cmd_mode_enabled`, and magic baudrate stage,
- * and signals CDC decoder + command-parser reset.
+ * signals USB TX clear + CDC decoder/command-parser reset, and (when `!in_boot`)
+ * requests Thread + Zigbee RESET_STACK to reset MG24 IID state across replugs.
  */
 uint32_t bridge_ctrl_on_umount(bridge_ctrl_fsm_t *fsm);
 
 /*
  * Return whether the host is ready to accept outbound USB TX bytes on `itf`.
- * In normal mode or on CDC 1: returns `connected`.
- * On CDC 0 while in command mode or MG24 bootloader mode: returns `ready`.
+ * Gates on `ready` (`tud_cdc_n_ready()`, NOT `connected`/DTR) because host
+ * stacks such as HA OTBR 3.5.0 serialx/aiospinel clear DTR=0 before Spinel
+ * CMD_RESET. Suppresses CDC 1 (`false`) while MG24 is in bootloader mode.
  */
 bool bridge_ctrl_host_ready(
     const bridge_ctrl_fsm_t *fsm,

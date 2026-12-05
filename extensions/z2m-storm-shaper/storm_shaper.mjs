@@ -12,10 +12,14 @@
 export const DEFAULT_CONFIG = Object.freeze({
     coalesceWindowMs: 100,
     minCoalesceCount: 2,
-    verifyDelayMs: 200,
-    staggerMs: 25,
+    verifyDelayMs: 350,
+    staggerMs: 40,
     retryDelayMs: 150,
     maxRetries: 2,
+    maxConcurrentVerifications: 2,
+    maxConcurrentUnicasts: 2,
+    interGroupcastDelayMs: 150,
+    earlyFlushOnFullGroup: false,
     requireFullGroupMatch: true,
     groupCacheTtlMs: 5000,
 });
@@ -92,8 +96,16 @@ export class StormShaperCore {
         this._pendingBatch = new Map();
         /** @type {ReturnType<typeof setTimeout> | null} */
         this._coalesceTimer = null;
-        /** @type {Map<string, ReturnType<typeof setTimeout>>} */
+        /** @type {Map<string, { timer: ReturnType<typeof setTimeout>, targetState: 'ON' | 'OFF', epoch: number, attempt: number }>} */
         this._deviceTimers = new Map();
+        /** @type {Array<{ deviceId: string, targetState: 'ON' | 'OFF', epoch: number, attempt: number }>} */
+        this._verifyQueue = [];
+        this._activeVerifications = 0;
+        /** @type {Array<{ deviceId: string, targetState: 'ON' | 'OFF', groupIds: string[], epoch: number }>} */
+        this._unicastQueue = [];
+        this._activeUnicasts = 0;
+        /** @type {Set<{ timer: ReturnType<typeof setTimeout>, resolve: () => void }>} */
+        this._delayTimers = new Set();
         this._flushing = false;
         this._stopped = false;
 
@@ -105,6 +117,7 @@ export class StormShaperCore {
             verificationsScheduled: 0,
             verificationsRun: 0,
             verificationsCancelled: 0,
+            passiveConfirmations: 0,
             healed: 0,
             exhausted: 0,
             superseded: 0,
@@ -125,29 +138,98 @@ export class StormShaperCore {
         const targetState = normalizeState(rawState);
         if (!targetState) return false;
 
-        const hadActivity = this._pendingBatch.has(deviceId) || this._deviceTimers.has(deviceId);
+        const hadActivity =
+            this._pendingBatch.has(deviceId) ||
+            this._deviceTimers.has(deviceId) ||
+            this._hasQueuedVerification(deviceId);
         const epoch = this._bumpEpoch(deviceId);
         this._cancelDeviceTimer(deviceId, true);
+        this._removeQueuedUnicast(deviceId);
         if (hadActivity) {
             this._stats.superseded += 1;
         }
 
         const uniqueGroups = Array.isArray(groupIds) ? [...new Set(groupIds.filter(Boolean))] : [];
-        this._pendingBatch.set(deviceId, {
+        const entry = {
             deviceId,
             targetState,
             groupIds: uniqueGroups,
             epoch,
-        });
+        };
+        this._pendingBatch.set(deviceId, entry);
         this._stats.enqueued += 1;
 
-        if (this._coalesceTimer === null) {
+        if (this._shouldEarlyFlush(entry)) {
+            if (this._coalesceTimer !== null) {
+                this.timers.clearTimeout(this._coalesceTimer);
+                this._coalesceTimer = null;
+            }
+            this._coalesceTimer = this.timers.setTimeout(() => {
+                this._coalesceTimer = null;
+                void this._flushBatch();
+            }, 0);
+        } else if (this._coalesceTimer === null) {
             this._coalesceTimer = this.timers.setTimeout(() => {
                 this._coalesceTimer = null;
                 void this._flushBatch();
             }, this.config.coalesceWindowMs);
         }
 
+        return true;
+    }
+
+    /**
+     * Confirm a device's actual observed state (e.g., from a passive Zigbee
+     * `attributeReport` or `readResponse` on `genOnOff`).
+     *
+     * If a pending post-Groupcast verification matches `actualState`, cancels
+     * the scheduled `readState` poll to eliminate redundant Zigbee airtime.
+     *
+     * @param {string} deviceId
+     * @param {'ON' | 'OFF' | boolean | number | string} rawActualState
+     * @returns {boolean} true if a pending verification was confirmed & cancelled
+     */
+    confirmState(deviceId, rawActualState) {
+        if (this._stopped || !deviceId) return false;
+        const actualState = normalizeState(rawActualState);
+        if (!actualState) return false;
+
+        let pending = this._deviceTimers.get(deviceId) ?? null;
+        let fromQueueIdx = -1;
+        if (!pending) {
+            fromQueueIdx = this._verifyQueue.findIndex((item) => item.deviceId === deviceId);
+            if (fromQueueIdx !== -1) {
+                pending = this._verifyQueue[fromQueueIdx];
+            }
+        }
+        if (!pending) return false;
+        if (this._getEpoch(deviceId) !== pending.epoch) return false;
+        if (pending.targetState !== actualState) return false;
+
+        if (fromQueueIdx !== -1) {
+            this._verifyQueue.splice(fromQueueIdx, 1);
+            this._stats.verificationsCancelled += 1;
+        } else {
+            this._cancelDeviceTimer(deviceId, true);
+        }
+
+        this._stats.passiveConfirmations += 1;
+        if (pending.attempt > 0) {
+            this._stats.healed += 1;
+            if (typeof this.transport.onHealed === 'function') {
+                this._acquireAsync(deviceId);
+                Promise.resolve(this.transport.onHealed(deviceId, actualState))
+                    .catch((err) => {
+                        this.logger.warn(
+                            `StormShaper: onHealed hook for "${deviceId}" failed: ${err?.message ?? err}`,
+                        );
+                    })
+                    .finally(() => {
+                        this._releaseAsync(deviceId);
+                    });
+            }
+        }
+        this._maybeCleanupEpoch(deviceId);
         return true;
     }
 
@@ -160,6 +242,7 @@ export class StormShaperCore {
     supersede(deviceId) {
         const hadPending = this._pendingBatch.delete(deviceId);
         const hadTimer = this._cancelDeviceTimer(deviceId, true);
+        this._removeQueuedUnicast(deviceId);
         if (this._epochs.has(deviceId)) {
             this._bumpEpoch(deviceId);
             this._maybeCleanupEpoch(deviceId);
@@ -192,10 +275,17 @@ export class StormShaperCore {
             this._coalesceTimer = null;
         }
         this._pendingBatch.clear();
-        for (const [, timer] of this._deviceTimers) {
-            this.timers.clearTimeout(timer);
+        for (const [, meta] of this._deviceTimers) {
+            this.timers.clearTimeout(meta.timer);
         }
         this._deviceTimers.clear();
+        this._verifyQueue.length = 0;
+        this._unicastQueue.length = 0;
+        for (const entry of this._delayTimers) {
+            this.timers.clearTimeout(entry.timer);
+            entry.resolve();
+        }
+        this._delayTimers.clear();
         this._epochs.clear();
     }
 
@@ -207,10 +297,10 @@ export class StormShaperCore {
     }
 
     /**
-     * Number of devices with active verification or retry timers.
+     * Number of devices with active verification or retry timers (including queued).
      */
     getPendingVerificationCount() {
-        return this._deviceTimers.size;
+        return this._deviceTimers.size + this._verifyQueue.length;
     }
 
     _getEpoch(deviceId) {
@@ -237,10 +327,69 @@ export class StormShaperCore {
         this._maybeCleanupEpoch(deviceId);
     }
 
+    _hasQueuedVerification(deviceId) {
+        return this._verifyQueue.some((item) => item.deviceId === deviceId);
+    }
+
+    _removeQueuedVerification(deviceId) {
+        const idx = this._verifyQueue.findIndex((item) => item.deviceId === deviceId);
+        if (idx !== -1) {
+            this._verifyQueue.splice(idx, 1);
+            return true;
+        }
+        return false;
+    }
+
+    _hasQueuedUnicast(deviceId) {
+        return this._unicastQueue.some((item) => item.deviceId === deviceId);
+    }
+
+    _removeQueuedUnicast(deviceId) {
+        const idx = this._unicastQueue.findIndex((item) => item.deviceId === deviceId);
+        if (idx !== -1) {
+            this._unicastQueue.splice(idx, 1);
+            return true;
+        }
+        return false;
+    }
+
+    _shouldEarlyFlush(entry) {
+        if (!this.config.earlyFlushOnFullGroup || this._flushing) return false;
+        if (typeof this.transport.getGroupMembers !== 'function') return false;
+        for (const groupId of entry.groupIds) {
+            const members = this.transport.getGroupMembers(groupId);
+            if (!Array.isArray(members) || members.length < this.config.minCoalesceCount) continue;
+            let allMatch = true;
+            for (const id of members) {
+                const pending = this._pendingBatch.get(id);
+                if (!pending || pending.targetState !== entry.targetState) {
+                    allMatch = false;
+                    break;
+                }
+            }
+            if (allMatch) return true;
+        }
+        return false;
+    }
+
+    _sleep(ms) {
+        if (!(ms > 0) || this._stopped) return Promise.resolve();
+        return new Promise((resolve) => {
+            const entry = { timer: null, resolve };
+            entry.timer = this.timers.setTimeout(() => {
+                this._delayTimers.delete(entry);
+                resolve();
+            }, ms);
+            this._delayTimers.add(entry);
+        });
+    }
+
     _maybeCleanupEpoch(deviceId) {
         if (
             !this._pendingBatch.has(deviceId) &&
             !this._deviceTimers.has(deviceId) &&
+            !this._hasQueuedVerification(deviceId) &&
+            !this._hasQueuedUnicast(deviceId) &&
             (this._activeAsync.get(deviceId) ?? 0) === 0
         ) {
             this._epochs.delete(deviceId);
@@ -248,16 +397,20 @@ export class StormShaperCore {
     }
 
     _cancelDeviceTimer(deviceId, countAsCancelled) {
-        const timer = this._deviceTimers.get(deviceId);
-        if (timer !== undefined) {
-            this.timers.clearTimeout(timer);
+        const meta = this._deviceTimers.get(deviceId);
+        let cancelled = false;
+        if (meta !== undefined) {
+            this.timers.clearTimeout(meta.timer);
             this._deviceTimers.delete(deviceId);
-            if (countAsCancelled) {
-                this._stats.verificationsCancelled += 1;
-            }
-            return true;
+            cancelled = true;
         }
-        return false;
+        if (this._removeQueuedVerification(deviceId)) {
+            cancelled = true;
+        }
+        if (cancelled && countAsCancelled) {
+            this._stats.verificationsCancelled += 1;
+        }
+        return cancelled;
     }
 
     async _flushBatch() {
@@ -272,6 +425,7 @@ export class StormShaperCore {
         }
 
         try {
+            let groupcastsDispatchedInBatch = 0;
             /** @type {Record<'ON' | 'OFF', typeof snapshot>} */
             const byPolarity = { ON: [], OFF: [] };
             for (const entry of snapshot) {
@@ -369,13 +523,26 @@ export class StormShaperCore {
                             continue;
                         }
                     }
+                    if (groupcastsDispatchedInBatch > 0 && this.config.interGroupcastDelayMs > 0) {
+                        await this._sleep(this.config.interGroupcastDelayMs);
+                        if (this._stopped) return;
+                        const stillActive = activeMembers.filter(
+                            (entry) => this._getEpoch(entry.deviceId) === entry.epoch,
+                        );
+                        if (stillActive.length === 0) continue;
+                        if (stillActive.length < activeMembers.length) {
+                            uncovered.push(...stillActive);
+                            continue;
+                        }
+                    }
+                    groupcastsDispatchedInBatch += 1;
                     await this._dispatchGroupcast(groupId, targetState, activeMembers);
                 }
 
                 for (const entry of uncovered) {
                     if (this._stopped) return;
                     if (this._getEpoch(entry.deviceId) !== entry.epoch) continue;
-                    await this._dispatchDirectUnicast(entry);
+                    this._enqueueDirectUnicast(entry);
                 }
             }
         } finally {
@@ -516,9 +683,34 @@ export class StormShaperCore {
         }
     }
 
+    _enqueueDirectUnicast(entry) {
+        if (this._stopped || this._getEpoch(entry.deviceId) !== entry.epoch) return;
+        this._removeQueuedUnicast(entry.deviceId);
+        this._unicastQueue.push(entry);
+        this._drainUnicastQueue();
+    }
+
+    _drainUnicastQueue() {
+        const limit = Math.max(1, Number(this.config.maxConcurrentUnicasts) || 1);
+        while (!this._stopped && this._activeUnicasts < limit && this._unicastQueue.length > 0) {
+            const next = this._unicastQueue.shift();
+            if (!next) break;
+            if (this._getEpoch(next.deviceId) !== next.epoch) {
+                this._maybeCleanupEpoch(next.deviceId);
+                continue;
+            }
+            this._activeUnicasts += 1;
+            void this._dispatchDirectUnicast(next).finally(() => {
+                this._activeUnicasts -= 1;
+                this._drainUnicastQueue();
+            });
+        }
+    }
+
     async _dispatchDirectUnicast(entry) {
         this._acquireAsync(entry.deviceId);
         try {
+            if (this._stopped || this._getEpoch(entry.deviceId) !== entry.epoch) return;
             await this.transport.sendUnicast(entry.deviceId, entry.targetState);
             this._stats.unicastsSent += 1;
         } catch (err) {
@@ -538,10 +730,46 @@ export class StormShaperCore {
 
         const timer = this.timers.setTimeout(() => {
             this._deviceTimers.delete(deviceId);
-            void this._runVerification(deviceId, targetState, epoch, attempt);
+            this._enqueueVerification(deviceId, targetState, epoch, attempt);
         }, delayMs);
 
-        this._deviceTimers.set(deviceId, timer);
+        this._deviceTimers.set(deviceId, { timer, targetState, epoch, attempt });
+    }
+
+    _enqueueVerification(deviceId, targetState, epoch, attempt) {
+        if (this._stopped || this._getEpoch(deviceId) !== epoch) {
+            this._maybeCleanupEpoch(deviceId);
+            return;
+        }
+        this._removeQueuedVerification(deviceId);
+        this._verifyQueue.push({ deviceId, targetState, epoch, attempt });
+        this._drainVerificationQueue();
+    }
+
+    _drainVerificationQueue() {
+        const limit = Math.max(1, Number(this.config.maxConcurrentVerifications) || 1);
+        while (
+            !this._stopped &&
+            this._activeVerifications < limit &&
+            this._verifyQueue.length > 0
+        ) {
+            const next = this._verifyQueue.shift();
+            if (!next) break;
+            if (this._getEpoch(next.deviceId) !== next.epoch) {
+                this._maybeCleanupEpoch(next.deviceId);
+                continue;
+            }
+            this._activeVerifications += 1;
+            void this._runVerification(
+                next.deviceId,
+                next.targetState,
+                next.epoch,
+                next.attempt,
+            ).finally(() => {
+                this._activeVerifications -= 1;
+                this._drainVerificationQueue();
+            });
+        }
     }
 
     async _runVerification(deviceId, targetState, epoch, attempt) {
@@ -671,6 +899,7 @@ export class StormShaperExtension {
         );
 
         this._boundOnMQTTMessage = (data) => this._onMQTTMessage(data);
+        this._boundOnDeviceMessage = (data) => this._onDeviceMessage(data);
         this._boundInvalidateTopologyCache = () => this._invalidateTopologyCache();
         this._boundOnEntityLifecycleEvent = (data) => this._onEntityLifecycleEvent(data);
         this._originalEmitMQTTMessage = null;
@@ -711,6 +940,9 @@ export class StormShaperExtension {
         }
         if (typeof this.eventBus?.onDeviceRemoved === 'function') {
             this.eventBus.onDeviceRemoved(this, this._boundOnEntityLifecycleEvent);
+        }
+        if (typeof this.eventBus?.onDeviceMessage === 'function') {
+            this.eventBus.onDeviceMessage(this, this._boundOnDeviceMessage);
         }
 
         if (typeof this.eventBus?.emitMQTTMessage === 'function') {
@@ -946,6 +1178,27 @@ export class StormShaperExtension {
         this._topologyCache = null;
     }
 
+    _onDeviceMessage(data) {
+        if (!this._started || !data) return;
+        if (data.type !== 'attributeReport' && data.type !== 'readResponse') return;
+        if (data.cluster !== 'genOnOff') return;
+        if (!data.data || data.data.onOff === undefined) return;
+
+        let deviceId = data.device?.name ?? null;
+        if (!deviceId) {
+            const ieee = data.device?.ieeeAddr ?? data.device?.zh?.ieeeAddr;
+            if (ieee && typeof this.zigbee?.resolveEntity === 'function') {
+                deviceId = this.zigbee.resolveEntity(ieee)?.name ?? null;
+            }
+            if (!deviceId && ieee) {
+                deviceId = ieee;
+            }
+        }
+        if (deviceId) {
+            this.core.confirmState(deviceId, data.data.onOff);
+        }
+    }
+
     _onEntityLifecycleEvent(data) {
         this._invalidateTopologyCache();
         const name = data?.from ?? data?.entity?.name ?? data?.name;
@@ -1131,7 +1384,7 @@ export class StormShaperExtension {
     async _sendUnicast(deviceId, targetState) {
         const endpoint = this._resolveOnOffEndpoint(deviceId);
         const cmd = targetState === 'ON' ? 'on' : 'off';
-        await endpoint.command('genOnOff', cmd, {});
+        await endpoint.command('genOnOff', cmd, {}, { disableDefaultResponse: true });
         await this._publishDeviceState(deviceId, targetState);
     }
 

@@ -14,16 +14,16 @@ menu "ZBT-2 Dual-CDC MultiPAN Bridge"
         default 10
     config BOARD_UART_DEFAULT_BAUD_RATE
         int "Default MG24 RCP UART baudrate"
-        default 460800
+        default 2000000
     config BOARD_UART_BOOTLOADER_BAUD_RATE
         int "MG24 Gecko Bootloader UART baudrate"
         default 115200
     config UART_RX_BUF_SIZE
         int "UART RX buffer size (Bytes)"
-        default 2048
+        default 4096
     config UART_TX_BUF_SIZE
         int "UART TX buffer size (Bytes)"
-        default 2048
+        default 512
     config USB_RX_BUF_SIZE
         int "USB RX buffer size per CDC port (Bytes)"
         default 2048

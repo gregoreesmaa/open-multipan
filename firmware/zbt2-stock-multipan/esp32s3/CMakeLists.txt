@@ -18,5 +18,9 @@ elseif(DEFINED ADAPTER_USB_MANUFACTURER_OVERRIDE AND DEFINED ADAPTER_USB_PRODUCT
     add_compile_definitions("ADAPTER_USB_CDC_STRING_OVERRIDE=\"${ADAPTER_USB_MANUFACTURER_OVERRIDE} ${ADAPTER_USB_PRODUCT_OVERRIDE}\"")
 endif()
 
+# Increase TinyUSB CDC Bulk IN (TX) endpoint size to 512B to cut USB transfer overhead.
+# Do NOT change CFG_TUD_CDC_RX_EPSIZE (keep 64B so Linux cdc_acm Bulk OUT never stalls on exact-64B frames).
+add_compile_definitions(CFG_TUD_CDC_TX_EPSIZE=512)
+
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(zbt2_multipan_bridge)

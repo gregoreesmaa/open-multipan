@@ -66,6 +66,7 @@ typedef enum {
     RAIL_HAL_TX_COMPLETE_OK = 1,        /**< Some(Ok(())) */
     RAIL_HAL_TX_COMPLETE_CHANNEL_BUSY = 2, /**< Some(Err(HalError::ChannelBusy)) */
     RAIL_HAL_TX_COMPLETE_FAULT = 3,     /**< Some(Err(HalError::HardwareFault)) */
+    RAIL_HAL_TX_COMPLETE_PREEMPTED = 4, /**< Some(Err(HalError::RadioBusy)) — preempted by ACK TX */
 } rail_hal_tx_poll_t;
 
 /**
@@ -152,6 +153,15 @@ void rail_hal_set_channel(uint8_t channel);
 /** Sets the PA transmit output power in dBm (converted to deci-dBm for RAIL). */
 void rail_hal_set_tx_power(int8_t dbm);
 
+/** Configures the hardware CCA energy-detection threshold in dBm (default -75 dBm). */
+void rail_hal_set_cca_threshold(int8_t dbm);
+
+/** Returns instantaneous ambient RSSI in dBm (or -95 dBm if RAIL_RSSI_INVALID). */
+int8_t rail_hal_get_rssi_dbm(void);
+
+/** Aborts any active or pending host TX and clears in-flight TX tracking state. */
+void rail_hal_abort_tx(void);
+
 /** Performs a single-shot Clear Channel Assessment (`RAIL_GetRssi` vs threshold). */
 bool rail_hal_cca_clear(void);
 
@@ -182,8 +192,14 @@ void rail_hal_on_rx_frame_start(void);
 /** Radio ISR lifecycle hook invoked on frame reception end/abort (release RX handle). */
 void rail_hal_on_rx_frame_end(void);
 
-/** Non-blocking poll for asynchronous DMA TX completion. */
+/** Non-blocking poll for asynchronous DMA TX completion (always allows deferred cal). */
 rail_hal_tx_poll_t rail_hal_poll_tx_complete(void);
+
+/**
+ * Non-blocking poll for asynchronous DMA TX completion with explicit calibration
+ * gate (`allow_cal = false` while awaiting an over-the-air ACK).
+ */
+rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal);
 
 /**
  * Hardware AES-128-ECB encryption of `num_blocks` contiguous 16-byte blocks
@@ -197,13 +213,35 @@ rail_hal_status_t efr32_cryptoacc_aes128_ecb_encrypt_blocks(
     uint8_t *blocks,
     size_t num_blocks);
 
+/**
+ * Single-shot hardware DMA RADIOAES CCM* encrypt/authenticate via `sli_ccm_zigbee`.
+ * Returns `0` on success, `-1` if unsupported (e.g. `mic_len == 0` or host test) or error.
+ */
+int32_t efr32_radioaes_ccm_star_encrypt(
+    const uint8_t key[16],
+    const uint8_t nonce[13],
+    const uint8_t *aad,
+    uint32_t aad_len,
+    uint8_t *payload,
+    uint32_t payload_len,
+    uint8_t *mic_out,
+    uint8_t mic_len);
+
 /* ---------------------------------------------------------------------------
  * Rust staticlib (`libefr32mg24_rail_shim.a`) entry points for `main_zbt2.c`
  * --------------------------------------------------------------------------- */
 
 /**
  * Initialize the static `MultipanRcp<Efr32RailHal>`, `HdlcDecoder<512>`, UART
- * TX ring buffer, and register the RAIL ISR callbacks via `rail_hal_init`.
+ * TX ring buffers, and register the RAIL ISR callbacks via `rail_hal_init`,
+ * enqueueing proactive dual-IID `LAST_STATUS(reset_status)` notifications.
+ */
+void open_multipan_rcp_init_with_reset_cause(uint8_t reset_status);
+
+/**
+ * Initialize the static `MultipanRcp<Efr32RailHal>`, `HdlcDecoder<512>`, UART
+ * TX ring buffers, and register the RAIL ISR callbacks via `rail_hal_init`
+ * with `SPINEL_STATUS_RESET_POWER_ON`.
  */
 void open_multipan_rcp_init(void);
 

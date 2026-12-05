@@ -1,6 +1,8 @@
 #ifndef OPEN_MULTIPAN_MOCK_GSDK_H
 #define OPEN_MULTIPAN_MOCK_GSDK_H
 
+#define RAIL_HAL_HOST_TEST 1
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -61,7 +63,25 @@ typedef enum {
 
 typedef enum {
     RAIL_SCHEDULED_TX_DURING_RX_POSTPONE_TX = 0,
+    RAIL_SCHEDULED_TX_DURING_RX_ABORT_TX = 1,
 } RAIL_ScheduledTxDuringRx_t;
+
+typedef enum {
+    RAIL_IDLE = 0,
+    RAIL_IDLE_ABORT = 1,
+    RAIL_IDLE_FORCE_SHUTDOWN = 2,
+} RAIL_IdleMode_t;
+
+typedef uint8_t RAIL_StopMode_t;
+#define RAIL_STOP_MODE_ACTIVE              (1u << 0)
+#define RAIL_STOP_MODE_PENDING             (1u << 1)
+
+typedef enum {
+    RAIL_IEEE802154_CCA_MODE_RSSI = 0,
+    RAIL_IEEE802154_CCA_MODE_SIGNAL = 1,
+    RAIL_IEEE802154_CCA_MODE_SIGNAL_OR_RSSI = 2,
+    RAIL_IEEE802154_CCA_MODE_SIGNAL_AND_RSSI = 3,
+} RAIL_IEEE802154_CcaMode_t;
 
 typedef enum {
     RAIL_RX_PACKET_ABORT_FORMAT = 0,
@@ -75,6 +95,7 @@ typedef enum {
 
 #define RAIL_TX_OPTIONS_DEFAULT            0u
 #define RAIL_RX_OPTION_STORE_CRC           (1u << 0)
+#define RAIL_RX_OPTION_FAST_RX2RX          (1u << 11)
 #define RAIL_RSSI_INVALID_DBM              (-128)
 #define RAIL_RSSI_INVALID                  ((int16_t)(RAIL_RSSI_INVALID_DBM * 4))
 #define RAIL_FIFO_THRESHOLD_DISABLED       0xFFFFu
@@ -158,9 +179,13 @@ typedef struct {
     uint8_t csmaMaxBoExp;
     uint8_t csmaTries;
     int8_t ccaThreshold;
+    uint16_t ccaBackoff;
+    uint16_t ccaDuration;
+    uint32_t csmaTimeout;
 } RAIL_CsmaConfig_t;
 
-#define RAIL_CSMA_CONFIG_802_15_4_2003_2p4_GHz_OQPSK_CSMA { 3u, 5u, 4u, -75 }
+#define RAIL_CSMA_CONFIG_802_15_4_2003_2p4_GHz_OQPSK_CSMA { 3u, 5u, 4u, -75, 320u, 128u, 0u }
+#define RAIL_CSMA_CONFIG_SINGLE_CCA { 0u, 0u, 1u, -75, 0u, 128u, 0u }
 
 typedef struct {
     RAIL_RxPacketStatus_t packetStatus;
@@ -194,7 +219,10 @@ RAIL_Status_t RAIL_Calibrate(RAIL_Handle_t handle, RAIL_CalValues_t *calValues, 
 uint16_t RAIL_SetTxFifo(RAIL_Handle_t handle, uint8_t *addr, uint16_t initLength, uint16_t size);
 RAIL_Status_t RAIL_IEEE802154_Init(RAIL_Handle_t handle, const RAIL_IEEE802154_Config_t *config);
 RAIL_Status_t RAIL_IEEE802154_Config2p4GHzRadio(RAIL_Handle_t handle);
+RAIL_Status_t RAIL_IEEE802154_ConfigCcaMode(RAIL_Handle_t handle, RAIL_IEEE802154_CcaMode_t ccaMode);
 RAIL_Status_t RAIL_IEEE802154_SetPromiscuousMode(RAIL_Handle_t handle, bool enable);
+void RAIL_Idle(RAIL_Handle_t handle, RAIL_IdleMode_t mode, bool wait);
+RAIL_Status_t RAIL_StopTx(RAIL_Handle_t handle, RAIL_StopMode_t mode);
 RAIL_TxPowerConfig_t *sl_rail_util_pa_get_tx_power_config_2p4ghz(void);
 RAIL_Status_t RAIL_ConfigTxPower(RAIL_Handle_t handle, const RAIL_TxPowerConfig_t *config);
 RAIL_Status_t RAIL_SetTxPowerDbm(RAIL_Handle_t handle, RAIL_TxPower_t power);
@@ -213,6 +241,7 @@ RAIL_Status_t RAIL_StartCcaCsmaTx(RAIL_Handle_t handle, uint16_t channel, RAIL_T
 RAIL_Status_t RAIL_StartScheduledCcaCsmaTx(RAIL_Handle_t handle, uint16_t channel, RAIL_TxOptions_t options, const RAIL_ScheduleTxConfig_t *scheduleTxConfig, const RAIL_CsmaConfig_t *csmaConfig, const void *schedulerInfo);
 uint16_t RAIL_GetRxFifoBytesAvailable(RAIL_Handle_t handle);
 uint16_t RAIL_PeekRxPacket(RAIL_Handle_t handle, RAIL_RxPacketHandle_t packetHandle, uint8_t *pDst, uint16_t len, uint16_t offset);
+RAIL_Status_t RAIL_GetRxIncomingPacketInfo(RAIL_Handle_t handle, RAIL_RxPacketInfo_t *pPacketInfo);
 RAIL_RxPacketHandle_t RAIL_GetRxPacketInfo(RAIL_Handle_t handle, RAIL_RxPacketHandle_t packetHandle, RAIL_RxPacketInfo_t *pPacketInfo);
 RAIL_Status_t RAIL_GetRxPacketDetailsAlt(RAIL_Handle_t handle, RAIL_RxPacketHandle_t packetHandle, RAIL_RxPacketDetails_t *pPacketDetails);
 RAIL_Status_t RAIL_GetRxTimeFrameEndAlt(RAIL_Handle_t handle, RAIL_RxPacketDetails_t *pPacketDetails);

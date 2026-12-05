@@ -27,8 +27,8 @@ pub use arbiter::{
 };
 pub use hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US, MAX_ACK_GEN_BUDGET_US};
 pub use rcp::{
-    next_mac_key_id, prev_mac_key_id, resolve_tx_delay_time_us, MultipanRcp, PanConfig,
-    PendingAckPlan, RcpTelemetry, RxOutcome, SpinelPacket, TxPollOutcome,
+    encode_reset_status_frame, next_mac_key_id, prev_mac_key_id, resolve_tx_delay_time_us,
+    MultipanRcp, PanConfig, PendingAckPlan, RcpTelemetry, RxOutcome, SpinelPacket, TxPollOutcome,
     CSL_DEFAULT_SAMPLE_WINDOW_US, DEFAULT_ACK_TIMEOUT_US, MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN,
     NCP_VERSION_STRING, PHY_CHANNELS_24GHZ, RCP_API_VERSION, RCP_MIN_HOST_API_VERSION,
     RCP_RADIO_CAPS, SPINEL_CAP_802_15_4_2450MHZ_OQPSK, SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW,
@@ -1924,7 +1924,7 @@ mod tests {
             &[SPINEL_INTERFACE_TYPE_802_15_4]
         );
 
-        // 4. NcpVersion -> NUL-terminated "open-multipan/0.1.0\0"
+        // 4. NcpVersion -> NUL-terminated semicolon-delimited OpenThread-style version string
         let ncp_ver = rcp
             .handle_spinel_frame(&spinel_cmd(
                 Iid::Thread,
@@ -8500,7 +8500,7 @@ mod tests {
             pan.stream_raw_ot_metadata = true;
         }
 
-        // Default PhyRssi GET before any RX must be -90 dBm.
+        // Default PhyRssi GET reports HAL ambient_rssi_dbm() (-95 dBm), not last_rx_rssi_dbm.
         let rssi0 = rcp
             .handle_spinel_frame(&spinel_cmd(
                 Iid::Thread,
@@ -8513,7 +8513,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_spinel_frame(rssi0.as_bytes()).unwrap().payload,
-            &[(-90i8) as u8]
+            &[(-95i8) as u8]
         );
 
         // Build a valid Data frame addressed to Thread (0xB18F, 0x0400).
@@ -8554,7 +8554,7 @@ mod tests {
         assert_eq!(rx_meta.rssi, -63);
         assert_eq!(rx_meta.lqi, 198);
 
-        // PhyRssi GET must now report -63 dBm.
+        // PhyRssi GET still reports HAL ambient_rssi_dbm() (-95 dBm), while last_rx_rssi_dbm tracks -63 dBm.
         let rssi1 = rcp
             .handle_spinel_frame(&spinel_cmd(
                 Iid::Thread,
@@ -8567,8 +8567,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_spinel_frame(rssi1.as_bytes()).unwrap().payload,
-            &[(-63i8) as u8]
+            &[(-95i8) as u8]
         );
+        assert_eq!(rcp.last_rx_rssi_dbm(), -63);
 
         // Bad-FCS frame must NOT overwrite last_rx_rssi_dbm.
         let mut bad = raw;
@@ -8814,5 +8815,617 @@ mod tests {
         assert_eq!(out3, TxPollOutcome::Idle);
         assert!(w3.is_none());
         assert_eq!(rcp.hal().tx_starts, 1);
+    }
+
+    // Found on real ZBT-2 hardware (2026-12-05): aiospinel.protocol.probe() / universal-silabs-flasher splits on ';'
+    #[test]
+    fn ncp_version_string_has_semicolon_delimiters_for_aiospinel_probe() {
+        assert_eq!(NCP_VERSION_STRING.last().copied(), Some(0));
+        let s = core::str::from_utf8(&NCP_VERSION_STRING[..NCP_VERSION_STRING.len() - 1]).unwrap();
+        let parts: Vec<&str> = s.split(';').collect();
+        assert!(
+            parts.len() >= 3,
+            "NCP_VERSION_STRING must have >= 3 ';'-delimited segments for aiospinel.protocol.probe(), got {s:?}"
+        );
+        assert!(parts[0].starts_with("OPENTHREAD/"));
+    }
+
+    // Found on real ZBT-2 hardware (2026-12-05): PhyRssi must return instantaneous ambient RSSI, not stale last_rx_rssi_dbm.
+    #[test]
+    fn phy_rssi_and_noise_floor_use_hal_ambient_rssi_not_stale_last_rx() {
+        use ieee802154_core::spinel::decode_stream_raw_rx;
+
+        struct AmbientHal {
+            ambient: i8,
+            sensitivity: i8,
+            cca_threshold: i8,
+        }
+        impl RadioHal for AmbientHal {
+            fn now_us(&self) -> u64 {
+                50_000
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn ambient_rssi_dbm(&self) -> i8 {
+                self.ambient
+            }
+            fn rx_sensitivity_dbm(&self) -> i8 {
+                self.sensitivity
+            }
+            fn set_cca_threshold(&mut self, dbm: i8) -> Result<(), HalError> {
+                self.cca_threshold = dbm;
+                Ok(())
+            }
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(AmbientHal {
+            ambient: -91,
+            sensitivity: -104,
+            cca_threshold: -75,
+        });
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.enabled = true;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        // Receive a loud frame at -35 dBm.
+        let mut raw = [0u8; 64];
+        let len = build_frame(
+            &FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::Data,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: false,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2006,
+                    src_addr_mode: AddrMode::Short,
+                },
+                seq_num: Some(1),
+                dst_pan_id: Some(0xB18F),
+                dst_addr: Addr::Short(0x0400),
+                src_pan_id: None,
+                src_addr: Addr::Short(0x1111),
+                aux_security: None,
+                header_ies: &[],
+                payload: b"loud",
+            },
+            &mut raw,
+        )
+        .unwrap();
+        let outcome = rcp.on_frame_received_with_rssi(&raw[..len], 50_000, -35, 250);
+        let pkt = outcome.iter_packets().next().unwrap();
+        let sp = decode_spinel_frame(pkt.as_bytes()).unwrap();
+        let (_psdu, rx_meta) = decode_stream_raw_rx(sp.payload).unwrap();
+        assert_eq!(rx_meta.rssi, -35);
+        assert_eq!(rx_meta.noise_floor, -91);
+
+        // PhyRssi must report ambient (-91), NOT stale last_rx_rssi_dbm (-35).
+        let rssi = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                1,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::PhyRssi),
+                &[],
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(rssi.as_bytes()).unwrap().payload,
+            &[(-91i8) as u8]
+        );
+        // PhyRxSensitivity reports hal.rx_sensitivity_dbm() (-104).
+        let sens = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                2,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::PhyRxSensitivity),
+                &[],
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(sens.as_bytes()).unwrap().payload,
+            &[(-104i8) as u8]
+        );
+        // PhyCcaThreshold SET forwards to hal.set_cca_threshold().
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::PhyCcaThreshold),
+            &[(-83i8) as u8],
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(rcp.hal().cca_threshold, -83);
+    }
+
+    // Found on real ZBT-2 hardware (2026-12-05): HW_CSMA_BACKOFF = true must not 5x-multiply CCA retries.
+    #[test]
+    fn hw_csma_backoff_does_not_multiply_cca_retries_in_software() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        struct HwCsmaBusyHal {
+            now_us: u64,
+            tx_attempts: usize,
+        }
+        impl RadioHal for HwCsmaBusyHal {
+            const HW_CSMA_BACKOFF: bool = true;
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                false
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_with_cca(
+                &mut self,
+                _tx_time_us: Option<u64>,
+                _frame: &[u8],
+                _csma: CsmaParams,
+            ) -> Result<(), HalError> {
+                self.tx_attempts += 1;
+                Err(HalError::ChannelBusy)
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(HwCsmaBusyHal {
+            now_us: 10_000,
+            tx_attempts: 0,
+        });
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.enabled = true;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        let psdu = [0x41u8, 0x88, 0x05, 0x8F, 0xB1, 0x01, 0x00, 0x00, 0x04, 0, 0];
+        let tx_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut sp = [0u8; 64];
+        let sp_len = encode_stream_raw_tx(&psdu, &tx_meta, &mut sp).unwrap();
+        assert!(rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                4,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &sp[..sp_len],
+            ))
+            .unwrap()
+            .is_none());
+
+        let mut tx_done = [0u8; MAX_SPINEL_PACKET_LEN];
+        let (out, written) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            out,
+            TxPollOutcome::ChannelAccessFailure {
+                iid: Iid::Thread,
+                tid: 4,
+            }
+        );
+        let n = written.expect("terminal CCA failure must emit LastStatus immediately");
+        let f = decode_spinel_frame(&tx_done[..n]).unwrap();
+        assert_eq!(f.payload.first().copied(), Some(SPINEL_STATUS_CCA_FAILURE));
+        assert_eq!(
+            rcp.hal().tx_attempts,
+            1,
+            "HW_CSMA_BACKOFF must invoke hardware once, not 5x in software"
+        );
+        assert_eq!(rcp.arbiter().pending_count(Iid::Thread), 0);
+    }
+
+    // Found on real ZBT-2 hardware (2026-12-05): ASYNC_TX = true arms PendingAckWait on TX_PACKET_SENT and defers AckReq == 0 TX-done.
+    #[test]
+    fn async_tx_arms_ack_wait_on_tx_sent_and_defers_no_ack_tx_done() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        struct AsyncTxHal {
+            now_us: u64,
+            tx_complete: Option<Result<(), HalError>>,
+        }
+        impl RadioHal for AsyncTxHal {
+            const ASYNC_TX: bool = true;
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn poll_tx_complete(&mut self) -> Option<Result<(), HalError>> {
+                self.tx_complete.take()
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(AsyncTxHal {
+            now_us: 10_000,
+            tx_complete: None,
+        });
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.enabled = true;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        let mut tx_done = [0u8; MAX_SPINEL_PACKET_LEN];
+
+        let default_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        // Part A: AckReq == 0 must defer SPINEL_STATUS_OK until poll_tx_complete() == Some(Ok(())).
+        let no_ack_psdu = [0x41u8, 0x88, 0x10, 0x8F, 0xB1, 0xFF, 0xFF, 0x00, 0x04, 0, 0];
+        let mut sp = [0u8; 64];
+        let sp_len = encode_stream_raw_tx(&no_ack_psdu, &default_meta, &mut sp).unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &sp[..sp_len],
+        ))
+        .unwrap();
+
+        let (out_start, w_start) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            out_start,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 2,
+            }
+        );
+        assert!(
+            w_start.is_none(),
+            "ASYNC_TX AckReq==0 must defer TX-done until poll_tx_complete()"
+        );
+
+        // Still in flight -> Busy, no TX-done.
+        rcp.hal_mut().now_us += 5_000;
+        let (out_busy, w_busy) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(out_busy, TxPollOutcome::Busy);
+        assert!(w_busy.is_none());
+
+        // Hardware signals TX_PACKET_SENT -> now emits SPINEL_STATUS_OK.
+        rcp.hal_mut().tx_complete = Some(Ok(()));
+        let (out_done, w_done) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(
+            out_done,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 2,
+            }
+        );
+        let n = w_done.expect("poll_tx_complete Ok(()) must emit SPINEL_STATUS_OK for AckReq==0");
+        assert_eq!(
+            decode_spinel_frame(&tx_done[..n]).unwrap().payload[0],
+            SPINEL_STATUS_OK
+        );
+
+        // Part B: AckReq == 1 (non-2015 Imm-Ack) waits up to 35_000 us pre-CSMA, then arms 1_000 us ACK timeout on TX_PACKET_SENT.
+        let ack_req_psdu = [0x61u8, 0x88, 0x22, 0x8F, 0xB1, 0x01, 0x00, 0x00, 0x04, 0, 0];
+        let sp_len2 = encode_stream_raw_tx(&ack_req_psdu, &default_meta, &mut sp).unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &sp[..sp_len2],
+        ))
+        .unwrap();
+
+        let (_, w_arm) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert!(w_arm.is_none());
+        assert!(rcp.has_pending_ack_wait());
+
+        // Even after 10_000 us of CSMA backoff, pre-TX safety deadline (35_000 us) has NOT expired!
+        rcp.hal_mut().now_us += 10_000;
+        let (out_wait, w_wait) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(out_wait, TxPollOutcome::Busy);
+        assert!(w_wait.is_none());
+        assert!(rcp.has_pending_ack_wait());
+
+        // TX_PACKET_SENT fires -> arms 1_000 us Imm-Ack timeout from now_us.
+        rcp.hal_mut().tx_complete = Some(Ok(()));
+        let (out_sent, w_sent) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert_eq!(out_sent, TxPollOutcome::Busy);
+        assert!(w_sent.is_none());
+        assert!(rcp.has_pending_ack_wait());
+
+        // 500 us later -> still waiting for ACK.
+        rcp.hal_mut().now_us += 500;
+        assert_eq!(
+            rcp.poll_tx_with_spinel(&mut tx_done),
+            (TxPollOutcome::Busy, None)
+        );
+
+        // 600 us later (total 1_100 us > 1_000 us) -> NO_ACK emitted!
+        rcp.hal_mut().now_us += 600;
+        let (_, w_noack) = rcp.poll_tx_with_spinel(&mut tx_done);
+        let n2 = w_noack.expect("ACK timeout after TX_PACKET_SENT must emit NO_ACK");
+        assert_eq!(
+            decode_spinel_frame(&tx_done[..n2]).unwrap().payload[0],
+            SPINEL_STATUS_NO_ACK
+        );
+        assert!(!rcp.has_pending_ack_wait());
+    }
+
+    // Found on real ZBT-2 hardware (2026-12-05): TxDeadlineMissed within 500 us falls back to transmit_immediate.
+    #[test]
+    fn ack_tx_deadline_missed_within_500us_falls_back_to_immediate_and_counts_drops() {
+        struct LateAckHal {
+            now_us: u64,
+            immediate_calls: usize,
+            immediate_should_fail: bool,
+        }
+        impl RadioHal for LateAckHal {
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                self.immediate_calls += 1;
+                if self.immediate_should_fail {
+                    Err(HalError::HardwareFault)
+                } else {
+                    Ok(())
+                }
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Err(HalError::TxDeadlineMissed)
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(LateAckHal {
+            now_us: 10_250, // 250 us after rx_end_us (10_000): missed 192 us turnaround, but < 500 us
+            immediate_calls: 0,
+            immediate_should_fail: false,
+        });
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.enabled = true;
+        }
+
+        let mut raw = [0u8; 64];
+        let len = build_frame(
+            &FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::Data,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2006,
+                    src_addr_mode: AddrMode::Short,
+                },
+                seq_num: Some(0x33),
+                dst_pan_id: Some(0xB18F),
+                dst_addr: Addr::Short(0x0400),
+                src_pan_id: None,
+                src_addr: Addr::Short(0x1111),
+                aux_security: None,
+                header_ies: &[],
+                payload: b"ack-me",
+            },
+            &mut raw,
+        )
+        .unwrap();
+
+        match rcp.on_frame_received(&raw[..len], 10_000) {
+            RxOutcome::Received { ack_sent, .. } => assert!(ack_sent),
+            other => panic!("expected Received with fallback ACK, got {other:?}"),
+        }
+        assert_eq!(rcp.hal().immediate_calls, 1);
+        assert_eq!(rcp.telemetry().imm_acks_sent, 1);
+        assert_eq!(rcp.telemetry().acks_dropped, 0);
+
+        // If > 500 us late, do NOT attempt immediate fallback; increment acks_dropped.
+        rcp.hal_mut().now_us = 10_600;
+        match rcp.on_frame_received(&raw[..len], 10_000) {
+            RxOutcome::Received { ack_sent, .. } => assert!(!ack_sent),
+            other => panic!("expected Received with dropped ACK, got {other:?}"),
+        }
+        assert_eq!(rcp.hal().immediate_calls, 1);
+        assert_eq!(rcp.telemetry().acks_dropped, 1);
+    }
+
+    // Found on real ZBT-2 hardware (2026-12-05): schedule_lead_us dispatches scheduled CSL TX early.
+    #[test]
+    fn schedule_lead_us_dispatches_scheduled_tx_early_and_edf_orders_thread_high() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(9_000));
+        rcp.set_schedule_lead_us(500);
+
+        // Enqueue later deadline (20_000) BEFORE earlier deadline (10_000) -> EDF must dispatch 10_000 first!
+        rcp.arbiter_mut()
+            .enqueue_raw(Iid::Thread, TxPriority::High, &[0x41; 12], Some(20_000), 2)
+            .unwrap();
+        rcp.arbiter_mut()
+            .enqueue_raw(Iid::Thread, TxPriority::High, &[0x41; 12], Some(10_000), 1)
+            .unwrap();
+
+        // At 9_000 (1_000 us before 10_000, > 500 us lead): still ScheduledWait for 10_000.
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::ScheduledWait {
+                iid: Iid::Thread,
+                tx_time_us: 10_000,
+            }
+        );
+
+        // At 9_500 (500 us before 10_000, == schedule_lead_us): dispatches tid=1 early!
+        rcp.hal_mut().now_us = 9_500;
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 1,
+            }
+        );
+        assert_eq!(rcp.hal().tx_log.len(), 1);
+        assert_eq!(rcp.hal().tx_log[0].tx_time_us, Some(10_000));
+    }
+
+    // Found on real ZBT-2 hardware (2026-12-05): active_tx must not be clobbered by an RX-ACK during PendingAckWait.
+    #[test]
+    fn rx_ack_does_not_clobber_active_tx_during_pending_ack_wait() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.pan_id = 0xB18F;
+            pan.short_addr = 0x0400;
+            pan.enabled = true;
+            pan.stream_raw_ot_metadata = true;
+        }
+        {
+            let pan = rcp.pan_config_mut(Iid::Zigbee).unwrap();
+            pan.pan_id = 0x1234;
+            pan.short_addr = 0x0000;
+            pan.enabled = true;
+        }
+
+        // Start a Thread AckReq=1 TX -> arms PendingAckWait and sets arbiter active_tx = Thread.
+        let tx_psdu = [0x61u8, 0x88, 0x44, 0x8F, 0xB1, 0x01, 0x00, 0x00, 0x04, 0, 0];
+        let mut sp = [0u8; 64];
+        let tx_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let sp_len = encode_stream_raw_tx(&tx_psdu, &tx_meta, &mut sp).unwrap();
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            5,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &sp[..sp_len],
+        ))
+        .unwrap();
+
+        let mut tx_done = [0u8; MAX_SPINEL_PACKET_LEN];
+        let (_, w) = rcp.poll_tx_with_spinel(&mut tx_done);
+        assert!(w.is_none());
+        assert!(rcp.has_pending_ack_wait());
+        assert_eq!(rcp.arbiter().active_tx_iid_at(10_100), Some(Iid::Thread));
+
+        // While Thread is awaiting its ACK, a unicast Zigbee frame arrives and triggers an RX-ACK!
+        let mut zb_raw = [0u8; 64];
+        let zb_len = build_frame(
+            &FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::Data,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2006,
+                    src_addr_mode: AddrMode::Short,
+                },
+                seq_num: Some(0x77),
+                dst_pan_id: Some(0x1234),
+                dst_addr: Addr::Short(0x0000),
+                src_pan_id: None,
+                src_addr: Addr::Short(0x2222),
+                aux_security: None,
+                header_ies: &[],
+                payload: b"zb",
+            },
+            &mut zb_raw,
+        )
+        .unwrap();
+        match rcp.on_frame_received(&zb_raw[..zb_len], 10_100) {
+            RxOutcome::Received { iid, ack_sent, .. } => {
+                assert_eq!(iid, Iid::Zigbee);
+                assert!(ack_sent);
+            }
+            other => panic!("expected Zigbee RX with ACK, got {other:?}"),
+        }
+
+        // Arbiter's active_tx_iid MUST still be Thread (NOT clobbered to Zigbee)!
+        assert_eq!(rcp.arbiter().active_tx_iid_at(10_200), Some(Iid::Thread));
+        assert!(rcp.has_pending_ack_wait());
+
+        // Also verify encode_reset_status_frame encodes TID=0 PROP_VALUE_IS(LAST_STATUS, status).
+        let mut reset_buf = [0u8; 8];
+        let n =
+            encode_reset_status_frame(Iid::Thread, SPINEL_STATUS_RESET_SOFTWARE, &mut reset_buf)
+                .unwrap();
+        let rf = decode_spinel_frame(&reset_buf[..n]).unwrap();
+        assert_eq!(rf.header.iid, Iid::Thread);
+        assert_eq!(rf.header.tid, 0);
+        assert_eq!(rf.cmd, SpinelCmd::PropValueIs);
+        assert_eq!(rf.prop, Some(SpinelProp::LastStatus));
+        assert_eq!(rf.payload, &[SPINEL_STATUS_RESET_SOFTWARE]);
     }
 }

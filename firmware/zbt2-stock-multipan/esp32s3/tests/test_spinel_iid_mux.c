@@ -1791,9 +1791,12 @@ static void test_bridge_ctrl_dtr_and_umount(void)
     uint32_t act = bridge_ctrl_on_umount(&fsm);
     ASSERT_EQ_U(
         act,
+        BRIDGE_ACT_CLEAR_USB_TX |
         BRIDGE_ACT_RESET_CDC0_DECODER |
         BRIDGE_ACT_RESET_CDC1_DECODER |
-        BRIDGE_ACT_RESET_CMD_PARSER
+        BRIDGE_ACT_RESET_CMD_PARSER |
+        BRIDGE_ACT_SEND_THREAD_RESET_STACK |
+        BRIDGE_ACT_SEND_ZIGBEE_RESET_STACK
     );
     ASSERT_TRUE(!fsm.cdc_prev_dtr[0]);
     ASSERT_TRUE(!fsm.cdc_prev_dtr[1]);
@@ -1839,6 +1842,101 @@ static void test_bridge_ctrl_host_ready(void)
     ASSERT_TRUE(!bridge_ctrl_host_ready(&fsm, 1U, false, true));
 }
 
+static void test_bridge_ctrl_2m_boot_exit_cmd_auto_exit_and_umount(void)
+{
+    bridge_ctrl_fsm_t fsm;
+    bridge_ctrl_init(&fsm, 2000000U);
+    ASSERT_EQ_U(fsm.default_baud, 2000000U);
+
+    /* 1) Found on real ZBT-2 hardware (2026-12-05): host flashers reopen CDC 0 at
+     *    460800 after MG24 bootloader even when internal PCB UART is 2000000. */
+    bridge_ctrl_enter_boot(&fsm);
+    ASSERT_TRUE(fsm.in_boot);
+    uint32_t act = bridge_ctrl_on_line_coding(&fsm, 0U, 460800U, 1000ULL);
+    ASSERT_EQ_U(
+        act,
+        BRIDGE_ACT_EXIT_BOOT_TO_MULTIPAN |
+        BRIDGE_ACT_RESET_CDC0_DECODER |
+        BRIDGE_ACT_RESET_CDC1_DECODER |
+        BRIDGE_ACT_RESET_UART_DECODER
+    );
+    ASSERT_TRUE(!fsm.in_boot);
+
+    /* Also exits in_boot on fsm->default_baud (2000000) */
+    bridge_ctrl_enter_boot(&fsm);
+    ASSERT_TRUE(fsm.in_boot);
+    act = bridge_ctrl_on_line_coding(&fsm, 0U, 2000000U, 2000ULL);
+    ASSERT_EQ_U(
+        act,
+        BRIDGE_ACT_EXIT_BOOT_TO_MULTIPAN |
+        BRIDGE_ACT_RESET_CDC0_DECODER |
+        BRIDGE_ACT_RESET_CDC1_DECODER |
+        BRIDGE_ACT_RESET_UART_DECODER
+    );
+    ASSERT_TRUE(!fsm.in_boot);
+
+    /* 2) Duplicate magic bauds (150 -> 150 -> 300 -> 300 -> 1200) trigger cleanly */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 10000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 1U);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 20000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 1U);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 30000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 2U);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 40000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 2U);
+    act = bridge_ctrl_on_line_coding(&fsm, 0U, 1200U, 50000ULL);
+    ASSERT_EQ_U(act, BRIDGE_ACT_ENTER_CMD_MODE | BRIDGE_ACT_RESET_CMD_PARSER);
+    ASSERT_TRUE(fsm.cmd_mode_enabled);
+
+    /* 3) Stuck cmd_mode_enabled auto-exits when host sets 460800 (or 2000000) */
+    act = bridge_ctrl_on_line_coding(&fsm, 0U, 460800U, 60000ULL);
+    ASSERT_EQ_U(act, BRIDGE_ACT_RESET_CMD_PARSER | BRIDGE_ACT_RESET_CDC0_DECODER);
+    ASSERT_TRUE(!fsm.cmd_mode_enabled);
+    ASSERT_EQ_U(fsm.magic_stage, 0U);
+
+    /* Re-enter cmd_mode and auto-exit on 2000000 */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 70000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 80000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(
+        bridge_ctrl_on_line_coding(&fsm, 0U, 1200U, 90000ULL),
+        BRIDGE_ACT_ENTER_CMD_MODE | BRIDGE_ACT_RESET_CMD_PARSER
+    );
+    ASSERT_TRUE(fsm.cmd_mode_enabled);
+    act = bridge_ctrl_on_line_coding(&fsm, 0U, 2000000U, 100000ULL);
+    ASSERT_EQ_U(act, BRIDGE_ACT_RESET_CMD_PARSER | BRIDGE_ACT_RESET_CDC0_DECODER);
+    ASSERT_TRUE(!fsm.cmd_mode_enabled);
+
+    /* Mid-magic 460800 resets partial magic_stage */
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 110000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 1U);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 460800U, 120000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 0U);
+
+    /* 4) bridge_ctrl_on_umount(): normal mode flushes USB TX + resets both IIDs;
+     *    in_boot mode flushes USB TX WITHOUT injecting RESET_STACK. */
+    act = bridge_ctrl_on_umount(&fsm);
+    ASSERT_EQ_U(
+        act,
+        BRIDGE_ACT_CLEAR_USB_TX |
+        BRIDGE_ACT_RESET_CDC0_DECODER |
+        BRIDGE_ACT_RESET_CDC1_DECODER |
+        BRIDGE_ACT_RESET_CMD_PARSER |
+        BRIDGE_ACT_SEND_THREAD_RESET_STACK |
+        BRIDGE_ACT_SEND_ZIGBEE_RESET_STACK
+    );
+
+    bridge_ctrl_enter_boot(&fsm);
+    act = bridge_ctrl_on_umount(&fsm);
+    ASSERT_EQ_U(
+        act,
+        BRIDGE_ACT_CLEAR_USB_TX |
+        BRIDGE_ACT_RESET_CDC0_DECODER |
+        BRIDGE_ACT_RESET_CDC1_DECODER |
+        BRIDGE_ACT_RESET_CMD_PARSER
+    );
+    ASSERT_TRUE(fsm.in_boot);
+}
+
 int main(void)
 {
     RUN_TEST(test_crc16_lut_matches_bitwise_reference);
@@ -1861,6 +1959,7 @@ int main(void)
     RUN_TEST(test_bridge_ctrl_boot_auto_exit);
     RUN_TEST(test_bridge_ctrl_dtr_and_umount);
     RUN_TEST(test_bridge_ctrl_host_ready);
+    RUN_TEST(test_bridge_ctrl_2m_boot_exit_cmd_auto_exit_and_umount);
     RUN_TEST(test_10k_dual_stack_chaos_simulation);
 
     printf("\nSummary: %d/%d tests passed\n", g_tests_run - g_tests_failed, g_tests_run);

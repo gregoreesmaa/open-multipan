@@ -2984,3 +2984,305 @@ test('missing entity.endpoint() or non-genOnOff device passes through cleanly to
     assert.equal(groupCommands.length, 0, 'partial group with skipped devices must not groupcast');
     await ext.stop();
 });
+
+test('passive attributeReport/readResponse via onDeviceMessage cancels pending verifications and _sendUnicast sets disableDefaultResponse', async () => {
+    const deviceMessageListeners = [];
+    const unicastCalls = [];
+    const readCalls = [];
+    const deviceStates = new Map([
+        ['lamp_1', 1],
+        ['lamp_2', 1],
+        ['lamp_3', 1],
+    ]);
+
+    const makeDevice = (name, ieeeAddr) => ({
+        name,
+        ieeeAddr,
+        endpoint: () => ({
+            supportsInputCluster: (c) => c === 'genOnOff',
+            async command(cluster, cmd, payload, options) {
+                unicastCalls.push({ name, cluster, cmd, payload, options });
+                deviceStates.set(name, cmd === 'on' ? 1 : 0);
+            },
+            async read(cluster, attrs) {
+                readCalls.push({ name, cluster, attrs });
+                return { onOff: deviceStates.get(name) };
+            },
+        }),
+    });
+
+    const devices = new Map([
+        ['lamp_1', makeDevice('lamp_1', '0x0101')],
+        ['lamp_2', makeDevice('lamp_2', '0x0102')],
+        ['lamp_3', makeDevice('lamp_3', '0x0103')],
+    ]);
+
+    const roomGroup = {
+        name: 'study_lights',
+        isGroup: () => true,
+        zh: {
+            members: [
+                { deviceIeeeAddress: '0x0101', name: 'lamp_1' },
+                { deviceIeeeAddress: '0x0102', name: 'lamp_2' },
+                { deviceIeeeAddress: '0x0103', name: 'lamp_3' },
+            ],
+            async command() {
+                // lamp_1 & lamp_2 turn OFF; lamp_3 drops the groupcast and stays ON.
+                deviceStates.set('lamp_1', 0);
+                deviceStates.set('lamp_2', 0);
+            },
+        },
+    };
+
+    const zigbee = {
+        resolveEntity(id) {
+            if (id === 'study_lights') return roomGroup;
+            if (devices.has(id)) return devices.get(id);
+            for (const dev of devices.values()) {
+                if (dev.ieeeAddr === id) return dev;
+            }
+            return null;
+        },
+        groupsIterator: () => [roomGroup],
+    };
+
+    const eventBus = {
+        emitMQTTMessage() {},
+        onDeviceMessage(_owner, cb) {
+            deviceMessageListeners.push(cb);
+        },
+        removeListeners() {
+            deviceMessageListeners.length = 0;
+        },
+    };
+
+    const settings = {
+        get: () => ({
+            mqtt: { base_topic: 'zigbee2mqtt' },
+            storm_shaper: { coalesceWindowMs: 20, verifyDelayMs: 120, staggerMs: 15, retryDelayMs: 30 },
+        }),
+    };
+
+    const ext = new StormShaperExtension(zigbee, null, null, null, eventBus, settings, {
+        debug() {},
+        info() {},
+        warn() {},
+        error() {},
+    });
+
+    await ext.start();
+    assert.equal(deviceMessageListeners.length, 1, 'must subscribe to eventBus.onDeviceMessage');
+
+    // Trigger full-group OFF burst.
+    for (const name of ['lamp_1', 'lamp_2', 'lamp_3']) {
+        eventBus.emitMQTTMessage({ topic: `zigbee2mqtt/${name}/set`, message: '{"state":"OFF"}' });
+    }
+
+    // Wait for groupcast to fire (20ms coalesce), before verifyDelayMs (120ms).
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(ext.core.getPendingVerificationCount(), 3);
+
+    // Passive reports arrive for lamp_1 (attributeReport) and lamp_2 (readResponse by ieeeAddr).
+    // Also send a mismatched report for lamp_3 (onOff: 1) and a non-genOnOff report (must be ignored).
+    deviceMessageListeners[0]({
+        type: 'attributeReport',
+        cluster: 'genOnOff',
+        device: { name: 'lamp_1' },
+        data: { onOff: 0 },
+    });
+    deviceMessageListeners[0]({
+        type: 'readResponse',
+        cluster: 'genOnOff',
+        device: { ieeeAddr: '0x0102' },
+        data: { onOff: 0 },
+    });
+    deviceMessageListeners[0]({
+        type: 'attributeReport',
+        cluster: 'genOnOff',
+        device: { name: 'lamp_3' },
+        data: { onOff: 1 },
+    });
+    deviceMessageListeners[0]({
+        type: 'attributeReport',
+        cluster: 'genLevelCtrl',
+        device: { name: 'lamp_3' },
+        data: { onOff: 0 },
+    });
+
+    assert.equal(ext.core.getPendingVerificationCount(), 1, 'lamp_1 & lamp_2 verifications must be cancelled passively');
+
+    // Wait for lamp_3 verification + corrective unicast + follow-up read.
+    await new Promise((r) => setTimeout(r, 220));
+
+    // Only lamp_3 should ever have been actively read!
+    assert.equal(
+        readCalls.every((r) => r.name === 'lamp_3'),
+        true,
+        'passively confirmed lamp_1 & lamp_2 must not generate active readState polls',
+    );
+    assert.equal(unicastCalls.length, 1, 'lamp_3 must receive exactly 1 corrective unicast');
+    assert.deepEqual(unicastCalls[0], {
+        name: 'lamp_3',
+        cluster: 'genOnOff',
+        cmd: 'off',
+        payload: {},
+        options: { disableDefaultResponse: true },
+    });
+    assert.equal(ext.core.getStats().passiveConfirmations, 2);
+    assert.equal(ext.core._epochs.size, 0, 'all epochs must be cleaned up after passive cancel & heal');
+
+    await ext.stop();
+});
+
+test('Wave 2/3 defaults, bounded verification/unicast concurrency (no HoL blocking), early-flush, and interGroupcastDelayMs', async () => {
+    // 1. Check Wave 2/3 DEFAULT_CONFIG values.
+    assert.equal(DEFAULT_CONFIG.verifyDelayMs, 350);
+    assert.equal(DEFAULT_CONFIG.staggerMs, 40);
+    assert.equal(DEFAULT_CONFIG.maxConcurrentVerifications, 2);
+    assert.equal(DEFAULT_CONFIG.maxConcurrentUnicasts, 2);
+    assert.equal(DEFAULT_CONFIG.interGroupcastDelayMs, 150);
+
+    // 2. Bounded verification concurrency (maxConcurrentVerifications: 2) + HoL-free uncovered unicasts.
+    const clock = new FakeClock();
+    const pendingReads = [];
+    let inFlightReads = 0;
+    let peakReads = 0;
+    let resolveSlowUnicast;
+    const groupcasts = [];
+
+    const core = new StormShaperCore(
+        {
+            async sendGroupcast(groupId, targetState) {
+                groupcasts.push({ at: clock.now, groupId, targetState });
+            },
+            sendUnicast(deviceId) {
+                if (deviceId === 'offline_solo') {
+                    return new Promise((resolve) => {
+                        resolveSlowUnicast = resolve;
+                    });
+                }
+                return Promise.resolve();
+            },
+            readState(deviceId) {
+                inFlightReads += 1;
+                peakReads = Math.max(peakReads, inFlightReads);
+                return new Promise((resolve) => {
+                    pendingReads.push({
+                        deviceId,
+                        finish: () => {
+                            inFlightReads -= 1;
+                            resolve('OFF');
+                        },
+                    });
+                });
+            },
+            getGroupMembers(groupId) {
+                if (groupId === 'g1') return ['b1', 'b2', 'b3', 'b4'];
+                if (groupId === 'g2') return ['c1', 'c2'];
+                return ['offline_solo', 'other_member'];
+            },
+        },
+        {
+            coalesceWindowMs: 100,
+            verifyDelayMs: 350,
+            staggerMs: 40,
+            maxConcurrentVerifications: 2,
+            maxConcurrentUnicasts: 2,
+            interGroupcastDelayMs: 150,
+        },
+        clock,
+    );
+
+    // Flush #1: 1 uncovered offline bulb (blocks in sendUnicast) + group g1 (4 bulbs).
+    core.enqueue('offline_solo', 'OFF', ['solo_grp']);
+    for (const id of ['b1', 'b2', 'b3', 'b4']) core.enqueue(id, 'OFF', ['g1']);
+
+    await clock.advance(100);
+    assert.equal(groupcasts.length, 1);
+    assert.equal(typeof resolveSlowUnicast, 'function', 'offline_solo unicast should be in-flight');
+
+    // Flush #2 while offline_solo is STILL stuck in sendUnicast: must NOT be HoL-blocked!
+    core.enqueue('c1', 'OFF', ['g2']);
+    core.enqueue('c2', 'OFF', ['g2']);
+    await clock.advance(100);
+    assert.equal(groupcasts.length, 2, 'subsequent groupcast must not be HoL-blocked by offline uncovered unicast');
+
+    // Advance past all g1 verification timers (t=450..570ms): concurrency must stay <= 2.
+    await clock.advance(500);
+    assert.equal(peakReads, 2, 'concurrent verification reads must be capped at maxConcurrentVerifications=2');
+
+    // Drain all pending reads and the slow unicast.
+    while (pendingReads.length > 0) {
+        pendingReads.shift().finish();
+        await clock.flushMicrotasks();
+    }
+    resolveSlowUnicast();
+    await clock.flushMicrotasks();
+    assert.equal(core._epochs.size, 0);
+
+    // 3. Early-flush on full group + interGroupcastDelayMs (>1 groupcast in same batch).
+    const clock2 = new FakeClock();
+    const gc2 = [];
+    const core2 = new StormShaperCore(
+        {
+            async sendGroupcast(groupId, targetState) {
+                gc2.push({ at: clock2.now, groupId, targetState });
+            },
+            async sendUnicast() {},
+            async readState() {
+                return 'ON';
+            },
+            getGroupMembers(groupId) {
+                if (groupId === 'room_a') return ['a1', 'a2'];
+                if (groupId === 'room_b') return ['b1', 'b2'];
+                return [];
+            },
+        },
+        {
+            coalesceWindowMs: 100,
+            earlyFlushOnFullGroup: true,
+            interGroupcastDelayMs: 150,
+        },
+        clock2,
+    );
+
+    // Enqueue room_a over 10ms -> early-flushes at t=10ms instead of waiting until t=100ms!
+    core2.enqueue('a1', 'ON', ['room_a']);
+    await clock2.advance(10);
+    core2.enqueue('a2', 'ON', ['room_a']);
+    await clock2.advance(0);
+    assert.equal(gc2.length, 1);
+    assert.deepEqual(gc2[0], { at: 10, groupId: 'room_a', targetState: 'ON' });
+
+    // Enqueue 2 groups synchronously in the same batch -> 2nd groupcast is paced by interGroupcastDelayMs=150!
+    gc2.length = 0;
+    const clock3 = new FakeClock();
+    const core3 = new StormShaperCore(
+        {
+            async sendGroupcast(groupId, targetState) {
+                gc2.push({ at: clock3.now, groupId, targetState });
+            },
+            async sendUnicast() {},
+            async readState() {
+                return 'ON';
+            },
+            getGroupMembers(groupId) {
+                if (groupId === 'room_a') return ['a1', 'a2'];
+                if (groupId === 'room_b') return ['b1', 'b2'];
+                return [];
+            },
+        },
+        { coalesceWindowMs: 100, interGroupcastDelayMs: 150 },
+        clock3,
+    );
+    core3.enqueue('a1', 'ON', ['room_a']);
+    core3.enqueue('a2', 'ON', ['room_a']);
+    core3.enqueue('b1', 'ON', ['room_b']);
+    core3.enqueue('b2', 'ON', ['room_b']);
+    await clock3.advance(100);
+    assert.equal(gc2.length, 1);
+    assert.deepEqual(gc2[0], { at: 100, groupId: 'room_a', targetState: 'ON' });
+    await clock3.advance(150);
+    assert.equal(gc2.length, 2);
+    assert.deepEqual(gc2[1], { at: 250, groupId: 'room_b', targetState: 'ON' });
+});

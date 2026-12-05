@@ -888,6 +888,7 @@ impl ZigbeeHost {
         self.shaper.enqueue_broadcast(BroadcastTx {
             dst_addr: NWK_BROADCAST_ROUTERS,
             is_nwk_command: true,
+            radius: 30,
             payload,
         })
     }
@@ -905,9 +906,11 @@ impl ZigbeeHost {
             })
             .collect();
         let payload = build_link_status_cmd(&entries, true, true);
+        // Zigbee PRO spec 3.4.8: Link Status (0x08) MUST be transmitted with NWK radius = 1 (single-hop).
         self.shaper.enqueue_broadcast(BroadcastTx {
             dst_addr: NWK_BROADCAST_ROUTERS,
             is_nwk_command: true,
+            radius: 1,
             payload,
         })
     }
@@ -2015,7 +2018,7 @@ impl ZigbeeHost {
             frame_ctrl: nwk_fcf,
             dst_addr: bcast.dst_addr,
             src_addr: COORDINATOR_SHORT_ADDR,
-            radius: 30,
+            radius: if bcast.radius == 0 { 30 } else { bcast.radius },
             seq_num: self.alloc_nwk_seq(),
             dst_ieee: None,
             src_ieee: None,

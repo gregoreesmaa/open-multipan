@@ -211,20 +211,20 @@ const fn has_escaped_byte_u64(word: u64) -> bool {
     const HI: u64 = 0x8080_8080_8080_8080;
     const M_FLAG: u64 = LO * (HDLC_FLAG as u64);
     const M_ESC: u64 = LO * (HDLC_ESCAPE as u64);
-    const M_XON: u64 = LO * (HDLC_XON as u64);
+    const M_02: u64 = LO * 0x02;
     const M_XOFF: u64 = LO * (HDLC_XOFF as u64);
     const M_SPEC: u64 = LO * (HDLC_SPECIAL as u64);
 
     let x0 = word ^ M_FLAG;
     let x1 = word ^ M_ESC;
-    let x2 = word ^ M_XON;
-    let x3 = word ^ M_XOFF;
-    let x4 = word ^ M_SPEC;
+    // 0x11 (XON) and 0x13 (XOFF) differ only in bit 1 (0x02):
+    // (b | 0x02) ^ 0x13 == 0 iff b is 0x11 or 0x13 (zero false positives/negatives across 0..=255).
+    let x2 = (word | M_02) ^ M_XOFF;
+    let x3 = word ^ M_SPEC;
     let hits = (x0.wrapping_sub(LO) & !x0)
         | (x1.wrapping_sub(LO) & !x1)
         | (x2.wrapping_sub(LO) & !x2)
-        | (x3.wrapping_sub(LO) & !x3)
-        | (x4.wrapping_sub(LO) & !x4);
+        | (x3.wrapping_sub(LO) & !x3);
     (hits & HI) != 0
 }
 
@@ -236,20 +236,20 @@ const fn has_escaped_byte_u32(word: u32) -> bool {
     const HI: u32 = 0x8080_8080;
     const M_FLAG: u32 = LO * (HDLC_FLAG as u32);
     const M_ESC: u32 = LO * (HDLC_ESCAPE as u32);
-    const M_XON: u32 = LO * (HDLC_XON as u32);
+    const M_02: u32 = LO * 0x02;
     const M_XOFF: u32 = LO * (HDLC_XOFF as u32);
     const M_SPEC: u32 = LO * (HDLC_SPECIAL as u32);
 
     let x0 = word ^ M_FLAG;
     let x1 = word ^ M_ESC;
-    let x2 = word ^ M_XON;
-    let x3 = word ^ M_XOFF;
-    let x4 = word ^ M_SPEC;
+    // 0x11 (XON) and 0x13 (XOFF) differ only in bit 1 (0x02):
+    // (b | 0x02) ^ 0x13 == 0 iff b is 0x11 or 0x13 (zero false positives/negatives across 0..=255).
+    let x2 = (word | M_02) ^ M_XOFF;
+    let x3 = word ^ M_SPEC;
     let hits = (x0.wrapping_sub(LO) & !x0)
         | (x1.wrapping_sub(LO) & !x1)
         | (x2.wrapping_sub(LO) & !x2)
-        | (x3.wrapping_sub(LO) & !x3)
-        | (x4.wrapping_sub(LO) & !x4);
+        | (x3.wrapping_sub(LO) & !x3);
     (hits & HI) != 0
 }
 

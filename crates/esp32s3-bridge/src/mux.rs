@@ -242,6 +242,7 @@ pub struct UsbCoreHalf<
     host_rx_consumers: [SpscConsumer<'a, HOST_RX_CAP>; 2],
     host_dtr: &'a mut [bool; 2],
     host_rts: &'a mut [bool; 2],
+    in_boot: &'a mut bool,
     pending_soft_reset: &'a [AtomicU32; 2],
     flush_until_tail: &'a [AtomicUsize; 2],
     telemetry: UsbCoreTelemetry,
@@ -286,6 +287,7 @@ pub struct DualCdcBridge<
     host_rx_rings: [SpscRing<HOST_RX_CAP>; 2],
     host_dtr: [bool; 2],
     host_rts: [bool; 2],
+    in_boot: bool,
     pending_soft_reset: [AtomicU32; 2],
     flush_until_tail: [AtomicUsize; 2],
     config: SchedulerConfig,
@@ -312,6 +314,7 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
             host_rx_rings: [SpscRing::new(), SpscRing::new()],
             host_dtr: [false, false],
             host_rts: [false, false],
+            in_boot: false,
             pending_soft_reset: [AtomicU32::new(0), AtomicU32::new(0)],
             flush_until_tail: [AtomicUsize::new(0), AtomicUsize::new(0)],
             config,
@@ -397,6 +400,7 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
 
             core::ptr::addr_of_mut!((*dst).host_dtr).write([false, false]);
             core::ptr::addr_of_mut!((*dst).host_rts).write([false, false]);
+            core::ptr::addr_of_mut!((*dst).in_boot).write(false);
             core::ptr::addr_of_mut!((*dst).pending_soft_reset)
                 .write([AtomicU32::new(0), AtomicU32::new(0)]);
             core::ptr::addr_of_mut!((*dst).flush_until_tail)
@@ -471,6 +475,7 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
             host_rx_consumers: [rx_thread_cons, rx_zigbee_cons],
             host_dtr: &mut self.host_dtr,
             host_rts: &mut self.host_rts,
+            in_boot: &mut self.in_boot,
             pending_soft_reset: &self.pending_soft_reset,
             flush_until_tail: &self.flush_until_tail,
             telemetry: UsbCoreTelemetry::default(),
@@ -494,6 +499,51 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
     #[inline]
     pub const fn is_host_connected(&self, port: HostPort) -> bool {
         self.host_dtr[port.index()]
+    }
+
+    /// Sets whether the bridge is in MG24 Gecko Bootloader passthrough mode.
+    ///
+    /// While `in_boot` is `true`, [`is_host_tx_ready`](Self::is_host_tx_ready) suppresses
+    /// outbound USB TX on `HostPort::Zigbee` (CDC 1) while keeping `HostPort::Thread` (CDC 0)
+    /// available for bootloader traffic.
+    #[inline]
+    pub fn set_bootloader_mode(&mut self, in_boot: bool) {
+        self.in_boot = in_boot;
+    }
+
+    /// Returns `true` if the bridge is currently in MG24 bootloader passthrough mode.
+    #[inline]
+    pub const fn is_bootloader_mode(&self) -> bool {
+        self.in_boot
+    }
+
+    /// Returns whether the USB host is ready to accept outbound USB TX bytes on `port`,
+    /// matching C99 `bridge_ctrl_host_ready()`.
+    ///
+    /// Found on real ZBT-2 hardware (2026-12-05): HA OTBR 3.5.0's startup
+    /// settings-migration script (`serialx` + `aiospinel`) explicitly clears
+    /// DTR/RTS (`ModemPins[!dtr !rts]`, TIOCMBIC 0x06) before sending Spinel
+    /// `CMD_RESET`. Gating USB TX on `DTR == 1` (`is_host_connected`) caused
+    /// the bridge to drop the Spinel reply and stall OTBR boot. Gate USB TX on
+    /// `usb_ready` (USB mounted & CDC interface active), while suppressing
+    /// `HostPort::Zigbee` (CDC 1) during MG24 bootloader passthrough.
+    #[inline]
+    pub const fn is_host_tx_ready(&self, port: HostPort, usb_ready: bool) -> bool {
+        if matches!(port, HostPort::Zigbee) && self.in_boot {
+            return false;
+        }
+        usb_ready
+    }
+
+    /// Handles a USB device unmount (`tud_umount_cb`), matching C99 `bridge_ctrl_on_umount()`.
+    ///
+    /// Clears cached `DTR`/`RTS` line states on both ports and resets both host HDLC decoders
+    /// without injecting spurious Spinel soft resets.
+    pub fn on_usb_unmount(&mut self) {
+        self.host_dtr = [false, false];
+        self.host_rts = [false, false];
+        self.host_decoders[0].reset();
+        self.host_decoders[1].reset();
     }
 
     /// Processes a USB CDC-ACM `SET_CONTROL_LINE_STATE` update (`DTR`/`RTS`).
@@ -752,6 +802,46 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
     #[inline]
     pub const fn is_host_connected(&self, port: HostPort) -> bool {
         self.host_dtr[port.index()]
+    }
+
+    /// Sets whether the bridge is in MG24 Gecko Bootloader passthrough mode.
+    #[inline]
+    pub fn set_bootloader_mode(&mut self, in_boot: bool) {
+        *self.in_boot = in_boot;
+    }
+
+    /// Returns `true` if the bridge is currently in MG24 bootloader passthrough mode.
+    #[inline]
+    pub const fn is_bootloader_mode(&self) -> bool {
+        *self.in_boot
+    }
+
+    /// Returns whether the USB host is ready to accept outbound USB TX bytes on `port`,
+    /// matching C99 `bridge_ctrl_host_ready()`.
+    ///
+    /// Found on real ZBT-2 hardware (2026-12-05): HA OTBR 3.5.0's startup
+    /// settings-migration script (`serialx` + `aiospinel`) explicitly clears
+    /// DTR/RTS (`ModemPins[!dtr !rts]`, TIOCMBIC 0x06) before sending Spinel
+    /// `CMD_RESET`. Gate USB TX on `usb_ready` (USB mounted & CDC interface active),
+    /// while suppressing `HostPort::Zigbee` (CDC 1) during MG24 bootloader passthrough.
+    #[inline]
+    pub const fn is_host_tx_ready(&self, port: HostPort, usb_ready: bool) -> bool {
+        if matches!(port, HostPort::Zigbee) && *self.in_boot {
+            return false;
+        }
+        usb_ready
+    }
+
+    /// Handles a USB device unmount (`tud_umount_cb`) on Core 0, matching C99
+    /// `bridge_ctrl_on_umount()`.
+    ///
+    /// Clears cached `DTR`/`RTS` line states on both ports and resets both host HDLC decoders
+    /// without touching Core 1 or injecting Spinel soft resets.
+    pub fn on_usb_unmount(&mut self) {
+        *self.host_dtr = [false, false];
+        *self.host_rts = [false, false];
+        self.host_decoders[0].reset();
+        self.host_decoders[1].reset();
     }
 
     /// Processes a USB CDC-ACM `SET_CONTROL_LINE_STATE` update (`DTR`/`RTS`).
@@ -2476,6 +2566,93 @@ mod tests {
                 .pop_host_rx_frame(HostPort::Zigbee, &mut buf)
                 .unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn host_tx_ready_bootloader_gating_and_usb_unmount_parity() {
+        let mut bridge: DualCdcBridge<256, 256, 64> = DualCdcBridge::new();
+
+        // Normal mode: USB TX readiness follows `usb_ready` regardless of DTR
+        // (matching C99 `bridge_ctrl_host_ready` for HA OTBR 3.5.0 `!dtr !rts` startup).
+        assert!(!bridge.is_host_connected(HostPort::Thread));
+        assert!(bridge.is_host_tx_ready(HostPort::Thread, true));
+        assert!(!bridge.is_host_tx_ready(HostPort::Thread, false));
+        assert!(bridge.is_host_tx_ready(HostPort::Zigbee, true));
+        assert!(!bridge.is_host_tx_ready(HostPort::Zigbee, false));
+
+        // Bootloader passthrough: Thread (CDC 0) stays ready when usb_ready, Zigbee (CDC 1) suppressed.
+        bridge.set_bootloader_mode(true);
+        assert!(bridge.is_bootloader_mode());
+        assert!(bridge.is_host_tx_ready(HostPort::Thread, true));
+        assert!(!bridge.is_host_tx_ready(HostPort::Thread, false));
+        assert!(!bridge.is_host_tx_ready(HostPort::Zigbee, true));
+        assert!(!bridge.is_host_tx_ready(HostPort::Zigbee, false));
+
+        // Exit bootloader: Zigbee (CDC 1) resumes.
+        bridge.set_bootloader_mode(false);
+        assert!(bridge.is_host_tx_ready(HostPort::Zigbee, true));
+
+        // USB unmount clears DTR/RTS and resets both host HDLC decoders without injecting soft resets.
+        bridge.on_control_line_state(HostPort::Thread, true, true);
+        bridge.on_control_line_state(HostPort::Zigbee, true, true);
+        // Feed partial HDLC frame bytes to both decoders.
+        assert_eq!(
+            bridge.feed_host_bytes(HostPort::Thread, &[0x7E, 0x81, 0x02]),
+            0
+        );
+        assert_eq!(
+            bridge.feed_host_bytes(HostPort::Zigbee, &[0x7E, 0x91, 0x02]),
+            0
+        );
+        bridge.on_usb_unmount();
+        assert!(!bridge.is_host_connected(HostPort::Thread));
+        assert!(!bridge.is_host_connected(HostPort::Zigbee));
+        assert_eq!(
+            bridge
+                .telemetry()
+                .port(HostPort::Thread)
+                .soft_resets_injected,
+            0
+        );
+        assert_eq!(
+            bridge
+                .telemetry()
+                .port(HostPort::Zigbee)
+                .soft_resets_injected,
+            0
+        );
+        // After unmount, a fresh valid frame decodes cleanly with zero CRC/framing errors.
+        assert_eq!(
+            bridge.feed_host_bytes(HostPort::Thread, &encode_frame(&[0x81, 0x02, 0xAA])),
+            1
+        );
+        assert_eq!(bridge.telemetry().port(HostPort::Thread).crc_errors, 0);
+        assert_eq!(bridge.telemetry().port(HostPort::Thread).framing_errors, 0);
+
+        // Verify identical parity on split UsbCoreHalf.
+        let (mut usb, _radio) = bridge.split();
+        assert!(usb.is_host_tx_ready(HostPort::Thread, true));
+        assert!(usb.is_host_tx_ready(HostPort::Zigbee, true));
+        usb.set_bootloader_mode(true);
+        assert!(usb.is_bootloader_mode());
+        assert!(usb.is_host_tx_ready(HostPort::Thread, true));
+        assert!(!usb.is_host_tx_ready(HostPort::Zigbee, true));
+        usb.set_bootloader_mode(false);
+        assert!(usb.is_host_tx_ready(HostPort::Zigbee, true));
+
+        usb.on_control_line_state(HostPort::Thread, true, true);
+        usb.on_control_line_state(HostPort::Zigbee, true, true);
+        usb.on_usb_unmount();
+        assert!(!usb.is_host_connected(HostPort::Thread));
+        assert!(!usb.is_host_connected(HostPort::Zigbee));
+        assert_eq!(
+            usb.telemetry().port(HostPort::Thread).soft_resets_injected,
+            0
+        );
+        assert_eq!(
+            usb.telemetry().port(HostPort::Zigbee).soft_resets_injected,
+            0
         );
     }
 }

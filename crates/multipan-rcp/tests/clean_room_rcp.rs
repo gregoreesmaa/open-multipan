@@ -1045,8 +1045,9 @@ fn cr31_cr32_bcmatch_eof_crc_abort_no_fc_leak_and_deadline_missed() {
         .expect("BCMATCH plan built");
     assert!(plan3.is_enh_ack);
 
-    // Push HAL clock past the 192 us turnaround deadline.
-    rcp.hal_mut().now_us = rx_end_late + A_TURNAROUND_TIME_US + 1;
+    // Push HAL clock past both the 192 us turnaround deadline and the 500 us
+    // immediate-fallback grace window so ACK TX must be dropped without burning FC.
+    rcp.hal_mut().now_us = rx_end_late + 500;
     match rcp.on_frame_received(&valid_frame, rx_end_late) {
         RxOutcome::Received {
             iid,

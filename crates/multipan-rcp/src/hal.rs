@@ -90,6 +90,23 @@ pub trait RadioHal {
     /// writing 2 trailing zero placeholder bytes so PSDU length stays intact for `load_tx_fifo`).
     const HW_FCS: bool = false;
 
+    /// Set to `true` when the transceiver hardware performs the full IEEE 802.15.4
+    /// CSMA-CA backoff sequence (`max_backoffs + 1` CCA attempts) inside
+    /// [`transmit_with_cca`](Self::transmit_with_cca).
+    ///
+    /// When `true`, [`crate::MultipanRcp`] treats `HalError::ChannelBusy` as a terminal
+    /// `SPINEL_STATUS_CCA_FAILURE` rather than multiplying retries in software.
+    const HW_CSMA_BACKOFF: bool = false;
+
+    /// Set to `true` when [`transmit_with_cca`](Self::transmit_with_cca) initiates an
+    /// asynchronous hardware TX whose completion is reported later via
+    /// [`poll_tx_complete`](Self::poll_tx_complete).
+    ///
+    /// When `true`, [`crate::MultipanRcp`] arms `PendingAckWait`'s ACK deadline upon
+    /// `poll_tx_complete() == Some(Ok(()))` (using a pre-TX CSMA safety deadline until
+    /// then) and defers `AckReq == 0` TX-done emission until `poll_tx_complete()` fires.
+    const ASYNC_TX: bool = false;
+
     /// Returns the monotonic hardware radio timer in microseconds.
     fn now_us(&self) -> u64;
 
@@ -98,6 +115,27 @@ pub trait RadioHal {
 
     /// Sets the radio transmit output power in dBm.
     fn set_tx_power(&mut self, dbm: i8);
+
+    /// Returns the instantaneous ambient / noise-floor RSSI in dBm (used for
+    /// `SPINEL_PROP_PHY_RSSI` and `StreamRawRxMeta::noise_floor`).
+    fn ambient_rssi_dbm(&self) -> i8 {
+        -95
+    }
+
+    /// Returns the transceiver receiver sensitivity in dBm (used for
+    /// `SPINEL_PROP_PHY_RX_SENSITIVITY`).
+    fn rx_sensitivity_dbm(&self) -> i8 {
+        -100
+    }
+
+    /// Configures the hardware CCA energy-detection threshold in dBm (used for
+    /// `SPINEL_PROP_PHY_CCA_THRESHOLD`).
+    fn set_cca_threshold(&mut self, _dbm: i8) -> Result<(), HalError> {
+        Ok(())
+    }
+
+    /// Aborts any in-flight TX operation (e.g., during stack-isolated soft reset).
+    fn abort_tx(&mut self) {}
 
     /// Performs Clear Channel Assessment (CCA). Returns `true` if the channel is clear.
     fn cca_clear(&mut self) -> bool;

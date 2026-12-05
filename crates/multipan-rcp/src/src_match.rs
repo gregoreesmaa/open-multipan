@@ -148,6 +148,8 @@ impl PackedSlot {
 pub struct SourceMatchTable<const CAP: usize = 256> {
     slots: [PackedSlot; CAP],
     counts: [usize; 4],
+    short_counts: [u16; 4],
+    ext_counts: [u16; 4],
     total_len: usize,
 }
 
@@ -157,6 +159,8 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
         Self {
             slots: [PackedSlot::EMPTY; CAP],
             counts: [0; 4],
+            short_counts: [0; 4],
+            ext_counts: [0; 4],
             total_len: 0,
         }
     }
@@ -178,6 +182,8 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
                 slots_ptr.add(i).write(PackedSlot::EMPTY);
             }
             core::ptr::addr_of_mut!((*dst).counts).write([0; 4]);
+            core::ptr::addr_of_mut!((*dst).short_counts).write([0; 4]);
+            core::ptr::addr_of_mut!((*dst).ext_counts).write([0; 4]);
             core::ptr::addr_of_mut!((*dst).total_len).write(0);
         }
     }
@@ -283,6 +289,16 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
             if slot.is_empty() {
                 self.slots[idx] = cur.with_dist_plus_1(Self::encode_dist_plus_1(cur_dist));
                 self.counts[iid as usize] += 1;
+                match addr {
+                    MatchAddr::Short(_) => {
+                        self.short_counts[iid as usize] =
+                            self.short_counts[iid as usize].saturating_add(1);
+                    }
+                    MatchAddr::Ext(_) => {
+                        self.ext_counts[iid as usize] =
+                            self.ext_counts[iid as usize].saturating_add(1);
+                    }
+                }
                 self.total_len += 1;
                 return Ok(true);
             }
@@ -308,7 +324,11 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
     ///
     /// Returns `true` if the entry was present and removed, `false` otherwise.
     pub fn remove(&mut self, iid: Iid, pan_id: u16, addr: MatchAddr) -> bool {
-        if CAP == 0 || self.counts[iid as usize] == 0 {
+        let type_count = match addr {
+            MatchAddr::Short(_) => self.short_counts[iid as usize],
+            MatchAddr::Ext(_) => self.ext_counts[iid as usize],
+        };
+        if CAP == 0 || type_count == 0 {
             return false;
         }
         let target = PackedSlot::from_key(MatchKey { iid, pan_id, addr });
@@ -328,6 +348,16 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
                 == 0
             {
                 self.counts[iid as usize] -= 1;
+                match addr {
+                    MatchAddr::Short(_) => {
+                        self.short_counts[iid as usize] =
+                            self.short_counts[iid as usize].saturating_sub(1);
+                    }
+                    MatchAddr::Ext(_) => {
+                        self.ext_counts[iid as usize] =
+                            self.ext_counts[iid as usize].saturating_sub(1);
+                    }
+                }
                 self.total_len -= 1;
                 self.remove_at(idx);
                 return true;
@@ -350,6 +380,16 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
                     == 0
                 {
                     self.counts[iid as usize] -= 1;
+                    match addr {
+                        MatchAddr::Short(_) => {
+                            self.short_counts[iid as usize] =
+                                self.short_counts[iid as usize].saturating_sub(1);
+                        }
+                        MatchAddr::Ext(_) => {
+                            self.ext_counts[iid as usize] =
+                                self.ext_counts[iid as usize].saturating_sub(1);
+                        }
+                    }
                     self.total_len -= 1;
                     self.remove_at(idx);
                     return true;
@@ -363,7 +403,11 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
     /// O(1) expected-time lookup for `BCMATCH` mid-frame ISR Frame Pending Bit decision.
     #[inline]
     pub fn contains(&self, iid: Iid, pan_id: u16, addr: MatchAddr) -> bool {
-        if CAP == 0 || self.counts[iid as usize] == 0 {
+        let type_count = match addr {
+            MatchAddr::Short(_) => self.short_counts[iid as usize],
+            MatchAddr::Ext(_) => self.ext_counts[iid as usize],
+        };
+        if CAP == 0 || type_count == 0 {
             return false;
         }
         let target = PackedSlot::from_key(MatchKey { iid, pan_id, addr });
@@ -421,7 +465,7 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
 
     /// Clears ONLY short-address entries belonging to `iid`, compacting in place with zero tombstones.
     pub fn clear_iid_short(&mut self, iid: Iid) {
-        if self.counts[iid as usize] == 0 {
+        if self.short_counts[iid as usize] == 0 {
             return;
         }
         self.retain(|k| !(k.iid == iid && matches!(k.addr, MatchAddr::Short(_))));
@@ -429,7 +473,7 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
 
     /// Clears ONLY extended-address entries belonging to `iid`, compacting in place with zero tombstones.
     pub fn clear_iid_ext(&mut self, iid: Iid) {
-        if self.counts[iid as usize] == 0 {
+        if self.ext_counts[iid as usize] == 0 {
             return;
         }
         self.retain(|k| !(k.iid == iid && matches!(k.addr, MatchAddr::Ext(_))));
@@ -441,6 +485,8 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
             *slot = PackedSlot::EMPTY;
         }
         self.counts = [0; 4];
+        self.short_counts = [0; 4];
+        self.ext_counts = [0; 4];
         self.total_len = 0;
     }
 
@@ -483,6 +529,16 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
                 let k = slot.to_key();
                 if !keep(k) {
                     self.counts[k.iid as usize] -= 1;
+                    match k.addr {
+                        MatchAddr::Short(_) => {
+                            self.short_counts[k.iid as usize] =
+                                self.short_counts[k.iid as usize].saturating_sub(1);
+                        }
+                        MatchAddr::Ext(_) => {
+                            self.ext_counts[k.iid as usize] =
+                                self.ext_counts[k.iid as usize].saturating_sub(1);
+                        }
+                    }
                     self.total_len -= 1;
                     self.remove_at(idx);
                     continue;

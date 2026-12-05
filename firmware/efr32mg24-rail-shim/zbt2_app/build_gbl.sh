@@ -38,6 +38,10 @@ slc generate \
 
 echo "=== [2/4] Compile & link with arm-none-eabi-gcc + libefr32mg24_rail_shim.a ==="
 cat > "${BUILD_DIR}/cmake_gcc/open_multipan_zbt2_project.cmake" <<EOF
+# Optimize hot RAIL ISR shim path at -O3.
+set_source_files_properties("../../../src/rail_hal_shim.c" PROPERTIES
+    COMPILE_OPTIONS "-O3"
+)
 # Link the pure-Rust no_std Multi-PAN RCP staticlib with --gc-sections.
 target_link_libraries(open_multipan_zbt2 PRIVATE
     "${RUST_LIB}"

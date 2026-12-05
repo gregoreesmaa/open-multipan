@@ -52,16 +52,50 @@ uint32_t bridge_ctrl_on_line_coding(
         return BRIDGE_ACT_NONE;
     }
 
-    if (!fsm->in_boot) {
+    if (fsm->magic_stage > 0U) {
+        if (baud == k_magic_bauds[0]) {
+            /* Duplicate/restarted 150 baud: refresh sequence cleanly */
+            fsm->magic_stage = 1U;
+            fsm->magic_start_us = now_us;
+            return BRIDGE_ACT_NONE;
+        }
+        if (baud == k_magic_bauds[fsm->magic_stage - 1U]) {
+            /* Duplicate of current magic stage (e.g. OS repeating 300 baud): ignore cleanly */
+            return BRIDGE_ACT_NONE;
+        }
+    }
+
+    /* Found on real ZBT-2 hardware (2026-12-05): host flashers and OTBR reopen
+     * CDC 0 at 460800 even when the internal PCB UART runs at 2000000. Accept
+     * either BRIDGE_CTRL_DEFAULT_BAUD (460800) or fsm->default_baud to exit
+     * MG24 bootloader mode or recover from a stuck command mode. */
+    if ((baud == BRIDGE_CTRL_DEFAULT_BAUD) || (baud == fsm->default_baud)) {
+        fsm->magic_stage = 0U;
+        fsm->magic_start_us = 0ULL;
+
+        if (fsm->in_boot) {
+            uint32_t act = BRIDGE_ACT_EXIT_BOOT_TO_MULTIPAN |
+                           BRIDGE_ACT_RESET_CDC0_DECODER |
+                           BRIDGE_ACT_RESET_CDC1_DECODER |
+                           BRIDGE_ACT_RESET_UART_DECODER;
+            fsm->in_boot = false;
+            if (fsm->cmd_mode_enabled) {
+                fsm->cmd_mode_enabled = false;
+                act |= BRIDGE_ACT_RESET_CMD_PARSER;
+            }
+            return act;
+        }
+
+        if (fsm->cmd_mode_enabled) {
+            fsm->cmd_mode_enabled = false;
+            return BRIDGE_ACT_RESET_CMD_PARSER | BRIDGE_ACT_RESET_CDC0_DECODER;
+        }
+
         return BRIDGE_ACT_NONE;
     }
 
-    if (baud == fsm->default_baud) {
-        fsm->in_boot = false;
-        return BRIDGE_ACT_EXIT_BOOT_TO_MULTIPAN |
-               BRIDGE_ACT_RESET_CDC0_DECODER |
-               BRIDGE_ACT_RESET_CDC1_DECODER |
-               BRIDGE_ACT_RESET_UART_DECODER;
+    if (!fsm->in_boot) {
+        return BRIDGE_ACT_NONE;
     }
 
     return BRIDGE_ACT_APPLY_UART_CODING;
@@ -111,9 +145,18 @@ uint32_t bridge_ctrl_on_umount(bridge_ctrl_fsm_t *fsm)
     fsm->magic_stage = 0U;
     fsm->magic_start_us = 0ULL;
 
-    return BRIDGE_ACT_RESET_CDC0_DECODER |
-           BRIDGE_ACT_RESET_CDC1_DECODER |
-           BRIDGE_ACT_RESET_CMD_PARSER;
+    /* Found on real ZBT-2 hardware (2026-12-05): USB replugs leave stale frames
+     * in USB TX buffers and stale MG24 IID state; flush USB TX and reset both
+     * IIDs (when not in MG24 bootloader) so host stacks reconnect cleanly. */
+    uint32_t act = BRIDGE_ACT_CLEAR_USB_TX |
+                   BRIDGE_ACT_RESET_CDC0_DECODER |
+                   BRIDGE_ACT_RESET_CDC1_DECODER |
+                   BRIDGE_ACT_RESET_CMD_PARSER;
+    if (!fsm->in_boot) {
+        act |= BRIDGE_ACT_SEND_THREAD_RESET_STACK |
+               BRIDGE_ACT_SEND_ZIGBEE_RESET_STACK;
+    }
+    return act;
 }
 
 bool bridge_ctrl_host_ready(

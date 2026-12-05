@@ -91,7 +91,7 @@ tier2_c99_host() {
             cc -std=c99 -Wall -Wextra -Werror -Wpedantic -Wstrict-prototypes -Wmissing-prototypes \
                 -I/workspace/firmware/efr32mg24-rail-shim/include \
                 -c /workspace/firmware/efr32mg24-rail-shim/src/rail_hal_shim.c -o /tmp/rail_hal_shim.o
-            test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c " T ")" -eq 13
+            test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c " T ")" -eq 18
             cc -std=c99 -Wall -Wextra -Werror -DEFR32MG24_GSDK_PRESENT \
                 -I/workspace/firmware/efr32mg24-rail-shim/include \
                 -I/workspace/firmware/efr32mg24-rail-shim/tests/mocks \
@@ -120,7 +120,7 @@ tier2_c99_host() {
     "${cc_bin}" -std=c99 -Wall -Wextra -Werror -Wpedantic -Wstrict-prototypes -Wmissing-prototypes \
         -Ifirmware/efr32mg24-rail-shim/include \
         -c firmware/efr32mg24-rail-shim/src/rail_hal_shim.c -o "${tmp_dir}/rail_hal_shim.o"
-    test "$(nm -g --defined-only "${tmp_dir}/rail_hal_shim.o" | grep -c ' T ')" -eq 13
+    test "$(nm -g --defined-only "${tmp_dir}/rail_hal_shim.o" | grep -c ' T ')" -eq 18
 
     "${cc_bin}" -std=c99 -Wall -Wextra -Werror -DEFR32MG24_GSDK_PRESENT \
         -Ifirmware/efr32mg24-rail-shim/include \
@@ -191,7 +191,9 @@ require_cfg("SL_STACK_SIZE", "\"8192\"")
 require_cfg("SL_HEAP_SIZE", "\"0\"")
 require_cfg("SL_CLOCK_MANAGER_HFXO_FREQ", "\"39000000\"")
 require_cfg("SL_CLOCK_MANAGER_HFXO_CTUNE", "\"108\"")
-require_cfg("SL_IOSTREAM_EUSART_VCOM_BAUDRATE", "\"460800\"")
+require_cfg("SL_IOSTREAM_EUSART_VCOM_BAUDRATE", "\"2000000\"")
+require_cfg("SL_IOSTREAM_EUSART_VCOM_RX_BUFFER_SIZE", "\"2048\"")
+require_cfg("CORE_ATOMIC_BASE_PRIORITY_LEVEL", "\"1\"")
 require_cfg("SL_IOSTREAM_EUSART_VCOM_FLOW_CONTROL_TYPE", "SL_IOSTREAM_EUSART_UART_FLOW_CTRL_NONE")
 require_cfg("SL_IOSTREAM_EUSART_VCOM_CONVERT_BY_DEFAULT_LF_TO_CRLF", "\"0\"")
 
@@ -208,7 +210,8 @@ if not sdk_m or not gbl_m or sdk_m.group(1) != gbl_m.group(1):
     raise SystemExit(f"SDK version mismatch between SLCP ({sdk_m and sdk_m.group(1)}) and build_gbl.sh ({gbl_m and gbl_m.group(1)})")
 
 for macro, val in [
-    ("SL_IOSTREAM_EUSART_VCOM_BAUDRATE", "460800"),
+    ("SL_IOSTREAM_EUSART_VCOM_BAUDRATE", "2000000"),
+    ("SL_IOSTREAM_EUSART_VCOM_RX_BUFFER_SIZE", "2048"),
     ("SL_IOSTREAM_EUSART_VCOM_FLOW_CONTROL_TYPE", "SL_IOSTREAM_EUSART_UART_FLOW_CTRL_NONE"),
     ("SL_IOSTREAM_EUSART_VCOM_CONVERT_BY_DEFAULT_LF_TO_CRLF", "0"),
     ("SL_IOSTREAM_EUSART_VCOM_TX_PORT", "SL_GPIO_PORT_A"),

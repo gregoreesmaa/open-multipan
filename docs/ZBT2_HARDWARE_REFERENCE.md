@@ -15,8 +15,8 @@
 | **2.4 GHz Radio SoC** | Silicon Labs **`EFR32MG24A420F1536IM40`** (QFN40, 78 MHz Cortex-M33, 1536 KB Flash, 256 KB RAM, 20 dBm PA) | `zbt2_openthread_rcp.yaml` |
 | **HFXO Crystal** | **`39,000,000 Hz`** (39 MHz), `10 ppm` precision, **`CTUNE = 108`** | `zbt2_openthread_rcp.yaml` |
 | **Antenna** | External 4.16 dBi dipole on `RF2G4_IO` matching network | FCC `2A8ZE04` / datasheet |
-| **USB-to-UART Bridge SoC** | Espressif **`ESP32-S3`** (`240 MHz`, QIO Flash, unlocked bootloader, ESP-IDF `v5.4.1`) | `zwave-esp-bridge` (`puddly/zbt2-final`) |
-| **USB VID : PID** | **`0x303A : 0x831A`** (`bcdDevice = 0x0101`, Manufacturer `"Nabu Casa"`) | `sdkconfig.defaults` (`puddly/zbt2-final`) |
+| **USB-to-UART Bridge SoC** | Espressif **`ESP32-S3`** (`240 MHz`, 8 MB QIO Flash, unlocked bootloader, ESP-IDF `v5.4.1`) | `zwave-esp-bridge` (`puddly/zbt2-final`) / ZBT-2 hardware verify |
+| **USB VID : PID** | **`0x303A : 0x831A`** runtime (`bcdDevice = 0x0101`, Manufacturer `"Nabu Casa"`); **`0x303A : 0x0009`** USB-OTG ROM Download Mode | `sdkconfig.defaults` / ZBT-2 hardware verify |
 | **Accelerometer** | **`QMA6100P`** on `I2C0` (`SCL = PC06`, `SDA = PC07`) | `zbt2_openthread_rcp.yaml` |
 | **Status LEDs** | `4× WS2812` via `EUSART1` SPI @ `3.2 MHz` (`TX=PC02`, `RX=PC01`, `SCLK=PD02`, `EN=PC03`) | `zbt2_openthread_rcp.yaml` |
 | **Pinhole Reset Button** | MG24 **`PC05`** (`gpioPortC`, pin 5) | `zbt2_openthread_rcp.yaml` |
@@ -27,8 +27,8 @@
 
 | Signal | EFR32MG24 Pin | EFR32 Peripheral / Mode | ESP32-S3 Pin | ESP32 Peripheral / Mode | Notes |
 | --- | --- | --- | --- | --- | --- |
-| **MG24 TX → ESP RX** | **`PA08`** | `EUSART0` (runtime) / `USART0` (btl) | **`GPIO13`** | `UART_NUM_1` RXD | `460,800 bps` runtime, `115,200 bps` btl |
-| **MG24 RX ← ESP TX** | **`PA07`** | `EUSART0` (runtime) / `USART0` (btl) | **`GPIO14`** | `UART_NUM_1` TXD | `460,800 bps` runtime, `115,200 bps` btl |
+| **MG24 TX → ESP RX** | **`PA08`** | `EUSART0` (runtime) / `USART0` (btl) | **`GPIO13`** | `UART_NUM_1` RXD | **`2,000,000 bps`** Open-MultiPAN runtime (`0.0000%` clock error on 39/78 MHz EFR32MG24 & 80 MHz ESP32-S3 APB; stock `460,800 bps`), `115,200 bps` Gecko Bootloader |
+| **MG24 RX ← ESP TX** | **`PA07`** | `EUSART0` (runtime) / `USART0` (btl) | **`GPIO14`** | `UART_NUM_1` TXD | **`2,000,000 bps`** Open-MultiPAN runtime (`2048 B` single-LDMA RX ring = `10.24 ms` stall survival; stock `460,800 bps`), `115,200 bps` Gecko Bootloader |
 | **MG24 CTS ← ESP RTS** | **`PA05`** | `EUSART0` CTS / `USART0` CTS | **UNVERIFIED — CHECK PCB/KCONFIG** | `UART_NUM_1` RTS | Must verify exact ESP32-S3 GPIO before enabling HW flow control on ESP32-S3! |
 | **MG24 RTS → ESP CTS** | **`PA00`** | `EUSART0` RTS / `USART0` RTS | **UNVERIFIED — CHECK PCB/KCONFIG** | `UART_NUM_1` CTS | Must verify exact ESP32-S3 GPIO before enabling HW flow control on ESP32-S3! |
 | **MG24 nRESET** | **`RESETn`** | Hardware pull-up | **`GPIO4`** | **Open-Drain Output** (`GPIO_MODE_OUTPUT_OD`, init `1`) | **MUST be open-drain** so SWD debugger is not fought |
@@ -36,6 +36,16 @@
 
 > **CRITICAL OPEN ITEM BEFORE FLASHING:**
 > `NabuCasa/zwave-esp-bridge`'s `puddly/zbt2-final` branch uses `GPIO14` (TX), `GPIO13` (RX), `GPIO4` (nRESET), `GPIO10` (BTL), and leaves RTS/CTS at `-1` (`UART_HW_FLOWCTRL_DISABLE`) in `Kconfig.projbuild`. Before enabling hardware RTS/CTS on the ESP32-S3 side, confirm the exact ESP32-S3 GPIOs wired to MG24 `PA05` (CTS) and `PA00` (RTS) by inspecting the exposed ZBT-2 silkscreen / continuity check (the ZBT-2 enclosure opens with zero glue or clips), OR run without ESP32-S3 HW flow control only if MG24 `PA05` is pulled low / `EUSART0` flow control is matched.
+
+### 2.1 EFR32MG24 NVIC Priority Hierarchy (Open-MultiPAN)
+
+To guarantee deterministic 192 µs IEEE 802.15.4 Imm-Ack / Enh-Ack turnaround without UART DMA starvation at `2,000,000 bps`:
+
+| Interrupt / Parameter | NVIC Priority | Rationale |
+| :--- | :---: | :--- |
+| **`RAIL` Radio ISRs** (`BCMATCH`, RX EOF, TX) | **`1`** | Highest runtime priority; preempts UART/DMA to meet 192 µs ACK turnaround |
+| **`CORE_ATOMIC_BASE_PRIORITY_LEVEL`** | **`1`** | Critical sections mask `>= 1`, keeping interrupt latency deterministic |
+| **`LDMA` / `EUSART0`** (`2048 B` single-LDMA RX ring) | **`4`** | Preemptible by `RAIL`; `2048 B` ring absorbs `10.24 ms` of stall at `2,000,000 bps` (`200 B/ms`) |
 
 ---
 
@@ -49,7 +59,7 @@
      - Zigbee NCP: `{0xF4, 0x5E, 0x03, 0x17, 0xD5, 0x84, 0xAD, 0xA4, 0x7D, 0xDA, 0x6C, 0x95, 0x11, 0x2F, 0x24, 0xFA}`
 2. **ESP32-S3 Magic Baudrate Command Mode (`puddly/zbt2-final`):**
    - Opening the USB CDC port with baudrate sequence **`150 → 300 → 1200`** within `5 s` enters command mode:
-     - `be` → sets `RTC_CNTL_FORCE_DOWNLOAD_BOOT` and calls `esp_restart()` into the **ESP32-S3 ROM USB Download Bootloader** (no physical boot button needed!).
+     - `be` → sets `RTC_CNTL_FORCE_DOWNLOAD_BOOT` and calls `esp_restart()` into the **ESP32-S3 USB-OTG ROM Download Mode (`0x303A : 0x0009`, 8 MB flash)** (no physical boot button needed!).
      - `bz` → resets EFR32MG24 into XMODEM Gecko Bootloader.
    - **Rule for `firmware/zbt2-stock-multipan/esp32s3/`:** Always keep this `150 → 300 → 1200` escape hatch compiled into CDC 0 so a software bug can never lock you out of re-flashing stock firmware.
 

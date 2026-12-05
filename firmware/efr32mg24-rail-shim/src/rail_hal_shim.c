@@ -26,6 +26,9 @@
 #include "rail_ieee802154.h"
 #include "sl_rail_util_compatible_pa.h"
 #include "sli_protocol_crypto.h"
+#ifndef RAIL_HAL_HOST_TEST
+#include "sl_interrupt_manager.h"
+#endif
 #endif
 
 /** Default IEEE 802.15.4 2.4 GHz CCA energy-detect threshold (-75 dBm). */
@@ -54,6 +57,7 @@
 static rail_hal_rx_callbacks_t g_callbacks;
 static uint8_t g_active_channel = 15u;
 static int8_t g_active_tx_power_dbm = 0;
+static int8_t g_cca_threshold_dbm = RAIL_HAL_CCA_THRESHOLD_DBM;
 static volatile rail_hal_tx_poll_t g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
 static volatile bool g_ack_tx_in_flight = false;
 static volatile bool g_host_tx_in_flight = false;
@@ -69,6 +73,7 @@ static RAIL_Handle_t g_rail_handle = NULL;
 static uint8_t g_tx_fifo[RAIL_HAL_TX_FIFO_BYTES] __attribute__((aligned(4)));
 static uint8_t g_rx_scratch[RAIL_HAL_MAX_PSDU_LEN + 1u] __attribute__((aligned(4)));
 static volatile bool g_bcmatch_fired = false;
+static volatile uint8_t g_bcmatch_stage = 0u;
 static volatile uint64_t g_rx_start_us = 0u;
 static volatile bool g_cal_needed = false;
 
@@ -169,6 +174,7 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
         uint64_t now = rail_hal_now_us();
         g_rx_start_us = (now >= 160ULL) ? (now - 160ULL) : 0ULL;
         g_bcmatch_fired = false;
+        g_bcmatch_stage = 0u;
         (void)RAIL_SetRxFifoThreshold(handle, RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u);
         if (g_callbacks.on_rx_frame_start != NULL) {
             g_callbacks.on_rx_frame_start(g_callbacks.ctx);
@@ -176,34 +182,91 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
     }
 
     /* 3. BCMATCH pre-EOF trigger: disarm level-triggered threshold immediately
-     *    to prevent ISR storm, then peek PHR + MHR prefix while payload is on air. */
+     *    to prevent ISR storm, then read live incoming PHR + MHR prefix while
+     *    payload is still on air.
+     *    Found on real ZBT-2 hardware (2026-12-05): RAIL_PeekRxPacket(NEWEST)
+     *    only inspects COMPLETED packets, yielding 0% BCMATCH hit rate during
+     *    active RX; RAIL_GetRxIncomingPacketInfo() reads live in-progress bytes
+     *    (handling RX FIFO wrap across firstPortionData + lastPortionData).
+     *    2-stage dynamic BCMATCH: stage 0 fires at 18 B (+1 PHR = 19 B) for
+     *    short-addr Thread SED Data Polls; if Extended Dst/Src (mode == 3) needs
+     *    up to 27 B and the frame is long enough, re-arm threshold once (stage 1). */
     if ((events & RAIL_EVENT_RX_FIFO_ALMOST_FULL) != 0u) {
         (void)RAIL_SetRxFifoThreshold(handle, RAIL_FIFO_THRESHOLD_DISABLED);
         if (!g_bcmatch_fired) {
-            g_bcmatch_fired = true;
-            uint16_t avail = RAIL_GetRxFifoBytesAvailable(handle);
-            if (avail >= 4u) {
-                uint16_t peek_len = avail > (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u)
-                    ? (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u)
-                    : avail;
-                uint16_t got = RAIL_PeekRxPacket(
-                    handle,
-                    RAIL_RX_PACKET_HANDLE_NEWEST,
-                    g_rx_scratch,
-                    peek_len,
-                    0u);
-                if (got >= 4u && g_callbacks.on_header_prefix != NULL) {
+            RAIL_RxPacketInfo_t in_info;
+            if (RAIL_GetRxIncomingPacketInfo(handle, &in_info) == RAIL_STATUS_NO_ERROR
+                && in_info.packetBytes >= 4u
+                && in_info.firstPortionData != NULL) {
+                uint16_t max_copy = 28u; /* 1 B PHR + up to 27 B MHR/AuxSec */
+                uint16_t copy_len = (in_info.packetBytes > max_copy)
+                    ? max_copy
+                    : in_info.packetBytes;
+                uint16_t first = (in_info.firstPortionBytes > copy_len)
+                    ? copy_len
+                    : in_info.firstPortionBytes;
+                if (first > 0u) {
+                    memcpy(g_rx_scratch, in_info.firstPortionData, first);
+                }
+                uint16_t avail = first;
+                if (first < copy_len && in_info.lastPortionData != NULL) {
+                    uint16_t second = (uint16_t)(copy_len - first);
+                    memcpy(g_rx_scratch + first, in_info.lastPortionData, second);
+                    avail = copy_len;
+                }
+                if (avail >= 4u) {
                     uint8_t phr_psdu_len = g_rx_scratch[0] & 0x7Fu;
-                    g_callbacks.on_header_prefix(
-                        g_callbacks.ctx,
-                        &g_rx_scratch[1],
-                        (size_t)(got - 1u),
-                        g_rx_start_us,
-                        phr_psdu_len);
+                    if (g_bcmatch_stage == 0u) {
+                        uint16_t fcf = (uint16_t)g_rx_scratch[1]
+                            | ((uint16_t)g_rx_scratch[2] << 8);
+                        uint8_t dst_mode = (uint8_t)((fcf >> 10) & 0x3u);
+                        uint8_t src_mode = (uint8_t)((fcf >> 14) & 0x3u);
+                        if (dst_mode == 3u || src_mode == 3u) {
+                            uint8_t frame_ver = (uint8_t)((fcf >> 12) & 0x3u);
+                            bool seq_suppress = (frame_ver == 2u) && ((fcf & (1u << 8)) != 0u);
+                            bool pan_compress = (fcf & (1u << 6)) != 0u;
+                            bool sec_enabled = (fcf & (1u << 3)) != 0u;
+                            uint16_t needed = seq_suppress ? 2u : 3u;
+                            if (dst_mode == 2u) {
+                                needed = (uint16_t)(needed + 4u);
+                            } else if (dst_mode == 3u) {
+                                needed = (uint16_t)(needed + 10u);
+                            }
+                            if (src_mode == 2u) {
+                                needed = (uint16_t)(needed + (pan_compress ? 2u : 4u));
+                            } else if (src_mode == 3u) {
+                                needed = (uint16_t)(needed + (pan_compress ? 8u : 10u));
+                            }
+                            if (sec_enabled) {
+                                /* SecCtrl (1) + FrameCounter (4) + KeyIndex (1) */
+                                needed = (uint16_t)(needed + 6u);
+                            }
+                            if (needed > 27u) {
+                                needed = 27u;
+                            }
+                            if (needed > RAIL_HAL_BCMATCH_THRESHOLD_BYTES
+                                && phr_psdu_len > (uint8_t)(needed + 2u)
+                                && avail < (uint16_t)(needed + 1u)) {
+                                g_bcmatch_stage = 1u;
+                                (void)RAIL_SetRxFifoThreshold(handle, (uint16_t)(needed + 1u));
+                                goto after_bcmatch;
+                            }
+                        }
+                    }
+                    g_bcmatch_fired = true;
+                    if (g_callbacks.on_header_prefix != NULL) {
+                        g_callbacks.on_header_prefix(
+                            g_callbacks.ctx,
+                            &g_rx_scratch[1],
+                            (size_t)(avail - 1u),
+                            g_rx_start_us,
+                            phr_psdu_len);
+                    }
                 }
             }
         }
     }
+after_bcmatch:
 
     /* 4. Complete packet received (EOF): synchronously process the newest
      *    completed RX packet and let RAIL auto-release on ISR return. */
@@ -257,6 +320,7 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
             }
         }
         g_bcmatch_fired = false;
+        g_bcmatch_stage = 0u;
     }
 
     /* 5. RX abort / frame error / FIFO overflow: cancel any pending BCMATCH ACK plan. */
@@ -264,6 +328,7 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
                    | RAIL_EVENT_RX_FRAME_ERROR
                    | RAIL_EVENT_RX_FIFO_OVERFLOW)) != 0u) {
         g_bcmatch_fired = false;
+        g_bcmatch_stage = 0u;
         if (g_callbacks.on_rx_abort != NULL) {
             g_callbacks.on_rx_abort(g_callbacks.ctx);
         }
@@ -289,6 +354,7 @@ rail_hal_status_t rail_hal_init(
     }
     g_active_channel = (initial_channel >= 11u && initial_channel <= 26u) ? initial_channel : 15u;
     g_active_tx_power_dbm = initial_tx_power_dbm;
+    g_cca_threshold_dbm = RAIL_HAL_CCA_THRESHOLD_DBM;
     g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     g_ack_tx_in_flight = false;
     g_host_tx_in_flight = false;
@@ -297,6 +363,8 @@ rail_hal_status_t rail_hal_init(
 
 #ifdef EFR32MG24_GSDK_PRESENT
     g_cal_needed = false;
+    g_bcmatch_fired = false;
+    g_bcmatch_stage = 0u;
     static RAIL_Config_t rail_cfg = {
         .eventsCallback = &rail_event_handler,
     };
@@ -352,19 +420,47 @@ rail_hal_status_t rail_hal_init(
     if (RAIL_IEEE802154_Config2p4GHzRadio(g_rail_handle) != RAIL_STATUS_NO_ERROR) {
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
+    /* Found on real ZBT-2 hardware (2026-12-05): Run initial boot IR/RF calibration
+     * while the radio is still IDLE so cold-boot frames are calibrated immediately. */
+    (void)RAIL_Calibrate(g_rail_handle, NULL, RAIL_CAL_ALL_PENDING);
+
+    /* Found on real ZBT-2 hardware (2026-12-05): Enable SIGNAL_AND_RSSI CCA mode so
+     * adjacent 2.4 GHz Wi-Fi energy bursts do not falsely trigger CCA busy. */
+    (void)RAIL_IEEE802154_ConfigCcaMode(
+        g_rail_handle,
+        RAIL_IEEE802154_CCA_MODE_SIGNAL_AND_RSSI);
+
     if (RAIL_ConfigTxPower(g_rail_handle, sl_rail_util_pa_get_tx_power_config_2p4ghz())
         != RAIL_STATUS_NO_ERROR) {
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
     (void)RAIL_IEEE802154_SetPromiscuousMode(g_rail_handle, true);
 
-    /* Keep raw FCS bytes in RX FIFO so MultipanRcp::on_frame_received verifies FCS-16. */
+    /* Keep raw FCS bytes in RX FIFO and enable FAST_RX2RX for back-to-back Thread/Zigbee frames. */
     if (RAIL_ConfigRxOptions(
             g_rail_handle,
-            RAIL_RX_OPTION_STORE_CRC,
-            RAIL_RX_OPTION_STORE_CRC) != RAIL_STATUS_NO_ERROR) {
+            RAIL_RX_OPTION_STORE_CRC | RAIL_RX_OPTION_FAST_RX2RX,
+            RAIL_RX_OPTION_STORE_CRC | RAIL_RX_OPTION_FAST_RX2RX) != RAIL_STATUS_NO_ERROR) {
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
+
+#ifndef RAIL_HAL_HOST_TEST
+    /* Found on real ZBT-2 hardware (2026-12-05): Explicit NVIC priority hierarchy
+     * ensures RAIL radio ISRs (priority 1) preempt EUSART0/LDMA (priority 4) so
+     * 2 Mbps UART traffic never delays the 192 us Enh-Ack ISR. */
+    sl_interrupt_manager_set_irq_priority(FRC_PRI_IRQn, 1u);
+    sl_interrupt_manager_set_irq_priority(FRC_IRQn, 1u);
+    sl_interrupt_manager_set_irq_priority(MODEM_IRQn, 1u);
+    sl_interrupt_manager_set_irq_priority(RAC_SEQ_IRQn, 1u);
+    sl_interrupt_manager_set_irq_priority(RAC_RSM_IRQn, 1u);
+    sl_interrupt_manager_set_irq_priority(BUFC_IRQn, 1u);
+    sl_interrupt_manager_set_irq_priority(PROTIMER_IRQn, 1u);
+    sl_interrupt_manager_set_irq_priority(SYNTH_IRQn, 1u);
+    sl_interrupt_manager_set_irq_priority(AGC_IRQn, 1u);
+    sl_interrupt_manager_set_irq_priority(LDMA_IRQn, 4u);
+    sl_interrupt_manager_set_irq_priority(EUSART0_RX_IRQn, 4u);
+    sl_interrupt_manager_set_irq_priority(EUSART0_TX_IRQn, 4u);
+#endif
 
     /* Arm BCMATCH pre-EOF threshold (1 byte PHR + 18 bytes header prefix = 19 B). */
     (void)RAIL_SetRxFifoThreshold(g_rail_handle, RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u);
@@ -454,6 +550,51 @@ void rail_hal_set_tx_power(int8_t dbm)
 #endif
 }
 
+void rail_hal_set_cca_threshold(int8_t dbm)
+{
+    g_cca_threshold_dbm = dbm;
+}
+
+int8_t rail_hal_get_rssi_dbm(void)
+{
+#ifdef EFR32MG24_GSDK_PRESENT
+    if (g_rail_handle == NULL) {
+        return -95;
+    }
+    int16_t rssi_qdbm = RAIL_GetRssi(g_rail_handle, false);
+    if (rssi_qdbm == RAIL_RSSI_INVALID) {
+        return -95;
+    }
+    int16_t dbm = rssi_qdbm / 4;
+    if (dbm < -128) {
+        dbm = -128;
+    } else if (dbm > 127) {
+        dbm = 127;
+    }
+    return (int8_t)dbm;
+#else
+    return -95;
+#endif
+}
+
+void rail_hal_abort_tx(void)
+{
+#ifdef EFR32MG24_GSDK_PRESENT
+    if (g_rail_handle == NULL) {
+        return;
+    }
+    CORE_DECLARE_IRQ_STATE;
+    CORE_ENTER_ATOMIC();
+    (void)RAIL_StopTx(g_rail_handle, RAIL_STOP_MODE_ACTIVE | RAIL_STOP_MODE_PENDING);
+    g_host_tx_in_flight = false;
+    g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+    CORE_EXIT_ATOMIC();
+#else
+    g_host_tx_in_flight = false;
+    g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+#endif
+}
+
 bool rail_hal_cca_clear(void)
 {
 #ifdef EFR32MG24_GSDK_PRESENT
@@ -465,7 +606,7 @@ bool rail_hal_cca_clear(void)
     if (rssi_qdbm == RAIL_RSSI_INVALID) {
         return false;
     }
-    return (rssi_qdbm / 4) < RAIL_HAL_CCA_THRESHOLD_DBM;
+    return rssi_qdbm < ((int16_t)g_cca_threshold_dbm * 4);
 #else
     return g_initialized;
 #endif
@@ -539,21 +680,40 @@ static rail_hal_status_t start_scheduled_tx(
     }
 
 #ifdef EFR32MG24_GSDK_PRESENT
+    /* Found on real ZBT-2 hardware (2026-12-05): Never use POSTPONE_TX for 192 us
+     * Imm-Ack / Enh-Ack replies (a rogue RX during turnaround would delay the ACK
+     * past the turnaround window). Use ABORT_TX for ACKs and idle RX search / abort
+     * any non-active CSMA-backoff host TX before loading and scheduling the ACK. */
     RAIL_ScheduleTxConfig_t sched = {
         .when = (RAIL_Time_t)(tx_time_us & 0xFFFFFFFFULL),
         .mode = RAIL_TIME_ABSOLUTE,
-        .txDuringRx = RAIL_SCHEDULED_TX_DURING_RX_POSTPONE_TX,
+        .txDuringRx = is_ack_tx
+            ? RAIL_SCHEDULED_TX_DURING_RX_ABORT_TX
+            : RAIL_SCHEDULED_TX_DURING_RX_POSTPONE_TX,
     };
     CORE_DECLARE_IRQ_STATE;
     CORE_ENTER_ATOMIC();
-    if (g_ack_tx_in_flight
-        || g_host_tx_in_flight
-        || (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX) != 0u) {
+    RAIL_RadioState_t rstate = RAIL_GetRadioState(g_rail_handle);
+    bool tx_active = (rstate & RAIL_RF_STATE_TX_ACTIVE) == RAIL_RF_STATE_TX_ACTIVE;
+    bool idled_for_ack = false;
+    if (is_ack_tx && g_host_tx_in_flight && !tx_active) {
+        /* Found on real ZBT-2 hardware (2026-12-05): Preempt a pending CSMA-backoff
+         * host TX so a time-critical 192 us ACK is never dropped as RADIO_BUSY. */
+        RAIL_Idle(g_rail_handle, RAIL_IDLE_ABORT, false);
+        g_host_tx_in_flight = false;
+        g_tx_poll_state = RAIL_HAL_TX_COMPLETE_PREEMPTED;
+        idled_for_ack = true;
+    } else if (g_ack_tx_in_flight
+               || g_host_tx_in_flight
+               || (rstate & RAIL_RF_STATE_TX) != 0u) {
         CORE_EXIT_ATOMIC();
         return RAIL_HAL_ERR_RADIO_BUSY;
     }
     rail_hal_status_t st = load_tx_fifo(frame, len);
     if (st != RAIL_HAL_OK) {
+        if (idled_for_ack) {
+            (void)RAIL_StartRx(g_rail_handle, g_active_channel, NULL);
+        }
         CORE_EXIT_ATOMIC();
         return st;
     }
@@ -571,6 +731,8 @@ static rail_hal_status_t start_scheduled_tx(
             g_host_tx_in_flight = true;
             g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
         }
+    } else if (idled_for_ack) {
+        (void)RAIL_StartRx(g_rail_handle, g_active_channel, NULL);
     }
     CORE_EXIT_ATOMIC();
     if (rst == RAIL_STATUS_SCHED_ERROR) {
@@ -627,28 +789,40 @@ rail_hal_status_t rail_hal_transmit_with_cca(
     }
 
 #ifdef EFR32MG24_GSDK_PRESENT
-    RAIL_CsmaConfig_t rail_csma = RAIL_CSMA_CONFIG_802_15_4_2003_2p4_GHz_OQPSK_CSMA;
-    uint8_t max_be = csma->max_be;
-    if (max_be > RAIL_MAX_CSMA_EXPONENT) {
-        max_be = RAIL_MAX_CSMA_EXPONENT;
+    RAIL_CsmaConfig_t rail_csma;
+    if (has_tx_time) {
+        /* Found on real ZBT-2 hardware (2026-12-05): Use SINGLE_CCA for scheduled TX
+         * so CSL transmissions hit the air at exact tx_time_us instead of random
+         * 0..2240 us CSMA-CA backoff. */
+        RAIL_CsmaConfig_t single = RAIL_CSMA_CONFIG_SINGLE_CCA;
+        rail_csma = single;
+        rail_csma.ccaThreshold = g_cca_threshold_dbm;
+        rail_csma.ccaDuration = RAIL_HAL_CCA_DURATION_US;
+    } else {
+        RAIL_CsmaConfig_t standard = RAIL_CSMA_CONFIG_802_15_4_2003_2p4_GHz_OQPSK_CSMA;
+        rail_csma = standard;
+        uint8_t max_be = csma->max_be;
+        if (max_be > RAIL_MAX_CSMA_EXPONENT) {
+            max_be = RAIL_MAX_CSMA_EXPONENT;
+        }
+        uint8_t min_be = csma->min_be;
+        if (min_be > max_be) {
+            min_be = max_be;
+        }
+        if (min_be == 0u && max_be > 0u) {
+            min_be = 1u;
+        }
+        uint16_t tries = (uint16_t)csma->max_backoffs + 1u;
+        if (tries < 1u) {
+            tries = 1u;
+        } else if (tries > RAIL_MAX_LBT_TRIES) {
+            tries = RAIL_MAX_LBT_TRIES;
+        }
+        rail_csma.csmaMinBoExp = min_be;
+        rail_csma.csmaMaxBoExp = max_be;
+        rail_csma.csmaTries = (uint8_t)tries;
+        rail_csma.ccaThreshold = g_cca_threshold_dbm;
     }
-    uint8_t min_be = csma->min_be;
-    if (min_be > max_be) {
-        min_be = max_be;
-    }
-    if (min_be == 0u && max_be > 0u) {
-        min_be = 1u;
-    }
-    uint16_t tries = (uint16_t)csma->max_backoffs + 1u;
-    if (tries < 1u) {
-        tries = 1u;
-    } else if (tries > RAIL_MAX_LBT_TRIES) {
-        tries = RAIL_MAX_LBT_TRIES;
-    }
-    rail_csma.csmaMinBoExp = min_be;
-    rail_csma.csmaMaxBoExp = max_be;
-    rail_csma.csmaTries = (uint8_t)tries;
-    rail_csma.ccaThreshold = RAIL_HAL_CCA_THRESHOLD_DBM;
 
     RAIL_Status_t rst;
     CORE_DECLARE_IRQ_STATE;
@@ -715,39 +889,60 @@ void rail_hal_on_rx_frame_end(void)
     /* RAIL auto-transitions back to RX per `rxTransitions.success = RAIL_RF_STATE_RX`. */
 }
 
-rail_hal_tx_poll_t rail_hal_poll_tx_complete(void)
+rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
 {
 #ifdef EFR32MG24_GSDK_PRESENT
+    /* Lock-free fast-path: skip PRIMASK critical section when idle. */
+    if (g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT && !g_cal_needed) {
+        return RAIL_HAL_TX_IN_FLIGHT;
+    }
+
     CORE_DECLARE_IRQ_STATE;
     CORE_ENTER_ATOMIC();
     rail_hal_tx_poll_t st = g_tx_poll_state;
     if (st != RAIL_HAL_TX_IN_FLIGHT) {
         g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     }
+    RAIL_RadioState_t rstate = (g_rail_handle != NULL)
+        ? RAIL_GetRadioState(g_rail_handle)
+        : RAIL_RF_STATE_INACTIVE;
+    /* Found on real ZBT-2 hardware (2026-12-05): Never run RAIL_Calibrate mid-RX or
+     * while awaiting an ACK (allow_cal == false), and explicitly idle the radio
+     * before calibrating so RAIL_Calibrate succeeds cleanly. */
     bool run_cal = (g_rail_handle != NULL)
+        && allow_cal
         && g_cal_needed
+        && !g_bcmatch_fired
         && !g_ack_tx_in_flight
         && !g_host_tx_in_flight
-        && ((RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX) == 0u);
+        && ((rstate & RAIL_RF_STATE_TX) == 0u)
+        && ((rstate & RAIL_RF_STATE_RX_ACTIVE) != RAIL_RF_STATE_RX_ACTIVE);
     CORE_EXIT_ATOMIC();
 
     if (run_cal) {
+        RAIL_Idle(g_rail_handle, RAIL_IDLE, true);
         if (RAIL_Calibrate(g_rail_handle, NULL, RAIL_CAL_ALL_PENDING)
             == RAIL_STATUS_NO_ERROR) {
             CORE_ENTER_ATOMIC();
             g_cal_needed = false;
             CORE_EXIT_ATOMIC();
-            (void)RAIL_StartRx(g_rail_handle, g_active_channel, NULL);
         }
+        (void)RAIL_StartRx(g_rail_handle, g_active_channel, NULL);
     }
     return st;
 #else
+    (void)allow_cal;
     rail_hal_tx_poll_t st = g_tx_poll_state;
     if (st != RAIL_HAL_TX_IN_FLIGHT) {
         g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     }
     return st;
 #endif
+}
+
+rail_hal_tx_poll_t rail_hal_poll_tx_complete(void)
+{
+    return rail_hal_poll_tx_complete_ex(true);
 }
 
 rail_hal_status_t efr32_cryptoacc_aes128_ecb_encrypt_blocks(
@@ -773,5 +968,52 @@ rail_hal_status_t efr32_cryptoacc_aes128_ecb_encrypt_blocks(
     (void)blocks;
     (void)num_blocks;
     return RAIL_HAL_ERR_RADIO_DISABLED;
+#endif
+}
+
+int32_t efr32_radioaes_ccm_star_encrypt(
+    const uint8_t key[16],
+    const uint8_t nonce[13],
+    const uint8_t *aad,
+    uint32_t aad_len,
+    uint8_t *payload,
+    uint32_t payload_len,
+    uint8_t *mic_out,
+    uint8_t mic_len)
+{
+#if defined(EFR32MG24_GSDK_PRESENT) && !defined(RAIL_HAL_HOST_TEST)
+    if (key == NULL || nonce == NULL || mic_len == 0u || mic_out == NULL) {
+        return -1;
+    }
+    if (aad_len > 0u && aad == NULL) {
+        return -1;
+    }
+    if (payload_len > 0u && payload == NULL) {
+        return -1;
+    }
+    /* Found on real ZBT-2 hardware (2026-12-05): Single-shot hardware DMA RADIOAES
+     * CCM* via sli_ccm_zigbee replaces per-block ECB calls inside the 152 us Enh-Ack budget. */
+    sl_status_t st = sli_ccm_zigbee(
+        true,
+        payload,
+        payload,
+        (size_t)payload_len,
+        key,
+        nonce,
+        aad,
+        (size_t)aad_len,
+        mic_out,
+        (size_t)mic_len);
+    return (st == SL_STATUS_OK) ? 0 : -1;
+#else
+    (void)key;
+    (void)nonce;
+    (void)aad;
+    (void)aad_len;
+    (void)payload;
+    (void)payload_len;
+    (void)mic_out;
+    (void)mic_len;
+    return -1;
 #endif
 }

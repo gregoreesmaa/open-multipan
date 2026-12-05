@@ -68,11 +68,13 @@ configuration:
   - name: SL_HEAP_SIZE
     value: "0"
   - name: SL_IOSTREAM_EUSART_VCOM_BAUDRATE
-    value: "460800"
+    value: "2000000"
   - name: SL_IOSTREAM_EUSART_VCOM_FLOW_CONTROL_TYPE
     value: SL_IOSTREAM_EUSART_UART_FLOW_CTRL_NONE
   - name: SL_IOSTREAM_EUSART_VCOM_RX_BUFFER_SIZE
-    value: "512"
+    value: "2048"
+  - name: CORE_ATOMIC_BASE_PRIORITY_LEVEL
+    value: "1"
   - name: SL_IOSTREAM_EUSART_VCOM_CONVERT_BY_DEFAULT_LF_TO_CRLF
     value: "0"
   - name: SL_RAIL_UTIL_PA_SELECTION_2P4GHZ

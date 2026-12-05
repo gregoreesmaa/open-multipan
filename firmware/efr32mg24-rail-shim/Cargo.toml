@@ -16,8 +16,14 @@ ieee802154-core = { path = "../../crates/ieee802154-core", default-features = fa
 multipan-rcp = { path = "../../crates/multipan-rcp", default-features = false }
 
 [profile.release]
-opt-level = "z"
+opt-level = "s"
 lto = true
 codegen-units = 1
 debug = false
 panic = "abort"
+
+[profile.release.package.ieee802154-core]
+opt-level = 3
+
+[profile.release.package.multipan-rcp]
+opt-level = 3

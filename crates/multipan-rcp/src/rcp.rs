@@ -7,17 +7,19 @@ use ieee802154_core::aes_ccm::{
 };
 use ieee802154_core::crc::{ieee802154_fcs, verify_ieee802154_fcs};
 use ieee802154_core::frame::{
-    build_enh_ack_with_backend, build_imm_ack, parse_frame_without_fcs_check, parse_header_prefix,
-    Addr, AuxSecurityHeader, CslIe, EnhAckParams, EnhAckSecurity, FrameType, FrameVersion,
-    HeaderPrefix, KeyIdentifier, MAX_PSDU_LEN,
+    build_enh_ack_with_backend_opt_fcs, build_imm_ack, build_imm_ack_no_fcs,
+    parse_frame_without_fcs_check, parse_header_prefix, Addr, AuxSecurityHeader, CslIe,
+    EnhAckParams, EnhAckSecurity, FrameType, FrameVersion, HeaderPrefix, KeyIdentifier,
+    MAX_PSDU_LEN,
 };
 use ieee802154_core::spinel::{
     decode_eui64_be, decode_spinel_frame, decode_stream_raw_tx, encode_eui64_be,
     encode_stream_raw_rx, encode_uint21, Iid, SpinelCmd, SpinelError, SpinelFrame, SpinelHeader,
     SpinelProp, StreamRawRxMeta, RADIO_CAPS_ACK_TIMEOUT, RADIO_CAPS_CSMA_BACKOFF,
-    RADIO_CAPS_RECEIVE_TIMING, RADIO_CAPS_TRANSMIT_RETRIES, RADIO_CAPS_TRANSMIT_SEC,
-    RADIO_CAPS_TRANSMIT_TIMING, SPINEL_MD_FLAG_ACKED_FP, SPINEL_MD_FLAG_ACKED_SEC,
-    STREAM_RAW_RX_META_OVERHEAD, STREAM_RAW_RX_STRUCT_LEN,
+    RADIO_CAPS_RECEIVE_TIMING, RADIO_CAPS_RX_ON_WHEN_IDLE, RADIO_CAPS_SLEEP_TO_TX,
+    RADIO_CAPS_TRANSMIT_RETRIES, RADIO_CAPS_TRANSMIT_SEC, RADIO_CAPS_TRANSMIT_TIMING,
+    SPINEL_MD_FLAG_ACKED_FP, SPINEL_MD_FLAG_ACKED_SEC, STREAM_RAW_RX_META_OVERHEAD,
+    STREAM_RAW_RX_STRUCT_LEN,
 };
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
@@ -30,7 +32,11 @@ use crate::hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US};
 use crate::src_match::{MatchAddr, SourceMatchTable};
 
 /// Maximum encoded Spinel packet length emitted by [`MultipanRcp`].
-pub const MAX_SPINEL_PACKET_LEN: usize = 160;
+pub const MAX_SPINEL_PACKET_LEN: usize = 192;
+
+/// Pre-TX CSMA safety deadline (us) used when [`RadioHal::ASYNC_TX`] is `true` while
+/// waiting for hardware CSMA-CA + packet transmission to complete (`TX_PACKET_SENT`).
+const ASYNC_TX_PRE_CSMA_DEADLINE_US: u64 = 35_000;
 
 /// Maximum IEEE 802.15.4 ACK PSDU length (5-byte Imm-Ack or secured Enh-Ack with CSL IE).
 pub const MAX_ACK_LEN: usize = 64;
@@ -103,8 +109,9 @@ pub const RCP_MIN_HOST_API_VERSION: u8 = 4;
 pub const PHY_CHANNELS_24GHZ: [u8; 16] = [
     11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
 ];
+// Found on real ZBT-2 hardware (2026-12-05): aiospinel.protocol.probe() / universal-silabs-flasher splits on ';'
 /// NUL-terminated UTF-8 NCP/RCP version string (`SPINEL_PROP_NCP_VERSION`).
-pub const NCP_VERSION_STRING: &[u8] = b"open-multipan/0.1.0\0";
+pub const NCP_VERSION_STRING: &[u8] = b"OPENTHREAD/0.1.0-open-multipan; EFR32MG24; 2026-12-05\0";
 
 /// Spinel capability: IEEE 802.15.4 2.4 GHz O-QPSK (`SPINEL_CAP_802_15_4_2450MHZ_OQPSK`).
 pub const SPINEL_CAP_802_15_4_2450MHZ_OQPSK: u32 = 24;
@@ -120,13 +127,16 @@ pub const SPINEL_CAP_MAC_RAW: u32 = 513;
 /// Default OpenThread radio capabilities advertised via `SPINEL_PROP_RADIO_CAPS` (`0x120B`).
 ///
 /// Includes the Thread 1.2+/1.4 required capabilities (`TRANSMIT_RETRIES`, `TRANSMIT_SEC`,
-/// `TRANSMIT_TIMING`) alongside `ACK_TIMEOUT`, `CSMA_BACKOFF`, and `RECEIVE_TIMING`.
+/// `TRANSMIT_TIMING`) alongside `ACK_TIMEOUT`, `CSMA_BACKOFF`, `SLEEP_TO_TX`,
+/// `RECEIVE_TIMING`, and `RX_ON_WHEN_IDLE`.
 pub const RCP_RADIO_CAPS: u32 = RADIO_CAPS_ACK_TIMEOUT
     | RADIO_CAPS_TRANSMIT_RETRIES
     | RADIO_CAPS_CSMA_BACKOFF
+    | RADIO_CAPS_SLEEP_TO_TX
     | RADIO_CAPS_TRANSMIT_SEC
     | RADIO_CAPS_TRANSMIT_TIMING
-    | RADIO_CAPS_RECEIVE_TIMING;
+    | RADIO_CAPS_RECEIVE_TIMING
+    | RADIO_CAPS_RX_ON_WHEN_IDLE;
 
 /// Parses a Spinel `DATA_WLEN` (`d`) field: 2-byte LE length followed by that many bytes.
 #[inline]
@@ -708,6 +718,7 @@ pub struct RcpTelemetry {
     pub tx_frames: u64,
     pub imm_acks_sent: u64,
     pub enh_acks_sent: u64,
+    pub acks_dropped: u64,
     pub csl_deferrals: u64,
     pub soft_resets: u64,
     pub fcs_drops: u64,
@@ -778,6 +789,7 @@ struct PendingAckWait {
     tid: u8,
     seq_num: Option<u8>,
     deadline_us: u64,
+    tx_sent: bool,
     retries_remaining: u8,
     header_updated: bool,
     tx_key_id: u8,
@@ -871,6 +883,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 tx_frames: 0,
                 imm_acks_sent: 0,
                 enh_acks_sent: 0,
+                acks_dropped: 0,
                 csl_deferrals: 0,
                 soft_resets: 0,
                 fcs_drops: 0,
@@ -1004,6 +1017,33 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     #[inline]
     pub const fn has_pending_ack_wait(&self) -> bool {
         self.pending_ack_wait.is_some()
+    }
+
+    /// Configures the lead time (us) before `tx_time_us` at which scheduled transmissions
+    /// are dispatched to the radio HAL.
+    #[inline]
+    pub fn set_schedule_lead_us(&mut self, lead_us: u64) {
+        self.arbiter.set_schedule_lead_us(lead_us);
+    }
+
+    /// Encodes an unsolicited TID=0 `PROP_VALUE_IS(LAST_STATUS, status)` Spinel frame
+    /// (e.g., for proactive boot or crash-reset notification on bare-metal targets).
+    #[inline]
+    pub fn encode_reset_status_frame(iid: Iid, status: u8, out: &mut [u8]) -> Option<usize> {
+        encode_reset_status_frame(iid, status, out)
+    }
+
+    #[inline]
+    fn effective_ack_timeout_us(&self, is_2015: bool) -> u64 {
+        if self.ack_timeout_us == DEFAULT_ACK_TIMEOUT_US {
+            if is_2015 {
+                2_000
+            } else {
+                1_000
+            }
+        } else {
+            self.ack_timeout_us
+        }
     }
 
     /// Returns a snapshot reference to [`RcpTelemetry`].
@@ -1296,6 +1336,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             self.last_tx_seq_num = None;
         }
         if self.active_tx_req.is_some_and(|r| r.iid == iid) {
+            self.hal.abort_tx();
             self.active_tx_req = None;
             self.last_tx_seq_num = None;
         }
@@ -1465,36 +1506,42 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 let iid = plan.iid;
                 let plan_frame_pending = plan.frame_pending;
                 let ot_meta = pan.stream_raw_ot_metadata;
-                let tx_ok = if self.hal.transmit_at(tx_time, plan.ack_bytes()).is_ok() {
-                    Some((
+                let tx_ok = match transmit_ack_with_fallback(
+                    &mut self.hal,
+                    tx_time,
+                    rx_end_us,
+                    plan.ack_bytes(),
+                ) {
+                    Ok(actual_tx_time) => Some((
+                        actual_tx_time,
                         plan.used_fc,
                         plan.ack_len,
                         plan.is_enh_ack,
                         plan.key_id.zip(plan.used_fc),
-                    ))
-                } else {
-                    None
+                    )),
+                    Err(_) => None,
                 };
                 self.clear_pending_ack();
 
                 let (ack_sent, ack_was_enh, ack_tx_time_us, ack_sec) =
-                    if let Some((used_fc, ack_len, is_enh_ack, ack_sec)) = tx_ok {
+                    if let Some((actual_tx_time, used_fc, ack_len, is_enh_ack, ack_sec)) = tx_ok {
                         if let Some(fc) = used_fc {
                             self.pans[idx].frame_counter = fc + 1;
                         }
-                        self.arbiter.mark_tx_started(
-                            iid,
-                            tx_time.saturating_add(TxArbiter::<DEFAULT_QUEUE_CAP>::ack_airtime_us(
-                                ack_len as usize,
-                            )),
-                        );
+                        self.arbiter
+                            .mark_ack_tx_started(actual_tx_time.saturating_add(TxArbiter::<
+                                DEFAULT_QUEUE_CAP,
+                            >::ack_airtime_us(
+                                ack_len as usize
+                            )));
                         if is_enh_ack {
                             self.telemetry.enh_acks_sent += 1;
                         } else {
                             self.telemetry.imm_acks_sent += 1;
                         }
-                        (true, is_enh_ack, Some(tx_time), ack_sec)
+                        (true, is_enh_ack, Some(actual_tx_time), ack_sec)
                     } else {
+                        self.telemetry.acks_dropped += 1;
                         (false, false, None, None)
                     };
 
@@ -1554,7 +1601,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         SPINEL_STATUS_OK,
                         Some(raw_frame),
                         rssi_dbm,
-                        -95,
+                        self.hal.ambient_rssi_dbm(),
                         lqi,
                         ack_ts,
                         header_sec,
@@ -1697,32 +1744,37 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             if reuse_pending {
                 let tx_ok = {
                     let plan = &self.pending_ack;
-                    if self.hal.transmit_at(tx_time, plan.ack_bytes()).is_ok() {
-                        Some((
+                    match transmit_ack_with_fallback(
+                        &mut self.hal,
+                        tx_time,
+                        rx_end_us,
+                        plan.ack_bytes(),
+                    ) {
+                        Ok(actual_tx_time) => Some((
+                            actual_tx_time,
                             plan.used_fc,
                             plan.ack_len,
                             plan.is_enh_ack,
                             plan.frame_pending,
                             plan.key_id.zip(plan.used_fc),
-                        ))
-                    } else {
-                        None
+                        )),
+                        Err(_) => None,
                     }
                 };
                 self.clear_pending_ack();
-                if let Some((used_fc, ack_len, is_enh_ack, fpb, sec)) = tx_ok {
+                if let Some((actual_tx_time, used_fc, ack_len, is_enh_ack, fpb, sec)) = tx_ok {
                     if let Some(fc) = used_fc {
                         self.pans[idx].frame_counter = fc + 1;
                     }
-                    self.arbiter.mark_tx_started(
-                        iid,
-                        tx_time.saturating_add(TxArbiter::<DEFAULT_QUEUE_CAP>::ack_airtime_us(
-                            ack_len as usize,
-                        )),
-                    );
+                    self.arbiter
+                        .mark_ack_tx_started(actual_tx_time.saturating_add(TxArbiter::<
+                            DEFAULT_QUEUE_CAP,
+                        >::ack_airtime_us(
+                            ack_len as usize
+                        )));
                     ack_sent = true;
                     ack_was_enh = is_enh_ack;
-                    ack_tx_time_us = Some(tx_time);
+                    ack_tx_time_us = Some(actual_tx_time);
                     ack_frame_pending = fpb;
                     ack_sec = sec;
                     if is_enh_ack {
@@ -1730,6 +1782,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     } else {
                         self.telemetry.imm_acks_sent += 1;
                     }
+                } else {
+                    self.telemetry.acks_dropped += 1;
                 }
             } else {
                 self.clear_pending_ack();
@@ -1745,32 +1799,37 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 ) {
                     let tx_ok = {
                         let plan = &self.pending_ack;
-                        if self.hal.transmit_at(tx_time, plan.ack_bytes()).is_ok() {
-                            Some((
+                        match transmit_ack_with_fallback(
+                            &mut self.hal,
+                            tx_time,
+                            rx_end_us,
+                            plan.ack_bytes(),
+                        ) {
+                            Ok(actual_tx_time) => Some((
+                                actual_tx_time,
                                 plan.used_fc,
                                 plan.ack_len,
                                 plan.is_enh_ack,
                                 plan.frame_pending,
                                 plan.key_id.zip(plan.used_fc),
-                            ))
-                        } else {
-                            None
+                            )),
+                            Err(_) => None,
                         }
                     };
                     self.clear_pending_ack();
-                    if let Some((used_fc, ack_len, is_enh_ack, fpb, sec)) = tx_ok {
+                    if let Some((actual_tx_time, used_fc, ack_len, is_enh_ack, fpb, sec)) = tx_ok {
                         if let Some(fc) = used_fc {
                             self.pans[idx].frame_counter = fc + 1;
                         }
-                        self.arbiter.mark_tx_started(
-                            iid,
-                            tx_time.saturating_add(TxArbiter::<DEFAULT_QUEUE_CAP>::ack_airtime_us(
-                                ack_len as usize,
-                            )),
-                        );
+                        self.arbiter
+                            .mark_ack_tx_started(actual_tx_time.saturating_add(TxArbiter::<
+                                DEFAULT_QUEUE_CAP,
+                            >::ack_airtime_us(
+                                ack_len as usize
+                            )));
                         ack_sent = true;
                         ack_was_enh = is_enh_ack;
-                        ack_tx_time_us = Some(tx_time);
+                        ack_tx_time_us = Some(actual_tx_time);
                         ack_frame_pending = fpb;
                         ack_sec = sec;
                         if is_enh_ack {
@@ -1778,6 +1837,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         } else {
                             self.telemetry.imm_acks_sent += 1;
                         }
+                    } else {
+                        self.telemetry.acks_dropped += 1;
                     }
                 }
             }
@@ -1911,10 +1972,39 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         if let Some(async_res) = self.hal.poll_tx_complete() {
             match async_res {
                 Ok(()) => {
-                    self.active_tx_req = None;
-                    if self.pending_ack_wait.is_none() {
+                    if let Some(mut wait) = self.pending_ack_wait {
+                        self.active_tx_req = None;
+                        if H::ASYNC_TX && !wait.tx_sent {
+                            let now = self.hal.now_us();
+                            let ack_timeout =
+                                self.effective_ack_timeout_us(wait.tx_req.is_2015_frame());
+                            wait.tx_sent = true;
+                            wait.deadline_us = now.saturating_add(ack_timeout);
+                            self.pending_ack_wait = Some(wait);
+                            self.arbiter.mark_tx_started(wait.iid, wait.deadline_us);
+                        }
+                    } else {
+                        let completed_req = self.active_tx_req.take();
                         self.last_tx_seq_num = None;
                         self.arbiter.mark_tx_complete();
+                        if H::ASYNC_TX {
+                            if let Some(req) = completed_req {
+                                self.record_tx_header_metadata(&req);
+                                let written = self.write_tx_done_status(
+                                    req.iid,
+                                    req.tid,
+                                    SPINEL_STATUS_OK,
+                                    out_spinel,
+                                );
+                                return (
+                                    TxPollOutcome::Transmitted {
+                                        iid: req.iid,
+                                        tid: req.tid,
+                                    },
+                                    written,
+                                );
+                            }
+                        }
                     }
                 }
                 Err(err) => {
@@ -1929,6 +2019,22 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     if let Some(req) = failed_req {
                         let now = self.hal.now_us();
                         if matches!(err, HalError::ChannelBusy) {
+                            if H::HW_CSMA_BACKOFF {
+                                self.record_tx_header_metadata(&req);
+                                let written = self.write_tx_done_status(
+                                    req.iid,
+                                    req.tid,
+                                    SPINEL_STATUS_CCA_FAILURE,
+                                    out_spinel,
+                                );
+                                return (
+                                    TxPollOutcome::ChannelAccessFailure {
+                                        iid: req.iid,
+                                        tid: req.tid,
+                                    },
+                                    written,
+                                );
+                            }
                             match self.arbiter.on_cca_failure_at(req, now) {
                                 CcaFailureOutcome::RetryQueued { retries } => {
                                     return (
@@ -2022,8 +2128,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
 
         let outcome = self.poll_tx_inner(self.rcp_ack_wait);
 
-        // If `poll_tx_inner` armed `PendingAckWait`, defer TX-done until ACK RX or timeout.
-        if matches!(outcome, TxPollOutcome::Transmitted { .. }) && self.pending_ack_wait.is_some() {
+        // If `poll_tx_inner` armed `PendingAckWait`, or `H::ASYNC_TX` defers `AckReq == 0`
+        // TX-done until `poll_tx_complete()`, do not emit `LastStatus` yet.
+        if matches!(outcome, TxPollOutcome::Transmitted { .. })
+            && (self.pending_ack_wait.is_some() || H::ASYNC_TX)
+        {
             return (outcome, None);
         }
 
@@ -2150,10 +2259,16 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                             .is_some_and(|p| p.stream_raw_ot_metadata);
                         let is_ack_frame = req.len >= 1 && (req.frame_bytes()[0] & 0x07) == 0x02;
                         if arm_ack_wait && ot_meta && req.ack_requested() && !is_ack_frame {
-                            let tx_end_us = start
-                                .saturating_add(192)
-                                .saturating_add((req.len as u64) * 32);
-                            let deadline_us = tx_end_us.saturating_add(self.ack_timeout_us);
+                            let (tx_sent, deadline_us) = if H::ASYNC_TX {
+                                (false, start.saturating_add(ASYNC_TX_PRE_CSMA_DEADLINE_US))
+                            } else {
+                                let tx_end_us = start
+                                    .saturating_add(192)
+                                    .saturating_add((req.len as u64) * 32);
+                                let ack_timeout =
+                                    self.effective_ack_timeout_us(req.is_2015_frame());
+                                (true, tx_end_us.saturating_add(ack_timeout))
+                            };
                             if deadline_us > until {
                                 until = deadline_us;
                             }
@@ -2162,12 +2277,18 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                                 tid: req.tid,
                                 seq_num,
                                 deadline_us,
+                                tx_sent,
                                 retries_remaining: req.max_frame_retries,
                                 header_updated: req.header_updated,
                                 tx_key_id: req.tx_key_id,
                                 tx_frame_counter: req.tx_frame_counter,
                                 tx_req: req,
                             });
+                        } else if H::ASYNC_TX {
+                            let pre_csma = start.saturating_add(ASYNC_TX_PRE_CSMA_DEADLINE_US);
+                            if pre_csma > until {
+                                until = pre_csma;
+                            }
                         }
 
                         self.arbiter.mark_tx_started(req.iid, until);
@@ -2178,18 +2299,28 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                             tid: req.tid,
                         }
                     }
-                    Err(HalError::ChannelBusy) => match self.arbiter.on_cca_failure_at(req, now) {
-                        CcaFailureOutcome::RetryQueued { retries } => {
-                            TxPollOutcome::CcaRetryQueued {
+                    Err(HalError::ChannelBusy) => {
+                        if H::HW_CSMA_BACKOFF {
+                            self.record_tx_header_metadata(&req);
+                            TxPollOutcome::ChannelAccessFailure {
                                 iid: req.iid,
-                                retries,
+                                tid: req.tid,
+                            }
+                        } else {
+                            match self.arbiter.on_cca_failure_at(req, now) {
+                                CcaFailureOutcome::RetryQueued { retries } => {
+                                    TxPollOutcome::CcaRetryQueued {
+                                        iid: req.iid,
+                                        retries,
+                                    }
+                                }
+                                CcaFailureOutcome::RetriesExhausted { iid, tid } => {
+                                    self.record_tx_header_metadata(&req);
+                                    TxPollOutcome::ChannelAccessFailure { iid, tid }
+                                }
                             }
                         }
-                        CcaFailureOutcome::RetriesExhausted { iid, tid } => {
-                            self.record_tx_header_metadata(&req);
-                            TxPollOutcome::ChannelAccessFailure { iid, tid }
-                        }
-                    },
+                    }
                     Err(err) => {
                         let iid = req.iid;
                         let tid = req.tid;
@@ -2310,7 +2441,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 )
             }
             SpinelProp::Caps => {
-                let mut payload = [0u8; 16];
+                let mut payload = [0u8; 32];
                 let mut pos = 0;
                 pos += encode_uint21(SPINEL_CAP_802_15_4_2450MHZ_OQPSK, &mut payload[pos..])?;
                 pos += encode_uint21(SPINEL_CAP_CONFIG_RADIO, &mut payload[pos..])?;
@@ -2361,15 +2492,19 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 SpinelProp::PhyCcaThreshold,
                 &[self.cca_threshold_dbm as u8],
             ),
+            // Found on real ZBT-2 hardware (2026-12-05): PhyRssi reports instantaneous ambient RSSI, not stale last_rx_rssi_dbm.
             SpinelProp::PhyRssi => self.reply_prop(
                 iid,
                 tid,
                 SpinelProp::PhyRssi,
-                &[self.last_rx_rssi_dbm as u8],
+                &[self.hal.ambient_rssi_dbm() as u8],
             ),
-            SpinelProp::PhyRxSensitivity => {
-                self.reply_prop(iid, tid, SpinelProp::PhyRxSensitivity, &[(-100i8) as u8])
-            }
+            SpinelProp::PhyRxSensitivity => self.reply_prop(
+                iid,
+                tid,
+                SpinelProp::PhyRxSensitivity,
+                &[self.hal.rx_sensitivity_dbm() as u8],
+            ),
             SpinelProp::PhyRegionCode => self.reply_prop(
                 iid,
                 tid,
@@ -2614,7 +2749,9 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 if payload.len() != 1 {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
-                self.cca_threshold_dbm = payload[0] as i8;
+                let dbm = payload[0] as i8;
+                self.cca_threshold_dbm = dbm;
+                let _ = self.hal.set_cca_threshold(dbm);
                 self.reply_prop(
                     iid,
                     tid,
@@ -3526,7 +3663,10 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 let addr = u16::from_le_bytes([payload[0], payload[1]]);
                 match self.src_match.insert(iid, pan_id, MatchAddr::Short(addr)) {
                     Ok(_) => {
-                        if self.pending_ack_valid && self.pending_ack.iid == iid {
+                        if self.pending_ack_valid
+                            && self.pending_ack.iid == iid
+                            && self.pending_ack.src_addr == Addr::Short(addr)
+                        {
                             self.clear_pending_ack();
                         }
                         self.reply_status(iid, tid, SPINEL_STATUS_OK)
@@ -3540,7 +3680,10 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 };
                 match self.src_match.insert(iid, pan_id, MatchAddr::Ext(addr)) {
                     Ok(_) => {
-                        if self.pending_ack_valid && self.pending_ack.iid == iid {
+                        if self.pending_ack_valid
+                            && self.pending_ack.iid == iid
+                            && self.pending_ack.src_addr == Addr::Extended(addr)
+                        {
                             self.clear_pending_ack();
                         }
                         self.reply_status(iid, tid, SPINEL_STATUS_OK)
@@ -3571,6 +3714,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 if self.src_match.remove(iid, pan_id, MatchAddr::Short(addr))
                     && self.pending_ack_valid
                     && self.pending_ack.iid == iid
+                    && self.pending_ack.src_addr == Addr::Short(addr)
                 {
                     self.clear_pending_ack();
                 }
@@ -3583,6 +3727,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 if self.src_match.remove(iid, pan_id, MatchAddr::Ext(addr))
                     && self.pending_ack_valid
                     && self.pending_ack.iid == iid
+                    && self.pending_ack.src_addr == Addr::Extended(addr)
                 {
                     self.clear_pending_ack();
                 }
@@ -3671,7 +3816,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             };
             let meta = StreamRawRxMeta {
                 rssi: rssi_dbm,
-                noise_floor: -95,
+                noise_floor: self.hal.ambient_rssi_dbm(),
                 flags,
                 channel: self.channel,
                 lqi,
@@ -3956,12 +4101,27 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             let slot = &mut self.pending_ack;
             let prev_len = slot.ack_len as usize;
             let build_res = if let Some(cipher) = cached_cipher {
-                build_enh_ack_with_backend(&params, Some(cipher), &mut slot.ack_frame)
+                build_enh_ack_with_backend_opt_fcs(
+                    &params,
+                    Some(cipher),
+                    H::HW_FCS,
+                    &mut slot.ack_frame,
+                )
             } else if let Some(ref sec) = params.security {
                 let temp_cipher = C::from_key(&sec.key);
-                build_enh_ack_with_backend(&params, Some(&temp_cipher), &mut slot.ack_frame)
+                build_enh_ack_with_backend_opt_fcs(
+                    &params,
+                    Some(&temp_cipher),
+                    H::HW_FCS,
+                    &mut slot.ack_frame,
+                )
             } else {
-                build_enh_ack_with_backend::<_, C>(&params, None, &mut slot.ack_frame)
+                build_enh_ack_with_backend_opt_fcs::<_, C>(
+                    &params,
+                    None,
+                    H::HW_FCS,
+                    &mut slot.ack_frame,
+                )
             };
             if let Some(ref mut sec) = params.security {
                 sec.key.zeroize();
@@ -3997,7 +4157,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 }
             }
         } else {
-            let imm = build_imm_ack(prefix.seq_num.unwrap_or(0), frame_pending);
+            let seq = prefix.seq_num.unwrap_or(0);
+            let imm = if H::HW_FCS {
+                build_imm_ack_no_fcs(seq, frame_pending)
+            } else {
+                build_imm_ack(seq, frame_pending)
+            };
             let slot = &mut self.pending_ack;
             let prev_len = slot.ack_len as usize;
             slot.ack_frame[..5].copy_from_slice(&imm);
@@ -4023,6 +4188,38 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             true
         }
     }
+}
+
+/// Schedules an ACK frame at `tx_time` (`rx_end_us + 192` us), falling back once to
+/// `transmit_immediate` if the hardware reports `TxDeadlineMissed` while still within
+/// 500 us of `rx_end_us`.
+#[inline]
+fn transmit_ack_with_fallback<H: RadioHal>(
+    hal: &mut H,
+    tx_time: u64,
+    rx_end_us: u64,
+    ack_bytes: &[u8],
+) -> Result<u64, HalError> {
+    match hal.transmit_at(tx_time, ack_bytes) {
+        Ok(()) => Ok(tx_time),
+        Err(HalError::TxDeadlineMissed) if hal.now_us().saturating_sub(rx_end_us) < 500 => {
+            hal.transmit_immediate(ack_bytes).map(|()| hal.now_us())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Encodes an unsolicited TID=0 `PROP_VALUE_IS(LAST_STATUS, status)` Spinel frame
+/// (e.g., for proactive boot or crash-reset notification on bare-metal targets).
+pub fn encode_reset_status_frame(iid: Iid, status: u8, out: &mut [u8]) -> Option<usize> {
+    if out.len() < 4 {
+        return None;
+    }
+    out[0] = SpinelHeader::new(iid, 0).to_byte();
+    out[1] = SpinelCmd::PropValueIs as u8;
+    out[2] = SpinelProp::LastStatus.to_u32() as u8;
+    let n = encode_uint21(u32::from(status), &mut out[3..]).ok()?;
+    Some(3 + n)
 }
 
 /// Resolves an OpenThread Spinel 32-bit `tx_delay_base_time_us` + `tx_delay_us` pair

@@ -501,6 +501,7 @@ mod tests {
             assert!(shaper.enqueue_broadcast(BroadcastTx {
                 dst_addr: 0xFFFC,
                 is_nwk_command: true,
+                radius: 30,
                 payload: build_mtorr_cmd(i, true),
             }));
         }
@@ -999,6 +1000,7 @@ mod tests {
             assert!(shaper.enqueue_broadcast(BroadcastTx {
                 dst_addr: 0xFFFC,
                 is_nwk_command: true,
+                radius: 30,
                 payload: build_mtorr_cmd(i, true),
             }));
         }
@@ -1639,8 +1641,10 @@ mod tests {
         }
         assert_eq!(shaper.stats().coalesced_groupcasts, 1);
 
-        // 3. Partial group + extra ungrouped bulbs (two-pointer safety check + two-pointer difference):
-        //    Mark 0x3003 known OFF, then command 0x3002, 0x3001, plus ungrouped 0x4005 and 0x4001 OFF.
+        // 3. Partial group + extra leftover bulbs (two-pointer safety check + two-pointer difference):
+        //    Register 0x4001/0x4005 in a non-qualifying group 0x1003 (0x4009 unknown) so they enter
+        //    the coalescing window alongside 0x3002/0x3001 and exercise two-pointer removal + sorting.
+        shaper.register_group(0x1003, [0x4001, 0x4005, 0x4009]);
         shaper.update_light_state(0x3003, false);
         for addr in [0x4005, 0x3002, 0x4001, 0x3001] {
             assert!(shaper.enqueue_light_on_off(addr, false, 400_000));
@@ -8166,6 +8170,52 @@ mod tests {
                 )))
             );
             assert!(host.tick(u64::from(nwk_fc) * 1_000).is_empty());
+        }
+    }
+
+    #[test]
+    fn link_status_uses_radius_one_and_ungrouped_light_bypasses_coalesce_wait() {
+        // 1. Link Status (0x08) MUST use NWK radius == 1 while MTORR keeps default radius == 30.
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+        assert!(host.enqueue_link_status());
+        assert!(host.enqueue_mtorr(true));
+
+        let frames = host.tick(0);
+        assert_eq!(frames.len(), 2);
+
+        let sp_ls = decode_spinel_frame(&frames[0]).unwrap();
+        let mac_ls = parse_frame(sp_ls.payload).unwrap();
+        let dec_ls = decrypt_nwk_frame(mac_ls.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
+        assert_eq!(dec_ls.payload[0], NWK_CMD_LINK_STATUS);
+        assert_eq!(
+            dec_ls.header.radius, 1,
+            "Zigbee PRO Link Status (0x08) must use radius=1"
+        );
+
+        let sp_mtorr = decode_spinel_frame(&frames[1]).unwrap();
+        let mac_mtorr = parse_frame(sp_mtorr.payload).unwrap();
+        let dec_mtorr =
+            decrypt_nwk_frame(mac_mtorr.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
+        assert_eq!(dec_mtorr.payload[0], NWK_CMD_ROUTE_REQUEST);
+        assert_eq!(
+            dec_mtorr.header.radius, 30,
+            "MTORR broadcast must retain radius=30"
+        );
+
+        // 2. Ungrouped light bypasses the 100 ms coalesce window and emits immediately on tick(0).
+        let mut shaper = StormShaper::new(StormShaperConfig::default());
+        shaper.register_group(0x1001, [0x2001, 0x2002]);
+        assert!(shaper.enqueue_light_on_off(0x9999, true, 0));
+        let immediate = shaper.tick(0);
+        assert_eq!(
+            immediate.len(),
+            1,
+            "ungrouped light must emit without 100 ms coalesce delay"
+        );
+        match &immediate[0] {
+            ScheduledTx::Unicast(u) => assert_eq!(u.dst_addr, 0x9999),
+            other => panic!("expected immediate unicast for 0x9999, got {:?}", other),
         }
     }
 }

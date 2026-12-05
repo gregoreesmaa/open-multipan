@@ -29,24 +29,30 @@ ACTION=="remove", GOTO="open_multipan_end"
 # ------------------------------------------------------------------------------
 # Nabu Casa Connect ZBT-2 (Espressif ESP32-S3 VID 303a, ZBT-2 PID 831a)
 ACTION=="add|change|move|bind", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="831a", \
-    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
+    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on", \
+    TEST=="power/autosuspend_delay_ms", ATTR{power/autosuspend_delay_ms}="-1"
 # Generic Espressif ESP32-S3 Open-MultiPAN development composite PID (303a:4001)
 ACTION=="add|change|move|bind", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="4001", \
-    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
+    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on", \
+    TEST=="power/autosuspend_delay_ms", ATTR{power/autosuspend_delay_ms}="-1"
 # Espressif ESP32-S3 Open-MultiPAN composite PID (303a:8001)
 ACTION=="add|change|move|bind", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="8001", \
-    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
+    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on", \
+    TEST=="power/autosuspend_delay_ms", ATTR{power/autosuspend_delay_ms}="-1"
 # Espressif ESP32-S3 ROM USB Download/JTAG mode (303a:1001)
 SUBSYSTEM=="usb", ACTION=="add|change|move|bind", ATTR{idVendor}=="303a", ATTR{idProduct}=="1001", \
-    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
+    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on", \
+    TEST=="power/autosuspend_delay_ms", ATTR{power/autosuspend_delay_ms}="-1"
 # Espressif ESP32-S3 USB-OTG ROM Download mode (303a:0009)
 # Found on real ZBT-2 hardware (2026-12-05): entering ESP32-S3 bootloader via
 # 150->300->1200 + 'be' enumerates as 303a:0009 rather than 303a:1001.
 SUBSYSTEM=="usb", ACTION=="add|change|move|bind", ATTR{idVendor}=="303a", ATTR{idProduct}=="0009", \
-    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
+    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on", \
+    TEST=="power/autosuspend_delay_ms", ATTR{power/autosuspend_delay_ms}="-1"
 # Silicon Labs CP210x USB-UART bridge / Connect ZBT-1 (10c4:ea60)
 SUBSYSTEM=="usb", ACTION=="add|change|move|bind", ATTR{idVendor}=="10c4", ATTR{idProduct}=="ea60", \
-    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
+    ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on", \
+    TEST=="power/autosuspend_delay_ms", ATTR{power/autosuspend_delay_ms}="-1"
 
 # ------------------------------------------------------------------------------
 # 2. Stable symlinks & permissions for Nabu Casa Connect ZBT-2 (303a:831a)
@@ -92,5 +98,19 @@ SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="8001", ENV{ID_USB_
     ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", \
     MODE="0660", GROUP="dialout", TAG+="uaccess", \
     SYMLINK+="open-multipan-zigbee"
+
+# ------------------------------------------------------------------------------
+# 5. Stable symlink & permissions for ESP32-S3 ROM USB Download/JTAG mode
+#    (303a:1001 USB-Serial/JTAG, 303a:0009 USB-OTG ROM Download)
+# ------------------------------------------------------------------------------
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", ENV{ID_USB_INTERFACE_NUM}=="00", \
+    ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", \
+    MODE="0660", GROUP="dialout", TAG+="uaccess", \
+    SYMLINK+="open-multipan-esp-jtag"
+
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="0009", ENV{ID_USB_INTERFACE_NUM}=="00", \
+    ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", \
+    MODE="0660", GROUP="dialout", TAG+="uaccess", \
+    SYMLINK+="open-multipan-esp-jtag"
 
 LABEL="open_multipan_end"

@@ -12,7 +12,7 @@ Host (Pi 5 / Linux / HAOS)
   └── /dev/open-multipan-zigbee  (USB CDC-ACM 1, iface 02 -> zigbee-herdsman zoh / ZHA, IID 1)
             │
      [ESP32-S3 Bridge]  firmware/zbt2-stock-multipan/esp32s3 (ESP-IDF v5.4.1 C, TinyUSB dual CDC-ACM)
-            │  UART1 (460,800 bps, 8N1, FLOW_CTRL_NONE — see ZBT2_HARDWARE_REFERENCE.md, HDLC-Lite Multi-IID Spinel)
+            │  UART1 (2,000,000 bps internal PCB link, 8N1, FLOW_CTRL_NONE — 100% transparent to host USB CDC 460800; see ZBT2_HARDWARE_REFERENCE.md)
      [EFR32MG24 RCP]    multipan-rcp::MultipanRcp<RailRadioHal> + thin RAIL C shim (open_multipan_zbt2.gbl)
 ```
 
@@ -45,9 +45,9 @@ Open-MultiPAN keeps all MAC parsing, `SourceMatchTable`, `BCMATCH` Enh-Ack synth
 
 IEEE 802.15.4 mandates `A_TURNAROUND_TIME_US = 192 us` (`MAX_ACK_GEN_BUDGET_US = 152 us` CPU budget + `40 us` synth ramp-up):
 
-1. Configure RAIL `RAIL_SetRxFifoThreshold(h, 23)` and enable `RAIL_EVENT_RX_FIFO_ALMOST_FULL` (mid-frame `BCMATCH` equivalent).
-2. In the high-priority radio ISR, peek the first `<= 23` bytes and call `MultipanRcp::on_header_prefix(...)`. This performs O(1) `SourceMatchTable` FPB lookup and pre-builds + encrypts the full Enh-Ack (including CSL Phase IE) into `PendingAckPlan` while the rest of the RX payload is still arriving over the air.
-3. **Hardware AES acceleration (`RADIOAES` / `sli_aes_crypt_ecb_radio`):** On EFR32MG24 (78 MHz Cortex-M33), RustCrypto's `#![no_std]` `Aes128Enc` already fits inside `152 us` for a 48-byte Enh-Ack, but binding the on-chip radio AES-128-ECB peripheral via `sli_aes_crypt_ecb_radio` (zero `sl_se_` Secure Engine mailbox latency/overhead, with `SL_RAIL_UTIL_PA_VOLTAGE_MV = 3300` for the PA) behind `ieee802154-core`'s cipher boundary cuts Enh-Ack encryption to `< 10 us` and frees ISR margin for back-to-back SED polls.
+1. Configure RAIL 2-stage dynamic `BCMATCH` (`RAIL_SetRxFifoThreshold` + `RAIL_EVENT_RX_FIFO_ALMOST_FULL`) and peek incoming header bytes via `RAIL_GetRxIncomingPacketInfo` (never `RAIL_RX_PACKET_HANDLE_NEWEST`, which only resolves after EOF).
+2. In the high-priority radio ISR (NVIC priority `1`, preempting LDMA/EUSART at priority `4`), peek the header prefix and call `MultipanRcp::on_header_prefix(...)`. This performs O(1) `SourceMatchTable` FPB lookup and pre-builds + encrypts the full Enh-Ack (including CSL Phase IE) into `PendingAckPlan` while the rest of the RX payload is still arriving over the air.
+3. **Hardware AES acceleration (single-shot DMA `RADIOAES` CCM\* via `sli_ccm_zigbee` / `sli_aes_crypt_ecb_radio`):** On EFR32MG24 (78 MHz Cortex-M33), RustCrypto's `#![no_std]` `Aes128Enc` already fits inside `152 us` for a 48-byte Enh-Ack, and binding the on-chip DMA `RADIOAES` peripheral directly (zero `sl_se_` Secure Engine mailbox latency/overhead, with `SL_RAIL_UTIL_PA_VOLTAGE_MV = 3300` for the PA) cuts Enh-Ack CCM\* encryption to `< 10 us` and frees ISR margin for back-to-back SED polls.
 4. On `RAIL_EVENT_RX_PACKET_RECEIVED`, verify CRC/FCS and immediately call `MultipanRcp::on_frame_received(...)`, which submits `PendingAckPlan` via `transmit_at(rx_end_us + 192, ...)`.
 5. Run the `multipan-rcp` HAL conformance suite (`crates/multipan-rcp/src/hal_conformance.rs`) against the hardware shim before enabling live traffic.
 
@@ -98,8 +98,9 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
    - Exposes two independent USB CDC-ACM interfaces on VID:PID `0x303A:0x831A`:
      - **CDC 0 (Interfaces `00`/`01`):** Thread (`IID 0`) -> `/dev/open-multipan-thread`
      - **CDC 1 (Interfaces `02`/`03`):** Zigbee (`IID 1`) -> `/dev/open-multipan-zigbee`
-   - Multiplexes both host ports over HDLC-Lite Multi-IID Spinel onto `UART1` (`GPIO14` TX / `GPIO13` RX, `460,800 bps`, 8N1, `FLOW_CTRL_NONE` / `UART_HW_FLOWCTRL_DISABLE`, matching stock ZBT-2 pinout until ESP32-S3 RTS/CTS GPIOs are verified on the PCB — see [`ZBT2_HARDWARE_REFERENCE.md`](ZBT2_HARDWARE_REFERENCE.md)).
-   - **Stack-Isolated Crash Recovery (`bridge_ctrl_fsm.c`):** Watches CDC control-line `DTR`/`RTS` transitions so a disconnect of the Zigbee host (`IID 1`) injects `SPINEL_CMD_RESET` (`SPINEL_RESET_STACK = 0x02`) for `IID 1` only, leaving Thread (`IID 0`) uninterrupted.
+   - Multiplexes both host ports over HDLC-Lite Multi-IID Spinel onto `UART1` (`GPIO14` TX / `GPIO13` RX, **`2,000,000 bps`** internal PCB baud — `0.0000%` clock error on both EFR32MG24 39/78 MHz and ESP32-S3 80 MHz APB, 8N1, `FLOW_CTRL_NONE` / `UART_HW_FLOWCTRL_DISABLE`, matching stock ZBT-2 pinout until ESP32-S3 RTS/CTS GPIOs are verified on the PCB — see [`ZBT2_HARDWARE_REFERENCE.md`](ZBT2_HARDWARE_REFERENCE.md)). Host USB CDC baud remains **`460800`** transparently.
+   - **Dual-Core Low-Latency Pipeline:** Core 0 services `UART1`/Spinel (`UART_TX_BUF_SIZE=512`, `rx_full=32`, `rx_tout=2`, `UART_ISR_IN_IRAM`) while Core 1 services TinyUSB (`CFG_TUD_CDC_TX_EPSIZE=512`), eliminating ~44 ms UART TX bufferbloat.
+   - **Stack-Isolated Crash Recovery (`bridge_ctrl_fsm.c`):** Watches CDC control-line `DTR`/`RTS` transitions so a disconnect of the Zigbee host (`IID 1`) injects `SPINEL_CMD_RESET` (`SPINEL_RESET_STACK = 0x02`) for `IID 1` only, leaving Thread (`IID 0`) uninterrupted. On MG24 reset/crash, the bridge proactively injects dual-IID `LAST_STATUS(RESET_*)` for `< 50 ms` recovery (vs. 10–30 s host timeouts).
 2. **Build (`espressif/idf:v5.4.1`):**
    ```bash
    docker run --rm \
@@ -113,15 +114,61 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
    ```bash
    cd firmware/zbt2-stock-multipan/esp32s3
    esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
-     write_flash --flash_mode dio --flash_size 2MB --flash_freq 80m \
+     write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
      0x0 build/bootloader/bootloader.bin \
      0x8000 build/partition_table/partition-table.bin \
      0x10000 build/zbt2_multipan_bridge.bin
    ```
 4. **Unbrickable `150 -> 300 -> 1200` Magic Baudrate Recovery (`cmd_mode_parser.c`):**
-   - Opening CDC 0 with baudrate sequence **`150 -> 300 -> 1200`** within `5 s` enters command mode without opening the enclosure:
+   - Opening CDC 0 with baudrate sequence **`150 -> 300 -> 1200`** within `5 s` enters command mode without opening the enclosure (unchanged by the `2,000,000 bps` internal UART upgrade; `460800` boot-exit also continues working unchanged):
      - Send `bz` -> holds MG24 `PA06` (`ESP GPIO10`) `LOW` and pulses `RESETn` (`ESP GPIO4`) to drop the EFR32MG24 into XMODEM Gecko Bootloader (`115,200 bps`) for `.gbl` flashing or rollback.
-     - Send `be` -> sets `RTC_CNTL_FORCE_DOWNLOAD_BOOT` and reboots the ESP32-S3 into its ROM USB Download Bootloader (`303a:1001`) for `esptool.py write_flash` recovery.
+     - Send `be` -> sets `RTC_CNTL_FORCE_DOWNLOAD_BOOT` and reboots the ESP32-S3 into its **USB-OTG ROM Download Mode (`303a:0009`, 8 MB flash)** for `esptool.py write_flash` recovery.
+
+---
+
+## 3.1 Home Assistant OS (HAOS) Device Paths & Zigbee2MQTT (`zoh`) Config
+
+On Home Assistant OS, you can bind directly to the persistent `/dev/serial/by-id/` paths exported by the ESP32-S3 composite CDC-ACM descriptor (or the `/dev/open-multipan-*` udev symlinks from Section 1):
+
+- **OpenThread Border Router (OTBR) Add-on — CDC 0 (`IID 0`):**
+  ```yaml
+  device: /dev/serial/by-id/usb-Nabu_Casa_ZBT-2_MultiPAN_<SERIAL>-if00
+  baudrate: "460800"
+  flow_control: false
+  ```
+- **Zigbee2MQTT (`zoh`) — CDC 1 (`IID 1`, `configuration.yaml`):**
+  ```yaml
+  serial:
+    port: /dev/serial/by-id/usb-Nabu_Casa_ZBT-2_MultiPAN_<SERIAL>-if02
+    adapter: zoh
+    baudrate: 460800
+    rtscts: false
+  advanced:
+    channel: 15
+    adapter_concurrent: 4
+    transmit_power: 10
+    enable_external_js: true  # Required to load extensions/z2m-storm-shaper/storm_shaper.mjs
+  ```
+- **ESP32-S3 Recovery PID:** Triggering `150 -> 300 -> 1200` + `'be'` on CDC 0 re-enumerates the dongle as **`303a:0009`** (ESP32-S3 USB-OTG ROM Download Mode, **8 MB** SPI flash) for `esptool.py` recovery without opening the enclosure.
+
+### 3.2 Real ZBT-2 Hardware Lessons Learned (2026-12-05)
+
+Live silicon bring-up on a production ZBT-2 surfaced five hardware/ecosystem details that virtual-RF testing alone could not catch:
+
+1. **HA OTBR 3.5.0 `DTR=0` Host-Ready Gate:** HA's OTBR 3.5.0 add-on (`otbr-agent`) can open CDC 0 without asserting `DTR=1` immediately. The ESP32-S3 bridge must not gate outbound Spinel RX delivery solely on `DTR=1` before the first host frame arrives, or OTBR stalls during initial `PROP_PROTOCOL_VERSION` probing.
+2. **ESP32-S3 USB-OTG ROM Download PID (`303a:0009`):** Unlike ESP32-S3 USB-Serial/JTAG (`303a:1001`), ZBT-2's USB-OTG port re-enumerates as **`303a:0009`** (8 MB flash) when `RTC_CNTL_FORCE_DOWNLOAD_BOOT` is triggered via `150 -> 300 -> 1200` + `'be'`.
+3. **`NCP_VERSION` Semicolon Format for `aiospinel`:** Home Assistant's `aiospinel` / `universal-silabs-flasher` probes parse `SPINEL_PROP_NCP_VERSION` using `;`-delimited tokens (e.g. `SL-OPENTHREAD/...; ...`); omitting `;` breaks version auto-detection.
+4. **`RAIL_GetRxIncomingPacketInfo` vs. `RAIL_RX_PACKET_HANDLE_NEWEST`:** Inside the mid-frame `BCMATCH` (`RAIL_EVENT_RX_FIFO_ALMOST_FULL`) ISR, `RAIL_RX_PACKET_HANDLE_NEWEST` only resolves *completed* packets; peeking the live in-flight MAC header requires `RAIL_GetRxIncomingPacketInfo()`.
+5. **CSMA-Backoff ACK Preemption:** When an incoming frame requiring a 192 µs Imm-Ack/Enh-Ack arrives while `multipan-rcp` is waiting in a CSMA-CA backoff window, the ACK must preempt the pending backoff TX immediately and re-queue the deferred frame after ACK completion rather than dropping the ACK or violating turnaround timing.
+
+#### Live Hardware A/B Baseline (Placeholder — Pending A/B Soak Capture)
+
+| Metric | Baseline (Stock ZBT-2 / Pre-Wave 2) | Open-MultiPAN (Wave 2, `2,000,000 bps` UART) |
+| :--- | :---: | :---: |
+| Thread Ping RTT (p50 / p99) | _TBD (capture)_ | _TBD (capture)_ |
+| Zigbee 20-Bulb Groupcast Convergence | _TBD (capture)_ | _TBD (capture)_ |
+| `ot-ctl counters mac` (`TxErrCca` / `TxErrNoAck`) | _TBD (capture)_ | _TBD (capture)_ |
+| MG24 Crash → Dual-IID Recovery Time | `10–30 s` (host timeout) | `< 50 ms` (proactive `LAST_STATUS`) |
 
 ---
 

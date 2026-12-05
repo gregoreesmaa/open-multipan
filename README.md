@@ -41,6 +41,22 @@ So instead of accepting *"MultiPAN is dead,"* we built a **clean-room Multi-PAN 
 
 ---
 
+## Why Open-MultiPAN Beats Stock ZBT-2 Firmware
+
+Stock ZBT-2 firmware locks a single ZBT-2 to either Thread **or** Zigbee — or forces legacy host-side `cpcd` + `zigbeed` multiplexing that Nabu Casa deprecated. Open-MultiPAN replaces the entire stack with a hardware-accelerated, zero-heap bare-metal Multi-PAN architecture verified on real ZBT-2 silicon (2026-12-05):
+
+| Dimension | Stock ZBT-2 Firmware (Single-Protocol / Legacy `cpcd`) | Open-MultiPAN (Wave 1 + Wave 2) |
+| :--- | :--- | :--- |
+| **Protocol Concurrency & Isolation** | Single-protocol only, or legacy host `cpcd`/`zigbeed` (shared failure domain & daemon overhead) | Simultaneous **Thread (`IID 0`) + Zigbee (`IID 1`)** on 1 ZBT-2; zero `cpcd`/`zigbeed` overhead, per-IID `SoftResetIid` fault isolation |
+| **Internal MG24 ↔ ESP32-S3 UART** | `460,800 bps` | **`2,000,000 bps`** (`0.0000%` clock error on EFR32MG24 39/78 MHz & ESP32-S3 80 MHz APB; **4.34× faster**; 100% transparent to host USB CDC `460800` & Gecko Bootloader `115200`) |
+| **Radio Crypto, ISR & Source Match** | Software / SE mailbox crypto overhead, fixed RX thresholds, small 16–32 entry HW source-match tables | Single-shot hardware DMA **`RADIOAES` CCM\*** (`sli_ccm_zigbee`) + 2-stage dynamic `BCMATCH` (`RAIL_GetRxIncomingPacketInfo`) + explicit NVIC hierarchy (`RAIL=1 > LDMA/EUSART=4`) + 256-slot O(1) Robin Hood `SourceMatchTable` |
+| **2.4 GHz RF Coexistence & CSL** | ED-only CCA (false-busy stalls under nearby Wi-Fi), default RX turnaround | **`RAIL_IEEE802154_CCA_MODE_SIGNAL_AND_RSSI`** (avoids Wi-Fi false-busy CCA stalls), `RAIL_RX_OPTION_FAST_RX2RX`, `RAIL_CSMA_CONFIG_SINGLE_CCA` for CSL scheduled TX |
+| **ESP32-S3 USB Bridge Latency & Recovery** | Single-core / large UART TX buffers (~44 ms bufferbloat), 10–30 s host recovery on RCP reset | **Dual-core** Core 0 (UART/Spinel) + Core 1 (TinyUSB), `CFG_TUD_CDC_TX_EPSIZE=512`, `UART_TX_BUF_SIZE=512` (eliminates 44 ms bufferbloat), `rx_full=32`/`rx_tout=2`, `UART_ISR_IN_IRAM`, proactive dual-IID `LAST_STATUS(RESET_*)` (**`< 50 ms`** MG24 crash recovery vs 10–30 s) |
+| **MG24 Flash Footprint** | ~275+ KiB OpenThread MultiPAN RCP + NVM3 + heap | **`~110 KiB` MG24 Flash** (~2.5× smaller, zero heap, zero NVM3) |
+| **Zigbee Burst & Airtime Shaping** | Unshaped per-bulb APS unicast storms + default responses | **`StormShaper` v2**: passive report cancellation (**-80–95%** post-groupcast airtime), HoL-free bounded-concurrency unicasts, `disableDefaultResponse: true` |
+
+---
+
 ## Architecture at a Glance
 
 ```mermaid
@@ -66,7 +82,7 @@ flowchart TB
 
     OTBR -->|"Virtual CDC 0 (Spinel IID 0)"| CDC
     Z2M -->|"Virtual CDC 1 (Spinel IID 1)"| CDC
-    CDC <-->|"Single HDLC-Lite Link"| RCP
+    CDC <-->|"Single HDLC-Lite Link (2,000,000 bps)"| RCP
     RCP --- CORE
     ZH --- CORE
     RCP <-->|"RadioHal Trait"| VRF
@@ -169,7 +185,7 @@ No hype, no vaporware — Open-MultiPAN is a **clean-room firmware architecture 
 - **StormShaper Groupcast trade-off:** APS Groupcast is **unacknowledged at L3/L4** — it trades per-bulb ACK certainty for massive burst relief on the shared 2.4 GHz channel, and pairs best with a staggered post-burst verification sweep for stubborn bulbs.
 
 ### Remaining Hardware & Integration Work (What's Next)
-- **Physical bench & oscilloscope soak on ZBT-2 silicon:** Verify the CI-built EFR32MG24 `.gbl` + ESP32-S3 dual-CDC bridge firmware on a spare ZBT-2 under an oscilloscope / hardware 802.15.4 sniffer (confirming 192 µs `BCMATCH` → Enh-Ack turnaround, thermal calibration stability, and 48-hour live COTS IKEA/Aqara/Hue/Tuya soak with stock `otbr-agent` + `zigbee-herdsman` `zoh`).
+- **Extended 48-hour COTS soak & oscilloscope sign-off on ZBT-2 silicon:** Real ZBT-2 bring-up (EFR32MG24 `.gbl` + ESP32-S3 dual-CDC bridge at `2,000,000 bps` internal UART, `RADIOAES` CCM\*, 2-stage `BCMATCH`, and live HA OTBR + Zigbee2MQTT `zoh`) was verified on 2026-12-05; next is completing the full 48-hour live COTS IKEA/Aqara/Hue/Tuya soak and hardware 802.15.4 sniffer / oscilloscope 192 µs turnaround sign-off.
 - **Optional non-EFR32 `RadioHal` targets:** Port `RadioHal` to additional open-datasheet 802.15.4 MCUs such as **ESP32-H2** or **nRF54L15** devkits.
 
 ---

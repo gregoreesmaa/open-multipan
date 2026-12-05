@@ -154,6 +154,8 @@ pub struct UnicastTx {
 pub struct BroadcastTx {
     pub dst_addr: u16,
     pub is_nwk_command: bool,
+    /// NWK hop radius (`1` for 1-hop `Link Status`, `30` for network-wide broadcasts; `0` defaults to `30`).
+    pub radius: u8,
     pub payload: Vec<u8>,
 }
 
@@ -884,6 +886,17 @@ impl StormShaper {
                 self.refresh_verification_wakeup();
             }
         }
+        if !self.member_to_groups.contains_key(&short_addr) {
+            // Ungrouped lights can never coalesce into an APS Groupcast: bypass the
+            // 100 ms coalesce window and enqueue directly to the paced unicast queue.
+            // Do not evict contradicting `known_light_states` until actual TX so a
+            // pre-TX cancellation back to the known state still deduplicates cleanly.
+            let tsn = self.alloc_zcl_tsn();
+            let cmd = if on { OnOffCmd::On } else { OnOffCmd::Off };
+            let zcl = build_zcl_on_off(tsn, cmd);
+            self.enqueue_unicast(short_addr, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl);
+            return true;
+        }
         if self.coalesce_window_start_us.is_none() {
             self.coalesce_window_start_us = Some(now_us);
         }
@@ -1076,6 +1089,20 @@ impl StormShaper {
             };
             if can_send_unicast {
                 if let Some(mut tx) = self.unicast_queue.pop_front() {
+                    if tx.cluster_id == CLUSTER_ON_OFF
+                        && tx.dst_ep == 1
+                        && tx.payload.len() == 3
+                        && (tx.payload[0] & 0x03) == 0x01
+                        && (tx.payload[2] == 0x00 || tx.payload[2] == 0x01)
+                    {
+                        let target_on = tx.payload[2] == 0x01;
+                        if matches!(
+                            self.known_light_states.get(&tx.dst_addr),
+                            Some(&(st, _)) if st != target_on
+                        ) {
+                            self.known_light_states.remove(&tx.dst_addr);
+                        }
+                    }
                     tx.last_tx_us = now_us;
                     self.last_unicast_tx_us = Some(now_us);
                     self.stats.unicasts_sent += 1;

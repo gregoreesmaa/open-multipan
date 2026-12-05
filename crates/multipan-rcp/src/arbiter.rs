@@ -172,7 +172,15 @@ impl TxRequest {
     /// (neither waiting on a future scheduled `tx_time_us` nor in CSMA-CA backoff).
     #[inline]
     pub const fn is_ready_at(&self, now_us: u64) -> bool {
-        (!self.has_tx_time || now_us >= self.tx_time_us) && now_us >= self.backoff_until_us
+        self.is_ready_at_with_lead(now_us, 0)
+    }
+
+    /// Returns `true` if this request is eligible to transmit at `now_us` when scheduled
+    /// transmissions are dispatched `schedule_lead_us` early for hardware ramp-up.
+    #[inline]
+    pub const fn is_ready_at_with_lead(&self, now_us: u64, schedule_lead_us: u64) -> bool {
+        (!self.has_tx_time || now_us.saturating_add(schedule_lead_us) >= self.tx_time_us)
+            && now_us >= self.backoff_until_us
     }
 
     /// Returns the valid frame bytes slice.
@@ -364,6 +372,64 @@ impl<const N: usize> BoundedTxQueue<N> {
         Ok(())
     }
 
+    #[inline]
+    fn edf_key(req: &TxRequest) -> (bool, u64) {
+        (req.has_tx_time, req.tx_time_us)
+    }
+
+    /// Inserts `req` in Earliest-Deadline-First order (`has_tx_time == false` immediate frames
+    /// first, then ascending `tx_time_us`, preserving FIFO order on ties). O(N) for N <= 16.
+    fn push_edf(&mut self, req: TxRequest) -> Result<(), ArbiterError> {
+        self.push_back(req)?;
+        self.bubble_tail_edf();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_edf_raw(
+        &mut self,
+        iid: Iid,
+        priority: TxPriority,
+        raw_frame: &[u8],
+        tx_time_us: Option<u64>,
+        tid: u8,
+        csma_ca_enabled: bool,
+        max_csma_retries: u8,
+        max_frame_retries: u8,
+        header_updated: bool,
+        tx_key_id: u8,
+        tx_frame_counter: u32,
+    ) -> Result<(), ArbiterError> {
+        self.push_back_raw(
+            iid,
+            priority,
+            raw_frame,
+            tx_time_us,
+            tid,
+            csma_ca_enabled,
+            max_csma_retries,
+            max_frame_retries,
+            header_updated,
+            tx_key_id,
+            tx_frame_counter,
+        )?;
+        self.bubble_tail_edf();
+        Ok(())
+    }
+
+    fn bubble_tail_edf(&mut self) {
+        let mut offset = self.len.saturating_sub(1);
+        while offset > 0 {
+            let cur = Self::wrap(self.head + offset);
+            let prev = Self::wrap(self.head + offset - 1);
+            if Self::edf_key(&self.slots[prev]) <= Self::edf_key(&self.slots[cur]) {
+                break;
+            }
+            self.slots.swap(prev, cur);
+            offset -= 1;
+        }
+    }
+
     fn push_front(&mut self, req: TxRequest) -> Result<(), ArbiterError> {
         if self.len >= N {
             return Err(ArbiterError::QueueFull);
@@ -408,11 +474,13 @@ pub struct TxArbiter<const QCAP: usize = DEFAULT_QUEUE_CAP> {
     csl_windows: [CslWindow; MAX_CSL_WINDOWS],
     csl_window_count: u8,
     active_tx: Option<ActiveTx>,
+    active_ack_until_us: u64,
     max_consecutive_thread_tx: u8,
     consecutive_thread_tx: u8,
     backoff_until_us: u64,
     rng_state: u32,
     csma_guard_us: u64,
+    schedule_lead_us: u64,
 }
 
 impl<const QCAP: usize> TxArbiter<QCAP> {
@@ -430,11 +498,13 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             csl_windows: [CslWindow::EMPTY; MAX_CSL_WINDOWS],
             csl_window_count: 0,
             active_tx: None,
+            active_ack_until_us: 0,
             max_consecutive_thread_tx,
             consecutive_thread_tx: 0,
             backoff_until_us: 0,
             rng_state: DEFAULT_RNG_SEED,
             csma_guard_us: 0,
+            schedule_lead_us: 0,
         }
     }
 
@@ -477,12 +547,14 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             core::ptr::addr_of_mut!((*dst).csl_windows).write([CslWindow::EMPTY; MAX_CSL_WINDOWS]);
             core::ptr::addr_of_mut!((*dst).csl_window_count).write(0);
             core::ptr::addr_of_mut!((*dst).active_tx).write(None);
+            core::ptr::addr_of_mut!((*dst).active_ack_until_us).write(0);
             core::ptr::addr_of_mut!((*dst).max_consecutive_thread_tx)
                 .write(max_consecutive_thread_tx);
             core::ptr::addr_of_mut!((*dst).consecutive_thread_tx).write(0);
             core::ptr::addr_of_mut!((*dst).backoff_until_us).write(0);
             core::ptr::addr_of_mut!((*dst).rng_state).write(DEFAULT_RNG_SEED);
             core::ptr::addr_of_mut!((*dst).csma_guard_us).write(0);
+            core::ptr::addr_of_mut!((*dst).schedule_lead_us).write(0);
         }
     }
 
@@ -544,6 +616,20 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         self.csma_guard_us = guard_us;
     }
 
+    /// Returns the configured lead time (us) before `tx_time_us` at which scheduled
+    /// transmissions are dispatched to the radio HAL (default `0`).
+    #[inline]
+    pub const fn schedule_lead_us(&self) -> u64 {
+        self.schedule_lead_us
+    }
+
+    /// Sets the lead time (us) before `tx_time_us` at which scheduled transmissions are
+    /// dispatched so hardware timers/synthesizers have time to ramp up before `tx_time_us`.
+    #[inline]
+    pub fn set_schedule_lead_us(&mut self, lead_us: u64) {
+        self.schedule_lead_us = lead_us;
+    }
+
     /// Returns the latest CSMA-CA backoff deadline (us) recorded by [`TxArbiter::on_cca_failure_at`].
     #[inline]
     pub const fn backoff_until_us(&self) -> u64 {
@@ -585,7 +671,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             return Err(ArbiterError::InvalidFrameLen);
         }
         match (req.iid, req.priority) {
-            (Iid::Thread, TxPriority::High) => self.thread_high.push_back(req),
+            (Iid::Thread, TxPriority::High) => self.thread_high.push_edf(req),
             (Iid::Thread, TxPriority::Normal) => self.thread_normal.push_back(req),
             (Iid::Zigbee, _) => self.zigbee_normal.push_back(req),
             _ => Err(ArbiterError::UnsupportedIid),
@@ -695,7 +781,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             return Err(ArbiterError::InvalidFrameLen);
         }
         match (iid, priority) {
-            (Iid::Thread, TxPriority::High) => self.thread_high.push_back_raw(
+            (Iid::Thread, TxPriority::High) => self.thread_high.push_edf_raw(
                 iid,
                 priority,
                 raw_frame,
@@ -798,18 +884,36 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         self.active_tx = Some(ActiveTx { iid, until_us });
     }
 
+    /// Marks the radio as busy transmitting an RX-ACK until `until_us` without clobbering
+    /// any in-flight outbound `ActiveTx` (e.g., an active `PendingAckWait`).
+    #[inline]
+    pub fn mark_ack_tx_started(&mut self, until_us: u64) {
+        if until_us > self.active_ack_until_us {
+            self.active_ack_until_us = until_us;
+        }
+    }
+
+    /// Explicitly marks the current RX-ACK transmission as complete without clearing any
+    /// in-flight outbound `ActiveTx`.
+    #[inline]
+    pub fn mark_ack_tx_complete(&mut self) {
+        self.active_ack_until_us = 0;
+    }
+
     /// Explicitly marks the current TX/ACK exchange as complete (e.g., on TX_DONE/ACK_RX ISR).
     pub fn mark_tx_complete(&mut self) {
         self.active_tx = None;
+        self.active_ack_until_us = 0;
     }
 
-    /// Returns `true` if an active TX/ACK exchange is still in progress at `now_us`.
+    /// Returns `true` if an active TX/ACK exchange or RX-ACK is still in progress at `now_us`.
     #[inline]
     pub fn is_busy(&self, now_us: u64) -> bool {
-        match self.active_tx {
-            Some(a) => now_us < a.until_us,
-            None => false,
-        }
+        now_us < self.active_ack_until_us
+            || match self.active_tx {
+                Some(a) => now_us < a.until_us,
+                None => false,
+            }
     }
 
     /// Returns the IID of the currently active TX/ACK exchange at `now_us`, if still in progress.
@@ -916,7 +1020,10 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
 
     /// Polls the arbiter at hardware timestamp `now_us` for the next scheduling decision.
     pub fn poll_next(&mut self, now_us: u64) -> ArbiterDecision {
-        // 1. Frame-boundary-aware check: never preempt an active TX/ACK exchange.
+        // 1. Frame-boundary-aware check: never preempt an active RX-ACK or TX/ACK exchange.
+        if now_us < self.active_ack_until_us {
+            return ArbiterDecision::Busy;
+        }
         if let Some(active) = self.active_tx {
             if now_us < active.until_us {
                 return ArbiterDecision::Busy;
@@ -931,17 +1038,19 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             return ArbiterDecision::Idle;
         }
 
+        let lead = self.schedule_lead_us;
+
         // Fast path: no active CSL windows and no Thread High frames — skip all CSL overlap,
         // airtime, and scheduled-deadline checks.
         if self.csl_window_count == 0 && self.thread_high.len == 0 {
             let th_norm_ready = self
                 .thread_normal
                 .peek()
-                .is_some_and(|r| r.is_ready_at(now_us));
+                .is_some_and(|r| r.is_ready_at_with_lead(now_us, lead));
             let zb_ready = self
                 .zigbee_normal
                 .peek()
-                .is_some_and(|r| r.is_ready_at(now_us));
+                .is_some_and(|r| r.is_ready_at_with_lead(now_us, lead));
 
             if zb_ready && self.consecutive_thread_tx >= self.max_consecutive_thread_tx {
                 let req = self.zigbee_normal.pop_front().unwrap();
@@ -952,7 +1061,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 let req = self.thread_normal.pop_front().unwrap();
                 if zb_ready {
                     self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
-                } else {
+                } else if self.zigbee_normal.len() == 0 {
                     self.consecutive_thread_tx = 0;
                 }
                 return ArbiterDecision::Transmit(req);
@@ -1002,17 +1111,21 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         let th_high_ready = self
             .thread_high
             .peek()
-            .is_some_and(|r| r.is_ready_at(now_us));
+            .is_some_and(|r| r.is_ready_at_with_lead(now_us, lead));
         let th_norm_ready = self
             .thread_normal
             .peek()
-            .is_some_and(|r| r.is_ready_at(now_us));
+            .is_some_and(|r| r.is_ready_at_with_lead(now_us, lead));
         let zb_ready = self
             .zigbee_normal
             .peek()
-            .is_some_and(|r| r.is_ready_at(now_us));
+            .is_some_and(|r| r.is_ready_at_with_lead(now_us, lead));
 
-        let th_high_sched: Option<u64> = self.thread_high.peek().and_then(|r| r.tx_time_us());
+        let th_high_sched: Option<u64> = self
+            .thread_high
+            .peek()
+            .and_then(|r| r.tx_time_us())
+            .map(|ts| ts.saturating_sub(lead));
 
         let yield_to_zigbee =
             zb_ready && self.consecutive_thread_tx >= self.max_consecutive_thread_tx;
@@ -1028,10 +1141,16 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 zb_head.len as usize,
                 zb_head.ack_requested(),
                 zb_head.is_2015_frame(),
+                zb_head.csma_ca_enabled,
             );
             zb_csl_overlap_cached = Some(csl_end);
+            let zb_guard = if zb_head.csma_ca_enabled {
+                self.csma_guard_us
+            } else {
+                0
+            };
             if csl_end.is_none()
-                && Self::fits_before_sched(now_us, zb_head, th_high_sched, self.csma_guard_us)
+                && Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard)
             {
                 let req = self.zigbee_normal.pop_front().unwrap();
                 self.consecutive_thread_tx = 0;
@@ -1044,7 +1163,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             let req = self.thread_high.pop_front().unwrap();
             if zb_ready {
                 self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
-            } else {
+            } else if self.zigbee_normal.len() == 0 {
                 self.consecutive_thread_tx = 0;
             }
             return ArbiterDecision::Transmit(req);
@@ -1060,6 +1179,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 th_norm_head.len as usize,
                 th_norm_head.ack_requested(),
                 th_norm_head.is_2015_frame(),
+                th_norm_head.csma_ca_enabled,
             );
             if let Some(end_us) = csl_end {
                 th_norm_deferred_retry_after = Some(end_us);
@@ -1076,7 +1196,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 let req = self.thread_normal.pop_front().unwrap();
                 if zb_ready {
                     self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
-                } else {
+                } else if self.zigbee_normal.len() == 0 {
                     self.consecutive_thread_tx = 0;
                 }
                 return ArbiterDecision::Transmit(req);
@@ -1095,11 +1215,17 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                     zb_head.len as usize,
                     zb_head.ack_requested(),
                     zb_head.is_2015_frame(),
+                    zb_head.csma_ca_enabled,
                 ),
+            };
+            let zb_guard = if zb_head.csma_ca_enabled {
+                self.csma_guard_us
+            } else {
+                0
             };
             if let Some(end_us) = csl_end {
                 zb_deferred_retry_after = Some(end_us);
-            } else if Self::fits_before_sched(now_us, zb_head, th_high_sched, self.csma_guard_us) {
+            } else if Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard) {
                 let req = self.zigbee_normal.pop_front().unwrap();
                 self.consecutive_thread_tx = 0;
                 return ArbiterDecision::Transmit(req);
@@ -1183,7 +1309,8 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     }
 
     /// Returns `Some(end_us)` if a frame of `frame_len` starting at `now_us` (including
-    /// `self.csma_guard_us`) would overlap any active Thread CSL window.
+    /// `self.csma_guard_us` when `csma_ca_enabled` is `true`) would overlap any active
+    /// Thread CSL window.
     #[inline]
     fn csl_overlap_end(
         &self,
@@ -1191,17 +1318,23 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         frame_len: usize,
         ack_requested: bool,
         is_2015: bool,
+        csma_ca_enabled: bool,
     ) -> Option<u64> {
         if self.csl_window_count == 0 {
             return None;
         }
+        let guard = if csma_ca_enabled {
+            self.csma_guard_us
+        } else {
+            0
+        };
         let tx_end = now_us
             .saturating_add(Self::airtime_us_for_frame(
                 frame_len,
                 ack_requested,
                 is_2015,
             ))
-            .saturating_add(self.csma_guard_us);
+            .saturating_add(guard);
         let mut latest_end: Option<u64> = None;
         for w in &self.csl_windows[..self.csl_window_count as usize] {
             if now_us < w.end_us && tx_end > w.start_us {

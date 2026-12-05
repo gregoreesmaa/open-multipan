@@ -394,6 +394,8 @@ pub const RADIO_CAPS_TRANSMIT_SEC: u32 = 1 << 5;
 pub const RADIO_CAPS_TRANSMIT_TIMING: u32 = 1 << 6;
 /// OpenThread radio capability: scheduled receive timing (`OT_RADIO_CAPS_RECEIVE_TIMING`).
 pub const RADIO_CAPS_RECEIVE_TIMING: u32 = 1 << 7;
+/// OpenThread radio capability: RX-on-when-idle (`OT_RADIO_CAPS_RX_ON_WHEN_IDLE`).
+pub const RADIO_CAPS_RX_ON_WHEN_IDLE: u32 = 1 << 8;
 
 /// Encodes an IEEE 802.15.4 EUI-64 extended address in Spinel `E` big-endian byte order.
 #[inline]

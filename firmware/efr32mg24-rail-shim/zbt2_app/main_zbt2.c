@@ -3,7 +3,7 @@
  * @brief Minimal bare-metal entry point for the open-multipan ZBT-2 RCP
  *        (EFR32MG24A420F1536IM40, Simplicity SDK sl_main bare-metal loop).
  *
- * Bridges EUSART0 (PA08 TX, PA07 RX, PA05 CTS, PA00 RTS @ 460800 bps) to the
+ * Bridges EUSART0 (PA08 TX, PA07 RX, PA05 CTS, PA00 RTS @ 2000000 bps) to the
  * pure-Rust `libefr32mg24_rail_shim.a` staticlib (`open_multipan_rcp_*`).
  *
  * TX draining uses bounded-wait writes to EUSART0->TXDATA when TXFL is set so
@@ -14,6 +14,7 @@
 #include <stdint.h>
 
 #include "em_device.h"
+#include "rail.h"
 #include "sl_iostream.h"
 #include "sl_iostream_handles.h"
 #include "sl_iostream_uart.h"
@@ -21,12 +22,22 @@
 
 #include "rail_hal_shim.h"
 
-#define ZBT2_UART_RX_CHUNK_BYTES 64u
-#define ZBT2_UART_TX_CHUNK_BYTES 64u
+#define ZBT2_UART_RX_CHUNK_BYTES    256u
+#define ZBT2_UART_RX_MAX_PER_TICK   512u
+#define ZBT2_UART_TX_CHUNK_BYTES    64u
+#define ZBT2_WDOG_FEED_INTERVAL_US  250000u
+
+/* Spinel LAST_STATUS reset cause values (OpenThread Spinel specification). */
+#define ZBT2_SPINEL_STATUS_RESET_POWER_ON  112u
+#define ZBT2_SPINEL_STATUS_RESET_EXTERNAL  113u
+#define ZBT2_SPINEL_STATUS_RESET_SOFTWARE  114u
+#define ZBT2_SPINEL_STATUS_RESET_FAULT     115u
+#define ZBT2_SPINEL_STATUS_RESET_WATCHDOG  120u
 
 static uint8_t g_tx_pending[ZBT2_UART_TX_CHUNK_BYTES];
 static size_t g_tx_pending_pos = 0u;
 static size_t g_tx_pending_len = 0u;
+static uint32_t g_last_wdog_feed_us = 0u;
 
 /**
  * Drain pending HDLC-Lite TX bytes into EUSART0 with bounded wait so a
@@ -77,12 +88,37 @@ static void zbt2_wdog_init(void)
 
 static void zbt2_wdog_feed(void)
 {
+    uint32_t now = RAIL_GetTime();
+    if ((uint32_t)(now - g_last_wdog_feed_us) < ZBT2_WDOG_FEED_INTERVAL_US) {
+        return;
+    }
     /* Guard SYNCBUSY_CMD: issuing WDOG_CMD_CLEAR while a previous clear is still
      * synchronizing into the 1 kHz ULFRCO domain causes a BusFault on EFR32MG24. */
     if ((WDOG0->EN & WDOG_EN_EN) != 0u
         && (WDOG0->SYNCBUSY & WDOG_SYNCBUSY_CMD) == 0u) {
         WDOG0->CMD = WDOG_CMD_CLEAR;
+        g_last_wdog_feed_us = now;
     }
+}
+
+static uint8_t zbt2_read_and_clear_reset_cause(void)
+{
+    uint32_t rst = EMU->RSTCAUSE;
+    EMU->CMD = EMU_CMD_RSTCAUSECLR;
+
+    if ((rst & (EMU_RSTCAUSE_WDOG0 | EMU_RSTCAUSE_WDOG1)) != 0u) {
+        return ZBT2_SPINEL_STATUS_RESET_WATCHDOG;
+    }
+    if ((rst & EMU_RSTCAUSE_LOCKUP) != 0u) {
+        return ZBT2_SPINEL_STATUS_RESET_FAULT;
+    }
+    if ((rst & EMU_RSTCAUSE_SYSREQ) != 0u) {
+        return ZBT2_SPINEL_STATUS_RESET_SOFTWARE;
+    }
+    if ((rst & EMU_RSTCAUSE_PIN) != 0u) {
+        return ZBT2_SPINEL_STATUS_RESET_EXTERNAL;
+    }
+    return ZBT2_SPINEL_STATUS_RESET_POWER_ON;
 }
 
 void app_init(void)
@@ -91,26 +127,38 @@ void app_init(void)
      * is unconditionally non-blocking (returns SL_STATUS_EMPTY when idle). */
     sl_iostream_uart_set_auto_cr_lf(sl_iostream_uart_vcom_handle, false);
 
-    /* Initialize Rust MultipanRcp<Efr32RailHal>, HDLC decoder, TX ring, and RAIL. */
-    open_multipan_rcp_init();
+    /* Capture and clear hardware reset cause for proactive dual-IID Spinel LAST_STATUS. */
+    uint8_t reset_status = zbt2_read_and_clear_reset_cause();
+
+    /* Initialize Rust MultipanRcp<Efr32RailHal>, HDLC decoder, TX rings, and RAIL. */
+    open_multipan_rcp_init_with_reset_cause(reset_status);
 
     /* Arm hardware WDOG0 (~2 s timeout on ULFRCO) after radio/UART init. */
     zbt2_wdog_init();
+    g_last_wdog_feed_us = RAIL_GetTime();
 }
 
 void app_process_action(void)
 {
     uint8_t rx_buf[ZBT2_UART_RX_CHUNK_BYTES];
-    size_t bytes_read = 0u;
 
-    /* 0. Feed hardware WDOG0 on every main-loop iteration. */
+    /* 0. Rate-limited hardware WDOG0 feed (every 250 ms via RAIL_GetTime()). */
     zbt2_wdog_feed();
 
-    /* 1. Non-blocking EUSART0 RX -> Rust HDLC/Spinel decoder. */
-    if (sl_iostream_read(sl_iostream_vcom_handle, rx_buf, sizeof(rx_buf), &bytes_read)
-            == SL_STATUS_OK
-        && bytes_read > 0u) {
+    /* 1. Non-blocking EUSART0 RX -> Rust HDLC/Spinel decoder (drain up to 512 B/tick). */
+    size_t total_rx = 0u;
+    while (total_rx < ZBT2_UART_RX_MAX_PER_TICK) {
+        size_t bytes_read = 0u;
+        if (sl_iostream_read(sl_iostream_vcom_handle, rx_buf, sizeof(rx_buf), &bytes_read)
+                != SL_STATUS_OK
+            || bytes_read == 0u) {
+            break;
+        }
         open_multipan_rcp_feed_uart_bytes(rx_buf, bytes_read);
+        total_rx += bytes_read;
+        if (bytes_read < sizeof(rx_buf)) {
+            break;
+        }
     }
 
     /* 2. Advance Multi-PAN TX arbiter and poll async RAIL TX completion. */

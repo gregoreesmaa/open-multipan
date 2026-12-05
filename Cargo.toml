@@ -17,3 +17,8 @@ repository = "https://github.com/gregoreesmaa/open-multipan"
 authors = ["Open-MultiPAN Contributors"]
 keywords = ["ieee802154", "thread", "zigbee", "spinel", "no-std"]
 categories = ["embedded", "no-std", "network-programming"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -97,6 +97,7 @@ pub enum FrameType {
 }
 
 impl FrameType {
+    #[inline(always)]
     pub const fn from_u8(v: u8) -> Result<Self, FrameError> {
         match v {
             0 => Ok(Self::Beacon),
@@ -118,6 +119,7 @@ pub enum FrameVersion {
 }
 
 impl FrameVersion {
+    #[inline(always)]
     pub const fn from_u8(v: u8) -> Result<Self, FrameError> {
         match v {
             0 => Ok(Self::Ieee2003),
@@ -138,6 +140,7 @@ pub enum AddrMode {
 }
 
 impl AddrMode {
+    #[inline(always)]
     pub const fn from_u8(v: u8) -> Result<Self, FrameError> {
         match v {
             0 => Ok(Self::None),
@@ -157,6 +160,7 @@ pub enum Addr {
 }
 
 impl Addr {
+    #[inline(always)]
     pub const fn mode(self) -> AddrMode {
         match self {
             Self::None => AddrMode::None,
@@ -226,38 +230,100 @@ impl FrameControl {
     }
 }
 
+/// Bit index (`0..64`) into [`DST_PAN_MASK`] / [`SRC_PAN_MASK`] for branchless PAN ID lookup.
+#[inline(always)]
+const fn pan_id_bit_index(
+    is_2015: bool,
+    dst: AddrMode,
+    src: AddrMode,
+    pan_id_compression: bool,
+) -> u32 {
+    ((is_2015 as u32) << 5)
+        | ((dst as u32) << 3)
+        | ((src as u32) << 1)
+        | (pan_id_compression as u32)
+}
+
+const fn build_pan_id_masks() -> (u64, u64) {
+    let mut dst_mask = 0u64;
+    let mut src_mask = 0u64;
+    let modes = [AddrMode::None, AddrMode::Short, AddrMode::Extended];
+    let mut d_i = 0;
+    while d_i < 3 {
+        let dst = modes[d_i];
+        let mut s_i = 0;
+        while s_i < 3 {
+            let src = modes[s_i];
+            let mut c_i = 0;
+            while c_i < 2 {
+                let comp = c_i != 0;
+                // Legacy 2003/2006 (is_2015 = false)
+                let (d_leg, s_leg) = match (dst, src) {
+                    (AddrMode::None, AddrMode::None) => (false, false),
+                    (AddrMode::None, _) => (false, true),
+                    (_, AddrMode::None) => (true, false),
+                    (_, _) => (true, !comp),
+                };
+                let idx_leg = pan_id_bit_index(false, dst, src, comp);
+                if d_leg {
+                    dst_mask |= 1u64 << idx_leg;
+                }
+                if s_leg {
+                    src_mask |= 1u64 << idx_leg;
+                }
+
+                // IEEE 802.15.4-2015 Table 7-2 (is_2015 = true)
+                let (d_15, s_15) = match (dst, src, comp) {
+                    (AddrMode::None, AddrMode::None, false) => (false, false),
+                    (AddrMode::None, AddrMode::None, true) => (true, false),
+                    (AddrMode::Short | AddrMode::Extended, AddrMode::None, false) => (true, false),
+                    (AddrMode::Short | AddrMode::Extended, AddrMode::None, true) => (false, false),
+                    (AddrMode::None, AddrMode::Short | AddrMode::Extended, false) => (false, true),
+                    (AddrMode::None, AddrMode::Short | AddrMode::Extended, true) => (false, false),
+                    (AddrMode::Extended, AddrMode::Extended, false) => (true, false),
+                    (AddrMode::Extended, AddrMode::Extended, true) => (false, false),
+                    (AddrMode::Short, AddrMode::Short, false)
+                    | (AddrMode::Short, AddrMode::Extended, false)
+                    | (AddrMode::Extended, AddrMode::Short, false) => (true, true),
+                    (AddrMode::Short, AddrMode::Short, true)
+                    | (AddrMode::Short, AddrMode::Extended, true)
+                    | (AddrMode::Extended, AddrMode::Short, true) => (true, false),
+                };
+                let idx_15 = pan_id_bit_index(true, dst, src, comp);
+                if d_15 {
+                    dst_mask |= 1u64 << idx_15;
+                }
+                if s_15 {
+                    src_mask |= 1u64 << idx_15;
+                }
+
+                c_i += 1;
+            }
+            s_i += 1;
+        }
+        d_i += 1;
+    }
+    (dst_mask, src_mask)
+}
+
+const PAN_ID_MASKS: (u64, u64) = build_pan_id_masks();
+const DST_PAN_MASK: u64 = PAN_ID_MASKS.0;
+const SRC_PAN_MASK: u64 = PAN_ID_MASKS.1;
+
 /// Determine `(dst_pan_present, src_pan_present)` according to IEEE 802.15.4-2015
 /// Table 7-2 (for `FrameVersion::Ieee2015`) or legacy 2003/2006 rules.
-#[inline]
+#[inline(always)]
 pub const fn pan_id_presence(fcf: &FrameControl) -> (bool, bool) {
-    match fcf.frame_version {
-        FrameVersion::Ieee2003 | FrameVersion::Ieee2006 => {
-            match (fcf.dst_addr_mode, fcf.src_addr_mode) {
-                (AddrMode::None, AddrMode::None) => (false, false),
-                (AddrMode::None, _) => (false, true),
-                (_, AddrMode::None) => (true, false),
-                (_, _) => (true, !fcf.pan_id_compression),
-            }
-        }
-        FrameVersion::Ieee2015 => {
-            match (fcf.dst_addr_mode, fcf.src_addr_mode, fcf.pan_id_compression) {
-                (AddrMode::None, AddrMode::None, false) => (false, false),
-                (AddrMode::None, AddrMode::None, true) => (true, false),
-                (AddrMode::Short | AddrMode::Extended, AddrMode::None, false) => (true, false),
-                (AddrMode::Short | AddrMode::Extended, AddrMode::None, true) => (false, false),
-                (AddrMode::None, AddrMode::Short | AddrMode::Extended, false) => (false, true),
-                (AddrMode::None, AddrMode::Short | AddrMode::Extended, true) => (false, false),
-                (AddrMode::Extended, AddrMode::Extended, false) => (true, false),
-                (AddrMode::Extended, AddrMode::Extended, true) => (false, false),
-                (AddrMode::Short, AddrMode::Short, false)
-                | (AddrMode::Short, AddrMode::Extended, false)
-                | (AddrMode::Extended, AddrMode::Short, false) => (true, true),
-                (AddrMode::Short, AddrMode::Short, true)
-                | (AddrMode::Short, AddrMode::Extended, true)
-                | (AddrMode::Extended, AddrMode::Short, true) => (true, false),
-            }
-        }
-    }
+    let idx = pan_id_bit_index(
+        matches!(fcf.frame_version, FrameVersion::Ieee2015),
+        fcf.dst_addr_mode,
+        fcf.src_addr_mode,
+        fcf.pan_id_compression,
+    );
+    (
+        ((DST_PAN_MASK >> idx) & 1) != 0,
+        ((SRC_PAN_MASK >> idx) & 1) != 0,
+    )
 }
 
 /// Compute the required `pan_id_compression` bit for a desired address & PAN ID presence.
@@ -320,6 +386,7 @@ pub enum KeyIdMode {
 }
 
 impl KeyIdMode {
+    #[inline(always)]
     pub const fn from_u8(v: u8) -> Result<Self, FrameError> {
         match v {
             0 => Ok(Self::Implicit),
@@ -341,6 +408,7 @@ pub enum KeyIdentifier {
 }
 
 impl KeyIdentifier {
+    #[inline(always)]
     pub const fn mode(&self) -> KeyIdMode {
         match self {
             Self::Implicit => KeyIdMode::Implicit,
@@ -350,6 +418,7 @@ impl KeyIdentifier {
         }
     }
 
+    #[inline(always)]
     pub const fn key_index(&self) -> Option<u8> {
         match self {
             Self::Implicit => None,
@@ -1014,13 +1083,30 @@ pub fn build_frame(frame: &FrameBuilder<'_>, out: &mut [u8]) -> Result<usize, Fr
 /// Build a 5-byte IEEE 802.15.4 Immediate Acknowledgment (Imm-Ack) frame with FCS.
 #[inline]
 pub fn build_imm_ack(seq: u8, frame_pending: bool) -> [u8; 5] {
-    let fcf0: u8 = (FrameType::Ack as u8) | ((frame_pending as u8) << 4);
-    let fcf1: u8 = 0x00;
-    let crc = crate::crc::crc16_ccitt_update(0x0000, fcf0);
-    let crc = crate::crc::crc16_ccitt_update(crc, fcf1);
-    let crc = crate::crc::crc16_ccitt_update(crc, seq);
+    const CRC_IMM_ACK_NO_FP: u16 = crate::crc::crc16_ccitt_update(
+        crate::crc::crc16_ccitt_update(0x0000, FrameType::Ack as u8),
+        0x00,
+    );
+    const CRC_IMM_ACK_FP: u16 = crate::crc::crc16_ccitt_update(
+        crate::crc::crc16_ccitt_update(0x0000, (FrameType::Ack as u8) | (1 << 4)),
+        0x00,
+    );
+    let (fcf0, prefix_crc) = if frame_pending {
+        ((FrameType::Ack as u8) | (1 << 4), CRC_IMM_ACK_FP)
+    } else {
+        (FrameType::Ack as u8, CRC_IMM_ACK_NO_FP)
+    };
+    let crc = crate::crc::crc16_ccitt_update(prefix_crc, seq);
     let fcs = crc.to_le_bytes();
-    [fcf0, fcf1, seq, fcs[0], fcs[1]]
+    [fcf0, 0x00, seq, fcs[0], fcs[1]]
+}
+
+/// Build a 5-byte IEEE 802.15.4 Immediate Acknowledgment (Imm-Ack) frame with
+/// zeroed 2-byte FCS placeholder, skipping software CRC when hardware FCS insertion is active.
+#[inline]
+pub fn build_imm_ack_no_fcs(seq: u8, frame_pending: bool) -> [u8; 5] {
+    let fcf0: u8 = (FrameType::Ack as u8) | ((frame_pending as u8) << 4);
+    [fcf0, 0x00, seq, 0x00, 0x00]
 }
 
 /// Optional security parameters for an IEEE 802.15.4-2015 Enhanced Acknowledgment.
@@ -1098,14 +1184,43 @@ pub fn build_enh_ack_with_cipher<S: Copy + Into<Option<u8>>>(
     build_enh_ack_with_backend(params, aes, out)
 }
 
+/// Cold-outlined fallback that expands `key` on demand so the ~192-byte expanded
+/// key schedule is not allocated on the ISR stack when a pre-expanded cipher is provided.
+#[cold]
+#[inline(never)]
+fn ccm_star_encrypt_from_key_cold<C: KeyedAes128Cipher>(
+    key: &[u8; 16],
+    nonce: &[u8; 13],
+    aad: &[u8],
+    payload: &mut [u8],
+    sec_level: SecurityLevel,
+    mic_out: &mut [u8],
+) -> Result<usize, CcmError> {
+    let tmp_cipher = C::from_key(key);
+    ccm_star_encrypt_with_backend(&tmp_cipher, nonce, aad, payload, sec_level, mic_out)
+}
+
 /// Build an IEEE 802.15.4-2015 Enhanced Acknowledgment (Enh-Ack) frame into `out`,
 /// optionally using any generic [`KeyedAes128Cipher`] backend (e.g. hardware AES accelerator).
 ///
 /// When `aes` is `Some` and `params.security` is `Some`, uses `aes` directly without
 /// re-expanding `sec.key`. When `aes` is `None`, expands `sec.key` on demand using `C::from_key`.
+#[inline]
 pub fn build_enh_ack_with_backend<S: Copy + Into<Option<u8>>, C: KeyedAes128Cipher>(
     params: &EnhAckParams<'_, S>,
     aes: Option<&C>,
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
+    build_enh_ack_with_backend_opt_fcs(params, aes, false, out)
+}
+
+/// Build an IEEE 802.15.4-2015 Enhanced Acknowledgment (Enh-Ack) frame into `out`,
+/// optionally using any generic [`KeyedAes128Cipher`] backend and optionally skipping
+/// software FCS computation (`skip_fcs = true` writes `[0x00, 0x00]` for hardware FCS).
+pub fn build_enh_ack_with_backend_opt_fcs<S: Copy + Into<Option<u8>>, C: KeyedAes128Cipher>(
+    params: &EnhAckParams<'_, S>,
+    aes: Option<&C>,
+    skip_fcs: bool,
     out: &mut [u8],
 ) -> Result<usize, FrameError> {
     let seq_num: Option<u8> = params.seq_num.into();
@@ -1243,9 +1358,8 @@ pub fn build_enh_ack_with_backend<S: Copy + Into<Option<u8>>, C: KeyedAes128Ciph
                 &mut after_payload[..mic_len],
             )?
         } else {
-            let tmp_cipher = C::from_key(&sec.key);
-            ccm_star_encrypt_with_backend(
-                &tmp_cipher,
+            ccm_star_encrypt_from_key_cold::<C>(
+                &sec.key,
                 &nonce,
                 aad_slice,
                 payload_slice,
@@ -1256,8 +1370,13 @@ pub fn build_enh_ack_with_backend<S: Copy + Into<Option<u8>>, C: KeyedAes128Ciph
         pos += written_mic;
     }
 
-    let fcs = ieee802154_fcs(&out[..pos]);
-    out[pos..pos + 2].copy_from_slice(&fcs.to_le_bytes());
+    if skip_fcs {
+        out[pos] = 0;
+        out[pos + 1] = 0;
+    } else {
+        let fcs = ieee802154_fcs(&out[..pos]);
+        out[pos..pos + 2].copy_from_slice(&fcs.to_le_bytes());
+    }
     pos += 2;
 
     Ok(pos)
@@ -2682,5 +2801,149 @@ mod tests {
         assert!(!parsed.has_payload_ies);
         assert_eq!(parsed.mhr_len, expected_mhr_len);
         assert_eq!(parsed.payload, &[0xDE, 0xAD, 0x01]);
+    }
+
+    #[test]
+    fn imm_ack_precomputed_crc_and_no_fcs_parity() {
+        for frame_pending in [false, true] {
+            for seq in 0u8..=255 {
+                let with_fcs = build_imm_ack(seq, frame_pending);
+                let expected_fcs = ieee802154_fcs(&with_fcs[..3]).to_le_bytes();
+                assert_eq!(&with_fcs[3..5], &expected_fcs);
+                assert!(verify_ieee802154_fcs(&with_fcs));
+
+                let no_fcs = build_imm_ack_no_fcs(seq, frame_pending);
+                assert_eq!(&no_fcs[..3], &with_fcs[..3]);
+                assert_eq!(&no_fcs[3..5], &[0x00, 0x00]);
+            }
+        }
+    }
+
+    #[test]
+    fn enh_ack_opt_fcs_and_cold_key_fallback_parity() {
+        let key = [0x5Au8; 16];
+        let aes = Aes128::new(&key);
+        let params = EnhAckParams {
+            seq_num: Some(0x33),
+            frame_pending: true,
+            dst_pan_id: Some(0x1234),
+            dst_addr: Addr::Short(0x5678),
+            csl_ie: Some(CslIe {
+                csl_phase: 0x0102,
+                csl_period: 0x0304,
+            }),
+            security: Some(EnhAckSecurity {
+                key,
+                source_ext_addr: 0x0102_0304_0506_0708,
+                aux_security: AuxSecurityHeader {
+                    sec_level: SecurityLevel::EncMic32,
+                    key_id: KeyIdentifier::KeyIndex(1),
+                    frame_counter: Some(0x0000_0042),
+                    asn_in_nonce: false,
+                },
+            }),
+            payload: &[],
+        };
+
+        let mut with_fcs_cached = [0u8; 64];
+        let len_cached =
+            build_enh_ack_with_backend(&params, Some(&aes), &mut with_fcs_cached).unwrap();
+
+        let mut with_fcs_cold = [0u8; 64];
+        let len_cold =
+            build_enh_ack_with_backend::<_, Aes128>(&params, None, &mut with_fcs_cold).unwrap();
+        assert_eq!(len_cached, len_cold);
+        assert_eq!(&with_fcs_cached[..len_cached], &with_fcs_cold[..len_cold]);
+
+        let mut no_fcs_cached = [0xFFu8; 64];
+        let len_no_fcs =
+            build_enh_ack_with_backend_opt_fcs(&params, Some(&aes), true, &mut no_fcs_cached)
+                .unwrap();
+        assert_eq!(len_no_fcs, len_cached);
+        assert_eq!(
+            &no_fcs_cached[..len_no_fcs - 2],
+            &with_fcs_cached[..len_cached - 2]
+        );
+        assert_eq!(&no_fcs_cached[len_no_fcs - 2..len_no_fcs], &[0x00, 0x00]);
+
+        let parsed = parse_frame_without_fcs_check(&no_fcs_cached[..len_no_fcs]).unwrap();
+        assert_eq!(parsed.prefix.seq_num, Some(0x33));
+        assert_eq!(parsed.fcs, 0x0000);
+        assert_eq!(parsed.mic.len(), 4);
+    }
+
+    #[test]
+    fn pan_id_presence_bitmask_exhaustive_parity() {
+        fn reference_pan_id_presence(fcf: &FrameControl) -> (bool, bool) {
+            match fcf.frame_version {
+                FrameVersion::Ieee2003 | FrameVersion::Ieee2006 => {
+                    match (fcf.dst_addr_mode, fcf.src_addr_mode) {
+                        (AddrMode::None, AddrMode::None) => (false, false),
+                        (AddrMode::None, _) => (false, true),
+                        (_, AddrMode::None) => (true, false),
+                        (_, _) => (true, !fcf.pan_id_compression),
+                    }
+                }
+                FrameVersion::Ieee2015 => {
+                    match (fcf.dst_addr_mode, fcf.src_addr_mode, fcf.pan_id_compression) {
+                        (AddrMode::None, AddrMode::None, false) => (false, false),
+                        (AddrMode::None, AddrMode::None, true) => (true, false),
+                        (AddrMode::Short | AddrMode::Extended, AddrMode::None, false) => {
+                            (true, false)
+                        }
+                        (AddrMode::Short | AddrMode::Extended, AddrMode::None, true) => {
+                            (false, false)
+                        }
+                        (AddrMode::None, AddrMode::Short | AddrMode::Extended, false) => {
+                            (false, true)
+                        }
+                        (AddrMode::None, AddrMode::Short | AddrMode::Extended, true) => {
+                            (false, false)
+                        }
+                        (AddrMode::Extended, AddrMode::Extended, false) => (true, false),
+                        (AddrMode::Extended, AddrMode::Extended, true) => (false, false),
+                        (AddrMode::Short, AddrMode::Short, false)
+                        | (AddrMode::Short, AddrMode::Extended, false)
+                        | (AddrMode::Extended, AddrMode::Short, false) => (true, true),
+                        (AddrMode::Short, AddrMode::Short, true)
+                        | (AddrMode::Short, AddrMode::Extended, true)
+                        | (AddrMode::Extended, AddrMode::Short, true) => (true, false),
+                    }
+                }
+            }
+        }
+
+        let versions = [
+            FrameVersion::Ieee2003,
+            FrameVersion::Ieee2006,
+            FrameVersion::Ieee2015,
+        ];
+        let modes = [AddrMode::None, AddrMode::Short, AddrMode::Extended];
+
+        for version in versions {
+            for dst in modes {
+                for src in modes {
+                    for comp in [false, true] {
+                        let fcf = FrameControl {
+                            frame_type: FrameType::Data,
+                            security_enabled: false,
+                            frame_pending: false,
+                            ack_request: false,
+                            pan_id_compression: comp,
+                            seq_num_suppression: false,
+                            ie_present: false,
+                            dst_addr_mode: dst,
+                            frame_version: version,
+                            src_addr_mode: src,
+                        };
+                        assert_eq!(
+                            pan_id_presence(&fcf),
+                            reference_pan_id_presence(&fcf),
+                            "mismatch for version={version:?}, dst={dst:?}, src={src:?}, comp={comp}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
