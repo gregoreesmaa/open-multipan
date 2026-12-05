@@ -36,47 +36,47 @@ if [[ -n "$LIVE_PCAP" ]]; then
         --entrypoint /bin/bash \
         -v "$(mpan_docker_path "$PCAP_DIR"):/data:ro" \
         "$ORACLE_IMAGE" \
-        -lc "
+        -lc '
 set -euo pipefail
-PCAP_PATH='/data/${PCAP_BASE}'
+PCAP_PATH="/data/$1"
 count_filter() {
-    local filter=\"\$1\"
+    local filter="$1"
     local out
-    if [[ -z \"\$filter\" ]]; then
-        out=\"\$(tshark -r \"\$PCAP_PATH\" -T fields -e frame.number)\"
+    if [[ -z "$filter" ]]; then
+        out="$(tshark -r "$PCAP_PATH" -T fields -e frame.number)"
     else
-        out=\"\$(tshark -r \"\$PCAP_PATH\" -Y \"\$filter\" -T fields -e frame.number)\"
+        out="$(tshark -r "$PCAP_PATH" -Y "$filter" -T fields -e frame.number)"
     fi
-    if [[ -z \"\$out\" ]]; then
+    if [[ -z "$out" ]]; then
         echo 0
     else
-        printf '%s\n' \"\$out\" | wc -l | tr -d ' '
+        printf "%s\n" "$out" | wc -l | tr -d " "
     fi
 }
-TOTAL_PKTS=\"\$(count_filter '')\"
-MALFORMED_PKTS=\"\$(count_filter '_ws.malformed')\"
-FCS_BAD_PKTS=\"\$(count_filter 'wpan.fcs.bad')\"
-echo '=== Live Bridge PCAP tshark Audit ==='
-echo \"PCAP:                      \$PCAP_PATH\"
-echo \"Total packets:             \$TOTAL_PKTS\"
-echo \"Malformed (_ws.malformed): \$MALFORMED_PKTS\"
-echo \"Bad FCS (wpan.fcs.bad):    \$FCS_BAD_PKTS\"
+TOTAL_PKTS="$(count_filter "")"
+MALFORMED_PKTS="$(count_filter "_ws.malformed")"
+FCS_BAD_PKTS="$(count_filter "wpan.fcs.bad")"
+echo "=== Live Bridge PCAP tshark Audit ==="
+echo "PCAP:                      $PCAP_PATH"
+echo "Total packets:             $TOTAL_PKTS"
+echo "Malformed (_ws.malformed): $MALFORMED_PKTS"
+echo "Bad FCS (wpan.fcs.bad):    $FCS_BAD_PKTS"
 FAIL=0
-if [[ \"\$TOTAL_PKTS\" -le 20 ]]; then
-    echo 'FAIL: expected total_pkts > 20' >&2
+if [[ "$TOTAL_PKTS" -le 20 ]]; then
+    echo "FAIL: expected total_pkts > 20" >&2
     FAIL=1
 fi
-if [[ \"\$MALFORMED_PKTS\" -ne 0 ]]; then
-    echo \"FAIL: found \$MALFORMED_PKTS malformed packets\" >&2
-    tshark -r \"\$PCAP_PATH\" -Y '_ws.malformed' >&2 || true
+if [[ "$MALFORMED_PKTS" -ne 0 ]]; then
+    echo "FAIL: found $MALFORMED_PKTS malformed packets" >&2
+    tshark -r "$PCAP_PATH" -Y "_ws.malformed" >&2 || true
     FAIL=1
 fi
-if [[ \"\$FCS_BAD_PKTS\" -ne 0 ]]; then
-    echo \"FAIL: found \$FCS_BAD_PKTS bad-FCS packets\" >&2
+if [[ "$FCS_BAD_PKTS" -ne 0 ]]; then
+    echo "FAIL: found $FCS_BAD_PKTS bad-FCS packets" >&2
     FAIL=1
 fi
-exit \"\$FAIL\"
-"
+exit "$FAIL"
+' _ "$PCAP_BASE"
     mpan_log "PASS: Live PCAP tshark audit succeeded (${ABS_PCAP})."
     exit 0
 fi

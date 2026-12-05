@@ -37,6 +37,15 @@
 /** Minimum lead time (us) required by RAIL for scheduled TX ramp-up. */
 #define RAIL_HAL_MIN_SCHEDULE_LEAD_US 30u
 
+#ifdef EFR32MG24_GSDK_PRESENT
+#ifndef RAIL_MAX_CSMA_EXPONENT
+#define RAIL_MAX_CSMA_EXPONENT 8u
+#endif
+#ifndef RAIL_MAX_LBT_TRIES
+#define RAIL_MAX_LBT_TRIES 15u
+#endif
+#endif
+
 static rail_hal_rx_callbacks_t g_callbacks;
 static uint8_t g_active_channel = 15u;
 static int8_t g_active_tx_power_dbm = 0;
@@ -101,8 +110,6 @@ static rail_hal_status_t load_tx_fifo(const uint8_t *frame, size_t len)
         return RAIL_HAL_ERR_FRAME_TOO_LONG;
     }
 
-    RAIL_ResetFifo(g_rail_handle, true, false);
-
     uint8_t phr = (uint8_t)len; /* IEEE 802.15.4 PHR = PSDU length incl. 2B FCS */
     size_t body_len = len - 2u; /* Hardware appends matching IEEE 802.15.4 FCS */
 
@@ -127,14 +134,14 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
     if ((events & RAIL_EVENT_TX_PACKET_SENT) != 0u) {
         if (g_ack_tx_in_flight) {
             g_ack_tx_in_flight = false;
-        } else {
+        } else if (g_host_tx_in_flight) {
             g_host_tx_in_flight = false;
             g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
         }
     } else if ((events & RAIL_EVENT_TX_CHANNEL_BUSY) != 0u) {
         if (g_ack_tx_in_flight) {
             g_ack_tx_in_flight = false;
-        } else {
+        } else if (g_host_tx_in_flight) {
             g_host_tx_in_flight = false;
             g_tx_poll_state = RAIL_HAL_TX_COMPLETE_CHANNEL_BUSY;
         }
@@ -144,7 +151,7 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
                           | RAIL_EVENT_TX_SCHEDULED_TX_MISSED)) != 0u) {
         if (g_ack_tx_in_flight) {
             g_ack_tx_in_flight = false;
-        } else {
+        } else if (g_host_tx_in_flight) {
             g_host_tx_in_flight = false;
             g_tx_poll_state = RAIL_HAL_TX_COMPLETE_FAULT;
         }
@@ -154,33 +161,38 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
     if ((events & RAIL_EVENT_RX_SYNC1_DETECT) != 0u) {
         g_rx_start_us = rail_hal_now_us();
         g_bcmatch_fired = false;
+        (void)RAIL_SetRxFifoThreshold(handle, RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u);
         if (g_callbacks.on_rx_frame_start != NULL) {
             g_callbacks.on_rx_frame_start(g_callbacks.ctx);
         }
     }
 
-    /* 3. BCMATCH pre-EOF trigger: peek PHR + MHR prefix while payload is still on air. */
-    if ((events & RAIL_EVENT_RX_FIFO_ALMOST_FULL) != 0u && !g_bcmatch_fired) {
-        g_bcmatch_fired = true;
-        uint16_t avail = RAIL_GetRxFifoBytesAvailable(handle);
-        if (avail >= 4u) {
-            uint16_t peek_len = avail > (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u)
-                ? (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u)
-                : avail;
-            uint16_t got = RAIL_PeekRxPacket(
-                handle,
-                RAIL_RX_PACKET_HANDLE_OLDEST,
-                g_rx_scratch,
-                peek_len,
-                0u);
-            if (got >= 4u && g_callbacks.on_header_prefix != NULL) {
-                uint8_t phr_psdu_len = g_rx_scratch[0] & 0x7Fu;
-                g_callbacks.on_header_prefix(
-                    g_callbacks.ctx,
-                    &g_rx_scratch[1],
-                    (size_t)(got - 1u),
-                    g_rx_start_us,
-                    phr_psdu_len);
+    /* 3. BCMATCH pre-EOF trigger: disarm level-triggered threshold immediately
+     *    to prevent ISR storm, then peek PHR + MHR prefix while payload is on air. */
+    if ((events & RAIL_EVENT_RX_FIFO_ALMOST_FULL) != 0u) {
+        (void)RAIL_SetRxFifoThreshold(handle, RAIL_FIFO_THRESHOLD_DISABLED);
+        if (!g_bcmatch_fired) {
+            g_bcmatch_fired = true;
+            uint16_t avail = RAIL_GetRxFifoBytesAvailable(handle);
+            if (avail >= 4u) {
+                uint16_t peek_len = avail > (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u)
+                    ? (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u)
+                    : avail;
+                uint16_t got = RAIL_PeekRxPacket(
+                    handle,
+                    RAIL_RX_PACKET_HANDLE_NEWEST,
+                    g_rx_scratch,
+                    peek_len,
+                    0u);
+                if (got >= 4u && g_callbacks.on_header_prefix != NULL) {
+                    uint8_t phr_psdu_len = g_rx_scratch[0] & 0x7Fu;
+                    g_callbacks.on_header_prefix(
+                        g_callbacks.ctx,
+                        &g_rx_scratch[1],
+                        (size_t)(got - 1u),
+                        g_rx_start_us,
+                        phr_psdu_len);
+                }
             }
         }
     }
@@ -203,19 +215,30 @@ static void rail_event_handler(RAIL_Handle_t handle, RAIL_Events_t events)
                 },
             };
             RAIL_Status_t det_st = RAIL_GetRxPacketDetailsAlt(handle, pkt_handle, &details);
+            if (det_st == RAIL_STATUS_NO_ERROR) {
+                details.timeReceived.totalPacketBytes = pkt_info.packetBytes;
+                det_st = RAIL_GetRxTimeFrameEndAlt(handle, &details);
+            }
             uint64_t rx_end_us = (det_st == RAIL_STATUS_NO_ERROR)
                 ? extend_historical_rail_time_us(details.timeReceived.packetTime)
                 : rail_hal_now_us();
 
-            /* Copy PHR + PSDU (packetBytes includes 1-byte PHR). */
+            /* Extract PHR + PSDU (packetBytes includes 1-byte PHR).
+             * Use zero-copy fast path when the packet is contiguous in RX FIFO. */
             uint16_t total = pkt_info.packetBytes;
             if (total >= 2u && total <= (RAIL_HAL_MAX_PSDU_LEN + 1u)) {
-                RAIL_CopyRxPacket(g_rx_scratch, &pkt_info);
+                const uint8_t *psdu_ptr;
+                if (pkt_info.firstPortionBytes == total && pkt_info.firstPortionData != NULL) {
+                    psdu_ptr = pkt_info.firstPortionData + 1u;
+                } else {
+                    RAIL_CopyRxPacket(g_rx_scratch, &pkt_info);
+                    psdu_ptr = &g_rx_scratch[1];
+                }
                 size_t psdu_len = (size_t)(total - 1u);
                 if (g_callbacks.on_frame_received != NULL) {
                     g_callbacks.on_frame_received(
                         g_callbacks.ctx,
-                        &g_rx_scratch[1],
+                        psdu_ptr,
                         psdu_len,
                         rx_end_us,
                         details.rssi,
@@ -428,6 +451,9 @@ rail_hal_status_t rail_hal_transmit_immediate(const uint8_t *frame, size_t len)
     if (!g_initialized) {
         return RAIL_HAL_ERR_RADIO_DISABLED;
     }
+    if (frame == NULL || len < 3u) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
     if (len > RAIL_HAL_MAX_PSDU_LEN) {
         return RAIL_HAL_ERR_FRAME_TOO_LONG;
     }
@@ -437,7 +463,7 @@ rail_hal_status_t rail_hal_transmit_immediate(const uint8_t *frame, size_t len)
     CORE_ENTER_ATOMIC();
     if (g_ack_tx_in_flight
         || g_host_tx_in_flight
-        || (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX_ACTIVE) != 0u) {
+        || (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX) != 0u) {
         CORE_EXIT_ATOMIC();
         return RAIL_HAL_ERR_RADIO_BUSY;
     }
@@ -473,6 +499,9 @@ static rail_hal_status_t start_scheduled_tx(
     if (!g_initialized) {
         return RAIL_HAL_ERR_RADIO_DISABLED;
     }
+    if (frame == NULL || len < 3u) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
     if (len > RAIL_HAL_MAX_PSDU_LEN) {
         return RAIL_HAL_ERR_FRAME_TOO_LONG;
     }
@@ -494,7 +523,7 @@ static rail_hal_status_t start_scheduled_tx(
     CORE_ENTER_ATOMIC();
     if (g_ack_tx_in_flight
         || g_host_tx_in_flight
-        || (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX_ACTIVE) != 0u) {
+        || (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX) != 0u) {
         CORE_EXIT_ATOMIC();
         return RAIL_HAL_ERR_RADIO_BUSY;
     }
@@ -551,6 +580,9 @@ rail_hal_status_t rail_hal_transmit_with_cca(
     if (!g_initialized) {
         return RAIL_HAL_ERR_RADIO_DISABLED;
     }
+    if (frame == NULL || len < 3u) {
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
     if (len > RAIL_HAL_MAX_PSDU_LEN) {
         return RAIL_HAL_ERR_FRAME_TOO_LONG;
     }
@@ -571,9 +603,26 @@ rail_hal_status_t rail_hal_transmit_with_cca(
 
 #ifdef EFR32MG24_GSDK_PRESENT
     RAIL_CsmaConfig_t rail_csma = RAIL_CSMA_CONFIG_802_15_4_2003_2p4_GHz_OQPSK_CSMA;
-    rail_csma.csmaMinBoExp = csma->min_be;
-    rail_csma.csmaMaxBoExp = csma->max_be;
-    rail_csma.csmaTries = (uint8_t)(csma->max_backoffs + 1u);
+    uint8_t max_be = csma->max_be;
+    if (max_be > RAIL_MAX_CSMA_EXPONENT) {
+        max_be = RAIL_MAX_CSMA_EXPONENT;
+    }
+    uint8_t min_be = csma->min_be;
+    if (min_be > max_be) {
+        min_be = max_be;
+    }
+    if (min_be == 0u && max_be > 0u) {
+        min_be = 1u;
+    }
+    uint16_t tries = (uint16_t)csma->max_backoffs + 1u;
+    if (tries < 1u) {
+        tries = 1u;
+    } else if (tries > RAIL_MAX_LBT_TRIES) {
+        tries = RAIL_MAX_LBT_TRIES;
+    }
+    rail_csma.csmaMinBoExp = min_be;
+    rail_csma.csmaMaxBoExp = max_be;
+    rail_csma.csmaTries = (uint8_t)tries;
     rail_csma.ccaThreshold = RAIL_HAL_CCA_THRESHOLD_DBM;
 
     RAIL_Status_t rst;
@@ -581,7 +630,7 @@ rail_hal_status_t rail_hal_transmit_with_cca(
     CORE_ENTER_ATOMIC();
     if (g_ack_tx_in_flight
         || g_host_tx_in_flight
-        || (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX_ACTIVE) != 0u) {
+        || (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX) != 0u) {
         CORE_EXIT_ATOMIC();
         return RAIL_HAL_ERR_RADIO_BUSY;
     }

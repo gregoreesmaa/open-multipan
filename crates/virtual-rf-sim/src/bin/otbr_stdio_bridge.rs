@@ -194,6 +194,7 @@ impl RfPeer {
 
     fn read_frames(&mut self, out: &mut Vec<RfPacket>) -> bool {
         let mut tmp = [0u8; 512];
+        let mut alive = true;
         for _ in 0..16 {
             let unread = self.rx_buf.len().saturating_sub(self.rx_off);
             let cap = RF_HUB_MAX_RX_BUF.saturating_sub(unread).min(tmp.len());
@@ -201,13 +202,19 @@ impl RfPeer {
                 break;
             }
             match self.stream.read(&mut tmp[..cap]) {
-                Ok(0) => return false,
+                Ok(0) => {
+                    alive = false;
+                    break;
+                }
                 Ok(n) => {
                     self.rx_buf.extend_from_slice(&tmp[..n]);
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return false,
+                Err(_) => {
+                    alive = false;
+                    break;
+                }
             }
         }
 
@@ -240,7 +247,7 @@ impl RfPeer {
             self.rx_buf.drain(..self.rx_off);
             self.rx_off = 0;
         }
-        true
+        alive
     }
 }
 
@@ -579,6 +586,7 @@ impl StdioBridgeState {
 
     fn set_sim_time_offset_us(&mut self, offset_us: u64) {
         self.sim_time_offset_us = offset_us;
+        self.medium.borrow_mut().advance_to(offset_us);
     }
 
     fn set_rf_clock_drift_ppm(&mut self, drift_ppm: i32) {
@@ -695,6 +703,8 @@ impl StdioBridgeState {
                 lqi: 0,
                 timestamp_us: 0,
                 rx_error: 0,
+                ack_key_id: 0,
+                ack_frame_counter: 0,
             };
             if let Ok(meta_len) = encode_stream_raw_rx(&[], &empty_ack, &mut resp[6..]) {
                 let end = 6 + meta_len;
@@ -735,6 +745,8 @@ impl StdioBridgeState {
             lqi: 255,
             timestamp_us: now_us,
             rx_error: 0,
+            ack_key_id: 0,
+            ack_frame_counter: 0,
         };
         if let Ok(meta_len) = encode_stream_raw_rx(ack_psdu, &meta, &mut buf[6..]) {
             let mut total = 6 + meta_len;
@@ -3102,6 +3114,63 @@ mod tests {
         assert_eq!(
             decode_spinel_frame(&replies[0]).unwrap().payload[0],
             SPINEL_STATUS_OK
+        );
+    }
+
+    #[test]
+    fn rf_peer_read_frames_drains_buffered_frame_before_returning_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let mut client = TcpStream::connect(addr).expect("connect client");
+        let (server_stream, _) = listener.accept().expect("accept peer");
+        let mut peer = RfPeer::new(server_stream).expect("peer init");
+
+        let psdu = [0x02u8, 0x00, 0x7A, 0x11, 0x22];
+        let mut wire = Vec::new();
+        encode_rf_frame(15, -55, &psdu, &mut wire);
+        client.write_all(&wire).expect("write frame");
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown write");
+        drop(client);
+
+        // Wait briefly so both the frame bytes and TCP FIN sit in the receive buffer
+        // before a single read_frames() call reads data and immediately sees EOF.
+        thread::sleep(Duration::from_millis(20));
+
+        let mut out = Vec::new();
+        let mut alive = true;
+        for _ in 0..50 {
+            alive = peer.read_frames(&mut out);
+            if !alive {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!alive, "read_frames must report peer closed (false) on EOF");
+        assert_eq!(
+            out.len(),
+            1,
+            "buffered RF frame must still be delivered on EOF"
+        );
+        assert_eq!(out[0].channel, 15);
+        assert_eq!(out[0].rssi, -55);
+        assert_eq!(out[0].as_slice(), &psdu);
+    }
+
+    #[test]
+    fn set_sim_time_offset_us_advances_medium_immediately() {
+        let mut state = StdioBridgeState::new(false);
+        let offset_us = 4_234_967_295u64;
+        state.set_sim_time_offset_us(offset_us);
+
+        assert!(
+            state.medium.borrow().now_us() >= offset_us,
+            "medium.now_us() must advance immediately to offset_us before any advance_clock_with_hub call"
+        );
+        assert!(
+            state.rcp.hal().now_us() >= offset_us,
+            "rcp.hal().now_us() must reflect offset_us immediately before any advance_clock_with_hub call"
         );
     }
 }

@@ -763,6 +763,12 @@ impl StormShaper {
             .position(|v| v.dst_addr == short_addr)
         {
             let pending = self.pending_verifications.swap_remove(pos);
+            if let Some(cnt) = pending.probe_aps_counter {
+                self.in_flight.remove(&(short_addr, cnt));
+                if self.in_flight.is_empty() {
+                    self.next_in_flight_timeout_us = u64::MAX;
+                }
+            }
             if !pending.probe_sent {
                 self.unsent_verifications = self.unsent_verifications.saturating_sub(1);
                 if self.unsent_verifications == 0 {
@@ -874,6 +880,14 @@ impl StormShaper {
             });
             if self.in_flight.is_empty() {
                 self.next_in_flight_timeout_us = u64::MAX;
+            }
+        }
+        if cluster_id == CLUSTER_ON_OFF && !self.pending_verifications.is_empty() {
+            let before = self.pending_verifications.len();
+            self.pending_verifications
+                .retain(|v| v.dst_addr != dst_addr);
+            if self.pending_verifications.len() != before {
+                self.refresh_verification_wakeup();
             }
         }
 

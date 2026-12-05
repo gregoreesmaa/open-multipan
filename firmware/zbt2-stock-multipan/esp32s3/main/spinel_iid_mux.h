@@ -104,6 +104,29 @@ spinel_hdlc_result_t spinel_hdlc_decoder_feed(
 );
 
 /*
+ * Callback invoked by spinel_hdlc_decoder_feed_buf() for each valid decoded
+ * HDLC-Lite frame. `frame` points directly into `dec->buf` (capacity
+ * SPINEL_HDLC_MAX_FRAME + SPINEL_HDLC_FCS_SIZE == 514 bytes), so in-place
+ * transforms such as spinel_mux_host_to_rcp() (including 2->3 byte Zigbee
+ * CMD_RESET expansion) and spinel_mux_rcp_to_host() are safe.
+ * The decoder's frame state is already reset before `on_frame` is invoked.
+ */
+typedef void (*spinel_hdlc_frame_cb_t)(uint8_t *frame, size_t len, void *ctx);
+
+/*
+ * Feed a buffer of bytes into the streaming HDLC-Lite decoder in a single
+ * tight loop, invoking `on_frame` zero-copy with `dec->buf` for each valid
+ * decoded payload (without the 2-byte FCS).
+ */
+void spinel_hdlc_decoder_feed_buf(
+    spinel_hdlc_decoder_t *dec,
+    const uint8_t *data,
+    size_t data_len,
+    spinel_hdlc_frame_cb_t on_frame,
+    void *ctx
+);
+
+/*
  * Encode a Spinel payload into an RFC 1662 HDLC-Lite frame:
  *   0x7E + escaped(payload) + escaped(fcs_lo) + escaped(fcs_hi) + 0x7E
  *

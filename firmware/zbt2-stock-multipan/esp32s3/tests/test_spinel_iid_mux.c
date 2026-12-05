@@ -1229,6 +1229,198 @@ static void test_in_place_short_frame_and_null_args(void)
     ASSERT_EQ_U(spinel_mux_build_reset_stack(0U, NULL, sizeof(enc)), 0U);
 }
 
+typedef struct {
+    uint8_t frames[8][SPINEL_HDLC_MAX_FRAME];
+    size_t lens[8];
+    size_t count;
+    int rewrite_zigbee_in_place;
+    int bad_state_seen;
+    spinel_hdlc_decoder_t *dec;
+} feed_buf_capture_t;
+
+static void feed_buf_capture_cb(uint8_t *frame, size_t len, void *ctx)
+{
+    feed_buf_capture_t *cap = (feed_buf_capture_t *)ctx;
+    if ((cap->dec != NULL) &&
+        ((cap->dec->len != 0U) || (cap->dec->state != SPINEL_HDLC_STATE_DATA))) {
+        cap->bad_state_seen = 1;
+    }
+
+    size_t out_len = len;
+    if (cap->rewrite_zigbee_in_place) {
+        out_len = spinel_mux_host_to_rcp(
+            SPINEL_MUX_IID_ZIGBEE, frame, len, frame, SPINEL_HDLC_MAX_FRAME
+        );
+    }
+
+    if (cap->count < 8U) {
+        if (out_len <= SPINEL_HDLC_MAX_FRAME) {
+            memcpy(cap->frames[cap->count], frame, out_len);
+        }
+        cap->lens[cap->count] = out_len;
+        cap->count++;
+    }
+}
+
+static void test_hdlc_feed_buf_chunked_zero_copy(void)
+{
+    /* 1) Multi-frame single chunk (including shared single 0x7E delimiter & all 5 special bytes) */
+    const uint8_t p1[] = {0x81, 0x02, SPINEL_HDLC_FLAG, SPINEL_HDLC_ESCAPE, SPINEL_HDLC_XON};
+    const uint8_t p2[] = {0x82, 0x06, SPINEL_HDLC_XOFF, SPINEL_HDLC_SPECIAL, 0xAA, 0x55};
+    const uint8_t p3[] = {0x83, 0x03, 0x01};
+    uint8_t e1[64], e2[64], e3[64];
+    size_t l1 = spinel_hdlc_encode(p1, sizeof(p1), e1, sizeof(e1));
+    size_t l2 = spinel_hdlc_encode(p2, sizeof(p2), e2, sizeof(e2));
+    size_t l3 = spinel_hdlc_encode(p3, sizeof(p3), e3, sizeof(e3));
+    ASSERT_TRUE((l1 > 0U) && (l2 > 0U) && (l3 > 0U));
+
+    uint8_t stream[256];
+    size_t pos = 0U;
+    memcpy(stream + pos, e1, l1);
+    pos += l1;
+    /* Back-to-back flags between e1 and e2 */
+    memcpy(stream + pos, e2, l2);
+    pos += l2;
+    /* Shared single 0x7E delimiter between e2 and e3 (skip e3 leading flag) */
+    memcpy(stream + pos, e3 + 1U, l3 - 1U);
+    pos += (l3 - 1U);
+
+    spinel_hdlc_decoder_t dec;
+    spinel_hdlc_decoder_init(&dec);
+    feed_buf_capture_t cap;
+    memset(&cap, 0, sizeof(cap));
+    cap.dec = &dec;
+
+    spinel_hdlc_decoder_feed_buf(&dec, stream, pos, feed_buf_capture_cb, &cap);
+    ASSERT_EQ_U(cap.bad_state_seen, 0U);
+    ASSERT_EQ_U(cap.count, 3U);
+    ASSERT_EQ_U(dec.frame_count, 3U);
+    ASSERT_EQ_U(cap.lens[0], sizeof(p1));
+    ASSERT_TRUE(memcmp(cap.frames[0], p1, sizeof(p1)) == 0);
+    ASSERT_EQ_U(cap.lens[1], sizeof(p2));
+    ASSERT_TRUE(memcmp(cap.frames[1], p2, sizeof(p2)) == 0);
+    ASSERT_EQ_U(cap.lens[2], sizeof(p3));
+    ASSERT_TRUE(memcmp(cap.frames[2], p3, sizeof(p3)) == 0);
+
+    /* 2) Split frames across odd chunk sizes (1, 2, 3 bytes - splits escape sequences & FCS) */
+    spinel_hdlc_decoder_init(&dec);
+    memset(&cap, 0, sizeof(cap));
+    cap.dec = &dec;
+    size_t off = 0U;
+    size_t step = 1U;
+    while (off < pos) {
+        size_t chunk = ((pos - off) < step) ? (pos - off) : step;
+        spinel_hdlc_decoder_feed_buf(&dec, stream + off, chunk, feed_buf_capture_cb, &cap);
+        off += chunk;
+        step = (step % 3U) + 1U;
+    }
+    ASSERT_EQ_U(cap.bad_state_seen, 0U);
+    ASSERT_EQ_U(cap.count, 3U);
+    ASSERT_EQ_U(dec.frame_count, 3U);
+    ASSERT_TRUE(memcmp(cap.frames[0], p1, sizeof(p1)) == 0);
+    ASSERT_TRUE(memcmp(cap.frames[1], p2, sizeof(p2)) == 0);
+    ASSERT_TRUE(memcmp(cap.frames[2], p3, sizeof(p3)) == 0);
+
+    /* 3) Double-escape abort + RFC 1662 abort + FCS error + recovery in a single chunk */
+    spinel_hdlc_decoder_init(&dec);
+    memset(&cap, 0, sizeof(cap));
+    cap.dec = &dec;
+    pos = 0U;
+    /* Double-escape 0x7D 0x7D + trailing garbage + 0x7E */
+    stream[pos++] = SPINEL_HDLC_FLAG;
+    stream[pos++] = 0x81U;
+    stream[pos++] = SPINEL_HDLC_ESCAPE;
+    stream[pos++] = SPINEL_HDLC_ESCAPE;
+    stream[pos++] = 0x41U;
+    stream[pos++] = SPINEL_HDLC_ESCAPE;
+    stream[pos++] = 0x42U;
+    stream[pos++] = SPINEL_HDLC_FLAG;
+    /* RFC 1662 abort 0x7D 0x7E */
+    stream[pos++] = 0x82U;
+    stream[pos++] = SPINEL_HDLC_ESCAPE;
+    stream[pos++] = SPINEL_HDLC_FLAG;
+    /* Short / bad FCS frame */
+    stream[pos++] = 0x81U;
+    stream[pos++] = 0x02U;
+    stream[pos++] = SPINEL_HDLC_FLAG;
+    /* Immediately followed by valid frame p1 (reusing previous 0x7E) */
+    memcpy(stream + pos, e1 + 1U, l1 - 1U);
+    pos += (l1 - 1U);
+
+    spinel_hdlc_decoder_feed_buf(&dec, stream, pos, feed_buf_capture_cb, &cap);
+    ASSERT_EQ_U(cap.count, 1U);
+    ASSERT_EQ_U(dec.frame_count, 1U);
+    ASSERT_EQ_U(dec.abort_count, 2U);
+    ASSERT_EQ_U(dec.fcs_error_count, 1U);
+    ASSERT_EQ_U(dec.overflow_count, 0U);
+    ASSERT_EQ_U(cap.lens[0], sizeof(p1));
+    ASSERT_TRUE(memcmp(cap.frames[0], p1, sizeof(p1)) == 0);
+
+    /* 4) Overflow (> 514 bytes) + recovery in a single chunk */
+    spinel_hdlc_decoder_init(&dec);
+    memset(&cap, 0, sizeof(cap));
+    cap.dec = &dec;
+    uint8_t ovf_stream[SPINEL_HDLC_MAX_FRAME + 128U];
+    size_t opos = 0U;
+    ovf_stream[opos++] = SPINEL_HDLC_FLAG;
+    for (size_t i = 0U; i < SPINEL_HDLC_MAX_FRAME + SPINEL_HDLC_FCS_SIZE + 5U; i++) {
+        ovf_stream[opos++] = 0x5AU;
+    }
+    ovf_stream[opos++] = SPINEL_HDLC_FLAG;
+    /* Immediately followed by valid frame p2 */
+    memcpy(ovf_stream + opos, e2 + 1U, l2 - 1U);
+    opos += (l2 - 1U);
+
+    spinel_hdlc_decoder_feed_buf(&dec, ovf_stream, opos, feed_buf_capture_cb, &cap);
+    ASSERT_EQ_U(dec.overflow_count, 1U);
+    ASSERT_EQ_U(dec.frame_count, 1U);
+    ASSERT_EQ_U(cap.count, 1U);
+    ASSERT_EQ_U(cap.lens[0], sizeof(p2));
+    ASSERT_TRUE(memcmp(cap.frames[0], p2, sizeof(p2)) == 0);
+
+    /* 5) In-place 2->3 byte Zigbee CMD_RESET expansion inside callback + next frame intact */
+    const uint8_t zb_bare_reset[] = {0x84, SPINEL_CMD_RESET};
+    const uint8_t zb_follow[] = {0x85, 0x02, 0x01, 0xCC};
+    uint8_t ez1[32], ez2[32];
+    size_t lz1 = spinel_hdlc_encode(zb_bare_reset, sizeof(zb_bare_reset), ez1, sizeof(ez1));
+    size_t lz2 = spinel_hdlc_encode(zb_follow, sizeof(zb_follow), ez2, sizeof(ez2));
+    ASSERT_TRUE((lz1 > 0U) && (lz2 > 0U));
+
+    pos = 0U;
+    memcpy(stream + pos, ez1, lz1);
+    pos += lz1;
+    memcpy(stream + pos, ez2 + 1U, lz2 - 1U);
+    pos += (lz2 - 1U);
+
+    spinel_hdlc_decoder_init(&dec);
+    memset(&cap, 0, sizeof(cap));
+    cap.dec = &dec;
+    cap.rewrite_zigbee_in_place = 1;
+
+    spinel_hdlc_decoder_feed_buf(&dec, stream, pos, feed_buf_capture_cb, &cap);
+    ASSERT_EQ_U(cap.bad_state_seen, 0U);
+    ASSERT_EQ_U(cap.count, 2U);
+    ASSERT_EQ_U(dec.frame_count, 2U);
+    /* First frame expanded in-place from 2 -> 3 bytes with IID 1 + RESET_STACK */
+    ASSERT_EQ_U(cap.lens[0], 3U);
+    ASSERT_EQ_U(cap.frames[0][0], 0x94U);
+    ASSERT_EQ_U(cap.frames[0][1], SPINEL_CMD_RESET);
+    ASSERT_EQ_U(cap.frames[0][2], SPINEL_RESET_STACK);
+    /* Second frame unaffected and stamped with IID 1 */
+    ASSERT_EQ_U(cap.lens[1], sizeof(zb_follow));
+    ASSERT_EQ_U(cap.frames[1][0], 0x95U);
+    ASSERT_EQ_U(cap.frames[1][1], 0x02U);
+    ASSERT_EQ_U(cap.frames[1][2], 0x01U);
+    ASSERT_EQ_U(cap.frames[1][3], 0xCCU);
+
+    /* 6) NULL / zero-length argument safety */
+    spinel_hdlc_decoder_feed_buf(NULL, stream, pos, feed_buf_capture_cb, &cap);
+    spinel_hdlc_decoder_feed_buf(&dec, NULL, pos, feed_buf_capture_cb, &cap);
+    spinel_hdlc_decoder_feed_buf(&dec, stream, 0U, feed_buf_capture_cb, &cap);
+    spinel_hdlc_decoder_feed_buf(&dec, e1, l1, NULL, NULL);
+    ASSERT_EQ_U(dec.frame_count, 3U);
+}
+
 static void test_cmd_mode_parser(void)
 {
     cmd_mode_parser_t p;
@@ -1308,6 +1500,7 @@ int main(void)
     RUN_TEST(test_hdlc_double_escape_abort_counter_separation);
     RUN_TEST(test_hdlc_fcs_error_and_overflow);
     RUN_TEST(test_hdlc_exact_512_roundtrip_and_513_rejection);
+    RUN_TEST(test_hdlc_feed_buf_chunked_zero_copy);
     RUN_TEST(test_insufficient_out_cap_across_all_apis);
     RUN_TEST(test_in_place_short_frame_and_null_args);
     RUN_TEST(test_host_to_rcp_iid_stamping);

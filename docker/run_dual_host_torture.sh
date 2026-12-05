@@ -69,7 +69,7 @@ while (( SECONDS < MISMATCH_DEADLINE )); do
         MISMATCH_DONE=1
         break
     fi
-    if docker logs "$ZOH_MISMATCH_CONT" 2>&1 | grep -q "ZOH_READY"; then
+    if docker logs "$ZOH_MISMATCH_CONT" 2>&1 | grep -F "ZOH_READY" >/dev/null; then
         mpan_die "ZoH unexpectedly reached ZOH_READY on mismatched channel 20!"
     fi
     sleep 0.5
@@ -81,7 +81,7 @@ MISMATCH_EXIT="$(docker inspect -f '{{.State.ExitCode}}' "$ZOH_MISMATCH_CONT")"
 if [[ "$MISMATCH_EXIT" -eq 0 ]]; then
     mpan_die "Expected non-zero exit code for mismatched ZoH channel 20, got 0"
 fi
-if docker logs "$ZOH_MISMATCH_CONT" 2>&1 | grep -q "ZOH_READY"; then
+if docker logs "$ZOH_MISMATCH_CONT" 2>&1 | grep -F "ZOH_READY" >/dev/null; then
     mpan_die "ZoH logged ZOH_READY despite channel mismatch"
 fi
 mpan_log "Step 1 OK: ZoH rejected channel 20 (exit=${MISMATCH_EXIT}); verifying OTBR leader intact..."

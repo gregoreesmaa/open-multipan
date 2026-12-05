@@ -671,3 +671,148 @@ fn dual_core_asymmetric_zigbee_rx_stall_and_hot_recovery() {
     assert_eq!(observed_zigbee_soft_resets.load(Ordering::Acquire), 1);
     assert_eq!(phase2_zigbee_received, PHASE2_ZIGBEE);
 }
+
+/// Regression test for the dual-core TOCTOU race between `pending_soft_reset`
+/// and `host_tx_consumers` popping in `RadioCoreHalf::poll_radio_tx_frame` and
+/// `RadioCoreHalf::poll_radio_tx_hdlc`, exercised on a tight 32-byte ring
+/// (`DualCdcBridge<32, 32, 32>`) so `flush_to` wraparound is heavily stressed.
+#[test]
+fn soft_reset_toctou_ordering_and_tight_ring_wraparound() {
+    fn run_mode(use_hdlc: bool) {
+        const EPOCHS: u32 = 4_000;
+        let mut bridge: DualCdcBridge<32, 32, 32> = DualCdcBridge::new();
+        let (mut usb, mut radio) = bridge.split();
+
+        let radio_completed_epoch = AtomicU64::new(0);
+        let port = HostPort::Thread;
+        let expected_reset = port.soft_reset_frame();
+
+        let (usb_telem, radio_telem) = thread::scope(|s| {
+            let radio_handle = s.spawn(|| {
+                let mut frame_buf = [0u8; 32];
+                let mut wire_buf = [0u8; 80];
+                let mut hdlc_dec: HdlcDecoder<32> = HdlcDecoder::new();
+                let mut observed_epoch = 0u32;
+                let mut saw_soft_reset = false;
+
+                let handle_frame = |rx_port: HostPort,
+                                    frame: &[u8],
+                                    observed_epoch: &mut u32,
+                                    saw_soft_reset: &mut bool| {
+                    assert_eq!(rx_port, port);
+                    if frame == expected_reset {
+                        assert!(
+                            !*saw_soft_reset,
+                            "duplicate SoftResetIid before post-reconnect frame (epoch={}, hdlc={use_hdlc})",
+                            *observed_epoch
+                        );
+                        *saw_soft_reset = true;
+                        return;
+                    }
+
+                    assert_eq!(frame.len(), 6, "unexpected frame len: {frame:?}");
+                    assert_eq!(frame[1], 0x06, "unexpected spinel cmd: {frame:?}");
+                    let seq = u32::from_le_bytes([frame[2], frame[3], frame[4], frame[5]]);
+                    if seq == 0 {
+                        // Pre-disconnect frame: legal ONLY before SoftResetIid is emitted.
+                        assert!(
+                            !*saw_soft_reset,
+                            "stale pre-disconnect frame leaked after SoftResetIid (epoch={}, hdlc={use_hdlc})",
+                            *observed_epoch
+                        );
+                    } else {
+                        assert_eq!(
+                            seq,
+                            *observed_epoch + 1,
+                            "post-reconnect frame lost or reordered (hdlc={use_hdlc})"
+                        );
+                        assert!(
+                            *saw_soft_reset,
+                            "post-reconnect frame epoch={seq} delivered BEFORE SoftResetIid (TOCTOU race, hdlc={use_hdlc})"
+                        );
+                        *saw_soft_reset = false;
+                        *observed_epoch = seq;
+                        radio_completed_epoch.store(u64::from(seq), Ordering::Release);
+                    }
+                };
+
+                while observed_epoch < EPOCHS {
+                    if use_hdlc {
+                        match radio.poll_radio_tx_hdlc(&mut wire_buf) {
+                            Ok(Some((rx_port, n))) => {
+                                let mut decoded_any = false;
+                                hdlc_dec.feed_slice(&wire_buf[..n], |res| {
+                                    let frame = res.expect("valid radio TX HDLC frame");
+                                    decoded_any = true;
+                                    handle_frame(
+                                        rx_port,
+                                        frame,
+                                        &mut observed_epoch,
+                                        &mut saw_soft_reset,
+                                    );
+                                });
+                                assert!(decoded_any);
+                            }
+                            Ok(None) => core::hint::spin_loop(),
+                            Err(e) => panic!("unexpected poll_radio_tx_hdlc error: {e:?}"),
+                        }
+                    } else {
+                        match radio.poll_radio_tx_frame(&mut frame_buf) {
+                            Ok(Some((rx_port, n))) => {
+                                handle_frame(
+                                    rx_port,
+                                    &frame_buf[..n],
+                                    &mut observed_epoch,
+                                    &mut saw_soft_reset,
+                                );
+                            }
+                            Ok(None) => core::hint::spin_loop(),
+                            Err(e) => panic!("unexpected poll_radio_tx_frame error: {e:?}"),
+                        }
+                    }
+                }
+
+                *radio.telemetry()
+            });
+
+            // Core 0: race disconnect + immediate post-reconnect frame against Core 1's tight poll loop.
+            let mut wire_buf = [0u8; 32];
+            let pre_payload = [0x81u8, 0x06, 0x00, 0x00, 0x00, 0x00];
+            let pre_wlen = HdlcEncoder::encode(&pre_payload, &mut wire_buf).unwrap();
+            let mut pre_wire = [0u8; 32];
+            pre_wire[..pre_wlen].copy_from_slice(&wire_buf[..pre_wlen]);
+
+            for epoch in 1..=EPOCHS {
+                while radio_completed_epoch.load(Ordering::Acquire) < u64::from(epoch - 1) {
+                    core::hint::spin_loop();
+                }
+
+                // Alternate between empty-ring TOCTOU race and pre-disconnect-frame flush + wraparound.
+                if epoch % 2 == 0 {
+                    assert_eq!(usb.feed_host_bytes(port, &pre_wire[..pre_wlen]), 1);
+                }
+
+                // Disconnect and immediately push post-reconnect frame back-to-back.
+                usb.on_host_disconnect(port);
+                let mut post_payload = [0x81u8, 0x06, 0, 0, 0, 0];
+                post_payload[2..6].copy_from_slice(&epoch.to_le_bytes());
+                let post_wlen = HdlcEncoder::encode(&post_payload, &mut wire_buf).unwrap();
+                assert_eq!(usb.feed_host_bytes(port, &wire_buf[..post_wlen]), 1);
+            }
+
+            let usb_telem = *usb.telemetry();
+            let radio_telem = radio_handle.join().expect("radio thread panicked");
+            (usb_telem, radio_telem)
+        });
+
+        assert_eq!(usb_telem.port(port).tx_drops, 0);
+        assert_eq!(usb_telem.port(port).soft_resets_injected, u64::from(EPOCHS));
+        assert!(
+            radio_telem.port(port).frames_tx >= u64::from(EPOCHS) * 2,
+            "expected at least SoftResetIid + post-reconnect frame per epoch"
+        );
+    }
+
+    run_mode(false);
+    run_mode(true);
+}

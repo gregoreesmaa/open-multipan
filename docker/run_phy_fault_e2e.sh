@@ -48,6 +48,7 @@ mpan_otctl "$SED_CONT" ifconfig up >/dev/null
 mpan_otctl "$SED_CONT" thread start >/dev/null
 mpan_wait_ot_state "$SED_CONT" "child" 25 || mpan_die "SED did not attach under PHY faults"
 
+mpan_cleanup_containers "$ZOH_CONT"
 docker run -d \
     --name "$ZOH_CONT" \
     --network "$NET" \

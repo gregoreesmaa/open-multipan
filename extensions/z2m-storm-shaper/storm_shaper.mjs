@@ -17,6 +17,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     retryDelayMs: 150,
     maxRetries: 2,
     requireFullGroupMatch: false,
+    groupCacheTtlMs: 5000,
 });
 
 const NOOP_LOGGER = Object.freeze({
@@ -273,21 +274,27 @@ export class StormShaperCore {
 
             for (const targetState of /** @type {const} */ (['ON', 'OFF'])) {
                 if (this._stopped) return;
-                const entries = byPolarity[targetState].filter(
-                    (entry) => this._getEpoch(entry.deviceId) === entry.epoch,
-                );
+                const entries = [];
+                const supersededEntries = [];
+                for (const entry of byPolarity[targetState]) {
+                    if (this._getEpoch(entry.deviceId) === entry.epoch) {
+                        entries.push(entry);
+                    } else {
+                        supersededEntries.push(entry);
+                    }
+                }
                 if (entries.length === 0) continue;
 
                 const oppositeState = targetState === 'ON' ? 'OFF' : 'ON';
-                const oppositeEntries = byPolarity[oppositeState];
+                const conflictingEntries = [...byPolarity[oppositeState], ...supersededEntries];
                 /** @type {Set<string> | null} */
                 let excludedGroups = null;
-                if (oppositeEntries.length > 0) {
+                if (conflictingEntries.length > 0) {
                     excludedGroups = new Set();
-                    const oppositeIds = new Set();
-                    for (const opp of oppositeEntries) {
-                        oppositeIds.add(opp.deviceId);
-                        for (const g of opp.groupIds) {
+                    const conflictingIds = new Set();
+                    for (const conflict of conflictingEntries) {
+                        conflictingIds.add(conflict.deviceId);
+                        for (const g of conflict.groupIds) {
                             excludedGroups.add(g);
                         }
                     }
@@ -302,7 +309,7 @@ export class StormShaperCore {
                         }
                         for (const g of candidateGroups) {
                             const members = this.transport.getGroupMembers(g);
-                            if (Array.isArray(members) && members.some((id) => oppositeIds.has(id))) {
+                            if (Array.isArray(members) && members.some((id) => conflictingIds.has(id))) {
                                 excludedGroups.add(g);
                             }
                         }
@@ -573,17 +580,21 @@ export class StormShaperExtension {
         );
 
         this._boundOnMQTTMessage = (data) => this._onMQTTMessage(data);
+        this._boundInvalidateTopologyCache = () => this._invalidateTopologyCache();
         this._originalEmitMQTTMessage = null;
         this._wrappedEmitMQTTMessage = null;
         this._hadOwnEmitMQTTMessage = false;
         this._started = false;
         this._baseTopic = this._getBaseTopic();
         this._baseTopicPrefix = `${this._baseTopic}/`;
+        /** @type {{ builtAt: number, deviceGroupsByIeee: Map<string, string[]>, deviceGroupsByName: Map<string, string[]>, groupMembersByName: Map<string, string[]> } | null} */
+        this._topologyCache = null;
     }
 
     async start() {
         if (this._started) return;
         this._started = true;
+        this._invalidateTopologyCache();
         this.core.start();
         this._baseTopic = this._getBaseTopic();
         this._baseTopicPrefix = `${this._baseTopic}/`;
@@ -593,6 +604,16 @@ export class StormShaperExtension {
             `verifyDelay=${this.core.config.verifyDelayMs}ms, stagger=${this.core.config.staggerMs}ms, ` +
             `maxRetries=${this.core.config.maxRetries})`,
         );
+
+        if (typeof this.eventBus?.onGroupMembersChanged === 'function') {
+            this.eventBus.onGroupMembersChanged(this, this._boundInvalidateTopologyCache);
+        }
+        if (typeof this.eventBus?.onEntityRenamed === 'function') {
+            this.eventBus.onEntityRenamed(this, this._boundInvalidateTopologyCache);
+        }
+        if (typeof this.eventBus?.onDeviceRemoved === 'function') {
+            this.eventBus.onDeviceRemoved(this, this._boundInvalidateTopologyCache);
+        }
 
         if (typeof this.eventBus?.emitMQTTMessage === 'function') {
             const originalEmit = this.eventBus.emitMQTTMessage;
@@ -626,6 +647,7 @@ export class StormShaperExtension {
     }
 
     async stop() {
+        this._invalidateTopologyCache();
         if (!this._started) {
             this.core.stop();
             return;
@@ -659,7 +681,6 @@ export class StormShaperExtension {
     _onMQTTMessage(data) {
         if (!data || typeof data.topic !== 'string') return false;
         const topic = data.topic;
-        if (!topic.endsWith('/set') && !topic.includes('/set/')) return false;
 
         const baseTopic = this._getBaseTopic();
         if (baseTopic !== this._baseTopic) {
@@ -670,7 +691,18 @@ export class StormShaperExtension {
         if (!topic.startsWith(prefix)) return false;
 
         const relative = topic.slice(prefix.length);
-        if (relative.startsWith('bridge/')) return false;
+        if (relative.startsWith('bridge/')) {
+            if (
+                relative.startsWith('bridge/request/group/') ||
+                relative === 'bridge/request/device/rename' ||
+                relative === 'bridge/request/device/remove'
+            ) {
+                this._invalidateTopologyCache();
+            }
+            return false;
+        }
+
+        if (!relative.endsWith('/set') && !relative.includes('/set/')) return false;
 
         let entityName = null;
         let payload = null;
@@ -784,8 +816,113 @@ export class StormShaperExtension {
         throw new Error(`No genOnOff endpoint found for "${deviceId}"`);
     }
 
+    _invalidateTopologyCache() {
+        this._topologyCache = null;
+    }
+
+    _getTopologyCache() {
+        const ttl = this.core.config.groupCacheTtlMs;
+        if (!(typeof ttl === 'number' && ttl > 0)) {
+            return null;
+        }
+
+        const now = Date.now();
+        if (this._topologyCache && (now - this._topologyCache.builtAt) < ttl) {
+            return this._topologyCache;
+        }
+
+        const deviceGroupsByIeee = new Map();
+        const deviceGroupsByName = new Map();
+        const groupMembersByName = new Map();
+
+        const iter = typeof this.zigbee?.groupsIterator === 'function'
+            ? this.zigbee.groupsIterator()
+            : (this.zigbee?.groups?.() ?? []);
+
+        for (const group of iter) {
+            const groupName = group?.name;
+            if (!groupName) continue;
+
+            const members = group?.zh?.members ?? group?.members;
+            if (!Array.isArray(members)) continue;
+
+            const memberNames = [];
+            for (const m of members) {
+                const memberIeee = m?.getDevice?.()?.ieeeAddr ?? m?.deviceIeeeAddress ?? m?.ieeeAddr;
+                let resolvedName = null;
+                if (memberIeee && typeof this.zigbee?.resolveEntity === 'function') {
+                    const dev = this.zigbee.resolveEntity(memberIeee);
+                    if (dev?.name) {
+                        resolvedName = dev.name;
+                    }
+                }
+                const memberName = resolvedName ?? m?.name ?? null;
+
+                if (memberIeee) {
+                    let groups = deviceGroupsByIeee.get(memberIeee);
+                    if (!groups) {
+                        groups = [];
+                        deviceGroupsByIeee.set(memberIeee, groups);
+                    }
+                    if (!groups.includes(groupName)) {
+                        groups.push(groupName);
+                    }
+                }
+
+                if (memberName) {
+                    if (!memberNames.includes(memberName)) {
+                        memberNames.push(memberName);
+                    }
+                    let groups = deviceGroupsByName.get(memberName);
+                    if (!groups) {
+                        groups = [];
+                        deviceGroupsByName.set(memberName, groups);
+                    }
+                    if (!groups.includes(groupName)) {
+                        groups.push(groupName);
+                    }
+                }
+
+                if (m?.name && m.name !== memberName) {
+                    let groups = deviceGroupsByName.get(m.name);
+                    if (!groups) {
+                        groups = [];
+                        deviceGroupsByName.set(m.name, groups);
+                    }
+                    if (!groups.includes(groupName)) {
+                        groups.push(groupName);
+                    }
+                }
+            }
+
+            groupMembersByName.set(groupName, memberNames);
+        }
+
+        this._topologyCache = {
+            builtAt: now,
+            deviceGroupsByIeee,
+            deviceGroupsByName,
+            groupMembersByName,
+        };
+        return this._topologyCache;
+    }
+
     _getDeviceGroups(deviceId, entity) {
         const ieeeAddr = entity?.ieeeAddr ?? entity?.zh?.ieeeAddr;
+        const cache = this._getTopologyCache();
+        if (cache) {
+            const byIeee = ieeeAddr ? cache.deviceGroupsByIeee.get(ieeeAddr) : undefined;
+            const byName = deviceId ? cache.deviceGroupsByName.get(deviceId) : undefined;
+            if (byIeee && byName) {
+                const merged = new Set(byIeee);
+                for (const g of byName) merged.add(g);
+                return [...merged];
+            }
+            if (byIeee) return [...byIeee];
+            if (byName) return [...byName];
+            return [];
+        }
+
         const groups = [];
         const iter = typeof this.zigbee?.groupsIterator === 'function'
             ? this.zigbee.groupsIterator()
@@ -806,6 +943,11 @@ export class StormShaperExtension {
     }
 
     _getGroupMembers(groupId) {
+        const cache = this._getTopologyCache();
+        if (cache && cache.groupMembersByName.has(groupId)) {
+            return [...cache.groupMembersByName.get(groupId)];
+        }
+
         const group = this.zigbee?.resolveEntity?.(groupId);
         if (!group) return undefined;
         const members = group?.zh?.members ?? group?.members;

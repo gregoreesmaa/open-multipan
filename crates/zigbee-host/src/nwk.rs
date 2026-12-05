@@ -1014,6 +1014,9 @@ pub fn parse_zigbee_beacon_payload(bytes: &[u8]) -> Result<ZigbeeBeaconPayload, 
     if bytes.len() < 15 {
         return Err(NwkError::TooShort);
     }
+    if bytes[0] != 0x00 {
+        return Err(NwkError::UnsupportedProtocolVersion(bytes[0]));
+    }
     let stack_profile = bytes[1] & 0x0F;
     let protocol_version = (bytes[1] >> 4) & 0x0F;
     let router_capacity = (bytes[2] & (1 << 2)) != 0;

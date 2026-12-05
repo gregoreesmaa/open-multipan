@@ -48,18 +48,40 @@ static int mock_start_tx_calls = 0;
 static int mock_start_sched_tx_calls = 0;
 static int mock_start_csma_tx_calls = 0;
 static int mock_start_sched_csma_tx_calls = 0;
+static RAIL_CsmaConfig_t mock_last_csma_cfg;
+
+static int mock_set_rx_fifo_threshold_calls = 0;
+static uint16_t mock_set_rx_fifo_threshold_last = 0u;
+
+static uint16_t mock_rx_fifo_avail = 0u;
+static int mock_peek_rx_packet_calls = 0;
+static RAIL_RxPacketHandle_t mock_peek_rx_packet_last_handle = RAIL_RX_PACKET_HANDLE_INVALID;
+static uint8_t mock_peek_buf[32];
+static uint16_t mock_peek_len = 0u;
 
 static int mock_get_rx_packet_info_calls = 0;
 static RAIL_RxPacketHandle_t mock_get_rx_packet_info_last_handle = RAIL_RX_PACKET_HANDLE_INVALID;
+static int mock_get_rx_time_frame_end_calls = 0;
+static uint16_t mock_get_rx_time_frame_end_last_total_bytes = 0u;
+static uint32_t mock_rx_time_frame_end_offset_us = 320u;
+static RAIL_Status_t mock_rx_time_frame_end_ret = RAIL_STATUS_NO_ERROR;
+static int mock_copy_rx_packet_calls = 0;
 static int mock_release_rx_packet_calls = 0;
 
-static uint8_t mock_rx_pkt_buf[16];
+static uint8_t mock_rx_pkt_buf[32];
 static uint16_t mock_rx_pkt_len = 0u;
+static uint16_t mock_rx_pkt_first_portion = 0u; /* 0 = contiguous (equal to mock_rx_pkt_len) */
 static RAIL_RxPacketStatus_t mock_rx_pkt_status = RAIL_RX_PACKET_READY_SUCCESS;
+
+static int cb_header_prefix_calls = 0;
+static uint8_t cb_header_prefix_last[32];
+static size_t cb_header_prefix_last_len = 0u;
+static uint8_t cb_header_prefix_last_phr = 0u;
 
 static int cb_rx_received_calls = 0;
 static uint8_t cb_rx_last_psdu[128];
 static size_t cb_rx_last_len = 0u;
+static uint64_t cb_rx_last_end_us = 0u;
 static int cb_rx_abort_calls = 0;
 
 static void reset_mocks(void)
@@ -67,7 +89,7 @@ static void reset_mocks(void)
     mock_atomic_depth = 0;
     mock_registered_cb = NULL;
     mock_time_us = 10000u;
-    mock_radio_state = RAIL_RF_STATE_RX;
+    mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
 
     mock_config_tx_power_calls = 0;
     mock_config_tx_power_last_cfg = NULL;
@@ -83,18 +105,40 @@ static void reset_mocks(void)
     mock_start_sched_tx_calls = 0;
     mock_start_csma_tx_calls = 0;
     mock_start_sched_csma_tx_calls = 0;
+    memset(&mock_last_csma_cfg, 0, sizeof(mock_last_csma_cfg));
+
+    mock_set_rx_fifo_threshold_calls = 0;
+    mock_set_rx_fifo_threshold_last = 0u;
+
+    mock_rx_fifo_avail = 0u;
+    mock_peek_rx_packet_calls = 0;
+    mock_peek_rx_packet_last_handle = RAIL_RX_PACKET_HANDLE_INVALID;
+    memset(mock_peek_buf, 0, sizeof(mock_peek_buf));
+    mock_peek_len = 0u;
 
     mock_get_rx_packet_info_calls = 0;
     mock_get_rx_packet_info_last_handle = RAIL_RX_PACKET_HANDLE_INVALID;
+    mock_get_rx_time_frame_end_calls = 0;
+    mock_get_rx_time_frame_end_last_total_bytes = 0u;
+    mock_rx_time_frame_end_offset_us = 320u;
+    mock_rx_time_frame_end_ret = RAIL_STATUS_NO_ERROR;
+    mock_copy_rx_packet_calls = 0;
     mock_release_rx_packet_calls = 0;
 
     memset(mock_rx_pkt_buf, 0, sizeof(mock_rx_pkt_buf));
     mock_rx_pkt_len = 0u;
+    mock_rx_pkt_first_portion = 0u;
     mock_rx_pkt_status = RAIL_RX_PACKET_READY_SUCCESS;
+
+    cb_header_prefix_calls = 0;
+    memset(cb_header_prefix_last, 0, sizeof(cb_header_prefix_last));
+    cb_header_prefix_last_len = 0u;
+    cb_header_prefix_last_phr = 0u;
 
     cb_rx_received_calls = 0;
     memset(cb_rx_last_psdu, 0, sizeof(cb_rx_last_psdu));
     cb_rx_last_len = 0u;
+    cb_rx_last_end_us = 0u;
     cb_rx_abort_calls = 0;
 }
 
@@ -169,6 +213,8 @@ RAIL_Status_t RAIL_ConfigRxOptions(RAIL_Handle_t handle, RAIL_RxOptions_t mask, 
 uint16_t RAIL_SetRxFifoThreshold(RAIL_Handle_t handle, uint16_t threshold)
 {
     (void)handle;
+    mock_set_rx_fifo_threshold_calls++;
+    mock_set_rx_fifo_threshold_last = threshold;
     return threshold;
 }
 
@@ -259,8 +305,10 @@ RAIL_Status_t RAIL_StartCcaCsmaTx(
     (void)handle;
     (void)channel;
     (void)options;
-    (void)csmaConfig;
     (void)schedulerInfo;
+    if (csmaConfig != NULL) {
+        mock_last_csma_cfg = *csmaConfig;
+    }
     mock_start_csma_tx_calls++;
     return RAIL_STATUS_NO_ERROR;
 }
@@ -277,8 +325,10 @@ RAIL_Status_t RAIL_StartScheduledCcaCsmaTx(
     (void)channel;
     (void)options;
     (void)scheduleTxConfig;
-    (void)csmaConfig;
     (void)schedulerInfo;
+    if (csmaConfig != NULL) {
+        mock_last_csma_cfg = *csmaConfig;
+    }
     mock_start_sched_csma_tx_calls++;
     return RAIL_STATUS_NO_ERROR;
 }
@@ -286,7 +336,7 @@ RAIL_Status_t RAIL_StartScheduledCcaCsmaTx(
 uint16_t RAIL_GetRxFifoBytesAvailable(RAIL_Handle_t handle)
 {
     (void)handle;
-    return 0u;
+    return mock_rx_fifo_avail;
 }
 
 uint16_t RAIL_PeekRxPacket(
@@ -297,11 +347,15 @@ uint16_t RAIL_PeekRxPacket(
     uint16_t offset)
 {
     (void)handle;
-    (void)packetHandle;
-    (void)pDst;
-    (void)len;
-    (void)offset;
-    return 0u;
+    mock_peek_rx_packet_calls++;
+    mock_peek_rx_packet_last_handle = packetHandle;
+    if (mock_peek_len == 0u || offset >= mock_peek_len) {
+        return 0u;
+    }
+    uint16_t avail = (uint16_t)(mock_peek_len - offset);
+    uint16_t copy_len = (len < avail) ? len : avail;
+    memcpy(pDst, mock_peek_buf + offset, copy_len);
+    return copy_len;
 }
 
 RAIL_RxPacketHandle_t RAIL_GetRxPacketInfo(
@@ -317,9 +371,15 @@ RAIL_RxPacketHandle_t RAIL_GetRxPacketInfo(
     }
     pPacketInfo->packetStatus = mock_rx_pkt_status;
     pPacketInfo->packetBytes = mock_rx_pkt_len;
-    pPacketInfo->firstPortionBytes = mock_rx_pkt_len;
-    pPacketInfo->firstPortionData = mock_rx_pkt_buf;
-    pPacketInfo->lastPortionData = NULL;
+    if (mock_rx_pkt_first_portion > 0u && mock_rx_pkt_first_portion < mock_rx_pkt_len) {
+        pPacketInfo->firstPortionBytes = mock_rx_pkt_first_portion;
+        pPacketInfo->firstPortionData = mock_rx_pkt_buf;
+        pPacketInfo->lastPortionData = mock_rx_pkt_buf + mock_rx_pkt_first_portion;
+    } else {
+        pPacketInfo->firstPortionBytes = mock_rx_pkt_len;
+        pPacketInfo->firstPortionData = mock_rx_pkt_buf;
+        pPacketInfo->lastPortionData = NULL;
+    }
     return (RAIL_RxPacketHandle_t)0x1234u;
 }
 
@@ -330,15 +390,36 @@ RAIL_Status_t RAIL_GetRxPacketDetailsAlt(
 {
     (void)handle;
     (void)packetHandle;
-    pPacketDetails->timeReceived.packetTime = mock_time_us;
+    /* Simulate real RAIL_GetRxPacketDetailsAlt overwriting timeReceived with raw sync timestamp. */
+    pPacketDetails->timeReceived.totalPacketBytes = 0u;
+    pPacketDetails->timeReceived.packetTime = mock_time_us - mock_rx_time_frame_end_offset_us;
     pPacketDetails->rssi = -55;
     pPacketDetails->lqi = 240u;
     return RAIL_STATUS_NO_ERROR;
 }
 
+RAIL_Status_t RAIL_GetRxTimeFrameEndAlt(
+    RAIL_Handle_t handle,
+    RAIL_RxPacketDetails_t *pPacketDetails)
+{
+    (void)handle;
+    mock_get_rx_time_frame_end_calls++;
+    mock_get_rx_time_frame_end_last_total_bytes = pPacketDetails->timeReceived.totalPacketBytes;
+    if (mock_rx_time_frame_end_ret != RAIL_STATUS_NO_ERROR) {
+        return mock_rx_time_frame_end_ret;
+    }
+    pPacketDetails->timeReceived.packetTime += mock_rx_time_frame_end_offset_us;
+    return RAIL_STATUS_NO_ERROR;
+}
+
 void RAIL_CopyRxPacket(uint8_t *pDest, const RAIL_RxPacketInfo_t *pPacketInfo)
 {
-    memcpy(pDest, pPacketInfo->firstPortionData, pPacketInfo->packetBytes);
+    mock_copy_rx_packet_calls++;
+    uint16_t first = pPacketInfo->firstPortionBytes;
+    memcpy(pDest, pPacketInfo->firstPortionData, first);
+    if (first < pPacketInfo->packetBytes && pPacketInfo->lastPortionData != NULL) {
+        memcpy(pDest + first, pPacketInfo->lastPortionData, pPacketInfo->packetBytes - first);
+    }
 }
 
 RAIL_Status_t RAIL_ReleaseRxPacket(RAIL_Handle_t handle, RAIL_RxPacketHandle_t packetHandle)
@@ -382,6 +463,23 @@ sl_status_t sl_se_aes_crypt_ecb(
  * Test RX callbacks
  * --------------------------------------------------------------------------- */
 
+static void on_test_header_prefix(
+    void *ctx,
+    const uint8_t *prefix,
+    size_t prefix_len,
+    uint64_t rx_start_us,
+    uint8_t phr_psdu_len)
+{
+    (void)ctx;
+    (void)rx_start_us;
+    cb_header_prefix_calls++;
+    cb_header_prefix_last_len = prefix_len;
+    cb_header_prefix_last_phr = phr_psdu_len;
+    if (prefix_len <= sizeof(cb_header_prefix_last)) {
+        memcpy(cb_header_prefix_last, prefix, prefix_len);
+    }
+}
+
 static void on_test_frame_received(
     void *ctx,
     const uint8_t *psdu,
@@ -391,11 +489,11 @@ static void on_test_frame_received(
     uint8_t lqi)
 {
     (void)ctx;
-    (void)rx_end_us;
     (void)rssi_dbm;
     (void)lqi;
     cb_rx_received_calls++;
     cb_rx_last_len = psdu_len;
+    cb_rx_last_end_us = rx_end_us;
     if (psdu_len <= sizeof(cb_rx_last_psdu)) {
         memcpy(cb_rx_last_psdu, psdu, psdu_len);
     }
@@ -411,6 +509,7 @@ static rail_hal_rx_callbacks_t make_test_callbacks(void)
 {
     rail_hal_rx_callbacks_t cbs;
     memset(&cbs, 0, sizeof(cbs));
+    cbs.on_header_prefix = on_test_header_prefix;
     cbs.on_frame_received = on_test_frame_received;
     cbs.on_rx_abort = on_test_rx_abort;
     return cbs;
@@ -498,14 +597,16 @@ static void test_c_tx_fifo_busy_guard_host_vs_ack(void)
     assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_OK);
     assert(g_ack_tx_in_flight == true);
     assert(g_host_tx_in_flight == false);
-    int resets_after_ack = mock_reset_fifo_calls;
+    assert(mock_reset_fifo_calls == 0); /* OPT: load_tx_fifo uses WriteTxFifo(..., reset=true) */
+    int writes_after_ack = mock_write_tx_fifo_calls;
 
     /* Host TX (immediate, CCA, scheduled CCA) must all fail with RADIO_BUSY
-     * WITHOUT touching/resetting the TX FIFO. */
+     * WITHOUT touching/writing the TX FIFO. */
     assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_ERR_RADIO_BUSY);
     assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_ERR_RADIO_BUSY);
     assert(rail_hal_transmit_with_cca(true, now + 500u, frame, sizeof(frame), &csma) == RAIL_HAL_ERR_RADIO_BUSY);
-    assert(mock_reset_fifo_calls == resets_after_ack);
+    assert(mock_write_tx_fifo_calls == writes_after_ack);
+    assert(mock_reset_fifo_calls == 0);
     assert(mock_atomic_depth == 0);
 
     /* Complete ACK TX. */
@@ -515,22 +616,22 @@ static void test_c_tx_fifo_busy_guard_host_vs_ack(void)
     /* 2. Start a host TX -> g_host_tx_in_flight becomes true. */
     assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_OK);
     assert(g_host_tx_in_flight == true);
-    int resets_after_host = mock_reset_fifo_calls;
+    int writes_after_host = mock_write_tx_fifo_calls;
 
-    /* ISR ACK TX must fail with RADIO_BUSY WITHOUT resetting TX FIFO. */
+    /* ISR ACK TX must fail with RADIO_BUSY WITHOUT touching TX FIFO. */
     assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_ERR_RADIO_BUSY);
-    assert(mock_reset_fifo_calls == resets_after_host);
+    assert(mock_write_tx_fifo_calls == writes_after_host);
     assert(mock_atomic_depth == 0);
 
     /* Complete host TX. */
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
     assert(g_host_tx_in_flight == false);
 
-    /* 3. Radio hardware TX_ACTIVE bit must also reject TX without FIFO reset. */
+    /* 3. Radio hardware TX_ACTIVE bit must also reject TX without FIFO write. */
     mock_radio_state = RAIL_RF_STATE_TX_ACTIVE;
-    int resets_before_hw_busy = mock_reset_fifo_calls;
+    int writes_before_hw_busy = mock_write_tx_fifo_calls;
     assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_ERR_RADIO_BUSY);
-    assert(mock_reset_fifo_calls == resets_before_hw_busy);
+    assert(mock_write_tx_fifo_calls == writes_before_hw_busy);
     assert(mock_atomic_depth == 0);
 
     printf("[PASS] test_c_tx_fifo_busy_guard_host_vs_ack\n");
@@ -613,6 +714,238 @@ static void test_f_factory_eui64_from_devinfo(void)
     printf("[PASS] test_f_factory_eui64_from_devinfo\n");
 }
 
+static void test_g_p0_1_rx_fifo_threshold_disarm_and_rearm(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_OK);
+    assert(mock_set_rx_fifo_threshold_last == (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u));
+
+    /* Prepare a 6-byte prefix in RX FIFO for BCMATCH peek. */
+    mock_rx_fifo_avail = 6u;
+    mock_peek_buf[0] = 20u; /* PHR */
+    mock_peek_buf[1] = 0x61u;
+    mock_peek_buf[2] = 0x88u;
+    mock_peek_buf[3] = 0x05u;
+    mock_peek_buf[4] = 0xAAu;
+    mock_peek_buf[5] = 0xBBu;
+    mock_peek_len = 6u;
+
+    /* ALMOST_FULL must immediately disarm threshold to DISABLED. */
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_ALMOST_FULL);
+    assert(mock_set_rx_fifo_threshold_last == RAIL_FIFO_THRESHOLD_DISABLED);
+    assert(cb_header_prefix_calls == 1);
+    assert(cb_header_prefix_last_phr == 20u);
+    assert(cb_header_prefix_last_len == 5u);
+
+    /* SYNC1_DETECT must re-arm threshold. */
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    assert(mock_set_rx_fifo_threshold_last == (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u));
+
+    /* Disarm again via ALMOST_FULL; PACKET_RECEIVED and ABORTED/FRAME_ERROR/FIFO_OVERFLOW
+     * must NOT prematurely re-arm while unheld packet bytes still occupy the RX FIFO.
+     * Re-arming happens solely on SYNC1_DETECT at the start of the next frame. */
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_ALMOST_FULL);
+    assert(mock_set_rx_fifo_threshold_last == RAIL_FIFO_THRESHOLD_DISABLED);
+    mock_rx_pkt_buf[0] = 5u;
+    mock_rx_pkt_len = 6u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+    assert(mock_set_rx_fifo_threshold_last == RAIL_FIFO_THRESHOLD_DISABLED);
+
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_ABORTED);
+    assert(mock_set_rx_fifo_threshold_last == RAIL_FIFO_THRESHOLD_DISABLED);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FRAME_ERROR);
+    assert(mock_set_rx_fifo_threshold_last == RAIL_FIFO_THRESHOLD_DISABLED);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_OVERFLOW);
+    assert(mock_set_rx_fifo_threshold_last == RAIL_FIFO_THRESHOLD_DISABLED);
+
+    /* Next frame SYNC1_DETECT re-arms the threshold cleanly. */
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    assert(mock_set_rx_fifo_threshold_last == (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u));
+
+    printf("[PASS] test_g_p0_1_rx_fifo_threshold_disarm_and_rearm\n");
+}
+
+static void test_h_p0_2_radio_state_bitmask_idle_rx_tx(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_OK);
+
+    const uint8_t frame[5] = { 0x02u, 0x00u, 0x01u, 0x11u, 0x22u };
+    const rail_hal_csma_t csma = { .max_backoffs = 4u, .min_be = 3u, .max_be = 5u, .cca_enabled = true };
+    uint64_t now = rail_hal_now_us();
+
+    /* Exact Simplicity SDK states: IDLE=0x01 and RX_ACTIVE=0x03 MUST allow TX. */
+    mock_radio_state = RAIL_RF_STATE_IDLE; /* 0x01 */
+    assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_OK);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_OK);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    mock_radio_state = RAIL_RF_STATE_RX_ACTIVE; /* 0x03 */
+    assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_OK);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_OK);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    /* TX_ACTIVE=0x05 and TX=0x04 MUST reject all 3 TX paths with RADIO_BUSY. */
+    mock_radio_state = RAIL_RF_STATE_TX_ACTIVE; /* 0x05 */
+    assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_ERR_RADIO_BUSY);
+    assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_ERR_RADIO_BUSY);
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_ERR_RADIO_BUSY);
+
+    mock_radio_state = RAIL_RF_STATE_TX; /* 0x04 */
+    assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_ERR_RADIO_BUSY);
+    assert(rail_hal_transmit_at(now + 192u, frame, sizeof(frame)) == RAIL_HAL_ERR_RADIO_BUSY);
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_ERR_RADIO_BUSY);
+
+    printf("[PASS] test_h_p0_2_radio_state_bitmask_idle_rx_tx\n");
+}
+
+static void test_i_p0_3_rx_time_frame_end_adjustment(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_OK);
+
+    mock_time_us = 50000u;
+    mock_rx_time_frame_end_offset_us = 416u;
+    mock_rx_pkt_buf[0] = 5u;
+    mock_rx_pkt_buf[1] = 0x02u;
+    mock_rx_pkt_buf[2] = 0x00u;
+    mock_rx_pkt_buf[3] = 0x77u;
+    mock_rx_pkt_buf[4] = 0xAAu;
+    mock_rx_pkt_buf[5] = 0xBBu;
+    mock_rx_pkt_len = 6u;
+
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+
+    assert(mock_get_rx_time_frame_end_calls == 1);
+    assert(mock_get_rx_time_frame_end_last_total_bytes == 6u);
+    assert(cb_rx_received_calls == 1);
+    /* GetRxPacketDetailsAlt returned (50000 - 416), GetRxTimeFrameEndAlt added +416 -> 50000. */
+    assert(cb_rx_last_end_us == 50000ULL);
+
+    printf("[PASS] test_i_p0_3_rx_time_frame_end_adjustment\n");
+}
+
+static void test_j_p1_1_csma_clamping_and_wraparound(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_OK);
+
+    const uint8_t frame[5] = { 0x02u, 0x00u, 0x01u, 0x11u, 0x22u };
+
+    /* Case 1: max_backoffs=255 (uint8_t wraparound!), min_be=0/max_be=5 -> tries=15, min_be=1, max_be=5. */
+    const rail_hal_csma_t c1 = { .max_backoffs = 255u, .min_be = 0u, .max_be = 5u, .cca_enabled = true };
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &c1) == RAIL_HAL_OK);
+    assert(mock_last_csma_cfg.csmaTries == RAIL_MAX_LBT_TRIES);
+    assert(mock_last_csma_cfg.csmaMinBoExp == 1u);
+    assert(mock_last_csma_cfg.csmaMaxBoExp == 5u);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    /* Case 2: max_be=12 clamped to 8, min_be=10 clamped to 8, max_backoffs=0 -> tries=1. */
+    const rail_hal_csma_t c2 = { .max_backoffs = 0u, .min_be = 10u, .max_be = 12u, .cca_enabled = true };
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &c2) == RAIL_HAL_OK);
+    assert(mock_last_csma_cfg.csmaTries == 1u);
+    assert(mock_last_csma_cfg.csmaMaxBoExp == RAIL_MAX_CSMA_EXPONENT);
+    assert(mock_last_csma_cfg.csmaMinBoExp == RAIL_MAX_CSMA_EXPONENT);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    /* Case 3: min_be=0, max_be=0 stays 0/0 (fixed zero backoff). */
+    const rail_hal_csma_t c3 = { .max_backoffs = 3u, .min_be = 0u, .max_be = 0u, .cca_enabled = true };
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &c3) == RAIL_HAL_OK);
+    assert(mock_last_csma_cfg.csmaTries == 4u);
+    assert(mock_last_csma_cfg.csmaMinBoExp == 0u);
+    assert(mock_last_csma_cfg.csmaMaxBoExp == 0u);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    printf("[PASS] test_j_p1_1_csma_clamping_and_wraparound\n");
+}
+
+static void test_k_p2_newest_peek_spurious_tx_and_null_short_frames(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_OK);
+
+    /* P2-1a: RAIL_PeekRxPacket must receive RAIL_RX_PACKET_HANDLE_NEWEST. */
+    mock_rx_fifo_avail = 6u;
+    mock_peek_buf[0] = 10u;
+    mock_peek_buf[1] = 0x41u;
+    mock_peek_buf[2] = 0x88u;
+    mock_peek_buf[3] = 0x09u;
+    mock_peek_len = 6u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_ALMOST_FULL);
+    assert(mock_peek_rx_packet_calls == 1);
+    assert(mock_peek_rx_packet_last_handle == RAIL_RX_PACKET_HANDLE_NEWEST);
+
+    /* P2-1b: Spurious TX completion events when neither flag is set must be ignored. */
+    assert(g_ack_tx_in_flight == false && g_host_tx_in_flight == false);
+    assert(g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_CHANNEL_BUSY);
+    assert(g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_ABORTED);
+    assert(g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT);
+
+    /* P2-2: NULL / short (< 3 bytes) frames rejected in all 3 TX functions. */
+    const uint8_t short_frame[2] = { 0x01u, 0x02u };
+    const rail_hal_csma_t csma = { .max_backoffs = 4u, .min_be = 3u, .max_be = 5u, .cca_enabled = true };
+    uint64_t now = rail_hal_now_us();
+
+    assert(rail_hal_transmit_immediate(NULL, 5u) == RAIL_HAL_ERR_HARDWARE_FAULT);
+    assert(rail_hal_transmit_immediate(short_frame, 2u) == RAIL_HAL_ERR_HARDWARE_FAULT);
+    assert(rail_hal_transmit_at(now + 192u, NULL, 5u) == RAIL_HAL_ERR_HARDWARE_FAULT);
+    assert(rail_hal_transmit_at(now + 192u, short_frame, 2u) == RAIL_HAL_ERR_HARDWARE_FAULT);
+    assert(rail_hal_transmit_with_cca(false, 0u, NULL, 5u, &csma) == RAIL_HAL_ERR_HARDWARE_FAULT);
+    assert(rail_hal_transmit_with_cca(false, 0u, short_frame, 2u, &csma) == RAIL_HAL_ERR_HARDWARE_FAULT);
+
+    printf("[PASS] test_k_p2_newest_peek_spurious_tx_and_null_short_frames\n");
+}
+
+static void test_l_opt_zero_copy_contiguous_vs_wrapped_rx(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_OK);
+
+    /* Populate a 9-byte PHR+PSDU (PHR=8 + 8 bytes PSDU). */
+    const uint8_t pkt[9] = { 8u, 0x61u, 0x88u, 0x33u, 0xCDu, 0xABu, 0x01u, 0xDEu, 0xADu };
+    memcpy(mock_rx_pkt_buf, pkt, sizeof(pkt));
+    mock_rx_pkt_len = sizeof(pkt);
+
+    /* 1. Contiguous RX FIFO (firstPortionBytes == packetBytes): zero-copy, no RAIL_CopyRxPacket. */
+    mock_rx_pkt_first_portion = 0u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+    assert(mock_copy_rx_packet_calls == 0);
+    assert(cb_rx_received_calls == 1);
+    assert(cb_rx_last_len == 8u);
+    assert(memcmp(cb_rx_last_psdu, &pkt[1], 8u) == 0);
+
+    /* 2. Wrapped RX FIFO (firstPortionBytes = 4 < 9): falls back to RAIL_CopyRxPacket. */
+    memset(cb_rx_last_psdu, 0, sizeof(cb_rx_last_psdu));
+    mock_rx_pkt_first_portion = 4u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+    assert(mock_copy_rx_packet_calls == 1);
+    assert(cb_rx_received_calls == 2);
+    assert(cb_rx_last_len == 8u);
+    assert(memcmp(cb_rx_last_psdu, &pkt[1], 8u) == 0);
+
+    printf("[PASS] test_l_opt_zero_copy_contiguous_vs_wrapped_rx\n");
+}
+
 int main(void)
 {
     test_a_init_configures_pa_and_tx_power();
@@ -621,6 +954,12 @@ int main(void)
     test_d_ack_tx_completion_does_not_clobber_host_poll_state();
     test_e_scheduled_tx_deadline_and_wraparound_guards();
     test_f_factory_eui64_from_devinfo();
-    printf("ALL 6 C99 REGRESSION TESTS PASSED\n");
+    test_g_p0_1_rx_fifo_threshold_disarm_and_rearm();
+    test_h_p0_2_radio_state_bitmask_idle_rx_tx();
+    test_i_p0_3_rx_time_frame_end_adjustment();
+    test_j_p1_1_csma_clamping_and_wraparound();
+    test_k_p2_newest_peek_spurious_tx_and_null_short_frames();
+    test_l_opt_zero_copy_contiguous_vs_wrapped_rx();
+    printf("ALL 12 C99 REGRESSION TESTS PASSED\n");
     return 0;
 }

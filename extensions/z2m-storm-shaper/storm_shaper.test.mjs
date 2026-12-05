@@ -1428,3 +1428,301 @@ test('start() -> outer-wrap -> stop() -> start() never reactivates superseded in
 
     await ext.stop();
 });
+
+test('mid-flush supersede of 1 of 3 OFF-group members forces remaining 2 to direct unicasts (requireFullGroupMatch: false)', async () => {
+    // Case A: superseded sibling references group_c via entry.groupIds
+    {
+        const clock = new FakeClock();
+        const radioState = new Map([
+            ['a1', 'OFF'],
+            ['a2', 'OFF'],
+            ['c1', 'ON'],
+            ['c2', 'ON'],
+            ['c3', 'ON'],
+        ]);
+        const groupcasts = [];
+        const unicasts = [];
+        let resolveOnGroupcast;
+
+        const core = new StormShaperCore(
+            {
+                sendGroupcast(groupId, targetState) {
+                    groupcasts.push({ groupId, targetState });
+                    if (groupId === 'group_a') {
+                        return new Promise((resolve) => {
+                            resolveOnGroupcast = () => {
+                                radioState.set('a1', targetState);
+                                radioState.set('a2', targetState);
+                                resolve();
+                            };
+                        });
+                    }
+                    if (groupId === 'group_c') {
+                        for (const id of ['c1', 'c2', 'c3']) {
+                            radioState.set(id, targetState);
+                        }
+                    }
+                    return Promise.resolve();
+                },
+                async sendUnicast(deviceId, targetState) {
+                    unicasts.push({ deviceId, targetState });
+                    radioState.set(deviceId, targetState);
+                },
+                async readState(deviceId) {
+                    return radioState.get(deviceId);
+                },
+                getGroupMembers: (groupId) =>
+                    groupId === 'group_c' ? ['c1', 'c2', 'c3'] : ['a1', 'a2'],
+            },
+            { coalesceWindowMs: 100, requireFullGroupMatch: false },
+            clock,
+        );
+
+        core.enqueue('a1', 'ON', ['group_a']);
+        core.enqueue('a2', 'ON', ['group_a']);
+        core.enqueue('c1', 'OFF', ['group_c']);
+        core.enqueue('c2', 'OFF', ['group_c']);
+        core.enqueue('c3', 'OFF', ['group_c']);
+
+        // Flush starts: ON groupcast for group_a is in-flight.
+        await clock.advance(100);
+        assert.equal(groupcasts.length, 1);
+        assert.deepEqual(groupcasts[0], { groupId: 'group_a', targetState: 'ON' });
+        assert.equal(typeof resolveOnGroupcast, 'function');
+
+        // While ON groupcast is in-flight, user supersedes c1 (e.g. brightness drag).
+        core.supersede('c1');
+
+        resolveOnGroupcast();
+        await clock.flushMicrotasks();
+
+        assert.equal(groupcasts.length, 1, 'group_c must NOT fire an OFF groupcast after c1 was superseded');
+        assert.deepEqual(
+            unicasts,
+            [
+                { deviceId: 'c2', targetState: 'OFF' },
+                { deviceId: 'c3', targetState: 'OFF' },
+            ],
+            'remaining 2 active OFF members must fall back to direct unicasts',
+        );
+        assert.equal(radioState.get('c1'), 'ON', 'superseded sibling c1 must NOT be clobbered to OFF');
+        assert.equal(radioState.get('c2'), 'OFF');
+        assert.equal(radioState.get('c3'), 'OFF');
+    }
+
+    // Case B: superseded sibling omits group_c from entry.groupIds, caught via getGroupMembers overlap
+    {
+        const clock = new FakeClock();
+        const radioState = new Map([
+            ['a1', 'OFF'],
+            ['a2', 'OFF'],
+            ['c1', 'ON'],
+            ['c2', 'ON'],
+            ['c3', 'ON'],
+        ]);
+        const groupcasts = [];
+        const unicasts = [];
+        let resolveOnGroupcast;
+
+        const core = new StormShaperCore(
+            {
+                sendGroupcast(groupId, targetState) {
+                    groupcasts.push({ groupId, targetState });
+                    if (groupId === 'group_a') {
+                        return new Promise((resolve) => {
+                            resolveOnGroupcast = () => {
+                                radioState.set('a1', targetState);
+                                radioState.set('a2', targetState);
+                                resolve();
+                            };
+                        });
+                    }
+                    if (groupId === 'group_c') {
+                        for (const id of ['c1', 'c2', 'c3']) {
+                            radioState.set(id, targetState);
+                        }
+                    }
+                    return Promise.resolve();
+                },
+                async sendUnicast(deviceId, targetState) {
+                    unicasts.push({ deviceId, targetState });
+                    radioState.set(deviceId, targetState);
+                },
+                async readState(deviceId) {
+                    return radioState.get(deviceId);
+                },
+                getGroupMembers: (groupId) =>
+                    groupId === 'group_c' ? ['c1', 'c2', 'c3'] : ['a1', 'a2'],
+            },
+            { coalesceWindowMs: 100, requireFullGroupMatch: false },
+            clock,
+        );
+
+        core.enqueue('a1', 'ON', ['group_a']);
+        core.enqueue('a2', 'ON', ['group_a']);
+        core.enqueue('c1', 'OFF', []);
+        core.enqueue('c2', 'OFF', ['group_c']);
+        core.enqueue('c3', 'OFF', ['group_c']);
+
+        await clock.advance(100);
+        assert.equal(groupcasts.length, 1);
+
+        core.supersede('c1');
+        resolveOnGroupcast();
+        await clock.flushMicrotasks();
+
+        assert.equal(groupcasts.length, 1, 'getGroupMembers overlap with superseded c1 must exclude group_c');
+        assert.deepEqual(
+            unicasts,
+            [
+                { deviceId: 'c2', targetState: 'OFF' },
+                { deviceId: 'c3', targetState: 'OFF' },
+            ],
+        );
+        assert.equal(radioState.get('c1'), 'ON');
+    }
+});
+
+test('topology cache reduces groupsIterator scans and invalidates immediately on bridge/request/group/members/add and Z2M events', async () => {
+    let groupsIteratorCalls = 0;
+    const publishCalls = [];
+    const groupMembersChangedListeners = [];
+
+    const makeDevice = (name, ieeeAddr) => ({
+        name,
+        ieeeAddr,
+        endpoint: () => ({
+            async command() {},
+            async read() {
+                return { onOff: 0 };
+            },
+        }),
+    });
+
+    const devices = new Map([
+        ['desk_1', makeDevice('desk_1', '0x0001')],
+        ['desk_2', makeDevice('desk_2', '0x0002')],
+        ['desk_3', makeDevice('desk_3', '0x0003')],
+        ['desk_4', makeDevice('desk_4', '0x0004')],
+    ]);
+
+    const officeGroup = {
+        name: 'office_lights',
+        isGroup: () => true,
+        zh: {
+            members: [
+                { deviceIeeeAddress: '0x0001', name: 'desk_1' },
+                { deviceIeeeAddress: '0x0002', name: 'desk_2' },
+                { deviceIeeeAddress: '0x0003', name: 'desk_3' },
+            ],
+            async command() {},
+        },
+    };
+
+    const hiddenGroup = {
+        name: 'hidden_group',
+        isGroup: () => true,
+        zh: {
+            members: [{ deviceIeeeAddress: '0x0001', name: 'desk_1' }],
+            async command() {},
+        },
+    };
+
+    const zigbee = {
+        resolveEntity(id) {
+            if (id === 'office_lights') return officeGroup;
+            if (id === 'hidden_group') return hiddenGroup;
+            if (devices.has(id)) return devices.get(id);
+            for (const dev of devices.values()) {
+                if (dev.ieeeAddr === id) return dev;
+            }
+            return null;
+        },
+        groupsIterator() {
+            groupsIteratorCalls += 1;
+            return [officeGroup];
+        },
+    };
+
+    const eventBus = {
+        emitMQTTMessage(data) {
+            publishCalls.push(data);
+        },
+        onGroupMembersChanged(_owner, cb) {
+            groupMembersChangedListeners.push(cb);
+        },
+        removeListeners() {
+            groupMembersChangedListeners.length = 0;
+        },
+    };
+
+    const settings = {
+        get: () => ({
+            mqtt: { base_topic: 'zigbee2mqtt' },
+            storm_shaper: { coalesceWindowMs: 50, verifyDelayMs: 50, staggerMs: 5, groupCacheTtlMs: 5000 },
+        }),
+    };
+
+    const ext = new StormShaperExtension(zigbee, null, null, null, eventBus, settings, {
+        debug() {},
+        info() {},
+        warn() {},
+        error() {},
+    });
+
+    await ext.start();
+    assert.equal(groupMembersChangedListeners.length, 1);
+
+    // 1. Multiple device lookups + _getGroupMembers hit the single-pass cache (only 1 groupsIterator scan).
+    eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_1/set', message: '{"state":"OFF"}' });
+    eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_2/set', message: '{"state":"OFF"}' });
+    eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_3/set', message: '{"state":"OFF"}' });
+    assert.deepEqual(ext._getGroupMembers('office_lights'), ['desk_1', 'desk_2', 'desk_3']);
+    assert.equal(groupsIteratorCalls, 1, 'cache hits must avoid repeated groupsIterator scans');
+    assert.equal(publishCalls.length, 0);
+
+    // Fallback: group missing from groupsIterator still resolves via resolveEntity.
+    assert.deepEqual(ext._getGroupMembers('hidden_group'), ['desk_1']);
+    assert.equal(groupsIteratorCalls, 1);
+
+    // 2. bridge/request/group/members/add invalidates cache immediately and passes through to Z2M.
+    officeGroup.zh.members.push({ deviceIeeeAddress: '0x0004', name: 'desk_4' });
+    const addMemberMsg = {
+        topic: 'zigbee2mqtt/bridge/request/group/members/add',
+        message: '{"group":"office_lights","device":"desk_4"}',
+    };
+    eventBus.emitMQTTMessage(addMemberMsg);
+    assert.equal(publishCalls.length, 1, 'bridge/request/group/members/add must pass through to Z2M');
+    assert.deepEqual(publishCalls[0], addMemberMsg);
+
+    // Next lookup rebuilds cache once and sees desk_4 in office_lights.
+    eventBus.emitMQTTMessage({ topic: 'zigbee2mqtt/desk_4/set', message: '{"state":"OFF"}' });
+    assert.equal(groupsIteratorCalls, 2, 'bridge/request/group/members/add must invalidate cache immediately');
+    assert.equal(publishCalls.length, 1, 'desk_4 must now be intercepted as a member of office_lights');
+    assert.deepEqual(ext._getGroupMembers('office_lights'), ['desk_1', 'desk_2', 'desk_3', 'desk_4']);
+    assert.equal(groupsIteratorCalls, 2);
+
+    // 3. Z2M topology event (onGroupMembersChanged) also invalidates cache immediately.
+    groupMembersChangedListeners[0]();
+    assert.deepEqual(ext._getGroupMembers('office_lights'), ['desk_1', 'desk_2', 'desk_3', 'desk_4']);
+    assert.equal(groupsIteratorCalls, 3, 'onGroupMembersChanged must invalidate cache');
+
+    await ext.stop();
+
+    // 4. groupCacheTtlMs: 0 disables caching completely.
+    groupsIteratorCalls = 0;
+    const uncachedExt = new StormShaperExtension(
+        zigbee,
+        null,
+        null,
+        null,
+        { emitMQTTMessage() {} },
+        { get: () => ({ mqtt: { base_topic: 'zigbee2mqtt' }, storm_shaper: { groupCacheTtlMs: 0 } }) },
+        { debug() {}, info() {}, warn() {}, error() {} },
+    );
+    await uncachedExt.start();
+    uncachedExt._getDeviceGroups('desk_1', devices.get('desk_1'));
+    uncachedExt._getDeviceGroups('desk_2', devices.get('desk_2'));
+    assert.equal(groupsIteratorCalls, 2, 'groupCacheTtlMs: 0 must bypass topology cache');
+    await uncachedExt.stop();
+});

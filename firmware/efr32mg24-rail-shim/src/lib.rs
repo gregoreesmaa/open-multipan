@@ -23,12 +23,14 @@ use core::ptr;
 use core::slice;
 use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
 
-use ieee802154_core::aes_ccm::Aes128BlockCipher;
+use ieee802154_core::aes_ccm::{Aes128BlockCipher, KeyedAes128Cipher};
 use ieee802154_core::crc::{hdlc_fcs_update, HDLC_FCS_INIT};
 use ieee802154_core::spinel::{
-    needs_escape, HdlcDecoder, Iid, HDLC_ESCAPE, HDLC_ESCAPE_XOR, HDLC_FLAG,
+    encode_hdlc, needs_escape, HdlcDecoder, Iid, HDLC_ESCAPE, HDLC_ESCAPE_XOR, HDLC_FLAG,
 };
-use multipan_rcp::{CsmaParams, HalError, MultipanRcp, RadioHal, RxOutcome};
+use multipan_rcp::{
+    CsmaParams, HalError, MultipanRcp, RadioHal, RxOutcome, MAX_SPINEL_PACKET_LEN,
+};
 
 #[cfg(not(test))]
 #[panic_handler]
@@ -302,6 +304,13 @@ impl Drop for Efr32CryptoAccAes {
     }
 }
 
+impl KeyedAes128Cipher for Efr32CryptoAccAes {
+    #[inline]
+    fn from_key(key: &[u8; 16]) -> Self {
+        Self::new(key)
+    }
+}
+
 impl Aes128BlockCipher for Efr32CryptoAccAes {
     #[inline]
     fn encrypt_block(&self, block: &mut [u8; 16]) {
@@ -349,7 +358,7 @@ impl Aes128BlockCipher for Efr32CryptoAccAes {
 /// and the main Spinel/TX loop (e.g., via `cortex_m::interrupt::free`, RTIC
 /// priority ceiling lock, or a single-owner critical section).
 pub struct RailIsrContext<'a> {
-    pub rcp: &'a mut MultipanRcp<Efr32RailHal>,
+    pub rcp: &'a mut MultipanRcp<Efr32RailHal, Efr32CryptoAccAes>,
     /// Callback invoked with each completed Spinel `PROP_STREAM_RAW` RX packet
     /// to push it into the UART/SPI DMA TX ring toward the ESP32-S3 bridge.
     pub on_rx_outcome: fn(&RxOutcome),
@@ -551,6 +560,26 @@ impl<const N: usize> ByteRing<N> {
         true
     }
 
+    /// Copies `data` into the ring atomically, returning `false` without
+    /// modifying the ring if insufficient space remains.
+    fn push_slice(&mut self, data: &[u8]) -> bool {
+        if data.len() > N - self.len {
+            return false;
+        }
+        if data.is_empty() {
+            return true;
+        }
+        let first = (N - self.tail).min(data.len());
+        self.buf[self.tail..self.tail + first].copy_from_slice(&data[..first]);
+        let second = data.len() - first;
+        if second > 0 {
+            self.buf[..second].copy_from_slice(&data[first..]);
+        }
+        self.tail = (self.tail + data.len()) % N;
+        self.len += data.len();
+        true
+    }
+
     /// Drains up to `out.len()` bytes into `out`, returning the number of bytes copied.
     fn pop_slice(&mut self, out: &mut [u8]) -> usize {
         let count = self.len.min(out.len());
@@ -570,7 +599,7 @@ impl<const N: usize> ByteRing<N> {
 }
 
 static RCP_INITIALIZED: AtomicBool = AtomicBool::new(false);
-static RCP_STATE: SyncCell<MaybeUninit<MultipanRcp<Efr32RailHal>>> =
+static RCP_STATE: SyncCell<MaybeUninit<MultipanRcp<Efr32RailHal, Efr32CryptoAccAes>>> =
     SyncCell::new(MaybeUninit::uninit());
 static HDLC_RX_DECODER: SyncCell<HdlcDecoder<512>> = SyncCell::new(HdlcDecoder::new());
 static UART_TX_RING: SyncCell<ByteRing<UART_TX_RING_CAP>> = SyncCell::new(ByteRing::new());
@@ -674,18 +703,25 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
         offset += consumed;
 
         if let Some(Ok(spinel_frame)) = result {
-            with_critical_section(|| {
+            let resp = with_critical_section(|| {
                 if !RCP_INITIALIZED.load(Ordering::Acquire) {
-                    return;
+                    return None;
                 }
                 // SAFETY: `RCP_INITIALIZED` is true and PRIMASK critical section
                 // serializes access against RAIL radio ISRs.
                 let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-                let tx_ring = unsafe { &mut *UART_TX_RING.get() };
-                if let Ok(resp) = rcp.handle_spinel_frame(spinel_frame) {
-                    enqueue_spinel_hdlc(tx_ring, resp.as_bytes());
-                }
+                rcp.handle_spinel_frame(spinel_frame).ok()
             });
+            if let Some(resp) = resp {
+                let mut hdlc_buf = [0u8; 2 * MAX_SPINEL_PACKET_LEN + 6];
+                if let Ok(hdlc_len) = encode_hdlc(resp.as_bytes(), &mut hdlc_buf) {
+                    with_critical_section(|| {
+                        // SAFETY: PRIMASK critical section serializes `UART_TX_RING` access.
+                        let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+                        let _ = tx_ring.push_slice(&hdlc_buf[..hdlc_len]);
+                    });
+                }
+            }
         }
 
         if consumed == 0 {
@@ -719,20 +755,27 @@ pub extern "C" fn open_multipan_rcp_tick() {
         return;
     }
 
-    with_critical_section(|| {
+    let mut spinel_buf = [0u8; 40];
+    let maybe_len = with_critical_section(|| {
         if !RCP_INITIALIZED.load(Ordering::Acquire) {
-            return;
+            return None;
         }
         // SAFETY: `RCP_INITIALIZED` is true and PRIMASK critical section
         // serializes access against RAIL radio ISRs.
         let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-        let tx_ring = unsafe { &mut *UART_TX_RING.get() };
-        let mut spinel_buf = [0u8; 40];
         let (_outcome, maybe_len) = rcp.poll_tx_with_spinel(&mut spinel_buf);
-        if let Some(n) = maybe_len {
-            enqueue_spinel_hdlc(tx_ring, &spinel_buf[..n]);
-        }
+        maybe_len
     });
+    if let Some(n) = maybe_len {
+        let mut hdlc_buf = [0u8; 2 * 40 + 6];
+        if let Ok(hdlc_len) = encode_hdlc(&spinel_buf[..n], &mut hdlc_buf) {
+            with_critical_section(|| {
+                // SAFETY: PRIMASK critical section serializes `UART_TX_RING` access.
+                let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+                let _ = tx_ring.push_slice(&hdlc_buf[..hdlc_len]);
+            });
+        }
+    }
 }
 
 /// RAIL ISR callback for `RAIL_EVENT_RX_SYNC1_DETECT` (SFD/PHR frame start).

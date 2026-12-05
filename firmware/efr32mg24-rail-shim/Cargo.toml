@@ -12,7 +12,7 @@ description = "no_std Silicon Labs EFR32MG24 RAIL + CRYPTOACC staticlib shim for
 crate-type = ["staticlib"]
 
 [dependencies]
-ieee802154-core = { path = "../../crates/ieee802154-core", default-features = false }
+ieee802154-core = { path = "../../crates/ieee802154-core", default-features = false, features = ["small-crc"] }
 multipan-rcp = { path = "../../crates/multipan-rcp", default-features = false }
 
 [profile.release]

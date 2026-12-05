@@ -184,6 +184,98 @@ spinel_hdlc_result_t spinel_hdlc_decoder_feed(
     return SPINEL_HDLC_RESULT_INCOMPLETE;
 }
 
+void spinel_hdlc_decoder_feed_buf(
+    spinel_hdlc_decoder_t *dec,
+    const uint8_t *data,
+    size_t data_len,
+    spinel_hdlc_frame_cb_t on_frame,
+    void *ctx)
+{
+    if ((dec == NULL) || (data == NULL) || (data_len == 0U)) {
+        return;
+    }
+
+    uint8_t *buf = dec->buf;
+    const size_t buf_cap = sizeof(dec->buf);
+    size_t len = dec->len;
+    uint16_t fcs = dec->fcs;
+    spinel_hdlc_state_t state = dec->state;
+
+    for (size_t i = 0U; i < data_len; i++) {
+        uint8_t byte = data[i];
+
+        if (byte == SPINEL_HDLC_FLAG) {
+            if (state == SPINEL_HDLC_STATE_ESCAPE) {
+                /* RFC 1662 0x7D 0x7E abort sequence */
+                dec->abort_count++;
+            } else if (state == SPINEL_HDLC_STATE_OVERFLOW) {
+                dec->overflow_count++;
+            } else if (state == SPINEL_HDLC_STATE_ABORTED) {
+                /* Already counted on double-escape */
+            } else if (len > 0U) {
+                if ((len <= SPINEL_HDLC_FCS_SIZE) || (fcs != SPINEL_HDLC_CRC_GOOD)) {
+                    dec->fcs_error_count++;
+                } else {
+                    size_t payload_len = len - SPINEL_HDLC_FCS_SIZE;
+                    dec->frame_count++;
+                    len = 0U;
+                    fcs = SPINEL_HDLC_CRC_INIT;
+                    state = SPINEL_HDLC_STATE_DATA;
+                    dec->len = 0U;
+                    dec->fcs = SPINEL_HDLC_CRC_INIT;
+                    dec->state = SPINEL_HDLC_STATE_DATA;
+                    if (on_frame != NULL) {
+                        on_frame(buf, payload_len, ctx);
+                    }
+                    continue;
+                }
+            }
+
+            len = 0U;
+            fcs = SPINEL_HDLC_CRC_INIT;
+            state = SPINEL_HDLC_STATE_DATA;
+            continue;
+        }
+
+        if ((state == SPINEL_HDLC_STATE_OVERFLOW) ||
+            (state == SPINEL_HDLC_STATE_ABORTED)) {
+            continue;
+        }
+
+        if (byte == SPINEL_HDLC_ESCAPE) {
+            if (state == SPINEL_HDLC_STATE_ESCAPE) {
+                /* Malformed double-escape: discard until next flag without inflating overflow_count */
+                dec->abort_count++;
+                len = 0U;
+                fcs = SPINEL_HDLC_CRC_INIT;
+                state = SPINEL_HDLC_STATE_ABORTED;
+                continue;
+            }
+            state = SPINEL_HDLC_STATE_ESCAPE;
+            continue;
+        }
+
+        if (state == SPINEL_HDLC_STATE_ESCAPE) {
+            byte = (uint8_t)(byte ^ SPINEL_HDLC_ESCAPE_XOR);
+            state = SPINEL_HDLC_STATE_DATA;
+        }
+
+        if (len >= buf_cap) {
+            len = 0U;
+            fcs = SPINEL_HDLC_CRC_INIT;
+            state = SPINEL_HDLC_STATE_OVERFLOW;
+            continue;
+        }
+
+        buf[len++] = byte;
+        fcs = (uint16_t)((fcs >> 8) ^ k_crc16_lut[(fcs ^ byte) & 0xFFU]);
+    }
+
+    dec->len = len;
+    dec->fcs = fcs;
+    dec->state = state;
+}
+
 size_t spinel_hdlc_encode(
     const uint8_t *payload,
     size_t len,

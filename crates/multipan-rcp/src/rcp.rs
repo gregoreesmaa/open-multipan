@@ -2,10 +2,12 @@
 //! `BCMATCH` pre-EOF Imm-Ack/Enh-Ack preparation, 192 us turnaround enforcement,
 //! Multi-IID Spinel command handling, and stack-isolated per-IID soft reset.
 
-use ieee802154_core::aes_ccm::{build_nonce, ccm_star_encrypt_with_cipher, Aes128, SecurityLevel};
+use ieee802154_core::aes_ccm::{
+    build_nonce, ccm_star_encrypt_with_backend, Aes128, KeyedAes128Cipher, SecurityLevel,
+};
 use ieee802154_core::crc::{ieee802154_fcs, verify_ieee802154_fcs};
 use ieee802154_core::frame::{
-    build_enh_ack_with_cipher, build_imm_ack, parse_frame_without_fcs_check, parse_header_prefix,
+    build_enh_ack_with_backend, build_imm_ack, parse_frame_without_fcs_check, parse_header_prefix,
     Addr, AuxSecurityHeader, CslIe, EnhAckParams, EnhAckSecurity, FrameType, FrameVersion,
     HeaderPrefix, KeyIdentifier, MAX_PSDU_LEN,
 };
@@ -196,6 +198,8 @@ pub struct PanConfig {
     pub promiscuous_mode: u8,
     /// MAC RX-on-when-idle state (`SPINEL_PROP_MAC_RX_ON_WHEN_IDLE`, `59` / `0x3B`).
     pub rx_on_when_idle: bool,
+    /// Raw MAC stream enabled state (`SPINEL_PROP_MAC_RAW_STREAM_ENABLED`).
+    pub raw_stream_enabled: bool,
     /// When `true`, `PROP_STREAM_RAW` RX/TX frames use full OpenThread Spinel wire metadata
     /// (`u16 LE psdu_len || psdu || metadata...`). Default `false` (bare PSDU).
     pub stream_raw_ot_metadata: bool,
@@ -223,6 +227,7 @@ impl PartialEq for PanConfig {
             && self.phy_enabled == other.phy_enabled
             && self.promiscuous_mode == other.promiscuous_mode
             && self.rx_on_when_idle == other.rx_on_when_idle
+            && self.raw_stream_enabled == other.raw_stream_enabled
             && self.stream_raw_ot_metadata == other.stream_raw_ot_metadata
     }
 }
@@ -261,6 +266,7 @@ impl core::fmt::Debug for PanConfig {
             .field("phy_enabled", &self.phy_enabled)
             .field("promiscuous_mode", &self.promiscuous_mode)
             .field("rx_on_when_idle", &self.rx_on_when_idle)
+            .field("raw_stream_enabled", &self.raw_stream_enabled)
             .field("stream_raw_ot_metadata", &self.stream_raw_ot_metadata)
             .finish()
     }
@@ -310,6 +316,7 @@ impl PanConfig {
             phy_enabled: true,
             promiscuous_mode: 0,
             rx_on_when_idle: true,
+            raw_stream_enabled: false,
             stream_raw_ot_metadata: false,
         }
     }
@@ -491,8 +498,17 @@ impl SpinelPacket {
             vlen[1],
         ]);
         tail[18..18 + err_len].copy_from_slice(&err_buf[..err_len]);
+        let ack_fc = meta.ack_frame_counter.to_le_bytes();
         // OpenThread 1.4 `t(C L)` trailing struct (ack_key_id: u8, ack_frame_counter: u32 LE).
-        tail[18 + err_len..tail_len].copy_from_slice(&[5, 0, 0, 0, 0, 0, 0]);
+        tail[18 + err_len..tail_len].copy_from_slice(&[
+            5,
+            0,
+            meta.ack_key_id,
+            ack_fc[0],
+            ack_fc[1],
+            ack_fc[2],
+            ack_fc[3],
+        ]);
 
         let mut pkt = Self::uninit();
         let ptr = pkt.buf.as_mut_ptr().cast::<u8>();
@@ -675,6 +691,33 @@ impl PendingHeaderCache {
     };
 }
 
+/// Cached pre-expanded AES-128 cipher paired with its 16-byte key (zeroized on drop).
+struct CachedCipher<C> {
+    key: [u8; 16],
+    cipher: C,
+}
+
+impl<C: KeyedAes128Cipher> CachedCipher<C> {
+    #[inline]
+    fn new(key: &[u8; 16]) -> Self {
+        Self {
+            key: *key,
+            cipher: C::from_key(key),
+        }
+    }
+
+    #[inline]
+    fn matches_key(&self, key: &[u8; 16]) -> bool {
+        bool::from(self.key.ct_eq(key))
+    }
+}
+
+impl<C> Drop for CachedCipher<C> {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
 /// Multi-PAN IEEE 802.15.4 Radio Co-Processor state machine.
 ///
 /// # Embedded ISR vs Main-Loop Concurrency Boundary
@@ -688,14 +731,14 @@ impl PendingHeaderCache {
 ///   radio interrupt priority to satisfy the 192 us `aTurnaroundTime` ACK deadline.
 /// - **Main-loop / task priority**: [`handle_spinel_frame`](Self::handle_spinel_frame),
 ///   [`poll_tx`](Self::poll_tx), and [`poll_tx_with_spinel`](Self::poll_tx_with_spinel)
-///   run in the main loop (or RTOS task) and must serialize `&mut MultipanRcp<H>`
+///   run in the main loop (or RTOS task) and must serialize `&mut MultipanRcp<H, C>`
 ///   access against the radio ISR via a critical section, RTIC resource lock, or
 ///   dedicated SPSC command/event queues.
 ///
 /// On stack-constrained MCUs, prefer [`MultipanRcp::init_in_place`] over
 /// [`MultipanRcp::new`] to initialize the multi-kilobyte state machine directly in
 /// static SRAM without placing a temporary copy on the stack.
-pub struct MultipanRcp<H: RadioHal> {
+pub struct MultipanRcp<H: RadioHal, C: KeyedAes128Cipher = Aes128> {
     hal: H,
     channel: u8,
     tx_power_dbm: i8,
@@ -703,7 +746,7 @@ pub struct MultipanRcp<H: RadioHal> {
     region_code: u16,
     hw_addrs: [u64; 2],
     pans: [PanConfig; 2],
-    cached_aes: [Option<Aes128>; 2],
+    cached_aes: [Option<CachedCipher<C>>; 2],
     src_match: SourceMatchTable<256>,
     arbiter: TxArbiter,
     pending_ack: PendingAckPlan,
@@ -715,9 +758,16 @@ pub struct MultipanRcp<H: RadioHal> {
     telemetry: RcpTelemetry,
 }
 
-impl<H: RadioHal> MultipanRcp<H> {
-    /// Creates a new [`MultipanRcp`] wrapping `hal`.
+impl<H: RadioHal> MultipanRcp<H, Aes128> {
+    /// Creates a new [`MultipanRcp`] wrapping `hal` with the default software [`Aes128`] backend.
     pub const fn new(hal: H) -> Self {
+        Self::new_with_cipher(hal)
+    }
+}
+
+impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
+    /// Creates a new [`MultipanRcp`] wrapping `hal` with a custom [`KeyedAes128Cipher`] backend.
+    pub const fn new_with_cipher(hal: H) -> Self {
         Self {
             hal,
             channel: 15,
@@ -1125,15 +1175,14 @@ impl<H: RadioHal> MultipanRcp<H> {
             let pan = &self.pans[idx];
             let sibling = &self.pans[1 - idx];
             let sibling_promisc = sibling.phy_enabled && sibling.promiscuous_mode != 0;
-            let (body_sec_level, body_key_id) = if plan.security_enabled {
-                extract_incoming_aux_sec(body, hdr_len)
-            } else {
-                (None, None)
-            };
-            let sec_level_ok = !plan.security_enabled
-                || (body_sec_level.is_some()
+            let sec_level_ok = if plan.is_enh_ack && plan.security_enabled {
+                let (body_sec_level, body_key_id) = extract_incoming_aux_sec(body, hdr_len);
+                body_sec_level.is_some()
                     && body_sec_level == plan.sec_level
-                    && body_key_id.is_none_or(|k| plan.key_id == Some(k)));
+                    && body_key_id.is_none_or(|k| plan.key_id == Some(k))
+            } else {
+                true
+            };
             if plan.ack_tx_time_us == Some(tx_time)
                 && hdr_len > 0
                 && body.len() >= hdr_len
@@ -1154,14 +1203,19 @@ impl<H: RadioHal> MultipanRcp<H> {
                 let plan_frame_pending = plan.frame_pending;
                 let ot_meta = pan.stream_raw_ot_metadata;
                 let tx_ok = if self.hal.transmit_at(tx_time, plan.ack_bytes()).is_ok() {
-                    Some((plan.used_fc, plan.ack_len, plan.is_enh_ack))
+                    Some((
+                        plan.used_fc,
+                        plan.ack_len,
+                        plan.is_enh_ack,
+                        plan.key_id.zip(plan.used_fc),
+                    ))
                 } else {
                     None
                 };
                 self.clear_pending_ack();
 
-                let (ack_sent, ack_was_enh, ack_tx_time_us) =
-                    if let Some((used_fc, ack_len, is_enh_ack)) = tx_ok {
+                let (ack_sent, ack_was_enh, ack_tx_time_us, ack_sec) =
+                    if let Some((used_fc, ack_len, is_enh_ack, ack_sec)) = tx_ok {
                         if let Some(fc) = used_fc {
                             self.pans[idx].frame_counter = fc + 1;
                         }
@@ -1176,9 +1230,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                         } else {
                             self.telemetry.imm_acks_sent += 1;
                         }
-                        (true, is_enh_ack, Some(tx_time))
+                        (true, is_enh_ack, Some(tx_time), ack_sec)
                     } else {
-                        (false, false, None)
+                        (false, false, None, None)
                     };
 
                 let Ok(pkt) = self.build_rx_stream_raw_packet_with_meta(
@@ -1187,7 +1241,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                     raw_frame,
                     rx_end_us,
                     ack_sent,
-                    ack_was_enh,
+                    ack_sec,
                     plan_frame_pending,
                 ) else {
                     return RxOutcome::DroppedInvalidFrame;
@@ -1230,6 +1284,7 @@ impl<H: RadioHal> MultipanRcp<H> {
         let mut ack_was_enh = false;
         let mut ack_tx_time_us = None;
         let mut ack_frame_pending = false;
+        let mut ack_sec: Option<(u8, u32)> = None;
 
         let (incoming_sec_level, incoming_key_id) = if prefix.fcf.security_enabled {
             extract_incoming_aux_sec(body, prefix.header_len)
@@ -1264,9 +1319,10 @@ impl<H: RadioHal> MultipanRcp<H> {
                     && p.src_addr == prefix.src_addr
                     && p.frame_version == prefix.fcf.frame_version
                     && p.security_enabled == prefix.fcf.security_enabled
-                    && p.sec_level == incoming_sec_level
-                    && (!prefix.fcf.security_enabled
-                        || incoming_key_id.is_none_or(|k| p.key_id == Some(k)))
+                    && (!p.is_enh_ack
+                        || (p.sec_level == incoming_sec_level
+                            && (!prefix.fcf.security_enabled
+                                || incoming_key_id.is_none_or(|k| p.key_id == Some(k)))))
                     && p.csl_phase == actual_csl_phase
             };
 
@@ -1279,13 +1335,14 @@ impl<H: RadioHal> MultipanRcp<H> {
                             plan.ack_len,
                             plan.is_enh_ack,
                             plan.frame_pending,
+                            plan.key_id.zip(plan.used_fc),
                         ))
                     } else {
                         None
                     }
                 };
                 self.clear_pending_ack();
-                if let Some((used_fc, ack_len, is_enh_ack, fpb)) = tx_ok {
+                if let Some((used_fc, ack_len, is_enh_ack, fpb, sec)) = tx_ok {
                     if let Some(fc) = used_fc {
                         self.pans[idx].frame_counter = fc + 1;
                     }
@@ -1299,6 +1356,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                     ack_was_enh = is_enh_ack;
                     ack_tx_time_us = Some(tx_time);
                     ack_frame_pending = fpb;
+                    ack_sec = sec;
                     if is_enh_ack {
                         self.telemetry.enh_acks_sent += 1;
                     } else {
@@ -1324,13 +1382,14 @@ impl<H: RadioHal> MultipanRcp<H> {
                                 plan.ack_len,
                                 plan.is_enh_ack,
                                 plan.frame_pending,
+                                plan.key_id.zip(plan.used_fc),
                             ))
                         } else {
                             None
                         }
                     };
                     self.clear_pending_ack();
-                    if let Some((used_fc, ack_len, is_enh_ack, fpb)) = tx_ok {
+                    if let Some((used_fc, ack_len, is_enh_ack, fpb, sec)) = tx_ok {
                         if let Some(fc) = used_fc {
                             self.pans[idx].frame_counter = fc + 1;
                         }
@@ -1344,6 +1403,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                         ack_was_enh = is_enh_ack;
                         ack_tx_time_us = Some(tx_time);
                         ack_frame_pending = fpb;
+                        ack_sec = sec;
                         if is_enh_ack {
                             self.telemetry.enh_acks_sent += 1;
                         } else {
@@ -1364,7 +1424,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 raw_frame,
                 rx_end_us,
                 is_acked_iid,
-                is_acked_iid && ack_was_enh,
+                if is_acked_iid { ack_sec } else { None },
                 is_acked_iid && ack_frame_pending,
             ) else {
                 return RxOutcome::DroppedInvalidFrame;
@@ -1452,6 +1512,8 @@ impl<H: RadioHal> MultipanRcp<H> {
                 lqi: 0,
                 timestamp_us: 0,
                 rx_error: 0,
+                ack_key_id: 0,
+                ack_frame_counter: 0,
             };
             let Ok(meta_len) = encode_stream_raw_rx(&[], &empty_ack, &mut out_spinel[6..]) else {
                 return (outcome, None);
@@ -1722,7 +1784,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                     iid,
                     tid,
                     SpinelProp::MacRawStreamEnabled,
-                    &[pan.stream_raw_ot_metadata as u8],
+                    &[pan.raw_stream_enabled as u8],
                 )
             }
             SpinelProp::Mac154PanId => {
@@ -1850,6 +1912,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                 self.reply_prop(iid, tid, SpinelProp::PhyEnabled, &[enabled as u8])
             }
             SpinelProp::PhyChan => {
+                if self.pan_config(iid).is_none() {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
                 if payload.len() != 1 || !(11..=26).contains(&payload[0]) {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
@@ -1915,6 +1980,9 @@ impl<H: RadioHal> MultipanRcp<H> {
                 }
                 let _key_id_mode = payload[0];
                 let key_id = payload[1];
+                if !(1..=128).contains(&key_id) {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
                 let Some((prev_key, rest)) = parse_spinel_data_wlen(&payload[2..]) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
@@ -1960,7 +2028,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 pan.security_key = Some(key);
                 pan.security_key_prev = prev;
                 pan.security_key_next = next;
-                self.cached_aes[idx] = Some(Aes128::new(&key));
+                self.cached_aes[idx] = Some(CachedCipher::new(&key));
                 key.zeroize();
                 if let Some(ref mut k) = prev {
                     k.zeroize();
@@ -2093,18 +2161,8 @@ impl<H: RadioHal> MultipanRcp<H> {
                 let duration_us =
                     u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
                 let channel = payload[12];
-                if duration_us == 0 || !(11..=26).contains(&channel) {
+                if duration_us == 0 || !(11..=26).contains(&channel) || channel != self.channel {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
-                }
-                if channel != self.channel {
-                    let sibling_active = match iid {
-                        Iid::Thread => self.pans[1].enabled && self.pans[1].phy_enabled,
-                        Iid::Zigbee => self.pans[0].enabled && self.pans[0].phy_enabled,
-                        _ => false,
-                    };
-                    if sibling_active {
-                        return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
-                    }
                 }
                 let now = self.hal.now_us();
                 let dur_u64 = u64::from(duration_us);
@@ -2137,6 +2195,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 let Some(pan) = self.pan_config_mut(iid) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
+                pan.raw_stream_enabled = enabled;
                 if enabled {
                     pan.stream_raw_ot_metadata = true;
                 }
@@ -2248,44 +2307,51 @@ impl<H: RadioHal> MultipanRcp<H> {
                 } else {
                     None
                 };
-                let csl_phase_ref_us = {
-                    let Some(pan) = self.pan_config_mut(iid) else {
-                        return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                let Some(csl_phase_ref_us) = self.pan_config(iid).map(|p| p.csl_phase_ref_us)
+                else {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                };
+                if iid == Iid::Thread && csl_period > 0 {
+                    let now = self.hal.now_us();
+                    let period_us = u64::from(csl_period) * 160;
+                    let start_us = if csl_phase_ref_us > 0 {
+                        if csl_phase_ref_us >= now {
+                            now.saturating_add((csl_phase_ref_us - now) % period_us)
+                        } else {
+                            let rem = (now - csl_phase_ref_us) % period_us;
+                            if rem == 0 {
+                                now
+                            } else {
+                                now.saturating_add(period_us - rem)
+                            }
+                        }
+                    } else {
+                        now.saturating_add(period_us)
                     };
+                    let end_us = start_us.saturating_add(CSL_DEFAULT_SAMPLE_WINDOW_US);
+                    self.arbiter.expire_csl_windows(now);
+                    if self.arbiter.reserve_csl_window(start_us, end_us).is_err() {
+                        return self.reply_status(iid, tid, SPINEL_STATUS_NOMEM);
+                    }
+                }
+                if let Some(pan) = self.pan_config_mut(iid) {
                     pan.csl_period = csl_period;
-                    if let Some((short_addr, ext_addr)) = addr_update {
+                    if csl_period == 0 {
+                        pan.csl_peer_short_addr = 0xFFFF;
+                        pan.csl_peer_ext_addr = 0;
+                    } else if let Some((short_addr, ext_addr)) = addr_update {
                         pan.csl_peer_short_addr = short_addr;
                         pan.csl_peer_ext_addr = ext_addr;
+                    } else {
+                        pan.csl_peer_short_addr = 0xFFFF;
+                        pan.csl_peer_ext_addr = 0;
                     }
-                    pan.csl_phase_ref_us
-                };
+                }
                 if self.pending_ack_valid && self.pending_ack.iid == iid {
                     self.clear_pending_ack();
                 }
-                if iid == Iid::Thread {
-                    if csl_period == 0 {
-                        self.arbiter.clear_csl_windows();
-                    } else {
-                        let now = self.hal.now_us();
-                        let period_us = u64::from(csl_period) * 160;
-                        let start_us = if csl_phase_ref_us > 0 {
-                            if csl_phase_ref_us >= now {
-                                now.saturating_add((csl_phase_ref_us - now) % period_us)
-                            } else {
-                                let rem = (now - csl_phase_ref_us) % period_us;
-                                if rem == 0 {
-                                    now
-                                } else {
-                                    now.saturating_add(period_us - rem)
-                                }
-                            }
-                        } else {
-                            now.saturating_add(period_us)
-                        };
-                        let end_us = start_us.saturating_add(CSL_DEFAULT_SAMPLE_WINDOW_US);
-                        self.arbiter.expire_csl_windows(now);
-                        let _ = self.arbiter.reserve_csl_window(start_us, end_us);
-                    }
+                if iid == Iid::Thread && csl_period == 0 {
+                    self.arbiter.clear_csl_windows();
                 }
                 self.reply_prop(
                     iid,
@@ -2373,7 +2439,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 } else {
                     initial_fc
                 };
-                self.cached_aes[idx] = Some(Aes128::new(&key));
+                self.cached_aes[idx] = Some(CachedCipher::new(&key));
                 key.zeroize();
                 if self.pending_ack_valid && self.pending_ack.iid == iid {
                     self.clear_pending_ack();
@@ -2393,8 +2459,15 @@ impl<H: RadioHal> MultipanRcp<H> {
                 };
                 pan.csl_period = csl_period;
                 pan.csl_phase_ref_us = csl_phase_ref_us;
+                if csl_period == 0 {
+                    pan.csl_peer_short_addr = 0xFFFF;
+                    pan.csl_peer_ext_addr = 0;
+                }
                 if self.pending_ack_valid && self.pending_ack.iid == iid {
                     self.clear_pending_ack();
+                }
+                if iid == Iid::Thread && csl_period == 0 {
+                    self.arbiter.clear_csl_windows();
                 }
                 self.reply_status(iid, tid, SPINEL_STATUS_OK)
             }
@@ -2473,18 +2546,32 @@ impl<H: RadioHal> MultipanRcp<H> {
                             )
                         };
 
-                        let tx_key_id = match aux.key_id {
-                            KeyIdentifier::KeyIndex(k) => k,
-                            KeyIdentifier::KeySource4Index { key_index, .. }
-                            | KeyIdentifier::KeySource8Index { key_index, .. } => key_index,
-                            KeyIdentifier::Implicit => 0,
+                        let needs_key_id_stamp = !meta.is_header_updated
+                            && matches!(aux.key_id, KeyIdentifier::KeyIndex(0));
+                        let effective_key_id = if needs_key_id_stamp {
+                            self.pans[idx].key_index
+                        } else {
+                            match aux.key_id {
+                                KeyIdentifier::KeyIndex(k) => k,
+                                KeyIdentifier::KeySource4Index { key_index, .. }
+                                | KeyIdentifier::KeySource8Index { key_index, .. } => key_index,
+                                KeyIdentifier::Implicit => 0,
+                            }
                         };
 
                         // Verify a matching security key is configured BEFORE advancing the frame counter.
                         if aux.sec_level != SecurityLevel::None
-                            && self.pans[idx].key_for_id(tx_key_id).is_none()
+                            && self.pans[idx].key_for_id(effective_key_id).is_none()
                         {
                             return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_STATE);
+                        }
+
+                        if needs_key_id_stamp {
+                            let key_id_off =
+                                prefix_len + 1 + if aux.frame_counter.is_some() { 4 } else { 0 };
+                            tx_buf[key_id_off] = effective_key_id;
+                            header_updated = true;
+                            stamped_key_id = effective_key_id;
                         }
 
                         // Allocate and stamp monotonic frame counter when host has not updated the header.
@@ -2495,7 +2582,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                             tx_buf[prefix_len + 1..prefix_len + 5]
                                 .copy_from_slice(&allocated_fc.to_le_bytes());
                             header_updated = true;
-                            stamped_key_id = tx_key_id;
+                            stamped_key_id = effective_key_id;
                             stamped_fc = allocated_fc;
                             allocated_fc
                         } else {
@@ -2503,7 +2590,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                         };
 
                         if aux.sec_level != SecurityLevel::None {
-                            let Some(key) = self.pans[idx].key_for_id(tx_key_id) else {
+                            let Some(key) = self.pans[idx].key_for_id(effective_key_id) else {
                                 return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_STATE);
                             };
                             let nonce = build_nonce(self.pans[idx].ext_addr, fc, aux.sec_level);
@@ -2519,11 +2606,11 @@ impl<H: RadioHal> MultipanRcp<H> {
                             let (aad, rest) = tx_buf[..len - 2].split_at_mut(aad_len);
                             let (payload_slice, mic_out) = rest.split_at_mut(payload_end - aad_len);
 
-                            let enc_res = if let Some(cipher) =
+                            let enc_res = if let Some(cached) =
                                 self.cached_aes[idx].as_ref().filter(|c| c.matches_key(key))
                             {
-                                ccm_star_encrypt_with_cipher(
-                                    cipher,
+                                ccm_star_encrypt_with_backend(
+                                    &cached.cipher,
                                     &nonce,
                                     aad,
                                     payload_slice,
@@ -2531,8 +2618,8 @@ impl<H: RadioHal> MultipanRcp<H> {
                                     mic_out,
                                 )
                             } else {
-                                let cipher = Aes128::new(key);
-                                ccm_star_encrypt_with_cipher(
+                                let cipher = C::from_key(key);
+                                ccm_star_encrypt_with_backend(
                                     &cipher,
                                     &nonce,
                                     aad,
@@ -2734,7 +2821,7 @@ impl<H: RadioHal> MultipanRcp<H> {
         raw_frame: &[u8],
         rx_end_us: u64,
         ack_sent: bool,
-        ack_was_enh: bool,
+        ack_sec: Option<(u8, u32)>,
         ack_frame_pending: bool,
     ) -> Result<SpinelPacket, SpinelError> {
         let ot_meta = self
@@ -2746,7 +2833,7 @@ impl<H: RadioHal> MultipanRcp<H> {
             raw_frame,
             rx_end_us,
             ack_sent,
-            ack_was_enh,
+            ack_sec,
             ack_frame_pending,
         )
     }
@@ -2760,7 +2847,7 @@ impl<H: RadioHal> MultipanRcp<H> {
         raw_frame: &[u8],
         rx_end_us: u64,
         ack_sent: bool,
-        ack_was_enh: bool,
+        ack_sec: Option<(u8, u32)>,
         ack_frame_pending: bool,
     ) -> Result<SpinelPacket, SpinelError> {
         if ot_meta {
@@ -2768,9 +2855,16 @@ impl<H: RadioHal> MultipanRcp<H> {
             if ack_sent && ack_frame_pending {
                 flags |= SPINEL_MD_FLAG_ACKED_FP;
             }
-            if ack_sent && ack_was_enh {
-                flags |= SPINEL_MD_FLAG_ACKED_SEC;
-            }
+            let (ack_key_id, ack_frame_counter) = if ack_sent {
+                if let Some((key_id, fc)) = ack_sec {
+                    flags |= SPINEL_MD_FLAG_ACKED_SEC;
+                    (key_id, fc)
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            };
             let meta = StreamRawRxMeta {
                 rssi: -50,
                 noise_floor: -95,
@@ -2779,6 +2873,8 @@ impl<H: RadioHal> MultipanRcp<H> {
                 lqi: 255,
                 timestamp_us: rx_end_us,
                 rx_error: 0,
+                ack_key_id,
+                ack_frame_counter,
             };
             SpinelPacket::from_stream_raw_with_rx_meta(iid, raw_frame, &meta)
         } else {
@@ -2792,14 +2888,31 @@ impl<H: RadioHal> MultipanRcp<H> {
     /// short or extended address with `phy_enabled == true`.
     #[inline]
     fn match_unicast_pan(&self, prefix: &HeaderPrefix) -> Option<(Iid, usize)> {
+        self.match_unicast_pan_with_preference(prefix, None)
+    }
+
+    #[inline]
+    fn match_unicast_pan_with_preference(
+        &self,
+        prefix: &HeaderPrefix,
+        preferred_iid: Option<Iid>,
+    ) -> Option<(Iid, usize)> {
+        let order = if preferred_iid == Some(Iid::Zigbee) {
+            [1usize, 0]
+        } else {
+            [0usize, 1]
+        };
         match prefix.dst_addr {
             Addr::Short(dst) if dst != 0xFFFF && dst != 0xFFFE => {
-                for (idx, cfg) in self.pans.iter().enumerate() {
+                for idx in order {
+                    let cfg = &self.pans[idx];
                     if cfg.phy_enabled
                         && cfg.enabled
                         && dst == cfg.short_addr
                         && (prefix.dst_pan_id == Some(cfg.pan_id)
-                            || prefix.dst_pan_id == Some(0xFFFF))
+                            || prefix.dst_pan_id == Some(0xFFFF)
+                            || (prefix.fcf.frame_version == FrameVersion::Ieee2015
+                                && prefix.dst_pan_id.is_none()))
                     {
                         let iid = if idx == 0 { Iid::Thread } else { Iid::Zigbee };
                         return Some((iid, idx));
@@ -2808,7 +2921,8 @@ impl<H: RadioHal> MultipanRcp<H> {
                 None
             }
             Addr::Extended(dst) if dst != 0 => {
-                for (idx, cfg) in self.pans.iter().enumerate() {
+                for idx in order {
+                    let cfg = &self.pans[idx];
                     if cfg.phy_enabled
                         && cfg.enabled
                         && dst == cfg.ext_addr
@@ -2862,7 +2976,17 @@ impl<H: RadioHal> MultipanRcp<H> {
         }
 
         // First pass: exact unicast match (short or extended address).
-        if let Some((matched_iid, idx)) = self.match_unicast_pan(prefix) {
+        // For compressed-PAN Enh-Acks (`FrameType::Ack` with `dst_pan_id.is_none()`), prefer
+        // the currently active TX IID if both PANs share the same destination address.
+        let preferred_ack_iid =
+            if prefix.fcf.frame_type == FrameType::Ack && prefix.dst_pan_id.is_none() {
+                self.arbiter.active_tx_iid_at(now_us)
+            } else {
+                None
+            };
+        if let Some((matched_iid, idx)) =
+            self.match_unicast_pan_with_preference(prefix, preferred_ack_iid)
+        {
             out[0] = Some((matched_iid, true));
             let sibling_idx = 1 - idx;
             let sibling = &self.pans[sibling_idx];
@@ -2960,6 +3084,7 @@ impl<H: RadioHal> MultipanRcp<H> {
                 if prefix.fcf.security_enabled {
                     // Never silently downgrade a secured frame to an unsecured Enh-Ack.
                     let (effective_key_id, key) = match incoming_key_id {
+                        Some(0) => return false,
                         Some(k) => match self.pans[idx].key_for_id(k) {
                             Some(key) => (k, key),
                             None if self.pans[idx].security_key_prev.is_none()
@@ -2987,7 +3112,10 @@ impl<H: RadioHal> MultipanRcp<H> {
                     if level.mic_len() == 0 {
                         return false;
                     }
-                    let cached = self.cached_aes[idx].as_ref().filter(|c| c.matches_key(key));
+                    let cached = self.cached_aes[idx]
+                        .as_ref()
+                        .filter(|c| c.matches_key(key))
+                        .map(|c| &c.cipher);
                     (
                         Some(EnhAckSecurity {
                             key: *key,
@@ -3020,7 +3148,14 @@ impl<H: RadioHal> MultipanRcp<H> {
 
             let slot = &mut self.pending_ack;
             let prev_len = slot.ack_len as usize;
-            let build_res = build_enh_ack_with_cipher(&params, cached_cipher, &mut slot.ack_frame);
+            let build_res = if let Some(cipher) = cached_cipher {
+                build_enh_ack_with_backend(&params, Some(cipher), &mut slot.ack_frame)
+            } else if let Some(ref sec) = params.security {
+                let temp_cipher = C::from_key(&sec.key);
+                build_enh_ack_with_backend(&params, Some(&temp_cipher), &mut slot.ack_frame)
+            } else {
+                build_enh_ack_with_backend::<_, C>(&params, None, &mut slot.ack_frame)
+            };
             if let Some(ref mut sec) = params.security {
                 sec.key.zeroize();
             }
@@ -3166,6 +3301,8 @@ mod tests {
             lqi: 255,
             timestamp_us: 0x0123_4567_89AB_CDEF,
             rx_error: 0,
+            ack_key_id: 9,
+            ack_frame_counter: 0xDEAD_BEEF,
         };
         let direct_meta =
             SpinelPacket::from_stream_raw_with_rx_meta(Iid::Thread, &payload, &meta).unwrap();

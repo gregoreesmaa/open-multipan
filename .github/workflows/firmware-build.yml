@@ -81,12 +81,21 @@ jobs:
                 exit 1
               fi
 
-              if ! printf "%s\n" "${NM_OUT}" | grep -E " [TtWw] RAIL_ConfigTxPower$" >/dev/null; then
-                echo "ERROR: Expected RAIL_ConfigTxPower symbol missing from ${ELF} (PA config dead-stripped?)" >&2
+              SOFT_AES_MATCHES=$(printf "%s\n" "${NM_OUT}" | grep -F "fixslice" || true)
+              if [[ -n "${SOFT_AES_MATCHES}" ]]; then
+                echo "ERROR: Unexpected software AES (fixslice) symbols found in ${ELF}:" >&2
+                echo "${SOFT_AES_MATCHES}" >&2
                 exit 1
               fi
 
-              echo "Verified: ${GBL} exists, 0 __rust_alloc symbols, 0 nvm3_ code/data symbols, RAIL_ConfigTxPower present."
+              for req_sym in RAIL_ConfigTxPower RAIL_GetRxTimeFrameEndAlt efr32_cryptoacc_aes128_ecb_encrypt_blocks sl_se_aes_crypt_ecb; do
+                if ! printf "%s\n" "${NM_OUT}" | grep -E " [TtWw] ${req_sym}$" >/dev/null; then
+                  echo "ERROR: Expected ${req_sym} symbol missing from ${ELF}" >&2
+                  exit 1
+                fi
+              done
+
+              echo "Verified: ${GBL} exists, 0 __rust_alloc, 0 nvm3_, 0 soft-AES fixslice, PA/FrameEnd/CRYPTOACC symbols present."
             '
 
       - name: Upload open_multipan_zbt2.gbl artifact

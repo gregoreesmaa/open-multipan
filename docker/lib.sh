@@ -46,10 +46,10 @@ mpan_dump_container_logs() {
         docker exec "$container" cat /tmp/otbr.log >"${dest_dir}/${container}.otbr.log" 2>&1 || true
     fi
     echo "=== docker logs ${container} (tail 60) ===" >&2
-    docker logs --tail 60 "$container" 2>&1 >&2 || true
+    docker logs --tail 60 "$container" 1>&2 || true
     if docker exec "$container" test -f /tmp/otbr.log 2>/dev/null; then
         echo "=== ${container}:/tmp/otbr.log (tail 60) ===" >&2
-        docker exec "$container" tail -n 60 /tmp/otbr.log 2>&1 >&2 || true
+        docker exec "$container" tail -n 60 /tmp/otbr.log 1>&2 || true
     fi
 }
 
@@ -119,7 +119,7 @@ mpan_wait_log() {
     local timeout_s="${3:-30}"
     local deadline=$((SECONDS + timeout_s))
     while (( SECONDS < deadline )); do
-        if docker logs "$container" 2>&1 | grep -Eq "$pattern"; then
+        if docker logs "$container" 2>&1 | grep -E "$pattern" >/dev/null; then
             return 0
         fi
         sleep 0.5
@@ -171,7 +171,7 @@ mpan_start_otbr() {
         --network "$net" \
         --privileged \
         --entrypoint /bin/bash \
-        "${extra_docker_args[@]}" \
+        ${extra_docker_args[@]+"${extra_docker_args[@]}"} \
         "$OTBR_IMAGE" \
         -lc "$cmd" >/dev/null
 
@@ -197,7 +197,7 @@ mpan_ping_assert() {
     out="$(mpan_otctl "$container" ping "$target" "$size" "$count" "$interval")"
     mpan_log "ping ${container} -> ${target}: $(printf '%s\n' "$out" | grep -E 'packets transmitted' || echo '<no summary>')"
 
-    if ! printf '%s\n' "$out" | grep -Eq "${count} packets transmitted, ${count} packets received"; then
+    if ! printf '%s\n' "$out" | grep -E "${count} packets transmitted, ${count} packets received" >/dev/null; then
         echo "$out" >&2
         mpan_die "Ping ${container} -> ${target} did not achieve ${count}/${count} delivery"
     fi

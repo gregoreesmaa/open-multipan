@@ -8,7 +8,7 @@
 //! - Full [`parse_frame`], [`build_frame`], [`build_imm_ack`], and encrypted/CSL [`build_enh_ack`]
 
 use crate::aes_ccm::{
-    build_nonce, ccm_star_encrypt, ccm_star_encrypt_with_cipher, Aes128, CcmError, SecurityLevel,
+    build_nonce, ccm_star_encrypt_with_backend, Aes128, CcmError, KeyedAes128Cipher, SecurityLevel,
 };
 use crate::crc::{ieee802154_fcs, verify_ieee802154_fcs};
 use subtle::ConstantTimeEq;
@@ -1033,15 +1033,32 @@ pub fn build_enh_ack<S: Copy + Into<Option<u8>>>(
 ///
 /// When `aes` is `Some` and `params.security` is `Some`, uses `aes` directly without
 /// re-expanding `sec.key`. When `aes` is `None`, expands `sec.key` on demand.
+#[inline]
 pub fn build_enh_ack_with_cipher<S: Copy + Into<Option<u8>>>(
     params: &EnhAckParams<'_, S>,
     aes: Option<&Aes128>,
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
+    build_enh_ack_with_backend(params, aes, out)
+}
+
+/// Build an IEEE 802.15.4-2015 Enhanced Acknowledgment (Enh-Ack) frame into `out`,
+/// optionally using any generic [`KeyedAes128Cipher`] backend (e.g. hardware AES accelerator).
+///
+/// When `aes` is `Some` and `params.security` is `Some`, uses `aes` directly without
+/// re-expanding `sec.key`. When `aes` is `None`, expands `sec.key` on demand using `C::from_key`.
+pub fn build_enh_ack_with_backend<S: Copy + Into<Option<u8>>, C: KeyedAes128Cipher>(
+    params: &EnhAckParams<'_, S>,
+    aes: Option<&C>,
     out: &mut [u8],
 ) -> Result<usize, FrameError> {
     let seq_num: Option<u8> = params.seq_num.into();
     let seq_num_suppression = seq_num.is_none();
 
     let sec_fc = if let Some(ref sec) = params.security {
+        if sec.aux_security.asn_in_nonce {
+            return Err(FrameError::InvalidSecurityHeader);
+        }
         Some(
             sec.aux_security
                 .frame_counter
@@ -1161,7 +1178,7 @@ pub fn build_enh_ack_with_cipher<S: Copy + Into<Option<u8>>>(
         let (aad_slice, rest) = out.split_at_mut(mhr_len);
         let (payload_slice, after_payload) = rest.split_at_mut(params.payload.len());
         let written_mic = if let Some(cipher) = aes {
-            ccm_star_encrypt_with_cipher(
+            ccm_star_encrypt_with_backend(
                 cipher,
                 &nonce,
                 aad_slice,
@@ -1170,8 +1187,9 @@ pub fn build_enh_ack_with_cipher<S: Copy + Into<Option<u8>>>(
                 &mut after_payload[..mic_len],
             )?
         } else {
-            ccm_star_encrypt(
-                &sec.key,
+            let tmp_cipher = C::from_key(&sec.key);
+            ccm_star_encrypt_with_backend(
+                &tmp_cipher,
                 &nonce,
                 aad_slice,
                 payload_slice,
@@ -2242,5 +2260,67 @@ mod tests {
         };
         let mut out = [0u8; MAX_PSDU_LEN];
         assert_eq!(build_frame(&fb, &mut out), Err(FrameError::TooLong));
+    }
+
+    #[test]
+    fn enh_ack_rejects_asn_in_nonce_and_supports_custom_backend() {
+        let key = [0x33u8; 16];
+        let mut out = [0u8; MAX_PSDU_LEN];
+
+        // TSCH `asn_in_nonce == true` must be rejected with InvalidSecurityHeader.
+        let bad_params = EnhAckParams {
+            seq_num: Some(0x12),
+            frame_pending: false,
+            dst_pan_id: Some(0x1234),
+            dst_addr: Addr::Short(0x5678),
+            csl_ie: None,
+            security: Some(EnhAckSecurity {
+                key,
+                source_ext_addr: 0x0102_0304_0506_0708,
+                aux_security: AuxSecurityHeader {
+                    sec_level: SecurityLevel::EncMic32,
+                    key_id: KeyIdentifier::KeyIndex(1),
+                    frame_counter: Some(42),
+                    asn_in_nonce: true,
+                },
+            }),
+            payload: &[],
+        };
+        assert_eq!(
+            build_enh_ack(&bad_params, &mut out),
+            Err(FrameError::InvalidSecurityHeader)
+        );
+
+        // Generic backend wrapper produces byte-identical Enh-Ack to software Aes128.
+        struct CustomBackend(Aes128);
+        impl crate::aes_ccm::Aes128BlockCipher for CustomBackend {
+            fn encrypt_block(&self, block: &mut [u8; 16]) {
+                self.0.encrypt_block(block);
+            }
+        }
+        impl KeyedAes128Cipher for CustomBackend {
+            fn from_key(key: &[u8; 16]) -> Self {
+                Self(Aes128::from_key(key))
+            }
+        }
+        let ok_params = EnhAckParams {
+            security: Some(EnhAckSecurity {
+                key,
+                source_ext_addr: 0x0102_0304_0506_0708,
+                aux_security: AuxSecurityHeader {
+                    sec_level: SecurityLevel::EncMic32,
+                    key_id: KeyIdentifier::KeyIndex(1),
+                    frame_counter: Some(42),
+                    asn_in_nonce: false,
+                },
+            }),
+            ..bad_params
+        };
+        let mut ref_out = [0u8; MAX_PSDU_LEN];
+        let ref_len = build_enh_ack(&ok_params, &mut ref_out).unwrap();
+        let backend = CustomBackend(Aes128::new(&key));
+        let custom_len = build_enh_ack_with_backend(&ok_params, Some(&backend), &mut out).unwrap();
+        assert_eq!(custom_len, ref_len);
+        assert_eq!(&out[..custom_len], &ref_out[..ref_len]);
     }
 }

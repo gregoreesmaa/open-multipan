@@ -1,0 +1,29 @@
+# Open-MultiPAN Test Architecture
+
+Every verification gate in `open-multipan` is organized into **5 clean, non-overlapping tiers** codified in GitHub Actions (`.github/workflows/ci.yml`, `.github/workflows/firmware-build.yml`, `.github/workflows/docker-e2e.yml`) and runnable locally via [`scripts/run_all_tests.sh`](../scripts/run_all_tests.sh).
+
+## Quick Commands
+
+```bash
+# Fast local verification (Tiers 1–3: Rust, C99 harnesses, JS/Python/Bash tooling)
+bash scripts/run_all_tests.sh --fast
+
+# Include real ZBT-2 hardware firmware builds & ELF symbol gates (Tier 4)
+bash scripts/run_all_tests.sh --firmware
+
+# Include 7-suite live Docker E2E with stock otbr-agent, zigbee-herdsman & Wireshark (Tier 5)
+bash scripts/run_all_tests.sh --docker
+
+# Full 5-tier verification (all gates)
+bash scripts/run_all_tests.sh --all
+```
+
+## The 5-Tier Test Pyramid
+
+| Tier | Scope | Suites & Key Invariants | CI Workflow |
+|---|---|---|---|
+| **Tier 1** | **Rust `#![no_std]` & Host Crates** | `cargo fmt --check`, `clippy -- -D warnings`, `--no-default-features` (`no_std` + `thumbv8m.main-none-eabihf`), `small-crc`, `--all-features` unit/property/clean-room/dual-core/real-world tests, deterministic virtual RF scenarios (1–10), micro-benchmarks, rustdoc | `ci.yml` |
+| **Tier 2** | **C99 Firmware Harnesses & ABI** | EFR32MG24 RAIL shim strict C99 stub compile + 13-symbol ABI gate + 12 mock-RAIL regression tests (`firmware/efr32mg24-rail-shim/tests/test_rail_hal_shim.c`); ESP32-S3 Spinel mux + command-mode parser 16 C99 tests including 10k dual-stack chaos sim (`firmware/zbt2-stock-multipan/esp32s3/tests/test_spinel_iid_mux.c`) | `ci.yml` & `firmware-build.yml` |
+| **Tier 3** | **Host Tooling & Hygiene** | Z2M `StormShaper` Node suite (`18/18`), `zbt2_canary_check.py --self-test` (`21/21`), `verify_backups.sh --self-test` (`6/6`), `udev/70-open-multipan-zbt2.rules` assertions, `bash -n` on all scripts, strict LF (`0` CR bytes) | `ci.yml` |
+| **Tier 4** | **Real Hardware Firmware & ELF Gates** | Cortex-M33 `libefr32mg24_rail_shim.a` + Simplicity SDK `open_multipan_zbt2.gbl` (`GBL3Image` CRC32 at `0x08006000`), ELF symbol gates (`0` `__rust_alloc`, `0` `nvm3_`, `0` software AES `fixslice`; required `RAIL_ConfigTxPower`, `RAIL_GetRxTimeFrameEndAlt`, `efr32_cryptoacc_aes128_ecb_encrypt_blocks`, `sl_se_aes_crypt_ecb`); ESP-IDF v5.4.1 `zbt2_multipan_bridge.bin` | `firmware-build.yml` |
+| **Tier 5** | **Live Multi-Container Docker E2E** | 7 suites via `docker/run_all_e2e.sh`: parallel image build, fail-loud Wireshark `tshark` oracle (`wpan.fcs.bad`, `zbee_sec.encrypted_payload`), Dual-Host Torture (OTBR + ZoH), 4-Container Mesh + SED + PCAP, Thread Leader Failover + SED, 5-Container Real-World Chaos (RW-07/18/20/36/50), PHY-Faulted ±40ppm Drift + 15% ACK Drop + `u32` Wraparound | `docker-e2e.yml` |

@@ -12,13 +12,32 @@ if [[ "${SKIP_BUILD:-0}" == "1" ]]; then
     exit 0
 fi
 
-mpan_log "Building ${OTBR_IMAGE} from docker/Dockerfile.otbr-test..."
-docker build -f "${REPO_ROOT}/docker/Dockerfile.otbr-test" -t "${OTBR_IMAGE}" "${REPO_ROOT}"
+mpan_log "Building ${OTBR_IMAGE}, ${ZOH_IMAGE}, and ${ORACLE_IMAGE} in parallel..."
 
-mpan_log "Building ${ZOH_IMAGE} from docker/Dockerfile.zoh-client..."
-docker build -f "${REPO_ROOT}/docker/Dockerfile.zoh-client" -t "${ZOH_IMAGE}" "${REPO_ROOT}"
+(
+    mpan_log "Building ${OTBR_IMAGE} from docker/Dockerfile.otbr-test..."
+    docker build -f "${REPO_ROOT}/docker/Dockerfile.otbr-test" -t "${OTBR_IMAGE}" "${REPO_ROOT}"
+) &
+pid_otbr=$!
 
-mpan_log "Building ${ORACLE_IMAGE} from docker/Dockerfile.wireshark-oracle..."
-docker build -f "${REPO_ROOT}/docker/Dockerfile.wireshark-oracle" -t "${ORACLE_IMAGE}" "${REPO_ROOT}"
+(
+    mpan_log "Building ${ZOH_IMAGE} from docker/Dockerfile.zoh-client..."
+    docker build -f "${REPO_ROOT}/docker/Dockerfile.zoh-client" -t "${ZOH_IMAGE}" "${REPO_ROOT}"
+) &
+pid_zoh=$!
+
+(
+    mpan_log "Building ${ORACLE_IMAGE} from docker/Dockerfile.wireshark-oracle..."
+    docker build -f "${REPO_ROOT}/docker/Dockerfile.wireshark-oracle" -t "${ORACLE_IMAGE}" "${REPO_ROOT}"
+) &
+pid_oracle=$!
+
+rc=0
+wait "$pid_otbr" || rc=$?
+wait "$pid_zoh" || rc=$?
+wait "$pid_oracle" || rc=$?
+if [[ "$rc" -ne 0 ]]; then
+    mpan_die "One or more Docker image builds failed (exit=${rc})"
+fi
 
 mpan_log "PASS: Built all Open-MultiPAN E2E Docker images."

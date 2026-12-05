@@ -41,10 +41,13 @@ typedef enum {
 } RAIL_Status_t;
 
 typedef enum {
-    RAIL_RF_STATE_IDLE = 0x00u,
-    RAIL_RF_STATE_RX = 0x01u,
-    RAIL_RF_STATE_TX = 0x02u,
-    RAIL_RF_STATE_TX_ACTIVE = 0x04u,
+    RAIL_RF_STATE_INACTIVE = 0x00u,
+    RAIL_RF_STATE_ACTIVE = 0x01u,
+    RAIL_RF_STATE_RX = 0x02u,
+    RAIL_RF_STATE_TX = 0x04u,
+    RAIL_RF_STATE_IDLE = 0x01u,
+    RAIL_RF_STATE_RX_ACTIVE = 0x03u,
+    RAIL_RF_STATE_TX_ACTIVE = 0x05u,
 } RAIL_RadioStateE_t;
 
 typedef enum {
@@ -68,6 +71,9 @@ typedef enum {
 #define RAIL_TX_OPTIONS_DEFAULT            0u
 #define RAIL_RX_OPTION_STORE_CRC           (1u << 0)
 #define RAIL_RSSI_INVALID                  ((int16_t)-32768)
+#define RAIL_FIFO_THRESHOLD_DISABLED       0xFFFFu
+#define RAIL_MAX_CSMA_EXPONENT             8u
+#define RAIL_MAX_LBT_TRIES                 15u
 #define RAIL_RX_PACKET_HANDLE_INVALID      ((RAIL_RxPacketHandle_t)0u)
 #define RAIL_RX_PACKET_HANDLE_OLDEST       ((RAIL_RxPacketHandle_t)0xFFFFFFFEu)
 #define RAIL_RX_PACKET_HANDLE_NEWEST       ((RAIL_RxPacketHandle_t)0xFFFFFFFDu)
@@ -217,6 +223,7 @@ uint16_t RAIL_GetRxFifoBytesAvailable(RAIL_Handle_t handle);
 uint16_t RAIL_PeekRxPacket(RAIL_Handle_t handle, RAIL_RxPacketHandle_t packetHandle, uint8_t *pDst, uint16_t len, uint16_t offset);
 RAIL_RxPacketHandle_t RAIL_GetRxPacketInfo(RAIL_Handle_t handle, RAIL_RxPacketHandle_t packetHandle, RAIL_RxPacketInfo_t *pPacketInfo);
 RAIL_Status_t RAIL_GetRxPacketDetailsAlt(RAIL_Handle_t handle, RAIL_RxPacketHandle_t packetHandle, RAIL_RxPacketDetails_t *pPacketDetails);
+RAIL_Status_t RAIL_GetRxTimeFrameEndAlt(RAIL_Handle_t handle, RAIL_RxPacketDetails_t *pPacketDetails);
 void RAIL_CopyRxPacket(uint8_t *pDest, const RAIL_RxPacketInfo_t *pPacketInfo);
 RAIL_Status_t RAIL_ReleaseRxPacket(RAIL_Handle_t handle, RAIL_RxPacketHandle_t packetHandle);
 

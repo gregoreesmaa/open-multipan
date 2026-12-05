@@ -49,19 +49,28 @@ jobs:
         run: |
           rustup target add thumbv8m.main-none-eabihf
           cargo check --target thumbv8m.main-none-eabihf -p ieee802154-core -p multipan-rcp --no-default-features
+          cargo check --target thumbv8m.main-none-eabihf -p ieee802154-core --no-default-features --features small-crc
 
-      - name: Tier 1 — Test Z2M StormShaper external extension (Node)
-        if: matrix.os == 'ubuntu-latest'
-        run: node --test extensions/z2m-storm-shaper/storm_shaper.test.mjs
+      - name: Tier 1 — Run workspace tests (default, all-features, and small-crc)
+        run: |
+          cargo test --workspace --all-features
+          cargo test -p ieee802154-core --features small-crc
 
-      - name: Tier 2 — Strict C99 compile & 12-symbol ABI check for EFR32MG24 RAIL shim + ESP32-S3 Multi-IID mux tests
+      - name: Tier 2 — Strict C99 ABI & host regression suites (EFR32MG24 RAIL shim + ESP32-S3 Multi-IID mux)
         if: matrix.os == 'ubuntu-latest'
         run: |
           cc -std=c99 -Wall -Wextra -Werror -Wpedantic -Wstrict-prototypes -Wmissing-prototypes \
             -Ifirmware/efr32mg24-rail-shim/include \
             -c firmware/efr32mg24-rail-shim/src/rail_hal_shim.c \
             -o /tmp/rail_hal_shim.o
-          test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c ' T ')" -eq 12
+          test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c ' T ')" -eq 13
+          cc -std=c99 -Wall -Wextra -Werror \
+            -DEFR32MG24_GSDK_PRESENT \
+            -Ifirmware/efr32mg24-rail-shim/include \
+            -Ifirmware/efr32mg24-rail-shim/tests/mocks \
+            firmware/efr32mg24-rail-shim/tests/test_rail_hal_shim.c \
+            -o /tmp/test_rail_hal_shim
+          /tmp/test_rail_hal_shim
           cc -std=c99 -Wall -Wextra -Werror -Wpedantic \
             -Ifirmware/zbt2-stock-multipan/esp32s3/main \
             firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
@@ -69,14 +78,26 @@ jobs:
             firmware/zbt2-stock-multipan/esp32s3/tests/test_spinel_iid_mux.c \
             -o /tmp/test_spinel_iid_mux
           /tmp/test_spinel_iid_mux
-          grep -q 'ID_MM_DEVICE_IGNORE' udev/70-open-multipan-zbt2.rules
-          grep -q 'power/control' udev/70-open-multipan-zbt2.rules
 
-      - name: Tier 3 — Canary evaluator & backup validator self-tests
+      - name: Tier 3 — Host tooling, Z2M extension, udev, shell syntax & LF hygiene
         if: matrix.os == 'ubuntu-latest'
         run: |
+          node --test extensions/z2m-storm-shaper/storm_shaper.test.mjs
           python3 scripts/zbt2_canary_check.py --self-test
           bash scripts/verify_backups.sh --self-test
+          grep -q 'ID_MM_DEVICE_IGNORE' udev/70-open-multipan-zbt2.rules
+          grep -q 'power/control' udev/70-open-multipan-zbt2.rules
+          for f in docker/*.sh scripts/*.sh firmware/efr32mg24-rail-shim/zbt2_app/build_gbl.sh; do
+            bash -n "$f"
+          done
+          python3 -c '
+          import pathlib, sys
+          globs = ["docker/*.sh", "scripts/*.sh", ".github/workflows/*.yml", "udev/*.rules", "firmware/efr32mg24-rail-shim/zbt2_app/*.sh", "firmware/efr32mg24-rail-shim/zbt2_app/*.slcp"]
+          bad = [str(p) for g in globs for p in pathlib.Path(".").glob(g) if b"\r" in p.read_bytes()]
+          if bad:
+              print("ERROR: CR bytes found in:", bad, file=sys.stderr)
+              sys.exit(1)
+          '
 
       - name: Check embedded crates with all features
         run: >
@@ -85,9 +106,6 @@ jobs:
           -p esp32s3-bridge
           -p multipan-rcp
           --all-features
-
-      - name: Run workspace tests
-        run: cargo test --workspace
 
       - name: Check rustdoc (warnings denied)
         env:

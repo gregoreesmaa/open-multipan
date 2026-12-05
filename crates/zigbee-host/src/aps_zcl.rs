@@ -1125,8 +1125,15 @@ pub fn decrypt_aps_command_payload(
     aad[aps_hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_crypto_len]);
 
     let mut key = match aux.key_type {
+        ZigbeeKeyType::DataKey => *tc_link_key,
         ZigbeeKeyType::KeyTransportKey => resolve_key_transport_key(tc_link_key),
-        _ => *tc_link_key,
+        ZigbeeKeyType::KeyLoadKey => hmac_aes_mmo_byte(tc_link_key, 0x02),
+        ZigbeeKeyType::NetworkKey => {
+            plaintext.as_mut_slice().zeroize();
+            return Err(ApsZclError::Nwk(NwkError::InvalidKeyType(
+                ZigbeeKeyType::NetworkKey as u8,
+            )));
+        }
     };
     let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
 
@@ -2202,10 +2209,13 @@ pub fn parse_zcl_configure_reporting(
     }
     let mut configs = Vec::new();
     while pos < bytes.len() {
+        let dir = bytes[pos];
+        if dir != 0x00 {
+            return Err(ApsZclError::InvalidFrameControl);
+        }
         if bytes.len() < pos + 8 {
             return Err(ApsZclError::TooShort);
         }
-        let _dir = bytes[pos];
         let attr_id = u16::from_le_bytes([bytes[pos + 1], bytes[pos + 2]]);
         let data_type = bytes[pos + 3];
         let min_interval = u16::from_le_bytes([bytes[pos + 4], bytes[pos + 5]]);
@@ -2220,8 +2230,12 @@ pub fn parse_zcl_configure_reporting(
             let rc = bytes[pos..pos + w].to_vec();
             pos += w;
             rc
-        } else {
+        } else if zcl_type_width(data_type).is_some()
+            || matches!(data_type, ZCL_TYPE_OCTET_STRING | ZCL_TYPE_CHAR_STRING)
+        {
             Vec::new()
+        } else {
+            return Err(ApsZclError::UnsupportedDataType(data_type));
         };
 
         configs.push(ReportingConfig {

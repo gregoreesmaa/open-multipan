@@ -31,6 +31,7 @@ DEFAULT_MAX_FD_DELTA = 2
 DEFAULT_MAX_P99_RTT_MS = 150.0
 
 HEALTHY_THREAD_STATES = frozenset({"leader", "router", "child"})
+HEALTHY_PING_OK_VALUES = frozenset({"1", "true", "yes", "ok", "pass", "up"})
 
 # Flexible column aliases so the evaluator stays compatible with docker/run_soak.sh
 # and any live ZBT-2 canary collectors.
@@ -340,6 +341,11 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
                 reasons.append(
                     f"Row {row_idx}: {len(surplus)} surplus CSV column(s) beyond header ({surplus!r})"
                 )
+            missing_cols = [k for k, v in row.items() if v is None]
+            if missing_cols:
+                reasons.append(
+                    f"Row {row_idx}: truncated CSV row missing {len(missing_cols)} column(s) ({', '.join(missing_cols)})"
+                )
 
             ts_val: Optional[float] = None
             if time_col is not None:
@@ -382,7 +388,10 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
                 if _is_malformed_numeric(d_raw, d_val):
                     reasons.append(f"Row {row_idx}: malformed numeric value {d_raw!r} in `{dropout_col}`")
                 elif d_val is not None:
-                    explicit_dropouts.append(d_val)
+                    if d_val < 0:
+                        reasons.append(f"Row {row_idx}: negative dropout count {d_val} in `{dropout_col}`")
+                    else:
+                        explicit_dropouts.append(d_val)
 
             if state_col is not None:
                 state_raw = (row.get(state_col) or "").strip().lower()
@@ -391,7 +400,7 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
 
             if ping_ok_col is not None:
                 ok_raw = (row.get(ping_ok_col) or "").strip().lower()
-                if ok_raw in {"0", "false", "no", "fail", "failed", "down"}:
+                if ok_raw not in HEALTHY_PING_OK_VALUES:
                     ping_fail_rows += 1
 
             if ping_loss_col is not None:
@@ -412,6 +421,10 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
     duration_hours = duration_seconds / 3600.0
     if len(timestamps) >= 2 and duration_seconds <= 0.0:
         reasons.append("Zero or non-increasing duration across timestamps")
+    if len(timestamps) >= 2 and any(
+        timestamps[i] > timestamps[i + 1] for i in range(len(timestamps) - 1)
+    ):
+        reasons.append("Non-monotonic/decreasing timestamps detected")
 
     # 1. Thread dropouts
     dropout_details: List[str] = []
@@ -851,6 +864,56 @@ def run_self_test() -> int:
                 res_nf.go is False and any("unparseable timestamp" in r for r in res_nf.reasons),
                 f"reasons={res_nf.reasons}",
             )
+
+        # 14. Unknown / empty ping_ok value -> NO-GO via allowlist
+        ping_unknown_csv = root / "soak_ping_unknown.csv"
+        ping_unknown_rows = [list(r) for r in rows]
+        ping_unknown_rows[5][6] = "timeout"
+        _write_csv(ping_unknown_csv, header, ping_unknown_rows)
+        res_ping_unknown = evaluate_csv(ping_unknown_csv)
+        check(
+            "nogo_ping_ok_unknown_value",
+            res_ping_unknown.go is False
+            and not res_ping_unknown.dropouts_pass
+            and res_ping_unknown.thread_dropouts == 1,
+            f"dropouts={res_ping_unknown.thread_dropouts}, reasons={res_ping_unknown.reasons}",
+        )
+
+        # 15. Truncated CSV row (fewer columns than header) -> NO-GO
+        trunc_csv = root / "soak_truncated_row.csv"
+        trunc_rows = [list(r) for r in soak_rows]
+        trunc_rows[3] = trunc_rows[3][:-2]
+        _write_csv(trunc_csv, soak_header, trunc_rows)
+        res_trunc = evaluate_csv(trunc_csv)
+        check(
+            "nogo_truncated_csv_row",
+            res_trunc.go is False and any("truncated CSV row" in r for r in res_trunc.reasons),
+            f"reasons={res_trunc.reasons}",
+        )
+
+        # 16. Non-monotonic / decreasing timestamps -> NO-GO
+        nonmono_csv = root / "soak_nonmonotonic_ts.csv"
+        nonmono_rows = [list(r) for r in soak_rows]
+        nonmono_rows[4][0], nonmono_rows[5][0] = nonmono_rows[5][0], nonmono_rows[4][0]
+        _write_csv(nonmono_csv, soak_header, nonmono_rows)
+        res_nonmono = evaluate_csv(nonmono_csv)
+        check(
+            "nogo_nonmonotonic_timestamps",
+            res_nonmono.go is False and any("Non-monotonic" in r for r in res_nonmono.reasons),
+            f"reasons={res_nonmono.reasons}",
+        )
+
+        # 17. Negative thread_dropouts -> NO-GO
+        neg_drop_csv = root / "soak_negative_dropouts.csv"
+        neg_drop_rows = [list(r) for r in rows]
+        neg_drop_rows[2][3] = -1
+        _write_csv(neg_drop_csv, header, neg_drop_rows)
+        res_neg_drop = evaluate_csv(neg_drop_csv)
+        check(
+            "nogo_negative_thread_dropouts",
+            res_neg_drop.go is False and any("negative dropout count" in r for r in res_neg_drop.reasons),
+            f"reasons={res_neg_drop.reasons}",
+        )
 
     if failures:
         print(f"\nSelf-test FAILED ({len(failures)} failure(s)).", file=sys.stderr)

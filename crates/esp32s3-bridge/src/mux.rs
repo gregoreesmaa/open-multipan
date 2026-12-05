@@ -900,6 +900,23 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
             return Ok(None);
         };
 
+        // Re-check after `select_next_tx_port()`'s Acquire load of the ring tail
+        // so a disconnect + post-reconnect frame racing between the initial check
+        // and `pop_frame` always delivers `SoftResetIid` before any post-reconnect frame.
+        if self.pending_soft_reset[port.index()].load(Ordering::Acquire) > 0 {
+            let tx_consumers = &mut self.host_tx_consumers;
+            let res = poll_pending_soft_reset_frame_slow(
+                self.pending_soft_reset,
+                self.flush_until_tail,
+                out,
+                |p, target_tail| tx_consumers[p.index()].flush_to(target_tail),
+            );
+            if let Ok(Some((reset_port, _))) = res {
+                self.telemetry.ports[reset_port.index()].frames_tx += 1;
+            }
+            return res;
+        }
+
         let len = self.host_tx_consumers[port.index()].pop_frame(out)?;
         self.commit_tx_schedule(port, yielded, zigbee_ready);
         Ok(Some((port, len)))
@@ -925,6 +942,23 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
         let Some((port, yielded, zigbee_ready)) = self.select_next_tx_port() else {
             return Ok(None);
         };
+
+        // Re-check after `select_next_tx_port()`'s Acquire load of the ring tail
+        // so a disconnect + post-reconnect frame racing between the initial check
+        // and `try_pop_frame_with` always delivers `SoftResetIid` before any post-reconnect frame.
+        if self.pending_soft_reset[port.index()].load(Ordering::Acquire) > 0 {
+            let tx_consumers = &mut self.host_tx_consumers;
+            let res = poll_pending_soft_reset_hdlc_slow(
+                self.pending_soft_reset,
+                self.flush_until_tail,
+                out,
+                |p, target_tail| tx_consumers[p.index()].flush_to(target_tail),
+            );
+            if let Ok(Some((reset_port, _))) = res {
+                self.telemetry.ports[reset_port.index()].frames_tx += 1;
+            }
+            return res;
+        }
 
         let Some(encoded) = self.host_tx_consumers[port.index()]
             .try_pop_frame_with(|first, second| HdlcEncoder::encode_slices(first, second, out))?

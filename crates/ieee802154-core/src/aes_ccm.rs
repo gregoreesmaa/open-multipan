@@ -28,6 +28,12 @@ pub trait Aes128BlockCipher {
     }
 }
 
+/// Keyed AES-128 block cipher backend that can be constructed from a 128-bit key.
+pub trait KeyedAes128Cipher: Aes128BlockCipher {
+    /// Expand or initialize an AES-128 cipher instance from a 16-byte key.
+    fn from_key(key: &[u8; 16]) -> Self;
+}
+
 /// FIPS-197 AES-128 block cipher (encryption direction, sufficient for CCM*).
 ///
 /// Backed by RustCrypto's [`Aes128Enc`] with automatic zeroization of expanded round keys
@@ -115,6 +121,13 @@ impl Aes128BlockCipher for Aes128 {
         let (r0, r1) = Aes128::encrypt_two_blocks(self, *b0, *b1);
         *b0 = r0;
         *b1 = r1;
+    }
+}
+
+impl KeyedAes128Cipher for Aes128 {
+    #[inline]
+    fn from_key(key: &[u8; 16]) -> Self {
+        Self::new(key)
     }
 }
 

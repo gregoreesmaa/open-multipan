@@ -1009,7 +1009,16 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             );
             if let Some(end_us) = csl_end {
                 th_norm_deferred_retry_after = Some(end_us);
-            } else if Self::fits_before_sched(now_us, th_norm_head, th_high_sched, 0) {
+            } else if Self::fits_before_sched(
+                now_us,
+                th_norm_head,
+                th_high_sched,
+                if th_norm_head.csma_ca_enabled {
+                    self.csma_guard_us
+                } else {
+                    0
+                },
+            ) {
                 let req = self.thread_normal.pop_front().unwrap();
                 if zb_ready {
                     self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
@@ -1496,5 +1505,65 @@ mod tests {
             other => panic!("expected Zigbee after Thread::High, got {other:?}"),
         };
         assert_eq!((r4.iid, r4.tid), (Iid::Zigbee, 10));
+    }
+
+    #[test]
+    fn thread_normal_csma_guard_respects_scheduled_thread_high() {
+        let mut arb: TxArbiter<8> = TxArbiter::new();
+        arb.set_csma_guard_us(2_240);
+        let frame = [0x41u8; 20];
+        let airtime = TxArbiter::<8>::airtime_us_for_frame(frame.len(), false, false);
+        let now = 10_000u64;
+        // Schedule Thread::High so that `airtime` alone fits, but `airtime + csma_guard_us` does NOT.
+        let sched_ts = now + airtime + 100;
+
+        arb.enqueue_raw(Iid::Thread, TxPriority::High, &frame, Some(sched_ts), 1)
+            .unwrap();
+        // Enqueue Thread::Normal with csma_ca_enabled = true -> must NOT transmit before sched_ts.
+        arb.enqueue_raw_with_meta(
+            Iid::Thread,
+            TxPriority::Normal,
+            &frame,
+            None,
+            2,
+            true,
+            DEFAULT_MAX_CSMA_RETRIES,
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            arb.poll_next(now),
+            ArbiterDecision::ScheduledWait {
+                iid: Iid::Thread,
+                tx_time_us: sched_ts,
+            }
+        );
+
+        // Now verify Thread::Normal with csma_ca_enabled = false CAN transmit in that same gap.
+        let mut arb_nocsma: TxArbiter<8> = TxArbiter::new();
+        arb_nocsma.set_csma_guard_us(2_240);
+        arb_nocsma
+            .enqueue_raw(Iid::Thread, TxPriority::High, &frame, Some(sched_ts), 1)
+            .unwrap();
+        arb_nocsma
+            .enqueue_raw_with_meta(
+                Iid::Thread,
+                TxPriority::Normal,
+                &frame,
+                None,
+                3,
+                false,
+                0,
+                false,
+                0,
+                0,
+            )
+            .unwrap();
+        match arb_nocsma.poll_next(now) {
+            ArbiterDecision::Transmit(req) => assert_eq!(req.tid, 3),
+            other => panic!("expected non-CSMA Thread::Normal to fit, got {other:?}"),
+        }
     }
 }
