@@ -72,7 +72,7 @@ static const char *TAG = "ZBT2_MPAN";
 /* Atomic frame ringbuffers per port (hold multiple max-size HDLC frames) */
 #define USB_TX_FRAME_RINGBUF_SIZE   8192
 #define UART_TX_FRAME_RINGBUF_SIZE  8192
-#define UART_TX_THREAD_BYTE_BUDGET  1024U
+#define UART_TX_THREAD_BYTE_BUDGET  256U
 #define BOOT_RAW_CHUNK_SIZE         512
 #define RX_SCRATCH_BUF_SIZE         256
 #define LOG_RATE_LIMIT_US           (1000LL * 1000LL)
@@ -131,6 +131,7 @@ static _Atomic bool s_shutting_down = false;
 static _Atomic bool s_pending_reset_stack[SPINEL_MUX_NUM_PORTS] = {false, false};
 static _Atomic bool s_uart_tx_flush_req[SPINEL_MUX_NUM_PORTS] = {false, false};
 static _Atomic uint8_t s_pending_soft_reset_hdr[SPINEL_MUX_NUM_PORTS] = {0U, 0U};
+static _Atomic uint16_t s_pending_host_reset[SPINEL_MUX_NUM_PORTS] = {0U, 0U};
 static _Atomic bool s_usb_tx_flush_req[SPINEL_MUX_NUM_PORTS] = {false, false};
 
 typedef enum {
@@ -516,6 +517,18 @@ static void on_cdc_rx_frame(uint8_t *frame, size_t len, void *ctx)
             frame, stamped_len, c->encoded_frame, c->encoded_cap
         );
         if (enc_len > 0U) {
+            /* On host CMD_RESET (0x01), flush stale queued frames in this port's
+             * UART TX ringbuf via the express mailbox so pre-reset frames cannot
+             * race ahead of CMD_RESET and CMD_RESET itself is never flushed. */
+            if ((stamped_len >= 2U) && (stamped_len <= 3U) && (frame[1] == SPINEL_CMD_RESET)) {
+                uint16_t packed = (uint16_t)(((uint16_t)frame[0] << 8) |
+                    ((stamped_len >= 3U) ? (uint16_t)frame[2] : 0xFFU));
+                atomic_store_explicit(&s_pending_host_reset[c->port_iid], packed, memory_order_release);
+                if (s_uart_tx_handle != NULL) {
+                    xTaskNotifyGive(s_uart_tx_handle);
+                }
+                return;
+            }
             /* Enqueue host SoftResetIid (0x3C00) in-band when space is available
              * so an async flush never deletes valid post-reset frames queued
              * right after; fall back to flush + express mailbox only when full. */
@@ -610,7 +623,9 @@ static void tinyusb_cdc_line_state_changed_callback(int itf, cdcacm_event_t *eve
     bool rts = event->line_state_changed_data.rts != 0;
     ESP_LOGD(TAG, "CDC%d line state: dtr=%d rts=%d", itf, dtr ? 1 : 0, rts ? 1 : 0);
 
-    uint32_t act = bridge_ctrl_on_line_state(&s_ctrl_fsm, (uint8_t)itf, dtr);
+    uint32_t act = bridge_ctrl_on_line_state_at(
+        &s_ctrl_fsm, (uint8_t)itf, dtr, (uint64_t)esp_timer_get_time()
+    );
     if ((act & BRIDGE_ACT_CLEAR_USB_TX) != 0U) {
         /* Defer ringbuf drain + tud_cdc_n_write_clear to owning usb_tx_task (avoids dual-core TinyUSB FIFO race) */
         atomic_store_explicit(&s_usb_tx_flush_req[itf], true, memory_order_release);
@@ -1005,6 +1020,24 @@ static void uart_tx_task(void *arg)
                     }
                     sent_express = true;
                 }
+                uint16_t host_rst = atomic_exchange_explicit(
+                    &s_pending_host_reset[iid], 0U, memory_order_acq_rel
+                );
+                if (host_rst != 0U) {
+                    uart_tx_flush_ringbuf(iid);
+                    uint8_t hdr = (uint8_t)(host_rst >> 8);
+                    uint8_t reason = (uint8_t)(host_rst & 0xFFU);
+                    uint8_t payload[3] = {hdr, SPINEL_CMD_RESET, reason};
+                    size_t plen = (reason == 0xFFU) ? 2U : 3U;
+                    uint8_t rst_hdlc[16];
+                    size_t enc_len = spinel_hdlc_encode(
+                        payload, plen, rst_hdlc, sizeof(rst_hdlc)
+                    );
+                    if (enc_len > 0U) {
+                        uart_tx_write_bytes(rst_hdlc, enc_len);
+                    }
+                    sent_express = true;
+                }
                 uint8_t soft_hdr = atomic_exchange_explicit(
                     &s_pending_soft_reset_hdr[iid], 0U, memory_order_acq_rel
                 );
@@ -1030,7 +1063,7 @@ static void uart_tx_task(void *arg)
                 continue;
             }
 
-            /* 2) Byte-weighted 4:1 deficit scheduling (1024 B Thread budget per Zigbee turn) */
+            /* 2) Byte-weighted deficit scheduling (256 B Thread budget per Zigbee turn) */
             if (thread_byte_budget > 0U) {
                 size_t sent = uart_tx_drain_one_port(SPINEL_MUX_IID_THREAD);
                 if (sent > 0U) {

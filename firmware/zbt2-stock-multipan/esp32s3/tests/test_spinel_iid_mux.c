@@ -1861,6 +1861,22 @@ static void test_bridge_ctrl_dtr_and_umount(void)
     /* Post-remount DTR=0 MUST NOT fire spurious DTR-fall or Zigbee RESET_STACK */
     ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 0U, false), BRIDGE_ACT_NONE);
     ASSERT_EQ_U(bridge_ctrl_on_line_state(&fsm, 1U, false), BRIDGE_ACT_NONE);
+
+    /* 5) Timestamped DTR debounce: < 250 ms DTR 1->0 pulse is ignored; >= 250 ms fires disconnect */
+    ASSERT_EQ_U(bridge_ctrl_on_line_state_at(&fsm, 0U, true, 1000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_state_at(&fsm, 0U, false, 1249999ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_state_at(&fsm, 0U, true, 2000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(
+        bridge_ctrl_on_line_state_at(&fsm, 0U, false, 2250000ULL),
+        BRIDGE_ACT_CLEAR_USB_TX | BRIDGE_ACT_RESET_CDC0_DECODER | BRIDGE_ACT_SEND_THREAD_RESET_STACK
+    );
+    ASSERT_EQ_U(bridge_ctrl_on_line_state_at(&fsm, 1U, true, 3000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_state_at(&fsm, 1U, false, 3100000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_state_at(&fsm, 1U, true, 4000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(
+        bridge_ctrl_on_line_state_at(&fsm, 1U, false, 4250000ULL),
+        BRIDGE_ACT_CLEAR_USB_TX | BRIDGE_ACT_RESET_CDC1_DECODER | BRIDGE_ACT_SEND_ZIGBEE_RESET_STACK
+    );
 }
 
 static void test_bridge_ctrl_host_ready(void)

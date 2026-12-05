@@ -62,8 +62,9 @@
 
 static rail_hal_rx_callbacks_t g_callbacks;
 static uint8_t g_active_channel = 15u;
-static int8_t g_active_tx_power_dbm = 0;
+static int8_t g_active_tx_power_dbm = INT8_MIN;
 static int8_t g_cca_threshold_dbm = RAIL_HAL_CCA_THRESHOLD_DBM;
+static int8_t g_last_valid_rssi_dbm = -95;
 static volatile rail_hal_tx_poll_t g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
 static volatile bool g_ack_tx_in_flight = false;
 static volatile bool g_host_tx_in_flight = false;
@@ -76,6 +77,7 @@ static volatile bool g_initialized = false;
 static volatile uint32_t g_diag_enh_ack_preempt_count = 0u;
 static volatile uint32_t g_diag_enh_ack_late_fallback_count = 0u;
 static volatile uint32_t g_diag_rx_watchdog_reset_count = 0u;
+static volatile uint32_t g_diag_rx_fifo_overflow_count = 0u;
 
 #define RAIL_HAL_ACK_TX_WATCHDOG_US          3000ULL
 /* Immediate late-ACK fallback window beyond `tx_time_us` (rx_end_us + 192 + 320 = 512 us > 500 us)
@@ -103,8 +105,10 @@ static volatile uint8_t g_bcmatch_stage = 0u;
 static volatile bool g_rx_in_progress = false;
 static volatile uint64_t g_rx_start_us = 0u;
 static volatile bool g_cal_needed = false;
+static volatile uint64_t g_cal_retry_after_us = 0ULL;
 
 #define RAIL_HAL_RX_IN_PROGRESS_WATCHDOG_US 5000ULL
+#define RAIL_HAL_CAL_RETRY_BACKOFF_US       1000000ULL
 
 /**
  * Internal locked 64-bit monotonic timestamp helper (caller must hold CORE_ENTER_ATOMIC).
@@ -280,15 +284,22 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
                             bool pan_compress = (fcf & (1u << 6)) != 0u;
                             bool sec_enabled = (fcf & (1u << 3)) != 0u;
                             uint16_t needed = seq_suppress ? 2u : 3u;
-                            if (dst_mode == 2u) {
-                                needed = (uint16_t)(needed + 4u);
-                            } else if (dst_mode == 3u) {
-                                needed = (uint16_t)(needed + 10u);
-                            }
-                            if (src_mode == 2u) {
-                                needed = (uint16_t)(needed + (pan_compress ? 2u : 4u));
-                            } else if (src_mode == 3u) {
-                                needed = (uint16_t)(needed + (pan_compress ? 8u : 10u));
+                            if (frame_ver == 2u && dst_mode == 3u && src_mode == 3u) {
+                                /* IEEE 802.15.4-2015 Table 7-2 (Ext, Ext):
+                                 * pan_compress=1 omits Dst PAN -> dst=8, src=8 (saves 2 B / 64 us).
+                                 * pan_compress=0 keeps Dst PAN only -> dst=10, src=8. */
+                                needed = (uint16_t)(needed + (pan_compress ? 8u : 10u) + 8u);
+                            } else {
+                                if (dst_mode == 2u) {
+                                    needed = (uint16_t)(needed + 4u);
+                                } else if (dst_mode == 3u) {
+                                    needed = (uint16_t)(needed + 10u);
+                                }
+                                if (src_mode == 2u) {
+                                    needed = (uint16_t)(needed + (pan_compress ? 2u : 4u));
+                                } else if (src_mode == 3u) {
+                                    needed = (uint16_t)(needed + (pan_compress ? 8u : 10u));
+                                }
                             }
                             if (sec_enabled) {
                                 /* SecCtrl (1) + FrameCounter (4) + KeyIndex (1) */
@@ -381,6 +392,10 @@ after_bcmatch:
     if ((events & (RAIL_EVENT_RX_PACKET_ABORTED
                    | RAIL_EVENT_RX_FRAME_ERROR
                    | RAIL_EVENT_RX_FIFO_OVERFLOW)) != 0u) {
+        if ((events & RAIL_EVENT_RX_FIFO_OVERFLOW) != 0u) {
+            RAIL_ResetFifo(handle, false, true);
+            g_diag_rx_fifo_overflow_count++;
+        }
         g_rx_in_progress = false;
         g_bcmatch_fired = false;
         g_bcmatch_stage = 0u;
@@ -408,8 +423,9 @@ rail_hal_status_t rail_hal_init(
         memset(&g_callbacks, 0, sizeof(g_callbacks));
     }
     g_active_channel = (initial_channel >= 11u && initial_channel <= 26u) ? initial_channel : 15u;
-    g_active_tx_power_dbm = initial_tx_power_dbm;
+    g_active_tx_power_dbm = INT8_MIN;
     g_cca_threshold_dbm = RAIL_HAL_CCA_THRESHOLD_DBM;
+    g_last_valid_rssi_dbm = -95;
     g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     g_ack_tx_in_flight = false;
     g_host_tx_in_flight = false;
@@ -419,9 +435,11 @@ rail_hal_status_t rail_hal_init(
     g_diag_enh_ack_preempt_count = 0u;
     g_diag_enh_ack_late_fallback_count = 0u;
     g_diag_rx_watchdog_reset_count = 0u;
+    g_diag_rx_fifo_overflow_count = 0u;
 
 #ifdef EFR32MG24_GSDK_PRESENT
     g_cal_needed = false;
+    g_cal_retry_after_us = 0ULL;
     g_rx_in_progress = false;
     g_bcmatch_fired = false;
     g_bcmatch_stage = 0u;
@@ -530,10 +548,11 @@ rail_hal_status_t rail_hal_init(
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
 
-    if (RAIL_SetTxPowerDbm(g_rail_handle, (RAIL_TxPower_t)((int16_t)g_active_tx_power_dbm * 10))
+    if (RAIL_SetTxPowerDbm(g_rail_handle, (RAIL_TxPower_t)((int16_t)initial_tx_power_dbm * 10))
         != RAIL_STATUS_NO_ERROR) {
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
+    g_active_tx_power_dbm = initial_tx_power_dbm;
     /* Found on real ZBT-2 hardware (2026-12-05): Warm up RADIOAES masking seed once
      * in thread mode BEFORE enabling RX interrupts. `sli_radioaes_acquire()` seeds
      * `sli_radioaes_mask` via `sl_se_get_random()` on the first thread-mode acquire
@@ -550,6 +569,8 @@ rail_hal_status_t rail_hal_init(
     if (RAIL_StartRx(g_rail_handle, g_active_channel, NULL) != RAIL_STATUS_NO_ERROR) {
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
+#else
+    g_active_tx_power_dbm = initial_tx_power_dbm;
 #endif
 
     g_initialized = true;
@@ -596,17 +617,27 @@ void rail_hal_set_channel(uint8_t channel)
 
 void rail_hal_set_tx_power(int8_t dbm)
 {
-    g_active_tx_power_dbm = dbm;
+    if (g_active_tx_power_dbm == dbm) {
+        return;
+    }
 #ifdef EFR32MG24_GSDK_PRESENT
     if (g_rail_handle != NULL) {
         /* RAIL uses deci-dBm (tenths of a dBm). */
-        (void)RAIL_SetTxPowerDbm(g_rail_handle, (RAIL_TxPower_t)((int16_t)dbm * 10));
+        if (RAIL_SetTxPowerDbm(g_rail_handle, (RAIL_TxPower_t)((int16_t)dbm * 10))
+            == RAIL_STATUS_NO_ERROR) {
+            g_active_tx_power_dbm = dbm;
+        }
+        return;
     }
 #endif
+    g_active_tx_power_dbm = dbm;
 }
 
 void rail_hal_set_cca_threshold(int8_t dbm)
 {
+    if (g_cca_threshold_dbm == dbm) {
+        return;
+    }
     g_cca_threshold_dbm = dbm;
 }
 
@@ -614,11 +645,11 @@ int8_t rail_hal_get_rssi_dbm(void)
 {
 #ifdef EFR32MG24_GSDK_PRESENT
     if (g_rail_handle == NULL) {
-        return -95;
+        return g_last_valid_rssi_dbm;
     }
     int16_t rssi_qdbm = RAIL_GetRssi(g_rail_handle, false);
     if (rssi_qdbm == RAIL_RSSI_INVALID) {
-        return -95;
+        return g_last_valid_rssi_dbm;
     }
     int16_t dbm = rssi_qdbm / 4;
     if (dbm < -128) {
@@ -626,9 +657,10 @@ int8_t rail_hal_get_rssi_dbm(void)
     } else if (dbm > 127) {
         dbm = 127;
     }
-    return (int8_t)dbm;
+    g_last_valid_rssi_dbm = (int8_t)dbm;
+    return g_last_valid_rssi_dbm;
 #else
-    return -95;
+    return g_last_valid_rssi_dbm;
 #endif
 }
 
@@ -640,13 +672,31 @@ void rail_hal_abort_tx(void)
     }
     CORE_DECLARE_IRQ_STATE;
     CORE_ENTER_ATOMIC();
-    (void)RAIL_StopTx(g_rail_handle, RAIL_STOP_MODE_ACTIVE | RAIL_STOP_MODE_PENDING);
+    if (g_host_tx_in_flight && !g_ack_tx_in_flight) {
+        RAIL_Status_t stop_st = RAIL_StopTx(
+            g_rail_handle,
+            RAIL_STOP_MODE_ACTIVE | RAIL_STOP_MODE_PENDING);
+        g_ignore_next_tx_abort = (stop_st == RAIL_STATUS_NO_ERROR);
+    }
     g_host_tx_in_flight = false;
     g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     CORE_EXIT_ATOMIC();
 #else
     g_host_tx_in_flight = false;
     g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+#endif
+}
+
+bool rail_hal_is_host_tx_in_flight(void)
+{
+#ifdef EFR32MG24_GSDK_PRESENT
+    CORE_DECLARE_IRQ_STATE;
+    CORE_ENTER_ATOMIC();
+    bool in_flight = g_host_tx_in_flight;
+    CORE_EXIT_ATOMIC();
+    return in_flight;
+#else
+    return g_host_tx_in_flight;
 #endif
 }
 
@@ -1030,8 +1080,11 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
         && g_rail_handle != NULL
         && ((uint32_t)(RAIL_GetTime() - (uint32_t)g_rx_start_us)
             > (uint32_t)RAIL_HAL_RX_IN_PROGRESS_WATCHDOG_US);
+    bool cal_due = g_cal_needed
+        && (g_cal_retry_after_us == 0ULL
+            || (int32_t)(RAIL_GetTime() - (uint32_t)g_cal_retry_after_us) >= 0);
     if (g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT
-        && !g_cal_needed
+        && !cal_due
         && !g_ack_tx_in_flight
         && !g_host_tx_in_flight
         && !rx_watchdog_due) {
@@ -1073,6 +1126,7 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
     bool run_cal = (g_rail_handle != NULL)
         && allow_cal
         && g_cal_needed
+        && (now >= g_cal_retry_after_us)
         && !g_bcmatch_fired
         && !g_rx_in_progress
         && !g_ack_tx_in_flight
@@ -1086,12 +1140,15 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
 
     if (run_cal) {
         RAIL_Idle(g_rail_handle, RAIL_IDLE, true);
-        if (RAIL_Calibrate(g_rail_handle, NULL, RAIL_CAL_ALL_PENDING)
-            == RAIL_STATUS_NO_ERROR) {
-            CORE_ENTER_ATOMIC();
+        RAIL_Status_t cal_st = RAIL_Calibrate(g_rail_handle, NULL, RAIL_CAL_ALL_PENDING);
+        CORE_ENTER_ATOMIC();
+        if (cal_st == RAIL_STATUS_NO_ERROR) {
             g_cal_needed = false;
-            CORE_EXIT_ATOMIC();
+            g_cal_retry_after_us = 0ULL;
+        } else {
+            g_cal_retry_after_us = rail_hal_now_us_locked() + RAIL_HAL_CAL_RETRY_BACKOFF_US;
         }
+        CORE_EXIT_ATOMIC();
         (void)RAIL_StartRx(g_rail_handle, g_active_channel, NULL);
     }
     return st;
@@ -1121,11 +1178,13 @@ void rail_hal_get_diag_counters(rail_hal_diag_counters_t *out)
     out->enh_ack_preempt_count = g_diag_enh_ack_preempt_count;
     out->enh_ack_late_fallback_count = g_diag_enh_ack_late_fallback_count;
     out->rx_watchdog_reset_count = g_diag_rx_watchdog_reset_count;
+    out->rx_fifo_overflow_count = g_diag_rx_fifo_overflow_count;
     CORE_EXIT_ATOMIC();
 #else
     out->enh_ack_preempt_count = g_diag_enh_ack_preempt_count;
     out->enh_ack_late_fallback_count = g_diag_enh_ack_late_fallback_count;
     out->rx_watchdog_reset_count = g_diag_rx_watchdog_reset_count;
+    out->rx_fifo_overflow_count = g_diag_rx_fifo_overflow_count;
 #endif
 }
 

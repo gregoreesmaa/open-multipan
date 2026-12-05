@@ -24,6 +24,7 @@ extern "C" {
 #define BRIDGE_CTRL_NUM_PORTS           ((uint8_t)2U)
 #define BRIDGE_CTRL_DEFAULT_BAUD        ((uint32_t)460800U)
 #define BRIDGE_CTRL_MAGIC_TIMEOUT_US    ((uint64_t)5000000ULL)
+#define BRIDGE_CTRL_DTR_DEBOUNCE_US     ((uint64_t)250000ULL)
 
 /* Action bitmask flags returned by control-plane transition functions */
 #define BRIDGE_ACT_NONE                     ((uint32_t)0U)
@@ -43,6 +44,8 @@ typedef struct {
     bool cmd_mode_enabled;
     bool in_boot;
     bool cdc_prev_dtr[BRIDGE_CTRL_NUM_PORTS];
+    bool cdc_dtr_has_ts[BRIDGE_CTRL_NUM_PORTS];
+    uint64_t cdc_dtr_high_since_us[BRIDGE_CTRL_NUM_PORTS];
     uint8_t magic_stage;
     uint64_t magic_start_us;
     uint32_t default_baud;
@@ -63,13 +66,26 @@ uint32_t bridge_ctrl_on_line_coding(
 );
 
 /*
- * Handle a USB CDC line-state change event (`dtr`) on `itf`.
+ * Handle a USB CDC line-state change event (`dtr`) on `itf` without debounce
+ * timestamp (treats any 1->0 falling edge as a disconnect).
  * Returns a bitmask of BRIDGE_ACT_* actions for the caller to execute.
  */
 uint32_t bridge_ctrl_on_line_state(
     bridge_ctrl_fsm_t *fsm,
     uint8_t itf,
     bool dtr
+);
+
+/*
+ * Handle a USB CDC line-state change event (`dtr`) on `itf` at timestamp `now_us`.
+ * Debounces transient DTR 1->0 pulses: only treats a falling edge as a host
+ * disconnect if DTR was held high for >= BRIDGE_CTRL_DTR_DEBOUNCE_US (250 ms).
+ */
+uint32_t bridge_ctrl_on_line_state_at(
+    bridge_ctrl_fsm_t *fsm,
+    uint8_t itf,
+    bool dtr,
+    uint64_t now_us
 );
 
 /*

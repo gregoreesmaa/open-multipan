@@ -63,6 +63,16 @@ Whenever modifying `ieee802154-core` (AES-128-CCM*, frame parsing/building, CRC)
 
 ---
 
+## Upstream Etiquette
+
+Open-MultiPAN integrates with upstream projects that have strict support boundaries and contribution policies. Please respect them:
+
+- **`Nerivec/zigbee-on-host` (`zoh`):** Upstream's `AI_POLICY.md` requires **100% human-authored issues and pull requests** (no LLM-generated bug reports, comments, or patches). Never open `zigbee-on-host` issues directly from an Open-MultiPAN ZBT-2 setup unless you have isolated and reproduced the issue independently as a human contributor on a supported setup.
+- **Nabu Casa (Home Assistant / Connect ZBT-2 / OTBR):** Open-MultiPAN is unofficial community firmware. **Do not open Nabu Casa support tickets, GitHub issues, or warranty requests while running Open-MultiPAN firmware.** Always flash official stock firmware back first (see [docs/REVERT_TO_STOCK.md](docs/REVERT_TO_STOCK.md)) and confirm whether the issue reproduces on stock firmware before contacting Nabu Casa.
+- **Zigbee2MQTT:** File ZBT-2 MultiPAN bridge or RCP issues in **this repository** first using the ZBT-2 Runtime Bug template so we can triage whether the fault is in our firmware/Spinel layer before involving upstream maintainers.
+
+---
+
 ## Licensing
 
 By contributing to Open-MultiPAN, you agree that your contributions will be dual-licensed under the MIT License (`LICENSE-MIT`) and the Apache License, Version 2.0 (`LICENSE-APACHE`), at the user's option.

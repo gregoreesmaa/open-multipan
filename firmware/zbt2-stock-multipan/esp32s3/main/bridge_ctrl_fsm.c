@@ -17,6 +17,10 @@ void bridge_ctrl_init(bridge_ctrl_fsm_t *fsm, uint32_t default_baud)
     fsm->in_boot = false;
     fsm->cdc_prev_dtr[0] = false;
     fsm->cdc_prev_dtr[1] = false;
+    fsm->cdc_dtr_has_ts[0] = false;
+    fsm->cdc_dtr_has_ts[1] = false;
+    fsm->cdc_dtr_high_since_us[0] = 0ULL;
+    fsm->cdc_dtr_high_since_us[1] = 0ULL;
     fsm->magic_stage = 0U;
     fsm->magic_start_us = 0ULL;
     fsm->default_baud = (default_baud != 0U) ? default_baud : BRIDGE_CTRL_DEFAULT_BAUD;
@@ -105,10 +109,12 @@ uint32_t bridge_ctrl_on_line_coding(
     return BRIDGE_ACT_APPLY_UART_CODING;
 }
 
-uint32_t bridge_ctrl_on_line_state(
+static uint32_t bridge_ctrl_on_line_state_impl(
     bridge_ctrl_fsm_t *fsm,
     uint8_t itf,
-    bool dtr)
+    bool dtr,
+    bool has_ts,
+    uint64_t now_us)
 {
     if ((fsm == NULL) || (itf >= BRIDGE_CTRL_NUM_PORTS)) {
         return BRIDGE_ACT_NONE;
@@ -116,25 +122,53 @@ uint32_t bridge_ctrl_on_line_state(
 
     uint32_t act = BRIDGE_ACT_NONE;
 
-    if (fsm->cdc_prev_dtr[itf] && !dtr) {
-        bool suppress_cdc0_tx_clear = (itf == 0U) && (fsm->cmd_mode_enabled || fsm->in_boot);
-        if (!suppress_cdc0_tx_clear) {
-            act |= BRIDGE_ACT_CLEAR_USB_TX;
-        }
+    if (!fsm->cdc_prev_dtr[itf] && dtr) {
+        fsm->cdc_dtr_has_ts[itf] = has_ts;
+        fsm->cdc_dtr_high_since_us[itf] = has_ts ? now_us : 0ULL;
+    } else if (fsm->cdc_prev_dtr[itf] && !dtr) {
+        bool debounced_glitch = has_ts &&
+                                fsm->cdc_dtr_has_ts[itf] &&
+                                ((now_us - fsm->cdc_dtr_high_since_us[itf]) < BRIDGE_CTRL_DTR_DEBOUNCE_US);
+        fsm->cdc_dtr_has_ts[itf] = false;
+        fsm->cdc_dtr_high_since_us[itf] = 0ULL;
 
-        if (!fsm->in_boot) {
-            if (itf == 0U) {
-                if (!fsm->cmd_mode_enabled) {
-                    act |= BRIDGE_ACT_RESET_CDC0_DECODER | BRIDGE_ACT_SEND_THREAD_RESET_STACK;
+        if (!debounced_glitch) {
+            bool suppress_cdc0_tx_clear = (itf == 0U) && (fsm->cmd_mode_enabled || fsm->in_boot);
+            if (!suppress_cdc0_tx_clear) {
+                act |= BRIDGE_ACT_CLEAR_USB_TX;
+            }
+
+            if (!fsm->in_boot) {
+                if (itf == 0U) {
+                    if (!fsm->cmd_mode_enabled) {
+                        act |= BRIDGE_ACT_RESET_CDC0_DECODER | BRIDGE_ACT_SEND_THREAD_RESET_STACK;
+                    }
+                } else {
+                    act |= BRIDGE_ACT_RESET_CDC1_DECODER | BRIDGE_ACT_SEND_ZIGBEE_RESET_STACK;
                 }
-            } else {
-                act |= BRIDGE_ACT_RESET_CDC1_DECODER | BRIDGE_ACT_SEND_ZIGBEE_RESET_STACK;
             }
         }
     }
 
     fsm->cdc_prev_dtr[itf] = dtr;
     return act;
+}
+
+uint32_t bridge_ctrl_on_line_state(
+    bridge_ctrl_fsm_t *fsm,
+    uint8_t itf,
+    bool dtr)
+{
+    return bridge_ctrl_on_line_state_impl(fsm, itf, dtr, false, 0ULL);
+}
+
+uint32_t bridge_ctrl_on_line_state_at(
+    bridge_ctrl_fsm_t *fsm,
+    uint8_t itf,
+    bool dtr,
+    uint64_t now_us)
+{
+    return bridge_ctrl_on_line_state_impl(fsm, itf, dtr, true, now_us);
 }
 
 uint32_t bridge_ctrl_on_umount(bridge_ctrl_fsm_t *fsm)
@@ -145,6 +179,10 @@ uint32_t bridge_ctrl_on_umount(bridge_ctrl_fsm_t *fsm)
 
     fsm->cdc_prev_dtr[0] = false;
     fsm->cdc_prev_dtr[1] = false;
+    fsm->cdc_dtr_has_ts[0] = false;
+    fsm->cdc_dtr_has_ts[1] = false;
+    fsm->cdc_dtr_high_since_us[0] = 0ULL;
+    fsm->cdc_dtr_high_since_us[1] = 0ULL;
     fsm->cmd_mode_enabled = false;
     fsm->magic_stage = 0U;
     fsm->magic_start_us = 0ULL;

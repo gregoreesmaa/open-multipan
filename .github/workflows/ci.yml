@@ -77,7 +77,7 @@ jobs:
             -Ifirmware/efr32mg24-rail-shim/include \
             -c firmware/efr32mg24-rail-shim/src/rail_hal_shim.c \
             -o /tmp/rail_hal_shim.o
-          test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c ' T ')" -eq 19
+          test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c ' T ')" -eq 20
           cc -std=c99 -Wall -Wextra -Werror \
             -DEFR32MG24_GSDK_PRESENT \
             -DRAIL_HAL_HOST_TEST \

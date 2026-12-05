@@ -1,0 +1,96 @@
+name: ZBT-2 Runtime Bug Report
+description: Report a live hardware runtime issue on Home Assistant Connect ZBT-2 (OTBR + Zigbee2MQTT zoh / ZHA)
+title: "[zbt2]: "
+labels: ["bug", "zbt2-hardware"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please use this template for live **Connect ZBT-2** runtime issues (Thread / Zigbee dropouts, Spinel resets, USB CDC issues, or RF errors).
+        For setup questions, please use [GitHub Discussions](https://github.com/gregoreesmaa/open-multipan/discussions).
+        Do **not** open Nabu Casa support tickets while running Open-MultiPAN firmware.
+
+  - type: input
+    id: mg24_version
+    attributes:
+      label: EFR32MG24 Firmware Version
+      description: Release tag or git SHA of `open_multipan_zbt2.gbl` (e.g., `v0.1.0` or `OPENTHREAD/0.1.0-open-multipan`).
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: esp32s3_version
+    attributes:
+      label: ESP32-S3 Dual-CDC Bridge Firmware Version
+      description: Release tag or git SHA of `zbt2_multipan_bridge_merged.bin`.
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: host_versions
+    attributes:
+      label: Home Assistant / OTBR / Zigbee2MQTT Versions
+      description: Host OS (e.g., HAOS on Pi 5), OTBR add-on version, and Zigbee2MQTT + `zigbee-herdsman` (`zoh`) version.
+      placeholder: "HAOS 15.x (Pi 5), OTBR 3.5.0, Z2M 2.14.4 (zoh)"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: preflight_checks
+    attributes:
+      label: Same-Channel & Operating Envelope Confirmation
+      description: Confirm your setup meets the required same-channel and hardware invariants.
+      options:
+        - label: Both OTBR (Thread) and Zigbee2MQTT/ZHA are configured on the **exact same IEEE 802.15.4 channel** (e.g., both Ch 15).
+          required: true
+        - label: Total aggregate Thread + Zigbee device count is within the supported `< 35-40` device envelope (or state exact count below).
+          required: false
+        - label: ZBT-2 is connected via a shielded USB 2.0 extension cable to a USB 2.0 port (away from USB 3.0 SSDs / Wi-Fi APs).
+          required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Describe the symptom, device count (Thread + Zigbee), whether it recovered automatically, and how to reproduce it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: ot_ctl_output
+    attributes:
+      label: "`ot-ctl state`, `ot-ctl channel`, and `ot-ctl counters mac`"
+      description: Paste the output of `ot-ctl state`, `ot-ctl channel`, and `ot-ctl counters mac` from your OTBR container.
+      placeholder: |
+        $ ot-ctl state
+        leader
+        $ ot-ctl channel
+        15
+        $ ot-ctl counters mac
+        TxTotal: ...
+        TxErrCca: ...
+        RxErrFcs: ...
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: z2m_health_and_config
+    attributes:
+      label: Zigbee2MQTT `bridge/health` & `serial:` / `advanced:` Config
+      description: Paste your Z2M `serial:` and `advanced:` blocks from `configuration.yaml` (redact network keys/secrets!) plus recent `zigbee2mqtt/bridge/health` or relevant Z2M logs.
+      placeholder: |
+        serial:
+          port: /dev/serial/by-id/usb-Nabu_Casa_ZBT-2_MultiPAN_...-if02
+          adapter: zoh
+          baudrate: 460800
+          rtscts: false
+        advanced:
+          channel: 15
+          adapter_concurrent: 2
+          adapter_delay: 25
+      render: text
+    validations:
+      required: true

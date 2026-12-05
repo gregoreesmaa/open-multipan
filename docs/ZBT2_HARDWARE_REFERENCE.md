@@ -27,8 +27,8 @@
 
 | Signal | EFR32MG24 Pin | EFR32 Peripheral / Mode | ESP32-S3 Pin | ESP32 Peripheral / Mode | Notes |
 | --- | --- | --- | --- | --- | --- |
-| **MG24 TX → ESP RX** | **`PA08`** | `EUSART0` (runtime) / `USART0` (btl) | **`GPIO13`** | `UART_NUM_1` RXD | **`2,000,000 bps`** Open-MultiPAN runtime (`0.0000%` clock error on 39/78 MHz EFR32MG24 & 80 MHz ESP32-S3 APB; stock `460,800 bps`), `115,200 bps` Gecko Bootloader |
-| **MG24 RX ← ESP TX** | **`PA07`** | `EUSART0` (runtime) / `USART0` (btl) | **`GPIO14`** | `UART_NUM_1` TXD | **`2,000,000 bps`** Open-MultiPAN runtime (`2048 B` single-LDMA RX ring = `10.24 ms` stall survival; stock `460,800 bps`), `115,200 bps` Gecko Bootloader |
+| **MG24 TX → ESP RX** | **`PA08`** | `EUSART0` (runtime) / `USART0` (btl) | **`GPIO13`** | `UART_NUM_1` RXD | **`460,800 bps`** (`FLOW_CTRL_NONE`, matching stock ZBT-2; 16 B MG24 EUSART0 RX FIFO without HW RTS/CTS requires `<= 460,800 bps` so the `347 µs` FIFO fill time stays well above `~150 µs` RAIL ISR latency), `115,200 bps` Gecko Bootloader |
+| **MG24 RX ← ESP TX** | **`PA07`** | `EUSART0` (runtime) / `USART0` (btl) | **`GPIO14`** | `UART_NUM_1` TXD | **`460,800 bps`** (`FLOW_CTRL_NONE`, `2048 B` single-LDMA RX ring = `44.4 ms` stall survival at `460,800 bps`), `115,200 bps` Gecko Bootloader |
 | **MG24 CTS ← ESP RTS** | **`PA05`** | `EUSART0` CTS / `USART0` CTS | **UNVERIFIED — CHECK PCB/KCONFIG** | `UART_NUM_1` RTS | Must verify exact ESP32-S3 GPIO before enabling HW flow control on ESP32-S3! |
 | **MG24 RTS → ESP CTS** | **`PA00`** | `EUSART0` RTS / `USART0` RTS | **UNVERIFIED — CHECK PCB/KCONFIG** | `UART_NUM_1` CTS | Must verify exact ESP32-S3 GPIO before enabling HW flow control on ESP32-S3! |
 | **MG24 nRESET** | **`RESETn`** | Hardware pull-up | **`GPIO4`** | **Open-Drain Output** (`GPIO_MODE_OUTPUT_OD`, init `1`) | **MUST be open-drain** so SWD debugger is not fought |
@@ -39,13 +39,13 @@
 
 ### 2.1 EFR32MG24 NVIC Priority Hierarchy (Open-MultiPAN)
 
-To guarantee deterministic 192 µs IEEE 802.15.4 Imm-Ack / Enh-Ack turnaround without UART DMA starvation at `2,000,000 bps`:
+To guarantee deterministic 192 µs IEEE 802.15.4 Imm-Ack / Enh-Ack turnaround without UART DMA starvation at `460,800 bps` (`FLOW_CTRL_NONE`):
 
 | Interrupt / Parameter | NVIC Priority | Rationale |
 | :--- | :---: | :--- |
 | **`RAIL` Radio ISRs** (`BCMATCH`, RX EOF, TX) | **`1`** | Highest runtime priority; preempts UART/DMA to meet 192 µs ACK turnaround |
 | **`CORE_ATOMIC_BASE_PRIORITY_LEVEL`** | **`1`** | Critical sections mask `>= 1`, keeping interrupt latency deterministic |
-| **`LDMA` / `EUSART0`** (`2048 B` single-LDMA RX ring) | **`4`** | Preemptible by `RAIL`; `2048 B` ring absorbs `10.24 ms` of stall at `2,000,000 bps` (`200 B/ms`) |
+| **`LDMA` / `EUSART0`** (`2048 B` single-LDMA RX ring) | **`4`** | Preemptible by `RAIL`; `2048 B` ring absorbs `44.4 ms` of stall at `460,800 bps` (`46.08 B/ms`) |
 
 ---
 

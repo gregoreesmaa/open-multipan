@@ -1342,8 +1342,14 @@ static void test_m_cal_config_event_and_tx_to_rx_timing(void)
     assert(g_cal_needed == true);
     assert(mock_start_rx_calls == rx_starts_after_init + 1);
 
-    /* On retry when RAIL_Calibrate succeeds, clear g_cal_needed and restart RX. */
+    /* Immediate poll within 1 s retry backoff must NOT tight-loop RAIL_Idle/RAIL_Calibrate. */
     mock_calibrate_ret = RAIL_STATUS_NO_ERROR;
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_calibrate_calls == 2);
+    assert(g_cal_needed == true);
+
+    /* After 1,000,000 us retry backoff, RAIL_Calibrate retries, succeeds, and clears g_cal_needed. */
+    mock_time_us += 1000000u;
     assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
     assert(mock_calibrate_calls == 3);
     assert(mock_calibrate_last_values == NULL);
@@ -1499,10 +1505,11 @@ static void test_r_bcmatch_incoming_wrapped_and_2stage_extended(void)
 
     /* Stage 0: Extended Dst (mode=3) + Extended Src (mode=3) + PAN compress + SecEnabled
      * FCF = 0x2000 (v2015) | 0x0040 (pan_compress) | 0x0008 (sec) | 0x0C00 (dst=3) | 0xC000 (src=3)
-     *     = 0xEC49 (Data frame) -> needed = 2 + 1 + 10 + 8 + 6 = 27 B (threshold = 28 B). */
+     *     = 0xEC49 (Data frame) -> IEEE 802.15.4-2015 Table 7-2 omits Dst PAN:
+     *       needed = 2 + 1 + 8 + 8 + 6 = 25 B (threshold = 26 B, saves 2 B / 64 us). */
     mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
     assert(g_bcmatch_stage == 0u);
-    mock_peek_buf[0] = 45u; /* PHR = 45 B (> 27 + 2) */
+    mock_peek_buf[0] = 45u; /* PHR = 45 B (> 25 + 2) */
     mock_peek_buf[1] = 0x49u;
     mock_peek_buf[2] = 0xECu;
     for (uint8_t i = 3u; i < 28u; i++) {
@@ -1511,28 +1518,43 @@ static void test_r_bcmatch_incoming_wrapped_and_2stage_extended(void)
     mock_peek_len = 19u;
     mock_peek_first_portion = 7u; /* Wrapped RX FIFO! */
 
-    /* Stage 0 fires at 19 B: must NOT fire on_header_prefix yet, must re-arm to 28 B. */
+    /* Stage 0 fires at 19 B: must NOT fire on_header_prefix yet, must re-arm to 26 B. */
     mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_ALMOST_FULL);
     assert(cb_header_prefix_calls == 0);
     assert(g_bcmatch_stage == 1u);
     assert(g_bcmatch_fired == false);
-    assert(mock_set_rx_fifo_threshold_last == 28u);
+    assert(mock_set_rx_fifo_threshold_last == 26u);
 
-    /* Stage 1 fires at 28 B (still wrapped): disarms threshold & delivers 27-byte prefix. */
-    mock_peek_len = 28u;
+    /* Stage 1 fires at 26 B (still wrapped): disarms threshold & delivers 25-byte prefix. */
+    mock_peek_len = 26u;
     mock_peek_first_portion = 11u;
     mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_ALMOST_FULL);
     assert(cb_header_prefix_calls == 1);
     assert(g_bcmatch_fired == true);
     assert(mock_set_rx_fifo_threshold_last == RAIL_FIFO_THRESHOLD_DISABLED);
     assert(cb_header_prefix_last_phr == 45u);
-    assert(cb_header_prefix_last_len == 27u);
-    assert(cb_header_prefix_last[0] == 0x49u && cb_header_prefix_last[26] == (uint8_t)(0x30u + 27u));
+    assert(cb_header_prefix_last_len == 25u);
+    assert(cb_header_prefix_last[0] == 0x49u && cb_header_prefix_last[24] == (uint8_t)(0x30u + 25u));
 
     /* EOF resets g_bcmatch_stage back to 0. */
     mock_rx_pkt_buf[0] = 5u;
     mock_rx_pkt_len = 6u;
     mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+    assert(g_bcmatch_stage == 0u);
+
+    /* Also verify v2015 (Ext, Ext, pan_compress=0) keeps Dst PAN -> needed = 27 B (threshold = 28 B). */
+    cb_header_prefix_calls = 0;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    mock_peek_buf[0] = 45u;
+    mock_peek_buf[1] = 0x09u; /* pan_compress = 0, sec = 1, Data */
+    mock_peek_buf[2] = 0xECu; /* v2015, dst=3, src=3 */
+    mock_peek_len = 19u;
+    mock_peek_first_portion = 0u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_ALMOST_FULL);
+    assert(cb_header_prefix_calls == 0);
+    assert(g_bcmatch_stage == 1u);
+    assert(mock_set_rx_fifo_threshold_last == 28u);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_ABORTED);
     assert(g_bcmatch_stage == 0u);
 
     printf("[PASS] test_r_bcmatch_incoming_wrapped_and_2stage_extended\n");
@@ -1692,11 +1714,14 @@ static void test_t_single_cca_scheduled_tx_rssi_and_abort_tx(void)
     assert(g_host_tx_in_flight == false);
     assert(g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT);
 
-    /* rail_hal_get_rssi_dbm() converts quarter-dBm and falls back to -95 on RAIL_RSSI_INVALID. */
+    /* rail_hal_get_rssi_dbm() defaults to -95 before any valid sample, converts
+     * quarter-dBm, and caches the last valid reading on subsequent RAIL_RSSI_INVALID. */
+    mock_rssi_qdbm = RAIL_RSSI_INVALID;
+    assert(rail_hal_get_rssi_dbm() == -95);
     mock_rssi_qdbm = -324; /* -81 dBm */
     assert(rail_hal_get_rssi_dbm() == -81);
     mock_rssi_qdbm = RAIL_RSSI_INVALID;
-    assert(rail_hal_get_rssi_dbm() == -95);
+    assert(rail_hal_get_rssi_dbm() == -81);
 
     printf("[PASS] test_t_single_cca_scheduled_tx_rssi_and_abort_tx\n");
 }
@@ -2040,11 +2065,12 @@ static void test_y_diag_counters_preempt_late_fallback_and_rx_watchdog(void)
 
     /* NULL pointer safety + zeroed initial snapshot. */
     rail_hal_get_diag_counters(NULL);
-    rail_hal_diag_counters_t diag = { 99u, 99u, 99u };
+    rail_hal_diag_counters_t diag = { 99u, 99u, 99u, 99u };
     rail_hal_get_diag_counters(&diag);
     assert(diag.enh_ack_preempt_count == 0u);
     assert(diag.enh_ack_late_fallback_count == 0u);
     assert(diag.rx_watchdog_reset_count == 0u);
+    assert(diag.rx_fifo_overflow_count == 0u);
 
     const uint8_t frame[12] = { 0x61, 0x88, 0x01, 0x34, 0x12, 0xFF, 0xFF, 0x01, 0x02, 0x00, 0x00, 0x00 };
     const uint8_t ack[5] = { 0x02, 0x00, 0x01, 0x00, 0x00 };
@@ -2124,6 +2150,7 @@ static void test_y_diag_counters_preempt_late_fallback_and_rx_watchdog(void)
     assert(diag.enh_ack_preempt_count == 0u);
     assert(diag.enh_ack_late_fallback_count == 0u);
     assert(diag.rx_watchdog_reset_count == 0u);
+    assert(diag.rx_fifo_overflow_count == 0u);
     assert(mock_atomic_depth == 0);
 
     printf("[PASS] test_y_diag_counters_preempt_late_fallback_and_rx_watchdog\n");
@@ -2190,6 +2217,95 @@ static void test_z_ack_fallback_320us_ignore_abort_clear_and_rx_watchdog_callbac
     printf("[PASS] test_z_ack_fallback_320us_ignore_abort_clear_and_rx_watchdog_callback\n");
 }
 
+static void test_aa_abort_tx_ack_guard_in_flight_tx_power_cache_and_hardening(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
+
+    const uint8_t frame[12] = { 0x61, 0x88, 0x01, 0x34, 0x12, 0xFF, 0xFF, 0x01, 0x02, 0x00, 0x00, 0x00 };
+    const uint8_t ack[5] = { 0x02, 0x00, 0x01, 0x00, 0x00 };
+    const rail_hal_csma_t csma = { .max_backoffs = 4u, .min_be = 3u, .max_be = 5u, .cca_enabled = true };
+
+    /* 1. rail_hal_set_tx_power() caches active power and avoids redundant RAIL calls. */
+    assert(mock_set_tx_power_dbm_calls == 1);
+    rail_hal_set_tx_power(10); /* already 10 dBm -> no-op */
+    assert(mock_set_tx_power_dbm_calls == 1);
+    rail_hal_set_tx_power(8); /* changed -> updates RAIL */
+    assert(mock_set_tx_power_dbm_calls == 2);
+    assert(mock_set_tx_power_dbm_last == 80);
+    rail_hal_set_tx_power(8); /* cached -> no-op */
+    assert(mock_set_tx_power_dbm_calls == 2);
+
+    /* 2. rail_hal_is_host_tx_in_flight() tracks host TX lifecycle accurately. */
+    assert(rail_hal_is_host_tx_in_flight() == false);
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    assert(rail_hal_is_host_tx_in_flight() == true);
+
+    /* 3. rail_hal_abort_tx() stops active host TX and arms g_ignore_next_tx_abort. */
+    int stops_before = mock_stop_tx_calls;
+    rail_hal_abort_tx();
+    assert(mock_stop_tx_calls == stops_before + 1);
+    assert(g_ignore_next_tx_abort == true);
+    assert(rail_hal_is_host_tx_in_flight() == false);
+    /* Deferred TX_ABORTED from aborted host TX is swallowed cleanly. */
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_ABORTED);
+    assert(g_ignore_next_tx_abort == false);
+
+    /* Calling abort_tx() when idle does NOT call RAIL_StopTx. */
+    stops_before = mock_stop_tx_calls;
+    rail_hal_abort_tx();
+    assert(mock_stop_tx_calls == stops_before);
+
+    /* 4. rail_hal_abort_tx() MUST NOT stop RAIL when g_ack_tx_in_flight == true. */
+    uint64_t now = rail_hal_now_us();
+    assert(rail_hal_transmit_at(now + 192u, ack, sizeof(ack)) == RAIL_HAL_OK);
+    assert(g_ack_tx_in_flight == true);
+    assert(rail_hal_is_host_tx_in_flight() == false);
+    stops_before = mock_stop_tx_calls;
+    rail_hal_abort_tx();
+    assert(mock_stop_tx_calls == stops_before);
+    assert(g_ack_tx_in_flight == true);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(g_ack_tx_in_flight == false);
+
+    /* 5. RAIL_EVENT_RX_FIFO_OVERFLOW resets RX FIFO and increments diag counter. */
+    int resets_before = mock_reset_fifo_calls;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_OVERFLOW);
+    assert(mock_reset_fifo_calls == resets_before + 1);
+    rail_hal_diag_counters_t diag;
+    rail_hal_get_diag_counters(&diag);
+    assert(diag.rx_fifo_overflow_count == 1u);
+
+    /* 6. RAIL_Calibrate() failure backs off for 1,000,000 us (1 s) before retrying. */
+    mock_time_us = 100000u;
+    mock_calibrate_ret = RAIL_STATUS_INVALID_STATE;
+    int cal_before = mock_calibrate_calls;
+    int idle_before = mock_idle_calls;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_CAL_NEEDED);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_calibrate_calls == cal_before + 1);
+    assert(mock_idle_calls == idle_before + 1);
+    assert(g_cal_needed == true);
+
+    /* Within 1 s backoff: must NOT tight-loop RAIL_Idle() / RAIL_Calibrate(). */
+    mock_time_us = 100000u + 500000u;
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_calibrate_calls == cal_before + 1);
+    assert(mock_idle_calls == idle_before + 1);
+
+    /* Past 1 s backoff with success: retries once and clears g_cal_needed. */
+    mock_calibrate_ret = RAIL_STATUS_NO_ERROR;
+    mock_time_us = 100000u + 1000000u;
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_calibrate_calls == cal_before + 2);
+    assert(g_cal_needed == false);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_aa_abort_tx_ack_guard_in_flight_tx_power_cache_and_hardening\n");
+}
+
 int main(void)
 {
     test_a_init_configures_pa_and_tx_power();
@@ -2218,6 +2334,7 @@ int main(void)
     test_x_cca_rssi_rx_deferral_5ms_and_256_cycles();
     test_y_diag_counters_preempt_late_fallback_and_rx_watchdog();
     test_z_ack_fallback_320us_ignore_abort_clear_and_rx_watchdog_callback();
-    printf("ALL 26 C99 REGRESSION TESTS PASSED\n");
+    test_aa_abort_tx_ack_guard_in_flight_tx_power_cache_and_hardening();
+    printf("ALL 27 C99 REGRESSION TESTS PASSED\n");
     return 0;
 }

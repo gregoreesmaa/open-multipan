@@ -1,0 +1,273 @@
+name: Release Firmware
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.1.0); defaults to github.ref_name"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-efr32mg24:
+    name: Build EFR32MG24 GBL
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (Cortex-M33)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv8m.main-none-eabihf
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware/efr32mg24-rail-shim
+
+      - name: Build libefr32mg24_rail_shim.a
+        run: >
+          cargo build
+          --manifest-path firmware/efr32mg24-rail-shim/Cargo.toml
+          --release
+          --target thumbv8m.main-none-eabihf
+
+      - name: Build EFR32MG24 ELF + GBL and verify symbol invariants
+        run: |
+          docker run --rm \
+            --entrypoint bash \
+            -v "${{ github.workspace }}:/workspace" \
+            -w /workspace \
+            ghcr.io/nabucasa/silabs-firmware-builder:latest \
+            -euo pipefail -c '
+              bash firmware/efr32mg24-rail-shim/zbt2_app/build_gbl.sh
+
+              DIST_DIR="firmware/efr32mg24-rail-shim/zbt2_app/dist"
+              ELF="${DIST_DIR}/open_multipan_zbt2.elf"
+              GBL="${DIST_DIR}/open_multipan_zbt2.gbl"
+              NM="/opt/toolchains/gcc-arm-none-eabi/bin/arm-none-eabi-nm"
+
+              test -s "${GBL}"
+              test -s "${ELF}"
+              test -x "${NM}"
+
+              NM_OUT=$("${NM}" "${ELF}")
+
+              for forbidden in "__rust_alloc" "fixslice"; do
+                if printf "%s\n" "${NM_OUT}" | grep -F "${forbidden}" >/dev/null; then
+                  echo "ERROR: Unexpected ${forbidden} symbol found in ${ELF}" >&2
+                  exit 1
+                fi
+              done
+
+              for forbidden_re in " [TtDdBbRrWw] .*nvm3_" " [TtDdBbRrWw] .*sl_se_aes_crypt_ecb"; do
+                if printf "%s\n" "${NM_OUT}" | grep -E "${forbidden_re}" >/dev/null; then
+                  echo "ERROR: Unexpected symbol matching ${forbidden_re} found in ${ELF}" >&2
+                  exit 1
+                fi
+              done
+
+              for req_sym in RAIL_ConfigTxPower RAIL_GetRxTimeFrameEndAlt RAIL_ConfigCal RAIL_Calibrate efr32_cryptoacc_aes128_ecb_encrypt_blocks sli_aes_crypt_ecb_radio sl_device_init_emu; do
+                if ! printf "%s\n" "${NM_OUT}" | grep -E " [TtWw] ${req_sym}$" >/dev/null; then
+                  echo "ERROR: Expected ${req_sym} symbol missing from ${ELF}" >&2
+                  exit 1
+                fi
+              done
+
+              /opt/venv/bin/python3 scripts/analyze_mg24_elf.py "${ELF}"
+            '
+
+      - name: Upload EFR32MG24 GBL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-mg24
+          path: firmware/efr32mg24-rail-shim/zbt2_app/dist/open_multipan_zbt2.gbl
+          if-no-files-found: error
+
+  build-esp32s3:
+    name: Build ESP32-S3 Merged Factory BIN
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache ESP-IDF ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/esp-idf-ccache
+          key: esp32s3-release-ccache-${{ hashFiles('firmware/zbt2-stock-multipan/esp32s3/sdkconfig*', 'firmware/zbt2-stock-multipan/esp32s3/CMakeLists.txt') }}
+          restore-keys: |
+            esp32s3-release-ccache-
+
+      - name: Build ESP32-S3 Dual-CDC Bridge & Merged Factory BIN (ESP-IDF v5.4.1)
+        run: |
+          mkdir -p "${{ runner.temp }}/esp-idf-ccache"
+          docker run --rm \
+            -e IDF_CCACHE_ENABLE=1 \
+            -e CCACHE_DIR=/ccache \
+            -v "${{ runner.temp }}/esp-idf-ccache:/ccache" \
+            -v "${{ github.workspace }}:/workspace" \
+            -w /workspace/firmware/zbt2-stock-multipan/esp32s3 \
+            espressif/idf:v5.4.1 \
+            bash -euo pipefail -c '
+              idf.py set-target esp32s3 && idf.py build
+              esptool.py --chip esp32s3 merge_bin \
+                -o build/zbt2_multipan_bridge_merged.bin \
+                --flash_mode dio --flash_size 8MB --flash_freq 80m \
+                0x0 build/bootloader/bootloader.bin \
+                0x8000 build/partition_table/partition-table.bin \
+                0x10000 build/zbt2_multipan_bridge.bin
+              test -s build/zbt2_multipan_bridge.bin
+              test -s build/zbt2_multipan_bridge_merged.bin
+              ls -lh build/zbt2_multipan_bridge.bin build/zbt2_multipan_bridge_merged.bin
+            '
+
+      - name: Upload ESP32-S3 merged binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-esp32s3
+          path: |
+            firmware/zbt2-stock-multipan/esp32s3/build/zbt2_multipan_bridge_merged.bin
+            firmware/zbt2-stock-multipan/esp32s3/build/zbt2_multipan_bridge.bin
+          if-no-files-found: error
+
+  publish-release:
+    name: Attest & Publish GitHub Release
+    needs: [build-efr32mg24, build-esp32s3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-stage
+          merge-multiple: true
+
+      - name: Resolve release version tag
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Assemble release bundle, ESP Web Tools manifest & SHA256SUMS
+        run: |
+          mkdir -p dist-release
+          cp release-stage/open_multipan_zbt2.gbl dist-release/
+          cp release-stage/zbt2_multipan_bridge_merged.bin dist-release/
+          cp release-stage/zbt2_multipan_bridge.bin dist-release/
+          cp extensions/z2m-storm-shaper/storm_shaper.mjs dist-release/
+          cp udev/70-open-multipan-zbt2.rules dist-release/
+          cp THIRD_PARTY_LICENSES.md dist-release/
+
+          cat > dist-release/esp-web-tools-manifest.json <<EOF
+          {
+            "name": "Open-MultiPAN ZBT-2 Dual-CDC Bridge",
+            "version": "${{ steps.meta.outputs.tag }}",
+            "home_assistant_domain": "openthread",
+            "new_install_prompt_erase": false,
+            "builds": [
+              {
+                "chipFamily": "ESP32-S3",
+                "parts": [
+                  {
+                    "path": "zbt2_multipan_bridge_merged.bin",
+                    "offset": 0
+                  }
+                ]
+              }
+            ]
+          }
+          EOF
+
+          (
+            cd dist-release
+            sha256sum \
+              open_multipan_zbt2.gbl \
+              zbt2_multipan_bridge_merged.bin \
+              zbt2_multipan_bridge.bin \
+              esp-web-tools-manifest.json \
+              storm_shaper.mjs \
+              70-open-multipan-zbt2.rules \
+              THIRD_PARTY_LICENSES.md \
+              > SHA256SUMS.txt
+          )
+          cat dist-release/SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist-release/open_multipan_zbt2.gbl
+            dist-release/zbt2_multipan_bridge_merged.bin
+            dist-release/zbt2_multipan_bridge.bin
+            dist-release/SHA256SUMS.txt
+
+      - name: Generate release notes
+        run: |
+          cat > release-notes.md <<'EOF'
+          ## Open-MultiPAN Release (`${{ steps.meta.outputs.tag }}`)
+
+          > **Unofficial Community Firmware:** Not affiliated with or endorsed by Nabu Casa. Flash official stock firmware back ([docs/REVERT_TO_STOCK.md](https://github.com/gregoreesmaa/open-multipan/blob/main/docs/REVERT_TO_STOCK.md)) before opening any Nabu Casa support tickets. Prebuilt `.gbl` binaries link Silicon Labs Simplicity SDK / RAIL under the Silicon Labs MSLA (licensed solely for execution on Silicon Labs EFR32 hardware); see `THIRD_PARTY_LICENSES.md`.
+
+          ### Compatibility Matrix
+
+          | Component | Version / Configuration |
+          | :--- | :--- |
+          | **Target Hardware** | Home Assistant Connect ZBT-2 (`EFR32MG24A420F1536IM40` + `ESP32-S3`, 8 MB flash) |
+          | **Internal MG24 ↔ ESP32-S3 UART** | `460,800 bps` (`FLOW_CTRL_NONE`, matches host USB CDC `460800`) |
+          | **Thread Host (CDC 0 / `if00` / `IID 0`)** | Stock Home Assistant OTBR `3.5.0+` (`baudrate: "460800"`, `flow_control: false`) |
+          | **Zigbee Host (CDC 1 / `if02` / `IID 1`)** | Stock Zigbee2MQTT `2.14.4+` (`zigbee-herdsman 11.3.0+`, `adapter: zoh` in `configuration.yaml`, `adapter_concurrent: 2`, `adapter_delay: 25`) |
+          | **Channel Constraint** | **Same-channel only** (Thread and Zigbee must share one IEEE 802.15.4 channel, e.g., Ch 15) |
+          | **Operating Envelope** | `< 35–40` aggregate Thread + Zigbee devices |
+
+          ### Included Assets
+          - `open_multipan_zbt2.gbl` — EFR32MG24 Multi-PAN RCP firmware (Gecko Bootloader at `0x08000000..0x08005FFF` untouched)
+          - `zbt2_multipan_bridge_merged.bin` — ESP32-S3 Dual-CDC Bridge merged factory image (flash at `0x0`)
+          - `zbt2_multipan_bridge.bin` — ESP32-S3 app-only image (offset `0x10000`)
+          - `esp-web-tools-manifest.json` — ESP Web Tools manifest for `zbt2_multipan_bridge_merged.bin`
+          - `storm_shaper.mjs` — Optional Zigbee2MQTT burst-shaping external extension
+          - `70-open-multipan-zbt2.rules` — Linux / HAOS udev rules (`ID_MM_DEVICE_IGNORE=1` + stable symlinks)
+          - `THIRD_PARTY_LICENSES.md` — Source vs. prebuilt binary licensing & attributions
+          - `SHA256SUMS.txt` — SHA-256 checksums for all release assets
+
+          ### Guides
+          - **Install / Flash (5 min):** [docs/QUICKSTART_HOME_ASSISTANT.md](https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md)
+          - **Revert to Official Stock Firmware (`< 60 s`):** [docs/REVERT_TO_STOCK.md](https://github.com/gregoreesmaa/open-multipan/blob/main/docs/REVERT_TO_STOCK.md)
+          EOF
+          sed -i "s|\${{ steps.meta.outputs.tag }}|${{ steps.meta.outputs.tag }}|g" release-notes.md
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Open-MultiPAN ${{ steps.meta.outputs.tag }}
+          body_path: release-notes.md
+          draft: false
+          prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
+          files: |
+            dist-release/open_multipan_zbt2.gbl
+            dist-release/zbt2_multipan_bridge_merged.bin
+            dist-release/zbt2_multipan_bridge.bin
+            dist-release/esp-web-tools-manifest.json
+            dist-release/storm_shaper.mjs
+            dist-release/70-open-multipan-zbt2.rules
+            dist-release/THIRD_PARTY_LICENSES.md
+            dist-release/SHA256SUMS.txt

@@ -162,6 +162,9 @@ int8_t rail_hal_get_rssi_dbm(void);
 /** Aborts any active or pending host TX and clears in-flight TX tracking state. */
 void rail_hal_abort_tx(void);
 
+/** Returns true while a host TX is in flight in RAIL (CSMA backoff or on-air). */
+bool rail_hal_is_host_tx_in_flight(void);
+
 /** Performs a single-shot Clear Channel Assessment (`RAIL_GetRssi` vs threshold). */
 bool rail_hal_cca_clear(void);
 
@@ -210,6 +213,7 @@ typedef struct {
     uint32_t enh_ack_preempt_count;
     uint32_t enh_ack_late_fallback_count;
     uint32_t rx_watchdog_reset_count;
+    uint32_t rx_fifo_overflow_count;
 } rail_hal_diag_counters_t;
 
 /**

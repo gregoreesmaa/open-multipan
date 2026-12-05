@@ -94,7 +94,7 @@ tier2_c99_host() {
             cc -std=c99 -Wall -Wextra -Werror -Wpedantic -Wstrict-prototypes -Wmissing-prototypes \
                 -I/workspace/firmware/efr32mg24-rail-shim/include \
                 -c /workspace/firmware/efr32mg24-rail-shim/src/rail_hal_shim.c -o /tmp/rail_hal_shim.o
-            test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c " T ")" -eq 19
+            test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c " T ")" -eq 20
             cc -std=c99 -Wall -Wextra -Werror -DEFR32MG24_GSDK_PRESENT -DRAIL_HAL_HOST_TEST \
                 -I/workspace/firmware/efr32mg24-rail-shim/include \
                 -I/workspace/firmware/efr32mg24-rail-shim/tests/mocks \
@@ -123,7 +123,7 @@ tier2_c99_host() {
     "${cc_bin}" -std=c99 -Wall -Wextra -Werror -Wpedantic -Wstrict-prototypes -Wmissing-prototypes \
         -Ifirmware/efr32mg24-rail-shim/include \
         -c firmware/efr32mg24-rail-shim/src/rail_hal_shim.c -o "${tmp_dir}/rail_hal_shim.o"
-    test "$(nm -g --defined-only "${tmp_dir}/rail_hal_shim.o" | grep -c ' T ')" -eq 19
+    test "$(nm -g --defined-only "${tmp_dir}/rail_hal_shim.o" | grep -c ' T ')" -eq 20
 
     "${cc_bin}" -std=c99 -Wall -Wextra -Werror -DEFR32MG24_GSDK_PRESENT -DRAIL_HAL_HOST_TEST \
         -Ifirmware/efr32mg24-rail-shim/include \

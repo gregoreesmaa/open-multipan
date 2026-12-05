@@ -184,4 +184,14 @@ pub trait RadioHal {
     fn poll_tx_complete(&mut self) -> Option<Result<(), HalError>> {
         None
     }
+
+    /// Returns `true` while an asynchronous hardware TX is still in flight
+    /// (e.g., executing hardware CSMA-CA backoff or transmitting over the air
+    /// before `TX_PACKET_SENT` has fired).
+    ///
+    /// Used when `ASYNC_TX == true` to prevent an unrelated incoming ACK with a
+    /// colliding sequence number from aborting an un-transmitted frame still in CSMA.
+    fn is_tx_in_flight(&self) -> bool {
+        false
+    }
 }

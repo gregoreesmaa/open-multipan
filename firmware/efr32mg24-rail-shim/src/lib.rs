@@ -158,6 +158,7 @@ extern "C" {
     fn rail_hal_set_cca_threshold(dbm: i8);
     fn rail_hal_get_rssi_dbm() -> i8;
     fn rail_hal_abort_tx();
+    fn rail_hal_is_host_tx_in_flight() -> bool;
     fn rail_hal_cca_clear() -> bool;
     fn rail_hal_transmit_immediate(frame: *const u8, len: usize) -> RailHalStatus;
     fn rail_hal_transmit_at(tx_time_us: u64, frame: *const u8, len: usize) -> RailHalStatus;
@@ -345,6 +346,12 @@ impl RadioHal for Efr32RailHal {
             return Some(Err(HalError::RadioBusy));
         }
         None
+    }
+
+    #[inline]
+    fn is_tx_in_flight(&self) -> bool {
+        // SAFETY: `rail_hal_is_host_tx_in_flight` reads `g_host_tx_in_flight` atomically.
+        unsafe { rail_hal_is_host_tx_in_flight() }
     }
 }
 
@@ -713,6 +720,7 @@ static HDLC_RX_DECODER: SyncCell<MaybeUninit<HdlcDecoder<512>>> =
 static UART_TX_RING: SyncCell<ByteRing<UART_TX_RING_CAP>> = SyncCell::new(ByteRing::new());
 static UART_TX_NON_EMPTY: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_ACK_WAIT: AtomicBool = AtomicBool::new(false);
+static HAS_PENDING_TX_DONE: AtomicBool = AtomicBool::new(false);
 static TX_POLL_NEEDED: AtomicBool = AtomicBool::new(false);
 static RX_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -801,6 +809,7 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
             (*UART_TX_RING.get()).clear();
             UART_TX_NON_EMPTY.store(false, Ordering::Release);
             HAS_PENDING_ACK_WAIT.store(false, Ordering::Release);
+            HAS_PENDING_TX_DONE.store(false, Ordering::Release);
             TX_POLL_NEEDED.store(false, Ordering::Release);
             RX_IN_PROGRESS.store(false, Ordering::Release);
             LAST_TX_POLL.store(RailHalTxPoll::InFlight as u8, Ordering::Release);
@@ -1012,21 +1021,23 @@ pub extern "C" fn open_multipan_rcp_tick() {
     // or pending TX-done completion exists.
     if !TX_POLL_NEEDED.load(Ordering::Acquire)
         && LAST_TX_POLL.load(Ordering::Acquire) == RailHalTxPoll::InFlight as u8
+        && !HAS_PENDING_TX_DONE.load(Ordering::Acquire)
     {
-        return;
-    }
-
-    // Avoid pulsing `PRIMASK` in a tight spin-loop while an incoming packet is
-    // actively being received (SYNC1..EOF) and we are not waiting for an ACK:
-    // `open_multipan_on_frame_received` / `open_multipan_on_rx_abort` (including
-    // the C shim's 5 ms stuck-RX watchdog invoked from `rail_hal_poll_tx_complete_ex`)
-    // will clear `RX_IN_PROGRESS` while keeping `TX_POLL_NEEDED` armed.
-    if RX_IN_PROGRESS.load(Ordering::Acquire) && !HAS_PENDING_ACK_WAIT.load(Ordering::Acquire) {
         return;
     }
 
     let mut spinel_buf = [0u8; MAX_SPINEL_PACKET_LEN];
     for _ in 0..2 {
+        let has_tx_completion = LAST_TX_POLL.load(Ordering::Acquire)
+            != RailHalTxPoll::InFlight as u8
+            || HAS_PENDING_TX_DONE.load(Ordering::Acquire);
+        // While an incoming packet is actively being received (SYNC1..EOF):
+        // - Do NOT block TX-done (`LastStatus`) draining (`has_tx_completion`).
+        // - Do NOT expire `PendingAckWait` (a mid-air Imm-Ack/Enh-Ack may be 50 us from EOF).
+        // - Do NOT launch a new host TX or spin `PRIMASK`.
+        if RX_IN_PROGRESS.load(Ordering::Acquire) && !has_tx_completion {
+            break;
+        }
         let maybe_len = with_critical_section(|| {
             if !RCP_INITIALIZED.load(Ordering::Acquire) {
                 return None;
@@ -1041,6 +1052,7 @@ pub extern "C" fn open_multipan_rcp_tick() {
             }
             let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
             let (outcome, maybe_len) = rcp.poll_tx_with_spinel(&mut spinel_buf);
+            HAS_PENDING_TX_DONE.store(false, Ordering::Release);
             let ack_wait = rcp.has_pending_ack_wait();
             HAS_PENDING_ACK_WAIT.store(ack_wait, Ordering::Release);
             if matches!(outcome, TxPollOutcome::Idle)
@@ -1140,26 +1152,45 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
     }
     // SAFETY: Caller (RAIL shim ISR) guarantees `psdu` is valid for `psdu_len` bytes.
     let bytes = unsafe { slice::from_raw_parts(psdu, psdu_len) };
-    with_critical_section(|| {
+    let outcome = with_critical_section(|| {
         if !RCP_INITIALIZED.load(Ordering::Acquire) {
-            return;
+            return None;
         }
         // SAFETY: `RCP_INITIALIZED` is true and nested-safe PRIMASK critical section
-        // serializes access to `RCP_STATE` and `UART_TX_RING` across multi-priority
-        // RAIL IRQs and thread mode.
+        // serializes access to `RCP_STATE` across multi-priority RAIL IRQs and thread mode.
         let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-        let tx_ring = unsafe { &mut *UART_TX_RING.get() };
         let outcome = rcp.on_frame_received_with_rssi(bytes, rx_end_us, rssi_dbm, lqi);
         let now_ack_wait = rcp.has_pending_ack_wait();
         let had_ack_wait = HAS_PENDING_ACK_WAIT.swap(now_ack_wait, Ordering::AcqRel);
+        if had_ack_wait && !now_ack_wait {
+            HAS_PENDING_TX_DONE.store(true, Ordering::Release);
+        }
         if had_ack_wait || now_ack_wait || rcp.arbiter().total_pending() > 0 {
             TX_POLL_NEEDED.store(true, Ordering::Release);
         }
         rcp.hal_mut().on_rx_frame_end();
-        for pkt in outcome.iter_packets() {
-            enqueue_spinel_hdlc(tx_ring, pkt.as_bytes(), true);
-        }
+        Some(outcome)
     });
+    // Offload RX `StreamRaw` HDLC-Lite FCS-16 + escaping OUTSIDE `with_critical_section`
+    // to cut PRIMASK IRQ blackout by ~40-100 us per RX frame, pushing via `push_raw_slice`
+    // under a minimal lock while preserving the 2048 B control/TX-done reserve watermark.
+    if let Some(outcome) = outcome {
+        let mut hdlc_buf = [0u8; MAX_HDLC_ENCODED_FRAME_LEN];
+        for pkt in outcome.iter_packets() {
+            let Ok(encoded_len) = encode_hdlc(pkt.as_bytes(), &mut hdlc_buf) else {
+                continue;
+            };
+            with_critical_section(|| {
+                // SAFETY: PRIMASK critical section serializes `UART_TX_RING` access.
+                let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+                if tx_ring.len < UART_RX_TX_WATERMARK
+                    && tx_ring.push_raw_slice(&hdlc_buf[..encoded_len])
+                {
+                    UART_TX_NON_EMPTY.store(true, Ordering::Release);
+                }
+            });
+        }
+    }
 }
 
 /// RAIL ISR callback for aborted/corrupted RX frames.
@@ -1404,6 +1435,11 @@ mod preemption_watermark_tests {
     extern "C" fn rail_hal_abort_tx() {
         MOCK_TX_PENDING.store(RailHalTxPoll::InFlight as u8, Ordering::Release);
         ABORT_TX_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[no_mangle]
+    extern "C" fn rail_hal_is_host_tx_in_flight() -> bool {
+        false
     }
 
     #[no_mangle]
@@ -2441,5 +2477,113 @@ mod preemption_watermark_tests {
         assert_eq!(HOST_TX_LAUNCHED.load(Ordering::Acquire), 1);
         open_multipan_rcp_tick();
         assert!(!TX_POLL_NEEDED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn rx_in_progress_drains_tx_done_and_preserves_pending_ack_wait() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_mock_state();
+        setup_thread_pan_for_tx_tests();
+
+        // Part 1: Broadcast (AckReq=0) TX completes while RX_IN_PROGRESS == true ->
+        // LastStatus(OK) MUST still drain immediately (not blocked by RX_IN_PROGRESS).
+        let bcast = build_unsecured_tx_psdu(0x71, false);
+        let meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut raw_payload = [0u8; MAX_SPINEL_PACKET_LEN];
+        let plen = encode_stream_raw_tx(&bcast, &meta, &mut raw_payload).unwrap();
+        let tx_hdlc = encode_spinel_hdlc(
+            Iid::Thread,
+            12,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &raw_payload[..plen],
+        );
+        feed_hdlc(&tx_hdlc);
+        open_multipan_rcp_tick();
+        assert_eq!(HOST_TX_LAUNCHED.load(Ordering::Acquire), 1);
+
+        // Start incoming RX before polling TX completion.
+        // SAFETY: Null ctx is accepted by `open_multipan_on_rx_frame_start`.
+        unsafe { open_multipan_on_rx_frame_start(ptr::null_mut()) };
+        assert!(RX_IN_PROGRESS.load(Ordering::Acquire));
+
+        open_multipan_rcp_tick();
+        let mut cap = UartCapture::new();
+        cap.drain_all_irregular();
+        assert_eq!(cap.hdlc_errors, 0);
+        assert_eq!(
+            cap.last_status_frames,
+            std::vec![(Iid::Thread, 12, SPINEL_STATUS_OK)],
+            "TX-done LastStatus must drain even while RX_IN_PROGRESS is true"
+        );
+        cap.last_status_frames.clear();
+        // SAFETY: Null ctx is accepted by `open_multipan_on_rx_abort`.
+        unsafe { open_multipan_on_rx_abort(ptr::null_mut()) };
+
+        // Part 2: PendingAckWait MUST NOT expire while RX_IN_PROGRESS == true (mid-air ACK).
+        let seq = 0x72u8;
+        let unicast = build_unsecured_tx_psdu(seq, true);
+        let plen2 = encode_stream_raw_tx(&unicast, &meta, &mut raw_payload).unwrap();
+        let tx_hdlc2 = encode_spinel_hdlc(
+            Iid::Thread,
+            13,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &raw_payload[..plen2],
+        );
+        feed_hdlc(&tx_hdlc2);
+        // Launch + arm PendingAckWait deadline.
+        open_multipan_rcp_tick();
+        open_multipan_rcp_tick();
+        assert!(HAS_PENDING_ACK_WAIT.load(Ordering::Acquire));
+
+        // Incoming Imm-Ack starts (SYNC1) and clock crosses DEFAULT_ACK_TIMEOUT_US before EOF.
+        // SAFETY: Null ctx is accepted by `open_multipan_on_rx_frame_start`.
+        unsafe { open_multipan_on_rx_frame_start(ptr::null_mut()) };
+        MOCK_NOW_US.fetch_add(4_500, Ordering::AcqRel);
+        open_multipan_rcp_tick();
+        assert!(
+            HAS_PENDING_ACK_WAIT.load(Ordering::Acquire),
+            "PendingAckWait must not expire while an incoming ACK is mid-air (RX_IN_PROGRESS)"
+        );
+
+        // Deliver matching Imm-Ack EOF 50 us later -> matches and reports SPINEL_STATUS_OK!
+        let ack = build_imm_ack_psdu(seq);
+        let now_eof = MOCK_NOW_US.fetch_add(50, Ordering::AcqRel) + 50;
+        // SAFETY: `ack` is a valid PSDU slice.
+        unsafe {
+            open_multipan_on_frame_received(
+                ptr::null_mut(),
+                ack.as_ptr(),
+                ack.len(),
+                now_eof,
+                -50,
+                220,
+            );
+        }
+        assert!(!RX_IN_PROGRESS.load(Ordering::Acquire));
+        assert!(!HAS_PENDING_ACK_WAIT.load(Ordering::Acquire));
+        assert!(HAS_PENDING_TX_DONE.load(Ordering::Acquire));
+
+        // Even if another RX starts immediately before next tick, pending_tx_done still drains!
+        // SAFETY: Null ctx is accepted by `open_multipan_on_rx_frame_start`.
+        unsafe { open_multipan_on_rx_frame_start(ptr::null_mut()) };
+        open_multipan_rcp_tick();
+        cap.drain_all_irregular();
+        assert_eq!(cap.hdlc_errors, 0);
+        assert_eq!(
+            cap.last_status_frames,
+            std::vec![(Iid::Thread, 13, SPINEL_STATUS_OK)]
+        );
     }
 }

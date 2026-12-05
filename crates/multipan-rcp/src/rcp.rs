@@ -251,6 +251,10 @@ pub struct PanConfig {
     pub mac_scan_mask_len: u8,
     /// MAC scan period in milliseconds (`SPINEL_PROP_MAC_SCAN_PERIOD`, `S`: `u16 LE`).
     pub mac_scan_period: u16,
+    /// Radio transmit output power in dBm (`SPINEL_PROP_PHY_TX_POWER`).
+    pub tx_power_dbm: i8,
+    /// Clear Channel Assessment energy-detection threshold in dBm (`SPINEL_PROP_PHY_CCA_THRESHOLD`).
+    pub cca_threshold_dbm: i8,
 }
 
 impl PartialEq for PanConfig {
@@ -282,6 +286,8 @@ impl PartialEq for PanConfig {
             && self.mac_scan_mask[..self.mac_scan_mask_len as usize]
                 == other.mac_scan_mask[..other.mac_scan_mask_len as usize]
             && self.mac_scan_period == other.mac_scan_period
+            && self.tx_power_dbm == other.tx_power_dbm
+            && self.cca_threshold_dbm == other.cca_threshold_dbm
     }
 }
 
@@ -327,6 +333,8 @@ impl core::fmt::Debug for PanConfig {
                 &&self.mac_scan_mask[..self.mac_scan_mask_len as usize],
             )
             .field("mac_scan_period", &self.mac_scan_period)
+            .field("tx_power_dbm", &self.tx_power_dbm)
+            .field("cca_threshold_dbm", &self.cca_threshold_dbm)
             .finish()
     }
 }
@@ -381,6 +389,8 @@ impl PanConfig {
             mac_scan_mask: PHY_CHANNELS_24GHZ,
             mac_scan_mask_len: PHY_CHANNELS_24GHZ.len() as u8,
             mac_scan_period: 200,
+            tx_power_dbm: 0,
+            cca_threshold_dbm: -75,
         }
     }
 
@@ -921,8 +931,6 @@ pub enum SpinelDispatchOutcome {
 pub struct MultipanRcp<H: RadioHal, C: KeyedAes128Cipher = Aes128> {
     hal: H,
     channel: u8,
-    tx_power_dbm: i8,
-    cca_threshold_dbm: i8,
     last_rx_rssi_dbm: i8,
     region_code: u16,
     hw_addrs: [u64; 2],
@@ -959,8 +967,6 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         Self {
             hal,
             channel: 15,
-            tx_power_dbm: 0,
-            cca_threshold_dbm: -75,
             last_rx_rssi_dbm: -90,
             region_code: 0,
             hw_addrs: [0, 0],
@@ -1009,8 +1015,6 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         unsafe {
             core::ptr::addr_of_mut!((*dst).hal).write(hal);
             core::ptr::addr_of_mut!((*dst).channel).write(15);
-            core::ptr::addr_of_mut!((*dst).tx_power_dbm).write(0);
-            core::ptr::addr_of_mut!((*dst).cca_threshold_dbm).write(-75);
             core::ptr::addr_of_mut!((*dst).last_rx_rssi_dbm).write(-90);
             core::ptr::addr_of_mut!((*dst).region_code).write(0);
             core::ptr::addr_of_mut!((*dst).hw_addrs).write([0, 0]);
@@ -1059,23 +1063,25 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         self.channel
     }
 
-    /// Returns the active radio TX power in dBm.
+    /// Returns the active radio TX power in dBm for the primary (Thread) PAN.
     #[inline]
     pub const fn tx_power_dbm(&self) -> i8 {
-        self.tx_power_dbm
+        self.pans[0].tx_power_dbm
     }
 
-    /// Sets the cached radio TX power in dBm (e.g., to sync boot-time hardware
-    /// initialization into `SPINEL_PROP_PHY_TX_POWER` without triggering a HAL write).
+    /// Sets the cached radio TX power in dBm across both PANs (e.g., to sync boot-time
+    /// hardware initialization into `SPINEL_PROP_PHY_TX_POWER` without triggering a HAL write).
     #[inline]
     pub fn set_tx_power_dbm(&mut self, dbm: i8) {
-        self.tx_power_dbm = dbm;
+        self.pans[0].tx_power_dbm = dbm;
+        self.pans[1].tx_power_dbm = dbm;
     }
 
-    /// Returns the configured CCA energy detection threshold in dBm (`SPINEL_PROP_PHY_CCA_THRESHOLD`).
+    /// Returns the configured CCA energy detection threshold in dBm (`SPINEL_PROP_PHY_CCA_THRESHOLD`)
+    /// for the primary (Thread) PAN.
     #[inline]
     pub const fn cca_threshold_dbm(&self) -> i8 {
-        self.cca_threshold_dbm
+        self.pans[0].cca_threshold_dbm
     }
 
     /// Returns the configured IEEE 802.15.4 regulatory region code (`SPINEL_PROP_PHY_REGION_CODE`).
@@ -1164,7 +1170,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             if is_2015 {
                 DEFAULT_ACK_TIMEOUT_US
             } else {
-                1_000
+                // IEEE 802.15.4-2006 macAckWaitDuration (864 us) + Imm-Ack airtime (352 us) = 1,216 us.
+                2_000
             }
         } else {
             self.ack_timeout_us
@@ -1514,12 +1521,19 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         } else {
             (None, None)
         };
+        let mac_cmd_id =
+            if prefix.fcf.frame_type == FrameType::MacCommand && !prefix.fcf.security_enabled {
+                prefix_bytes.get(prefix.header_len).copied()
+            } else {
+                None
+            };
         if !self.build_ack_plan_into_idx(
             iid,
             idx,
             &prefix,
             incoming_sec_level,
             incoming_key_id,
+            mac_cmd_id,
             true,
             rx_start_us,
             expected_rx_end_us,
@@ -1617,6 +1631,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 && body.len() >= hdr_len
                 && body[..hdr_len] == self.pending_hdr_cache.hdr_bytes[..hdr_len]
                 && sec_level_ok
+                && (pan.src_match_enabled
+                    || plan.frame_version == FrameVersion::Ieee2015
+                    || (body[0] & 0x07) != 0x03
+                    || plan.security_enabled
+                    || plan.frame_pending == (body.get(hdr_len).copied() == Some(0x04)))
                 && pan.phy_enabled
                 && pan.enabled
                 && !sibling_promisc
@@ -1631,6 +1650,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 let iid = plan.iid;
                 let plan_frame_pending = plan.frame_pending;
                 let ot_meta = pan.stream_raw_ot_metadata;
+                let pan_tx_power = pan.tx_power_dbm;
+                self.hal.set_tx_power(pan_tx_power);
                 let tx_ok = match transmit_ack_with_fallback(
                     &mut self.hal,
                     tx_time,
@@ -1855,15 +1876,27 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 (None, None)
             };
 
+            let mac_cmd_id =
+                if prefix.fcf.frame_type == FrameType::MacCommand && !prefix.fcf.security_enabled {
+                    body.get(prefix.header_len).copied()
+                } else {
+                    None
+                };
             let reuse_pending = self.pending_ack_valid && {
                 let p = &self.pending_ack;
                 let pan = &self.pans[idx];
                 let cache = &self.pending_hdr_cache;
+                let fpb_consistent = pan.src_match_enabled
+                    || prefix.fcf.frame_version == FrameVersion::Ieee2015
+                    || prefix.fcf.frame_type != FrameType::MacCommand
+                    || prefix.fcf.security_enabled
+                    || p.frame_pending == (mac_cmd_id == Some(0x04));
                 p.iid == iid
                     && p.seq_num == prefix.seq_num
                     && p.src_addr == prefix.src_addr
                     && p.frame_version == prefix.fcf.frame_version
                     && p.security_enabled == prefix.fcf.security_enabled
+                    && fpb_consistent
                     && (!p.is_enh_ack
                         || (p.ack_dst_pan_id == prefix.src_pan_id.or(prefix.dst_pan_id)
                             && p.sec_level == incoming_sec_level
@@ -1880,6 +1913,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             };
 
             if reuse_pending {
+                self.hal.set_tx_power(self.pans[idx].tx_power_dbm);
                 let tx_ok = {
                     let plan = &self.pending_ack;
                     match transmit_ack_with_fallback(
@@ -1931,10 +1965,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     &prefix,
                     incoming_sec_level,
                     incoming_key_id,
+                    mac_cmd_id,
                     false,
                     rx_end_us,
                     Some(rx_end_us),
                 ) {
+                    self.hal.set_tx_power(self.pans[idx].tx_power_dbm);
                     let tx_ok = {
                         let plan = &self.pending_ack;
                         match transmit_ack_with_fallback(
@@ -2404,6 +2440,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         if prefix.fcf.frame_type != FrameType::Ack {
             return false;
         }
+        // When an async TX is still in flight (e.g., executing hardware CSMA-CA backoff before
+        // TX_PACKET_SENT has fired), an incoming ACK cannot be a reply to this un-transmitted
+        // frame. Reject it so a colliding seq_num from another node never aborts our TX.
+        if H::ASYNC_TX && !wait.tx_sent && self.hal.is_tx_in_flight() {
+            return false;
+        }
         // IEEE 802.15.4-2015 frames require a 2015 Enh-Ack; reject addressless 2003/2006
         // Imm-Acks so a concurrent Zigbee Imm-Ack on the same channel with a 1/256 matching
         // `seq_num` can never abort an in-flight Thread 2015 TX and fake `SPINEL_STATUS_OK`.
@@ -2460,6 +2502,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 }
             }
             ArbiterDecision::Transmit(req) => {
+                if let Some(pan) = self.pan_config(req.iid) {
+                    let pan_tx_power = pan.tx_power_dbm;
+                    let pan_cca = pan.cca_threshold_dbm;
+                    self.hal.set_tx_power(pan_tx_power);
+                    let _ = self.hal.set_cca_threshold(pan_cca);
+                }
                 let csma = CsmaParams {
                     max_backoffs: req.max_csma_retries,
                     cca_enabled: req.csma_ca_enabled,
@@ -2801,14 +2849,13 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 }
             }
             SpinelProp::PhyTxPower => {
-                self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[self.tx_power_dbm as u8])
+                let dbm = self.pan_config(iid).map_or(0i8, |p| p.tx_power_dbm);
+                self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[dbm as u8])
             }
-            SpinelProp::PhyCcaThreshold => self.reply_prop(
-                iid,
-                tid,
-                SpinelProp::PhyCcaThreshold,
-                &[self.cca_threshold_dbm as u8],
-            ),
+            SpinelProp::PhyCcaThreshold => {
+                let dbm = self.pan_config(iid).map_or(-75i8, |p| p.cca_threshold_dbm);
+                self.reply_prop(iid, tid, SpinelProp::PhyCcaThreshold, &[dbm as u8])
+            }
             // Found on real ZBT-2 hardware (2026-12-05): PhyRssi reports instantaneous ambient RSSI, not stale last_rx_rssi_dbm.
             SpinelProp::PhyRssi => self.reply_prop(
                 iid,
@@ -3040,11 +3087,13 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
                 let dbm = payload[0] as i8;
-                if self.tx_power_dbm != dbm {
-                    self.tx_power_dbm = dbm;
-                    self.hal.set_tx_power(dbm);
+                if let Some(pan) = self.pan_config_mut(iid) {
+                    if pan.tx_power_dbm != dbm {
+                        pan.tx_power_dbm = dbm;
+                        self.hal.set_tx_power(dbm);
+                    }
                 }
-                self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[self.tx_power_dbm as u8])
+                self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[dbm as u8])
             }
             SpinelProp::PhyCcaThreshold => {
                 if self.pan_config(iid).is_none() {
@@ -3054,14 +3103,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
                 let dbm = payload[0] as i8;
-                self.cca_threshold_dbm = dbm;
+                if let Some(pan) = self.pan_config_mut(iid) {
+                    pan.cca_threshold_dbm = dbm;
+                }
                 let _ = self.hal.set_cca_threshold(dbm);
-                self.reply_prop(
-                    iid,
-                    tid,
-                    SpinelProp::PhyCcaThreshold,
-                    &[self.cca_threshold_dbm as u8],
-                )
+                self.reply_prop(iid, tid, SpinelProp::PhyCcaThreshold, &[dbm as u8])
             }
             SpinelProp::PhyRegionCode => {
                 if self.pan_config(iid).is_none() {
@@ -4197,6 +4243,29 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 }
                 None
             }
+            // IEEE 802.15.4-2003/2006 implicit PAN Coordinator addressing:
+            // DstAddrMode == None with SrcPanId matching the coordinator's PAN ID.
+            Addr::None
+                if prefix.fcf.frame_version != FrameVersion::Ieee2015
+                    && matches!(
+                        prefix.fcf.frame_type,
+                        FrameType::Data | FrameType::MacCommand
+                    ) =>
+            {
+                for idx in order {
+                    let cfg = &self.pans[idx];
+                    if cfg.phy_enabled
+                        && cfg.enabled
+                        && cfg.short_addr == 0x0000
+                        && cfg.pan_id != 0xFFFF
+                        && prefix.src_pan_id == Some(cfg.pan_id)
+                    {
+                        let iid = if idx == 0 { Iid::Thread } else { Iid::Zigbee };
+                        return Some((iid, idx));
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -4308,6 +4377,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         prefix: &HeaderPrefix,
         incoming_sec_level: Option<SecurityLevel>,
         incoming_key_id: Option<u8>,
+        mac_cmd_id: Option<u8>,
         speculative_aux: bool,
         rx_start_us: u64,
         expected_rx_end_us: Option<u64>,
@@ -4323,8 +4393,18 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 Addr::None => false,
             }
         } else {
-            // Per OpenThread RCP spec, disabled source-match conservatively sets FPB = 1.
-            true
+            match prefix.fcf.frame_version {
+                // Per OpenThread RCP spec, disabled source-match conservatively sets FPB = 1
+                // on IEEE 802.15.4-2015 Enh-Acks.
+                FrameVersion::Ieee2015 => true,
+                // On 2003/2006 frames (e.g. Zigbee), only MAC Command Data Requests (0x04)
+                // should receive fallback FPB = 1; Data frames get FPB = 0 so sleepy end
+                // devices do not stay awake polling for non-existent indirect messages.
+                FrameVersion::Ieee2003 | FrameVersion::Ieee2006 => {
+                    prefix.fcf.frame_type == FrameType::MacCommand
+                        && mac_cmd_id.is_none_or(|cmd| cmd == 0x04)
+                }
+            }
         };
 
         let ack_tx_time_us = expected_rx_end_us.map(|e| e.saturating_add(A_TURNAROUND_TIME_US));
@@ -6099,7 +6179,7 @@ mod tests {
         // 1. Verify `effective_ack_timeout_us(true)` is restored to `DEFAULT_ACK_TIMEOUT_US` (4000 us).
         assert_eq!(rcp.effective_ack_timeout_us(true), DEFAULT_ACK_TIMEOUT_US);
         assert_eq!(rcp.effective_ack_timeout_us(true), 4_000);
-        assert_eq!(rcp.effective_ack_timeout_us(false), 1_000);
+        assert_eq!(rcp.effective_ack_timeout_us(false), 2_000);
 
         // 2. Verify `set_tx_power_dbm(10)` syncs cached `tx_power_dbm`.
         rcp.set_tx_power_dbm(10);
@@ -6267,5 +6347,597 @@ mod tests {
         assert_eq!(rcp.hal().abort_calls, 1);
         assert!(!rcp.has_pending_ack_wait());
         assert!(rcp.active_tx_req.is_none());
+    }
+
+    #[test]
+    fn per_iid_tx_power_and_cca_threshold_are_isolated_and_applied_before_tx() {
+        use ieee802154_core::frame::{build_frame, AddrMode, FrameBuilder, FrameControl};
+
+        struct PowerTrackingHal {
+            now_us: u64,
+            tx_power: i8,
+            cca_threshold: i8,
+            tx_log: std::vec::Vec<(i8, i8)>,
+            ack_tx_power_log: std::vec::Vec<i8>,
+        }
+        impl RadioHal for PowerTrackingHal {
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _ch: u8) {}
+            fn set_tx_power(&mut self, dbm: i8) {
+                self.tx_power = dbm;
+            }
+            fn set_cca_threshold(&mut self, dbm: i8) -> Result<(), HalError> {
+                self.cca_threshold = dbm;
+                Ok(())
+            }
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _f: &[u8]) -> Result<(), HalError> {
+                self.tx_log.push((self.tx_power, self.cca_threshold));
+                Ok(())
+            }
+            fn transmit_at(&mut self, _t: u64, _f: &[u8]) -> Result<(), HalError> {
+                self.ack_tx_power_log.push(self.tx_power);
+                Ok(())
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(PowerTrackingHal {
+            now_us: 10_000,
+            tx_power: 0,
+            cca_threshold: -75,
+            tx_log: std::vec::Vec::new(),
+            ack_tx_power_log: std::vec::Vec::new(),
+        });
+
+        let send_cmd = |rcp: &mut MultipanRcp<PowerTrackingHal>,
+                        iid: Iid,
+                        cmd: SpinelCmd,
+                        prop: SpinelProp,
+                        payload: &[u8]| {
+            let mut buf = [0u8; 32];
+            let n = encode_spinel_frame(
+                &SpinelFrame {
+                    header: SpinelHeader::new(iid, 1),
+                    cmd,
+                    prop: Some(prop),
+                    payload,
+                },
+                &mut buf,
+            )
+            .unwrap();
+            rcp.handle_spinel_frame(&buf[..n]).unwrap().unwrap()
+        };
+
+        // Configure distinct TX power and CCA threshold per IID.
+        send_cmd(
+            &mut rcp,
+            Iid::Thread,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyTxPower,
+            &[10u8],
+        );
+        send_cmd(
+            &mut rcp,
+            Iid::Thread,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyCcaThreshold,
+            &[(-75i8) as u8],
+        );
+        send_cmd(
+            &mut rcp,
+            Iid::Zigbee,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyTxPower,
+            &[4u8],
+        );
+        send_cmd(
+            &mut rcp,
+            Iid::Zigbee,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyCcaThreshold,
+            &[(-82i8) as u8],
+        );
+
+        // Verify GET returns each IID's own values independently.
+        let p_th = send_cmd(
+            &mut rcp,
+            Iid::Thread,
+            SpinelCmd::PropValueGet,
+            SpinelProp::PhyTxPower,
+            &[],
+        );
+        let p_zb = send_cmd(
+            &mut rcp,
+            Iid::Zigbee,
+            SpinelCmd::PropValueGet,
+            SpinelProp::PhyTxPower,
+            &[],
+        );
+        assert_eq!(
+            decode_spinel_frame(p_th.as_bytes()).unwrap().payload,
+            &[10u8]
+        );
+        assert_eq!(
+            decode_spinel_frame(p_zb.as_bytes()).unwrap().payload,
+            &[4u8]
+        );
+
+        let c_th = send_cmd(
+            &mut rcp,
+            Iid::Thread,
+            SpinelCmd::PropValueGet,
+            SpinelProp::PhyCcaThreshold,
+            &[],
+        );
+        let c_zb = send_cmd(
+            &mut rcp,
+            Iid::Zigbee,
+            SpinelCmd::PropValueGet,
+            SpinelProp::PhyCcaThreshold,
+            &[],
+        );
+        assert_eq!(
+            decode_spinel_frame(c_th.as_bytes()).unwrap().payload,
+            &[(-75i8) as u8]
+        );
+        assert_eq!(
+            decode_spinel_frame(c_zb.as_bytes()).unwrap().payload,
+            &[(-82i8) as u8]
+        );
+
+        // Enqueue Thread then Zigbee TX and verify HAL receives each IID's power & CCA before TX.
+        let frame = [
+            0x41u8, 0x88, 0x01, 0xCD, 0xAB, 0x22, 0x22, 0x11, 0x11, 0x00, 0x00,
+        ];
+        rcp.arbiter_mut()
+            .enqueue_raw(Iid::Thread, TxPriority::Normal, &frame, None, 1)
+            .unwrap();
+        rcp.arbiter_mut()
+            .enqueue_raw(Iid::Zigbee, TxPriority::Normal, &frame, None, 2)
+            .unwrap();
+
+        assert!(matches!(
+            rcp.poll_tx(),
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 1
+            }
+        ));
+        rcp.hal_mut().now_us += 10_000;
+        assert!(matches!(
+            rcp.poll_tx(),
+            TxPollOutcome::Transmitted {
+                iid: Iid::Zigbee,
+                tid: 2
+            }
+        ));
+        assert_eq!(rcp.hal().tx_log, &[(10, -75), (4, -82)]);
+
+        // Also verify RX ACK for Thread uses Thread's TX power (10) even though Zigbee TX'd last (4).
+        {
+            let th = rcp.pan_config_mut(Iid::Thread).unwrap();
+            th.enabled = true;
+            th.phy_enabled = true;
+            th.pan_id = 0xB18F;
+            th.short_addr = 0x1111;
+        }
+        let fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x33),
+            dst_pan_id: Some(0xB18F),
+            dst_addr: Addr::Short(0x1111),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x2222),
+            aux_security: None,
+            header_ies: &[],
+            payload: b"hi",
+        };
+        let mut raw = [0u8; 64];
+        let len = build_frame(&fb, &mut raw).unwrap();
+        let _ = rcp.on_frame_received(&raw[..len], 40_000);
+        assert_eq!(rcp.hal().ack_tx_power_log, &[10]);
+    }
+
+    #[test]
+    fn async_tx_in_flight_rejects_colliding_imm_ack_but_accepts_fast_ack_after_tx_sent() {
+        struct InFlightAsyncHal {
+            now_us: u64,
+            tx_in_flight: bool,
+            abort_calls: usize,
+        }
+        impl RadioHal for InFlightAsyncHal {
+            const ASYNC_TX: bool = true;
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _ch: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn abort_tx(&mut self) {
+                self.abort_calls += 1;
+                self.tx_in_flight = false;
+            }
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _f: &[u8]) -> Result<(), HalError> {
+                self.tx_in_flight = true;
+                Ok(())
+            }
+            fn transmit_at(&mut self, _t: u64, _f: &[u8]) -> Result<(), HalError> {
+                self.tx_in_flight = true;
+                Ok(())
+            }
+            fn poll_tx_complete(&mut self) -> Option<Result<(), HalError>> {
+                None
+            }
+            fn is_tx_in_flight(&self) -> bool {
+                self.tx_in_flight
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(InFlightAsyncHal {
+            now_us: 10_000,
+            tx_in_flight: false,
+            abort_calls: 0,
+        });
+        {
+            let zb = rcp.pan_config_mut(Iid::Zigbee).unwrap();
+            zb.enabled = true;
+            zb.phy_enabled = true;
+            zb.stream_raw_ot_metadata = true;
+            zb.pan_id = 0x1A2B;
+            zb.short_addr = 0x0000;
+        }
+
+        // Enqueue 2006 AckReq=1 Zigbee frame with seq_num = 0x55.
+        let tx_frame = [
+            0x61u8, 0x88, 0x55, 0x2B, 0x1A, 0x12, 0x34, 0x00, 0x00, 0xAA, 0x00, 0x00,
+        ];
+        rcp.arbiter_mut()
+            .enqueue_raw_with_meta_and_retries(
+                Iid::Zigbee,
+                TxPriority::Normal,
+                &tx_frame,
+                None,
+                7,
+                true,
+                4,
+                0,
+                false,
+                0,
+                0,
+            )
+            .unwrap();
+
+        let mut out = [0u8; MAX_SPINEL_PACKET_LEN];
+        let (o1, s1) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(
+            o1,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Zigbee,
+                tid: 7
+            }
+        ));
+        assert!(s1.is_none());
+        assert!(rcp.has_pending_ack_wait());
+        assert!(rcp.hal().is_tx_in_flight());
+
+        // Build a 2006 Imm-Ack with colliding seq_num = 0x55.
+        let ack = ieee802154_core::frame::build_imm_ack(0x55, false);
+
+        // While TX is still in CSMA (`tx_in_flight == true`), colliding Imm-Ack MUST be rejected
+        // and MUST NOT call `abort_tx()` or clear `pending_ack_wait`.
+        let _ = rcp.on_frame_received(&ack, 10_500);
+        assert!(rcp.has_pending_ack_wait());
+        assert_eq!(rcp.hal().abort_calls, 0);
+        assert!(rcp.pending_tx_done.is_none());
+
+        // Now TX_PACKET_SENT fires in ISR and clears `tx_in_flight = false`, BEFORE thread-mode
+        // `poll_tx_complete()` has run (`wait.tx_sent` is still `false`). A fast 192 us Imm-Ack
+        // MUST now match and emit SPINEL_STATUS_OK!
+        rcp.hal_mut().tx_in_flight = false;
+        let _ = rcp.on_frame_received(&ack, 11_500);
+        assert!(!rcp.has_pending_ack_wait());
+        let (_, s2) = rcp.poll_tx_with_spinel(&mut out);
+        let n2 = s2.expect("fast Imm-Ack after TX_PACKET_SENT must emit SPINEL_STATUS_OK");
+        let dec = decode_spinel_frame(&out[..n2]).unwrap();
+        assert_eq!(dec.header.iid, Iid::Zigbee);
+        assert_eq!(dec.header.tid, 7);
+        assert_eq!(dec.payload[0], SPINEL_STATUS_OK);
+    }
+
+    #[test]
+    fn fallback_fpb_when_src_match_disabled_restricted_on_2006_frames() {
+        use ieee802154_core::frame::{build_frame, AddrMode, FrameBuilder, FrameControl};
+
+        struct AckCaptureHal {
+            now_us: u64,
+            last_ack: std::vec::Vec<u8>,
+        }
+        impl RadioHal for AckCaptureHal {
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _ch: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, frame: &[u8]) -> Result<(), HalError> {
+                self.last_ack = frame.to_vec();
+                Ok(())
+            }
+            fn transmit_at(&mut self, _t: u64, frame: &[u8]) -> Result<(), HalError> {
+                self.last_ack = frame.to_vec();
+                Ok(())
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(AckCaptureHal {
+            now_us: 10_000,
+            last_ack: std::vec::Vec::new(),
+        });
+        {
+            let th = rcp.pan_config_mut(Iid::Thread).unwrap();
+            th.enabled = true;
+            th.phy_enabled = true;
+            th.src_match_enabled = false;
+            th.pan_id = 0xB18F;
+            th.short_addr = 0x1111;
+        }
+        {
+            let zb = rcp.pan_config_mut(Iid::Zigbee).unwrap();
+            zb.enabled = true;
+            zb.phy_enabled = true;
+            zb.src_match_enabled = false;
+            zb.pan_id = 0x1A2B;
+            zb.short_addr = 0x0000;
+        }
+
+        // 1. IEEE 802.15.4-2015 Data frame -> FPB = 1 (OpenThread spec).
+        let fb_2015 = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x10),
+            dst_pan_id: Some(0xB18F),
+            dst_addr: Addr::Short(0x1111),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x2222),
+            aux_security: None,
+            header_ies: &[],
+            payload: b"t",
+        };
+        let mut raw = [0u8; 64];
+        let len = build_frame(&fb_2015, &mut raw).unwrap();
+        let _ = rcp.on_frame_received(&raw[..len], 20_000);
+        assert_ne!(rcp.hal().last_ack[0] & 0x10, 0, "2015 Data must get FPB=1");
+
+        // 2. IEEE 802.15.4-2006 Data frame -> FPB = 0.
+        let fb_2006_data = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x11),
+            dst_pan_id: Some(0x1A2B),
+            dst_addr: Addr::Short(0x0000),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x3333),
+            aux_security: None,
+            header_ies: &[],
+            payload: b"z",
+        };
+        let len = build_frame(&fb_2006_data, &mut raw).unwrap();
+        let _ = rcp.on_frame_received(&raw[..len], 30_000);
+        assert_eq!(rcp.hal().last_ack[0] & 0x10, 0, "2006 Data must get FPB=0");
+
+        // 3. IEEE 802.15.4-2006 MAC Command Data Request (0x04) -> FPB = 1.
+        let fb_2006_poll = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::MacCommand,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x12),
+            dst_pan_id: Some(0x1A2B),
+            dst_addr: Addr::Short(0x0000),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x3333),
+            aux_security: None,
+            header_ies: &[],
+            payload: &[0x04],
+        };
+        let len = build_frame(&fb_2006_poll, &mut raw).unwrap();
+        let _ = rcp.on_frame_received(&raw[..len], 40_000);
+        assert_ne!(
+            rcp.hal().last_ack[0] & 0x10,
+            0,
+            "2006 MAC Command Data Request (0x04) must get FPB=1"
+        );
+
+        // 4. IEEE 802.15.4-2006 MAC Command non-Data Request (0x01 Assoc Req) -> FPB = 0
+        //    even if BCMATCH header prefix ran without the command ID byte!
+        let fb_2006_assoc = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::MacCommand,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x13),
+            dst_pan_id: Some(0x1A2B),
+            dst_addr: Addr::Short(0x0000),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x3333),
+            aux_security: None,
+            header_ies: &[],
+            payload: &[0x01, 0x8E],
+        };
+        let len = build_frame(&fb_2006_assoc, &mut raw).unwrap();
+        // Simulate BCMATCH with only the 9-byte MHR (no command ID byte yet), then EOF.
+        let _ = rcp.on_header_prefix(&raw[..9], 50_000, Some(len));
+        let _ = rcp.on_frame_received(&raw[..len], 50_600);
+        assert_eq!(
+            rcp.hal().last_ack[0] & 0x10,
+            0,
+            "2006 non-Data-Request MAC Command (0x01) must get FPB=0 at EOF"
+        );
+    }
+
+    #[test]
+    fn implicit_pan_coordinator_dst_none_2006_matches_and_acks_coordinator_only() {
+        use ieee802154_core::frame::{build_frame, AddrMode, FrameBuilder, FrameControl};
+
+        struct AckCountHal {
+            now_us: u64,
+            acks_tx: usize,
+        }
+        impl RadioHal for AckCountHal {
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _ch: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _f: &[u8]) -> Result<(), HalError> {
+                self.acks_tx += 1;
+                Ok(())
+            }
+            fn transmit_at(&mut self, _t: u64, _f: &[u8]) -> Result<(), HalError> {
+                self.acks_tx += 1;
+                Ok(())
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(AckCountHal {
+            now_us: 10_000,
+            acks_tx: 0,
+        });
+        {
+            let zb = rcp.pan_config_mut(Iid::Zigbee).unwrap();
+            zb.enabled = true;
+            zb.phy_enabled = true;
+            zb.pan_id = 0x1A2B;
+            zb.short_addr = 0x0000;
+        }
+        {
+            let th = rcp.pan_config_mut(Iid::Thread).unwrap();
+            th.enabled = true;
+            th.phy_enabled = true;
+            th.pan_id = 0xB18F;
+            th.short_addr = 0x1000; // Not PAN coordinator (0x0000)
+        }
+
+        // 1. 2006 Data Request with DstAddrMode=None, SrcPanId=0x1A2B -> matches Zigbee coordinator & ACKs.
+        let fb_coord = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::MacCommand,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: false,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::None,
+                frame_version: FrameVersion::Ieee2006,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0x42),
+            dst_pan_id: None,
+            dst_addr: Addr::None,
+            src_pan_id: Some(0x1A2B),
+            src_addr: Addr::Short(0x1234),
+            aux_security: None,
+            header_ies: &[],
+            payload: &[0x04],
+        };
+        let mut raw = [0u8; 64];
+        let len = build_frame(&fb_coord, &mut raw).unwrap();
+        let outcome = rcp.on_frame_received(&raw[..len], 20_000);
+        assert_eq!(rcp.hal().acks_tx, 1);
+        match outcome {
+            RxOutcome::Received {
+                iid,
+                ack_sent,
+                count,
+                ..
+            } => {
+                assert_eq!(iid, Iid::Zigbee);
+                assert!(ack_sent);
+                assert_eq!(count, 1);
+            }
+            other => panic!("expected Received with ACK, got {other:?}"),
+        }
+
+        // 2. Non-coordinator PAN (short_addr = 0x1000) with DstAddrMode=None -> NOT matched as unicast.
+        let fb_non_coord = FrameBuilder {
+            src_pan_id: Some(0xB18F),
+            ..fb_coord
+        };
+        let len = build_frame(&fb_non_coord, &mut raw).unwrap();
+        let outcome2 = rcp.on_frame_received(&raw[..len], 30_000);
+        assert_eq!(rcp.hal().acks_tx, 1);
+        assert!(matches!(outcome2, RxOutcome::DroppedPanFilter));
+
+        // 3. IEEE 802.15.4-2015 with DstAddrMode=None -> NOT matched by 2003/2006 implicit coordinator rule.
+        let fb_2015 = FrameBuilder {
+            fcf: FrameControl {
+                frame_version: FrameVersion::Ieee2015,
+                ..fb_coord.fcf
+            },
+            ..fb_coord
+        };
+        let len = build_frame(&fb_2015, &mut raw).unwrap();
+        let outcome3 = rcp.on_frame_received(&raw[..len], 40_000);
+        assert_eq!(rcp.hal().acks_tx, 1);
+        assert!(matches!(outcome3, RxOutcome::DroppedPanFilter));
     }
 }

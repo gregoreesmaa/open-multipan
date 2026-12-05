@@ -1,8 +1,11 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Setup Q&A & Community Discussions
+    url: https://github.com/gregoreesmaa/open-multipan/discussions
+    about: Ask Home Assistant / ZBT-2 setup, channel planning, or general usage questions in GitHub Discussions instead of opening an issue.
   - name: Architecture & Protocol Design
     url: https://github.com/gregoreesmaa/open-multipan/blob/main/ARCHITECTURE.md
     about: Read the deep dive into same-channel MultiPAN, BCMATCH Enh-Ack, and O(1) source matching.
   - name: Contributing & Hardware Bring-Up Guide
     url: https://github.com/gregoreesmaa/open-multipan/blob/main/CONTRIBUTING.md
-    about: Guidelines for minimal-dependency no_std contributions and RadioHal implementation.
+    about: Guidelines for minimal-dependency no_std contributions, upstream etiquette, and RadioHal implementation.

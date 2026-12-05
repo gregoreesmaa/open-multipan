@@ -12,7 +12,7 @@ pub const MAX_CSL_WINDOWS: usize = 8;
 
 /// Default anti-starvation cap: maximum consecutive Thread transmissions while
 /// Zigbee has pending traffic before yielding a slot to Zigbee.
-pub const DEFAULT_MAX_CONSECUTIVE_THREAD_TX: u8 = 4;
+pub const DEFAULT_MAX_CONSECUTIVE_THREAD_TX: u8 = 2;
 
 /// Default IEEE 802.15.4 `macMaxCSMABackoffs` retry limit.
 pub const DEFAULT_MAX_CSMA_RETRIES: u8 = 4;
@@ -1056,6 +1056,15 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         req.tx_time_us = 0;
         self.backoff_until_us = backoff_until;
 
+        // Demote Thread High CCA retries to Normal (when Normal has capacity) so a backed-off
+        // retry can never head-of-line shadow a scheduled CSL frame in `thread_high`.
+        if req.iid == Iid::Thread
+            && req.priority == TxPriority::High
+            && self.thread_normal.len() < QCAP
+        {
+            req.priority = TxPriority::Normal;
+        }
+
         let push_res = match (req.iid, req.priority) {
             (Iid::Thread, TxPriority::High) => self.thread_high.push_front(req),
             (Iid::Thread, TxPriority::Normal) => self.thread_normal.push_front(req),
@@ -1155,9 +1164,9 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             }
             if th_norm_ready {
                 let req = self.thread_normal.pop_front().unwrap();
-                if zb_ready {
+                if self.zigbee_normal.len() > 0 {
                     self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
-                } else if self.zigbee_normal.len() == 0 {
+                } else {
                     self.consecutive_thread_tx = 0;
                 }
                 return ArbiterDecision::Transmit(req);
@@ -1257,9 +1266,9 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         // 4. Thread high-priority / CSL frames ready now.
         if th_high_ready {
             let req = self.thread_high.pop_front().unwrap();
-            if zb_ready {
+            if self.zigbee_normal.len() > 0 {
                 self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
-            } else if self.zigbee_normal.len() == 0 {
+            } else {
                 self.consecutive_thread_tx = 0;
             }
             return ArbiterDecision::Transmit(req);
@@ -1290,9 +1299,9 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 },
             ) {
                 let req = self.thread_normal.pop_front().unwrap();
-                if zb_ready {
+                if self.zigbee_normal.len() > 0 {
                     self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
-                } else if self.zigbee_normal.len() == 0 {
+                } else {
                     self.consecutive_thread_tx = 0;
                 }
                 return ArbiterDecision::Transmit(req);
@@ -1626,9 +1635,9 @@ mod tests {
         }
 
         assert_eq!(thread_tx + zigbee_tx, 1_000);
-        // Default anti-starvation cap = 4 -> exact 4:1 ratio (800 Thread, 200 Zigbee).
-        assert_eq!(thread_tx, 800);
-        assert_eq!(zigbee_tx, 200);
+        // Default anti-starvation cap = 2 -> exact 2:1 ratio (667 Thread, 333 Zigbee).
+        assert_eq!(thread_tx, 667);
+        assert_eq!(zigbee_tx, 333);
         assert_eq!(max_run_thread, DEFAULT_MAX_CONSECUTIVE_THREAD_TX as usize);
     }
 
@@ -2063,6 +2072,80 @@ mod tests {
                 assert_eq!(r.backoff_until_us, 0);
             }
             other => panic!("expected immediate Transmit with backoff disabled, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cca_failure_demotes_thread_high_to_normal_preventing_csl_hol_shadow() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        let frame = [0x61u8; 24];
+        let high_cca_fail =
+            TxRequest::new(Iid::Thread, TxPriority::High, &frame, Some(20_000), 1).unwrap();
+        // Scheduled CSL frame due at t = 20_500.
+        arb.enqueue_raw(Iid::Thread, TxPriority::High, &frame, Some(20_500), 2)
+            .unwrap();
+        // CCA failure at t = 20_300 enters backoff (>= 20_620 > 20_500) and demotes to Normal.
+        assert_eq!(
+            arb.on_cca_failure_at(high_cca_fail, 20_300),
+            CcaFailureOutcome::RetryQueued { retries: 1 }
+        );
+        // At t = 20_500, the scheduled CSL frame in `thread_high` MUST transmit immediately.
+        match arb.poll_next(20_500) {
+            ArbiterDecision::Transmit(r) => {
+                assert_eq!(r.tid, 2);
+                assert_eq!(r.priority, TxPriority::High);
+            }
+            other => panic!("expected scheduled CSL frame (tid=2) to transmit, got {other:?}"),
+        }
+        // Once backoff expires, the demoted CCA retry transmits as Normal.
+        let retry_at = arb.backoff_until_us();
+        match arb.poll_next(retry_at) {
+            ArbiterDecision::Transmit(r) => {
+                assert_eq!(r.tid, 1);
+                assert_eq!(r.priority, TxPriority::Normal);
+                assert_eq!(r.csma_retries, 1);
+            }
+            other => panic!("expected demoted CCA retry (tid=1) to transmit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn consecutive_thread_tx_counts_while_zigbee_is_in_backoff() {
+        assert_eq!(DEFAULT_MAX_CONSECUTIVE_THREAD_TX, 2);
+        let mut arb: TxArbiter<8> = TxArbiter::new();
+        let frame = [0x41u8; 20];
+
+        // Put a Zigbee frame into CSMA backoff at t = 10_000 (backoff_until > 10_000).
+        let zb_req = TxRequest::new(Iid::Zigbee, TxPriority::Normal, &frame, None, 10).unwrap();
+        assert_eq!(
+            arb.on_cca_failure_at(zb_req, 10_000),
+            CcaFailureOutcome::RetryQueued { retries: 1 }
+        );
+        let zb_ready_at = arb.backoff_until_us();
+        assert!(zb_ready_at > 10_000);
+
+        // Queue 3 Thread Normal frames.
+        for tid in 1..=3u8 {
+            arb.enqueue_raw(Iid::Thread, TxPriority::Normal, &frame, None, tid)
+                .unwrap();
+        }
+
+        // Transmit 2 Thread frames while Zigbee is still in backoff (`!zb_ready`, but `zigbee_normal.len() > 0`).
+        match arb.poll_next(10_001) {
+            ArbiterDecision::Transmit(r) => assert_eq!((r.iid, r.tid), (Iid::Thread, 1)),
+            other => panic!("expected Thread #1, got {other:?}"),
+        }
+        match arb.poll_next(10_002) {
+            ArbiterDecision::Transmit(r) => assert_eq!((r.iid, r.tid), (Iid::Thread, 2)),
+            other => panic!("expected Thread #2, got {other:?}"),
+        }
+
+        // Now Zigbee's backoff expires: because `consecutive_thread_tx` reached 2 while Zigbee
+        // was queued in backoff, Zigbee MUST immediately win the next slot instead of granting
+        // Thread extra consecutive slots.
+        match arb.poll_next(zb_ready_at) {
+            ArbiterDecision::Transmit(r) => assert_eq!((r.iid, r.tid), (Iid::Zigbee, 10)),
+            other => panic!("expected Zigbee yield immediately after backoff, got {other:?}"),
         }
     }
 }

@@ -1,0 +1,173 @@
+# Home Assistant Quickstart (Connect ZBT-2 — 5-Minute Setup)
+
+This guide walks you through flashing **Open-MultiPAN** onto a **Home Assistant Connect ZBT-2** and running stock **OpenThread Border Router (OTBR)** alongside stock **Zigbee2MQTT (`adapter: zoh`)** on the same IEEE 802.15.4 channel.
+
+> [!WARNING]
+> **Read Before Starting**
+> - **Same-channel requirement:** Your Thread network and Zigbee network **must** share the exact same 802.15.4 channel (e.g., Channel `15`). Cross-channel operation (such as Apple HomePod Ch `25` + Zigbee Ch `15`) is physically impossible on a single radio.
+> - **Operating envelope:** Recommended for **`< 35–40` aggregate Thread + Zigbee devices** in a clean 2.4 GHz environment.
+> - **Unofficial firmware:** Do not open Nabu Casa support tickets while running Open-MultiPAN. You can revert to official stock firmware in `< 60 s` at any time via [REVERT_TO_STOCK.md](REVERT_TO_STOCK.md).
+
+---
+
+## Step 1: 2-Minute Mandatory Backup
+
+Before touching your ZBT-2, save both network credentials off-host so you can restore or revert cleanly:
+
+1. **Thread Active Operational Dataset (`thread_dataset.hex`):**
+   - From the OTBR add-on (or via Home Assistant SSH):
+     ```bash
+     ot-ctl dataset active -x > thread_dataset.hex
+     ```
+   - Also copy `/config/.storage/thread.datasets` from Home Assistant.
+   - Note your active **Thread channel** (`ot-ctl channel`, e.g., `15`) — your Zigbee network must use this same channel.
+2. **Zigbee Network Backup (`coordinator_backup.json`):**
+   - **Migrating from Zigbee2MQTT:** Copy `/config/zigbee2mqtt/coordinator_backup.json` and `/config/zigbee2mqtt/database.db`.
+   - **Fresh Zigbee network:** No prior Zigbee backup needed; Z2M will create one on first boot.
+3. **Download Release Assets:**
+   Download the latest release from [GitHub Releases](https://github.com/gregoreesmaa/open-multipan/releases):
+   - `open_multipan_zbt2.gbl` (EFR32MG24 radio firmware)
+   - `zbt2_multipan_bridge_merged.bin` (ESP32-S3 merged factory dual-CDC bridge firmware)
+   - `70-open-multipan-zbt2.rules` (udev rules)
+   - `storm_shaper.mjs` (optional Zigbee2MQTT burst-shaping extension)
+   - `SHA256SUMS.txt` (verify with `sha256sum -c SHA256SUMS.txt`)
+
+---
+
+## Step 2: Two-Phase Flash Order (MG24 First → ESP32-S3 Second)
+
+> [!IMPORTANT]
+> Always **stop both the OTBR and Zigbee2MQTT/ZHA add-ons** in Home Assistant first so nothing holds the serial port open, and connect the ZBT-2 to a Linux/macOS/Windows machine (or flash from your host) in strict two-phase order: **MG24 `.gbl` first, then ESP32-S3 merged `.bin` second**.
+
+Install the standard flashing tools once:
+```bash
+pip install universal-silabs-flasher esptool pyserial
+```
+
+### Phase 1: Flash EFR32MG24 Radio Firmware (`open_multipan_zbt2.gbl`)
+
+While the ZBT-2 is still running stock ESP32-S3 bridge firmware (single port, e.g. `/dev/ttyACM0` or `COMx`), flash the MG24 `.gbl` through the intact Silicon Labs Gecko Bootloader:
+
+```bash
+universal-silabs-flasher --device /dev/ttyACM0 flash \
+  --firmware open_multipan_zbt2.gbl
+```
+
+*(The Gecko Bootloader at `0x08000000..0x08005FFF` is never modified.)*
+
+### Phase 2: Flash ESP32-S3 Dual-CDC Bridge (`zbt2_multipan_bridge_merged.bin`)
+
+1. Put the ESP32-S3 into **USB-OTG ROM Download Mode (`303a:0009`)** using the `150 → 300 → 1200` magic baudrate sequence + `'be'` command (no need to open the case):
+   ```bash
+   python3 -c '
+   import serial, time
+   port = "/dev/ttyACM0"  # replace with your port (e.g. COM5 on Windows)
+   for baud in (150, 300, 1200):
+       s = serial.Serial(port, baudrate=baud)
+       time.sleep(0.15)
+       s.close()
+       time.sleep(0.15)
+   with serial.Serial(port, baudrate=115200, timeout=1) as s:
+       s.write(b"be")
+       time.sleep(0.2)
+   '
+   ```
+2. Wait ~2 seconds for the ZBT-2 to re-enumerate as **`303a:0009`** (ESP32-S3 ROM Download Mode), then flash the single merged factory binary at offset `0x0`:
+   ```bash
+   esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
+     write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
+     0x0 zbt2_multipan_bridge_merged.bin
+   ```
+3. Unplug and replug the ZBT-2 (using a **1.5–2 m shielded USB 2.0 extension cable** plugged into a **USB 2.0 black port** on Raspberry Pi 5 to avoid USB 3.0 2.4 GHz EMI). Verify two USB CDC interfaces appear:
+   ```bash
+   ls -l /dev/serial/by-id/*ZBT-2_MultiPAN*
+   # Expect:
+   #   ...-if00  -> Thread (OTBR, Spinel IID 0)
+   #   ...-if02  -> Zigbee (Zigbee2MQTT zoh, Spinel IID 1)
+   ```
+
+*(Recommended: install `70-open-multipan-zbt2.rules` to block ModemManager `AT\r` probing — on HAOS, copy it to `CONFIG/udev/70-open-multipan-zbt2.rules` on a FAT32 USB stick labeled `CONFIG`, run **Settings → System → Hardware → Import from USB**, and reboot.)*
+
+---
+
+## Step 3: Configure OpenThread Border Router (`if00`)
+
+In Home Assistant → **Settings → Add-ons → OpenThread Border Router → Configuration**:
+
+```yaml
+device: /dev/serial/by-id/usb-Nabu_Casa_ZBT-2_MultiPAN_<YOUR_SERIAL>-if00
+baudrate: "460800"
+flow_control: false
+```
+
+Start the **OTBR** add-on first and confirm your Thread mesh comes online on your target channel (e.g., Channel `15`).
+
+---
+
+## Step 4: Configure Zigbee2MQTT (`if02` + `adapter: zoh`)
+
+> [!IMPORTANT]
+> **HAOS Add-on UI Schema Gotcha:** The official Home Assistant Zigbee2MQTT add-on UI validation regex (`zstack|deconz|zigate|ezsp|ember|zboss`) currently rejects `zoh` if entered in the Supervisor add-on UI `serial` box. **Leave the add-on UI `serial` field empty** and configure `serial:` directly in `/config/zigbee2mqtt/configuration.yaml` instead. Zigbee2MQTT `2.14.4+` (`zigbee-herdsman 11.3.0+`) loads `adapter: zoh` cleanly from `configuration.yaml`.
+
+### 4.1 `/config/zigbee2mqtt/configuration.yaml`
+
+Set `channel` to match your Thread channel (e.g., `15`), bind to `-if02`, and apply the MultiPAN concurrency/pacing settings:
+
+```yaml
+serial:
+  port: /dev/serial/by-id/usb-Nabu_Casa_ZBT-2_MultiPAN_<YOUR_SERIAL>-if02
+  adapter: zoh
+  baudrate: 460800
+  rtscts: false
+
+advanced:
+  channel: 15                 # MUST match your OTBR Thread channel
+  adapter_concurrent: 2       # Bounds simultaneous Zigbee transactions on shared radio
+  adapter_delay: 25           # 25 ms pacing prevents starving Thread CSL / Enh-Ack
+  transmit_power: 10          # Keep within regional FCC / EU-ETSI regulatory limits
+  enable_external_js: true    # Optional: required only if installing storm_shaper.mjs
+```
+
+### 4.2 `/config/zigbee2mqtt/stack_config.json`
+
+Create `/config/zigbee2mqtt/stack_config.json` (used by `zigbee-on-host`) to give Zigbee CSMA-CA sufficient CCA backoff retries on a shared Thread/Zigbee channel:
+
+```json
+{
+  "ccaBackoffAttempts": 4
+}
+```
+
+### 4.3 Optional: Install `storm_shaper.mjs` (Recommended for Multi-Bulb Scenes)
+
+If you control room light groups (e.g., via Apple Home / Siri or HA scenes), copy `storm_shaper.mjs` into `/config/zigbee2mqtt/external_extensions/storm_shaper.mjs` and ensure `advanced.enable_external_js: true` is set above. It coalesces multi-bulb `ON`/`OFF` bursts into a single APS Groupcast followed by a staggered verification sweep. See [extensions/z2m-storm-shaper/README.md](../extensions/z2m-storm-shaper/README.md) for optional tuning keys.
+
+Start the **Zigbee2MQTT** add-on.
+
+---
+
+## Step 5: 5-Minute Verification Checklist
+
+Run through these five quick checks to confirm healthy dual-protocol operation:
+
+1. **Thread State & Channel:**
+   ```bash
+   # Inside OTBR container or via HA SSH:
+   ot-ctl state        # Expect: leader (or router/child)
+   ot-ctl channel      # Expect: 15 (must match Z2M channel)
+   ot-ctl router table # Confirm peer routers are online with healthy LQ In/Out
+   ```
+2. **Thread MAC Error Counters:**
+   ```bash
+   ot-ctl counters mac
+   # Check RxErrFcs == 0 (or negligible) and TxErrCca < 5% of TxTotal
+   ```
+3. **Zigbee2MQTT Health:**
+   - Open the Zigbee2MQTT UI → **Settings → About** and confirm coordinator type is **`ZigbeeOnHost`** on the **exact same channel** as OTBR.
+   - Check Zigbee2MQTT logs for `Zigbee2MQTT started!` (and `StormShaper extension started` if installed) with zero `Spinel` reset loops.
+4. **Concurrent Actuation Test:**
+   - Toggle a Matter-over-Thread device and a Zigbee device back-to-back; confirm both respond promptly and `ot-ctl state` stays unchanged.
+5. **Restart Isolation Test:**
+   - Restart **Zigbee2MQTT** while pinging or reading a Thread device — Thread should stay `leader` with zero dropouts thanks to per-IID `SoftResetIid` isolation.
+
+If anything goes wrong or you want to return to official firmware, follow [docs/REVERT_TO_STOCK.md](REVERT_TO_STOCK.md) (`< 60 s`).

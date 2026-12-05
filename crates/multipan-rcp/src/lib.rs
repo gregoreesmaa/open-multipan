@@ -569,7 +569,7 @@ mod tests {
         // Frame-boundary check: radio busy at 29_999 -> Busy (no preemption).
         assert_eq!(arb.poll_next(29_999), ArbiterDecision::Busy);
 
-        // After 30_000, anti-starvation cap = 4: T, T, T, T, Z, T, T, Z.
+        // After 30_000, anti-starvation cap = 2: T, T, Z, T, T, Z, T, T.
         let mut order = Vec::new();
         let mut t = 30_000;
         while let ArbiterDecision::Transmit(req) = arb.poll_next(t) {
@@ -581,12 +581,12 @@ mod tests {
             vec![
                 Iid::Thread,
                 Iid::Thread,
-                Iid::Thread,
-                Iid::Thread,
                 Iid::Zigbee,
                 Iid::Thread,
                 Iid::Thread,
                 Iid::Zigbee,
+                Iid::Thread,
+                Iid::Thread,
             ]
         );
     }
@@ -2108,7 +2108,9 @@ mod tests {
             rx_meta.timestamp_us,
             55_000u64 - (32u64 + (len as u64) * 32u64)
         );
-        assert_ne!(rx_meta.flags & SPINEL_MD_FLAG_ACKED_FP, 0);
+        // 2006 Data frame with src_match_enabled = false gets FPB = 0 (only 2015 or
+        // 2003/2006 MAC Command Data Request gets fallback FPB = 1).
+        assert_eq!(rx_meta.flags & SPINEL_MD_FLAG_ACKED_FP, 0);
 
         // 2. TX PROP_STREAM_RAW with ot_metadata = true decodes StreamRawTxMeta, schedules TX,
         //    and returns `Ok(None)` (deferred async TX-done `LastStatus` from `poll_tx_with_spinel`).
@@ -9243,21 +9245,21 @@ mod tests {
         assert!(w_wait.is_none());
         assert!(rcp.has_pending_ack_wait());
 
-        // TX_PACKET_SENT fires -> arms 1_000 us Imm-Ack timeout from now_us.
+        // TX_PACKET_SENT fires -> arms 2_000 us Imm-Ack timeout from now_us.
         rcp.hal_mut().tx_complete = Some(Ok(()));
         let (out_sent, w_sent) = rcp.poll_tx_with_spinel(&mut tx_done);
         assert_eq!(out_sent, TxPollOutcome::Busy);
         assert!(w_sent.is_none());
         assert!(rcp.has_pending_ack_wait());
 
-        // 500 us later -> still waiting for ACK.
-        rcp.hal_mut().now_us += 500;
+        // 1_500 us later -> still waiting for ACK (2_000 us window for 2006 Imm-Ack).
+        rcp.hal_mut().now_us += 1_500;
         assert_eq!(
             rcp.poll_tx_with_spinel(&mut tx_done),
             (TxPollOutcome::Busy, None)
         );
 
-        // 600 us later (total 1_100 us > 1_000 us) -> NO_ACK emitted!
+        // 600 us later (total 2_100 us > 2_000 us) -> NO_ACK emitted!
         rcp.hal_mut().now_us += 600;
         let (_, w_noack) = rcp.poll_tx_with_spinel(&mut tx_done);
         let n2 = w_noack.expect("ACK timeout after TX_PACKET_SENT must emit NO_ACK");
