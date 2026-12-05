@@ -11,7 +11,7 @@
 > **Unofficial Community Firmware & RF Compliance Disclaimer**
 > - **Not affiliated with or endorsed by Nabu Casa.** *Home Assistant* and *Home Assistant Connect ZBT-2* are trademarks of Nabu Casa, Inc.
 > - **Do not open Nabu Casa support tickets while running Open-MultiPAN.** Always flash official stock firmware back first ([docs/REVERT_TO_STOCK.md](docs/REVERT_TO_STOCK.md)) and verify whether an issue reproduces on stock firmware before contacting Nabu Casa.
-> - **RF / Regulatory Compliance (FCC / CE / ETSI):** Flashing custom radio firmware alters the certified software image of the Connect ZBT-2 (`FCC ID: 2A8ZE04`). You are responsible for keeping transmit power within your local regulatory limits (e.g., `transmit_power: 10` dBm for EU/ETSI or regional FCC limits; note Ch 25/26 edge-band TX caps). Prebuilt `.gbl` binaries also link Silicon Labs Simplicity SDK / RAIL under the Silicon Labs MSLA — see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+> - **RF / Regulatory Compliance (FCC / CE / ETSI):** Flashing custom radio firmware alters the certified software image of the Connect ZBT-2 (`FCC ID: 2A8ZE04`, `4.16 dBi` dipole). Open-MultiPAN enforces a built-in region-aware conducted TX power ceiling (**`<= 6 dBm`** EU/ETSI & default `~10 dBm` EIRP, **`<= 8 dBm`** US/FCC, **`<= 0 dBm`** on Ch 26 band-edge), keeps standard Mode 1 LBT/CCA (`-75 dBm`), and uses ZBT-2's factory crystal `CTUNE = 108`. Prebuilt `.gbl` binaries also link Silicon Labs Simplicity SDK / RAIL under the Silicon Labs MSLA — see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 ---
 
@@ -32,7 +32,7 @@ Measured on real Connect ZBT-2 silicon (`open_multipan_zbt2.gbl` + ESP32-S3 Dual
 | Metric | Live Measured Result |
 | :--- | :--- |
 | **Thread Mesh Health** | **16/16 peer routers** (`LQ In = 3`), **130+ Matter-over-Thread entities** live |
-| **Zigbee Network (`zoh`)** | **Online concurrently on Ch 15** (`PAN 0x6c69`, `txPower=10 dBm`), **30+ Zigbee entities** |
+| **Zigbee Network (`zoh`)** | **Online concurrently on Ch 15** (`PAN 0x6c69`, `txPower=6 dBm` / `~10 dBm` EIRP EU-compliant), **30+ Zigbee entities** |
 | **Steady-State Unicast ACK** | **100%** (8/8 Matter `ping_node`, 6/6 over-the-air `read_attribute` incl. SED, bidirectional Aqara W500 write+readback) |
 | **RF Frame Integrity** | **0 `RxErrFcs`** / **0 `RxErrSec`** |
 | **MG24 Crash → Dual-IID Recovery** | **`< 50 ms`** proactive dual-IID `LAST_STATUS(RESET_*)` (vs. `10–30 s` host timeout) |
@@ -76,19 +76,27 @@ Open-MultiPAN explores a narrower, explicitly bounded design space: **same-chann
 
 ---
 
-## Architectural Comparison: Stock ZBT-2 vs. Open-MultiPAN
+## How Open-MultiPAN Differs from Nabu Casa's Legacy MultiPAN
 
-Nabu Casa's stock ZBT-2 firmware is intentionally optimized for rock-solid single-protocol operation (Thread **or** Zigbee) with full upstream support. Open-MultiPAN trades single-protocol simplicity and official support for concurrent same-channel operation within a `< 35–40` device envelope:
+Nabu Casa made a rational product decision to deprecate the original Silicon Labs MultiPAN add-on for mainstream users — **cross-channel MultiPAN is defeated by single-radio physics, and the old `cpcd` + `zigbeed` daemon stack added a fragile host failure domain.** Open-MultiPAN takes a fundamentally different architecture:
 
-| Dimension | Stock ZBT-2 Firmware (Single-Protocol / Legacy `cpcd`) | Open-MultiPAN (Same-Channel Dual-CDC) |
+| Dimension | Nabu Casa's Deprecated Legacy MultiPAN (`cpcd`) | Open-MultiPAN (Same-Channel Dual-CDC) |
 | :--- | :--- | :--- |
-| **Protocol Concurrency & Isolation** | Single-protocol (recommended by Nabu Casa), or deprecated host `cpcd`/`zigbeed` | Simultaneous **Thread (`IID 0`) + Zigbee (`IID 1`)** on one ZBT-2; zero `cpcd`/`zigbeed`, per-IID `SoftResetIid` fault isolation |
-| **Internal MG24 ↔ ESP32-S3 UART** | `460,800 bps` (`FLOW_CTRL_NONE`) | **`460,800 bps` (`FLOW_CTRL_NONE`)** — matches ZBT-2 PCB without HW RTS/CTS so the 16 B MG24 EUSART0 RX FIFO (`347 µs` fill time) stays safely above `~150 µs` RAIL ISR latency (`115,200 bps` Gecko Bootloader) |
-| **Radio Crypto, ISR & Source Match** | Vendor stack / SE mailbox crypto, 16–32 entry HW source-match tables | Single-shot hardware DMA **`RADIOAES` CCM\*** (`sli_ccm_zigbee`) + 2-stage dynamic `BCMATCH` (`RAIL_GetRxIncomingPacketInfo`) + explicit NVIC hierarchy (`RAIL=1 > LDMA/EUSART=4`) + 256-slot O(1) Robin Hood `SourceMatchTable` |
-| **2.4 GHz RF Coexistence & CSL** | Standard ED CCA, default RX turnaround | **`RAIL_IEEE802154_CCA_MODE_SIGNAL_AND_RSSI`** (avoids Wi-Fi false-busy CCA stalls), `RAIL_RX_OPTION_FAST_RX2RX`, `RAIL_CSMA_CONFIG_SINGLE_CCA` for CSL scheduled TX |
-| **ESP32-S3 USB Bridge & Recovery** | Single-CDC transparent bridge | **Dual-core** Core 0 (UART/Spinel) + Core 1 (TinyUSB Dual-CDC), `CFG_TUD_CDC_TX_EPSIZE=512`, `UART_TX_BUF_SIZE=512`, `rx_full=32`/`rx_tout=2`, `UART_ISR_IN_IRAM`, proactive dual-IID `LAST_STATUS(RESET_*)` (**`< 50 ms`** MG24 crash recovery) |
-| **MG24 Flash Footprint** | ~275+ KiB OpenThread RCP + NVM3 + heap | **`~110 KiB` MG24 Flash** (zero heap, zero NVM3) |
-| **Zigbee Burst & Airtime Shaping** | Standard per-device unicast delivery | Optional **`StormShaper`** Z2M extension (`extensions/z2m-storm-shaper/storm_shaper.mjs`): Groupcast coalescing + staggered verification sweep |
+| **Where Multiplexing Happens** | Host userspace daemon chain (**`cpcd` + `zigbeed` + Silicon Labs MultiPAN add-on**) sharing one serial pipe | **Hardware-split on ZBT-2's ESP32-S3** into two independent USB CDC-ACM ports (`if00` Thread / `if02` Zigbee) — **zero custom HA add-ons** |
+| **Host Stacks Required** | Custom MultiPAN add-on + `zigbeed` EZSP emulation | **100% stock HA OTBR** (`if00`) + **100% stock Zigbee2MQTT (`adapter: zoh`)** (`if02`) speaking Spinel natively |
+| **Channel Policy** | Attempted cross-channel switching (dropped frames, blown 192 µs Enh-Acks, broken SED polls) | **Same-channel only** (enforced by immutable sibling `PhyChan` lock) — zero synthesizer retuning |
+| **Crash & Restart Isolation** | A `cpcd` or `zigbeed` hang takes down both Thread and Zigbee | Per-IID `SoftResetIid` + 250 ms DTR debounce: restarting Z2M never drops a single Thread packet; MG24 crash recovers both IIDs in **`< 50 ms`** |
+| **Radio Firmware & Source Match** | ~275+ KiB C++ RCP + NVM3 flash stalls + heap + 16–32 entry HW source-match table | **`~130 KiB` `#![no_std]` Rust RCP** (zero heap, zero NVM3) + hardware `RADIOAES` DMA + 2-stage `BCMATCH` + 256-slot O(1) Robin Hood `SourceMatchTable` |
+| **RF Coexistence, Fairness & Regulatory** | Unbounded host TX contention | Standard Mode 1 RSSI LBT/CCA (`-75 dBm`), `STORE_CRC`-only RX, `2:1` Thread/Zigbee arbiter with CSL priority, per-IID TX power & region-aware ceiling (`<= 6 dBm` EU/default, `<= 8 dBm` US, `<= 0 dBm` Ch 26) |
+| **Whole-Home Burst Protection** | None (Siri/Apple Home unicast storms saturate the shared radio) | **`StormShaper`** Z2M extension (`extensions/z2m-storm-shaper/storm_shaper.mjs`): collapses N individual bulb commands into 1-packet Zigbee Groupcasts + auto-heals any straggler |
+
+### Why `StormShaper` Is Needed (Real-World *"Hey Siri, turn off all the lights"* Proof)
+
+Voice assistants (Siri / Apple Home) and Home Assistant scenes don't know about Zigbee hardware groups — when you say *"Hey Siri, turn off all the lights"*, Apple Home blasts **20+ separate individual bulb commands at the exact same millisecond**. On a shared 250 kbps 802.15.4 radio, 20 back-to-back unicasts + APS ACKs + retries create a multi-second airtime storm that can starve Thread and leave straggler bulbs stuck on.
+
+**`StormShaper` works on top of your Zigbee2MQTT room groups to turn that storm into a whisper:**
+1. **Coalesces bursts into single-packet groupcasts:** In live testing (`2026-12-05 21:54:09–21:54:11`), saying *"Hey Siri, turn off all the lights"* fired ~20 individual `OFF` commands. `StormShaper` intercepted the grouped rooms and collapsed **13 individual commands into 4 single-packet Zigbee groupcasts** (`Living room`, `Kitchen LEDs`, `Kitchen ceiling`, `Dining table`) in ~1 second.
+2. **Automatically heals missed bulbs:** Because Zigbee groupcasts aren't individually ACKed, one kitchen ceiling bulb (`0x60b647fffe266e91`) missed the groupcast. `StormShaper`'s 350 ms verification sweep caught it automatically and fired **1 targeted corrective unicast** (`StormShaper: healed "0x60b647fffe266e91" -> OFF after 1 corrective unicast(s)`) — every reachable light was off within 2 seconds with zero Thread impact.
 
 ---
 
