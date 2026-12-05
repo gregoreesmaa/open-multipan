@@ -318,7 +318,7 @@ impl Aes128BlockCipher for Efr32CryptoAccAes {
         let st = unsafe {
             efr32_cryptoacc_aes128_ecb_encrypt_blocks(self.key.as_ptr(), block.as_mut_ptr(), 1)
         };
-        debug_assert_eq!(st, RailHalStatus::Ok, "CRYPTOACC AES-128-ECB fault");
+        assert_eq!(st, RailHalStatus::Ok, "CRYPTOACC AES-128-ECB fault");
     }
 
     /// Batches both independent CCM* blocks (`B_0` + `A_0`, or `CBC` + `CTR`)
@@ -333,7 +333,16 @@ impl Aes128BlockCipher for Efr32CryptoAccAes {
         let st = unsafe {
             efr32_cryptoacc_aes128_ecb_encrypt_blocks(self.key.as_ptr(), pair.as_mut_ptr(), 2)
         };
-        debug_assert_eq!(st, RailHalStatus::Ok, "CRYPTOACC batched AES-128-ECB fault");
+        if st != RailHalStatus::Ok {
+            // Scrub transient stack buffer BEFORE panicking so keystream/CBC
+            // material is never left on the stack on hardware fault.
+            for byte in &mut pair {
+                // SAFETY: `byte` is a valid mutable reference to local stack memory.
+                unsafe { ptr::write_volatile(byte, 0) };
+            }
+            compiler_fence(Ordering::SeqCst);
+            assert_eq!(st, RailHalStatus::Ok, "CRYPTOACC batched AES-128-ECB fault");
+        }
 
         b0.copy_from_slice(&pair[..16]);
         b1.copy_from_slice(&pair[16..]);
@@ -601,7 +610,8 @@ impl<const N: usize> ByteRing<N> {
 static RCP_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static RCP_STATE: SyncCell<MaybeUninit<MultipanRcp<Efr32RailHal, Efr32CryptoAccAes>>> =
     SyncCell::new(MaybeUninit::uninit());
-static HDLC_RX_DECODER: SyncCell<HdlcDecoder<512>> = SyncCell::new(HdlcDecoder::new());
+static HDLC_RX_DECODER: SyncCell<MaybeUninit<HdlcDecoder<512>>> =
+    SyncCell::new(MaybeUninit::uninit());
 static UART_TX_RING: SyncCell<ByteRing<UART_TX_RING_CAP>> = SyncCell::new(ByteRing::new());
 
 /// Executes `f` inside a nested-safe Cortex-M33 PRIMASK interrupt critical section.
@@ -653,7 +663,7 @@ pub extern "C" fn open_multipan_rcp_init() {
     with_critical_section(|| {
         // SAFETY: Exclusive access is guaranteed by the PRIMASK critical section.
         unsafe {
-            (*HDLC_RX_DECODER.get()).reset();
+            (*HDLC_RX_DECODER.get()).write(HdlcDecoder::new());
             (*UART_TX_RING.get()).clear();
 
             let rcp_slot = RCP_STATE.get();
@@ -693,9 +703,10 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
 
     // SAFETY: Caller guarantees `data` is valid for `len` bytes for this call.
     let bytes = unsafe { slice::from_raw_parts(data, len) };
-    // SAFETY: `HDLC_RX_DECODER` is only accessed from main-loop UART RX processing
-    // (and `open_multipan_rcp_init` before the main loop starts).
-    let decoder = unsafe { &mut *HDLC_RX_DECODER.get() };
+    // SAFETY: `RCP_INITIALIZED` is true (checked with Acquire above), so
+    // `HDLC_RX_DECODER` was initialized in `open_multipan_rcp_init`, and it is
+    // only accessed from main-loop UART RX processing.
+    let decoder = unsafe { (*HDLC_RX_DECODER.get()).assume_init_mut() };
 
     let mut offset = 0;
     while offset < bytes.len() {
@@ -783,17 +794,20 @@ pub extern "C" fn open_multipan_rcp_tick() {
 /// # Safety
 ///
 /// Intended to be invoked by the EFR32MG24 RAIL radio ISR registered via
-/// `rail_hal_init`.
+/// `rail_hal_init`. RAIL radio IRQs are non-reentrant and thread-mode callers
+/// hold PRIMASK when accessing `RCP_STATE`, so no `cpsid i` is needed here
+/// (avoiding global IRQ blackout on EUSART0 LDMA).
 #[no_mangle]
 pub unsafe extern "C" fn open_multipan_on_rx_frame_start(_ctx: *mut c_void) {
-    with_critical_section(|| {
-        if !RCP_INITIALIZED.load(Ordering::Acquire) {
-            return;
-        }
-        // SAFETY: `RCP_INITIALIZED` is true and critical section prevents aliasing.
-        let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-        rcp.hal_mut().on_rx_frame_start();
-    });
+    compiler_fence(Ordering::SeqCst);
+    if !RCP_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: `RCP_INITIALIZED` is true; RAIL IRQs are non-reentrant and
+    // thread-mode callers hold PRIMASK while accessing `RCP_STATE`.
+    let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
+    rcp.hal_mut().on_rx_frame_start();
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// RAIL ISR callback for `RAIL_EVENT_RX_FIFO_ALMOST_FULL` (`BCMATCH` pre-EOF trigger).
@@ -801,6 +815,9 @@ pub unsafe extern "C" fn open_multipan_on_rx_frame_start(_ctx: *mut c_void) {
 /// # Safety
 ///
 /// `prefix` must be valid for `prefix_len` bytes for the duration of the callback.
+/// RAIL radio IRQs are non-reentrant and thread-mode callers hold PRIMASK when
+/// accessing `RCP_STATE`, so no `cpsid i` is needed here (avoiding global IRQ
+/// blackout on EUSART0 LDMA).
 #[no_mangle]
 pub unsafe extern "C" fn open_multipan_on_header_prefix(
     _ctx: *mut c_void,
@@ -812,16 +829,17 @@ pub unsafe extern "C" fn open_multipan_on_header_prefix(
     if prefix.is_null() || prefix_len == 0 {
         return;
     }
+    compiler_fence(Ordering::SeqCst);
+    if !RCP_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
     // SAFETY: Caller (RAIL shim ISR) guarantees `prefix` is valid for `prefix_len` bytes.
     let bytes = unsafe { slice::from_raw_parts(prefix, prefix_len) };
-    with_critical_section(|| {
-        if !RCP_INITIALIZED.load(Ordering::Acquire) {
-            return;
-        }
-        // SAFETY: `RCP_INITIALIZED` is true and critical section prevents aliasing.
-        let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-        let _ = rcp.on_header_prefix(bytes, rx_start_us, Some(phr_psdu_len as usize));
-    });
+    // SAFETY: `RCP_INITIALIZED` is true; RAIL IRQs are non-reentrant and
+    // thread-mode callers hold PRIMASK while accessing `RCP_STATE`.
+    let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
+    let _ = rcp.on_header_prefix(bytes, rx_start_us, Some(phr_psdu_len as usize));
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// RAIL ISR callback for `RAIL_EVENT_RX_PACKET_RECEIVED` (EOF).
@@ -832,6 +850,9 @@ pub unsafe extern "C" fn open_multipan_on_header_prefix(
 /// # Safety
 ///
 /// `psdu` must be valid for `psdu_len` bytes for the duration of the callback.
+/// RAIL radio IRQs are non-reentrant and thread-mode callers hold PRIMASK when
+/// accessing `RCP_STATE` and `UART_TX_RING`, so no `cpsid i` is needed here
+/// (avoiding 50-150 us global IRQ blackout on EUSART0 LDMA).
 #[no_mangle]
 pub unsafe extern "C" fn open_multipan_on_frame_received(
     _ctx: *mut c_void,
@@ -844,21 +865,22 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
     if psdu.is_null() || psdu_len == 0 {
         return;
     }
+    compiler_fence(Ordering::SeqCst);
+    if !RCP_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
     // SAFETY: Caller (RAIL shim ISR) guarantees `psdu` is valid for `psdu_len` bytes.
     let bytes = unsafe { slice::from_raw_parts(psdu, psdu_len) };
-    with_critical_section(|| {
-        if !RCP_INITIALIZED.load(Ordering::Acquire) {
-            return;
-        }
-        // SAFETY: `RCP_INITIALIZED` is true and critical section prevents aliasing.
-        let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-        let tx_ring = unsafe { &mut *UART_TX_RING.get() };
-        let outcome = rcp.on_frame_received(bytes, rx_end_us);
-        rcp.hal_mut().on_rx_frame_end();
-        for pkt in outcome.iter_packets() {
-            enqueue_spinel_hdlc(tx_ring, pkt.as_bytes());
-        }
-    });
+    // SAFETY: `RCP_INITIALIZED` is true; RAIL IRQs are non-reentrant and
+    // thread-mode callers hold PRIMASK while accessing `RCP_STATE`/`UART_TX_RING`.
+    let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
+    let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+    let outcome = rcp.on_frame_received(bytes, rx_end_us);
+    rcp.hal_mut().on_rx_frame_end();
+    for pkt in outcome.iter_packets() {
+        enqueue_spinel_hdlc(tx_ring, pkt.as_bytes());
+    }
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// RAIL ISR callback for aborted/corrupted RX frames.
@@ -866,16 +888,18 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
 /// # Safety
 ///
 /// Intended to be invoked by the EFR32MG24 RAIL radio ISR registered via
-/// `rail_hal_init`.
+/// `rail_hal_init`. RAIL radio IRQs are non-reentrant and thread-mode callers
+/// hold PRIMASK when accessing `RCP_STATE`, so no `cpsid i` is needed here.
 #[no_mangle]
 pub unsafe extern "C" fn open_multipan_on_rx_abort(_ctx: *mut c_void) {
-    with_critical_section(|| {
-        if !RCP_INITIALIZED.load(Ordering::Acquire) {
-            return;
-        }
-        // SAFETY: `RCP_INITIALIZED` is true and critical section prevents aliasing.
-        let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-        rcp.on_rx_abort();
-        rcp.hal_mut().on_rx_frame_end();
-    });
+    compiler_fence(Ordering::SeqCst);
+    if !RCP_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: `RCP_INITIALIZED` is true; RAIL IRQs are non-reentrant and
+    // thread-mode callers hold PRIMASK while accessing `RCP_STATE`.
+    let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
+    rcp.on_rx_abort();
+    rcp.hal_mut().on_rx_frame_end();
+    compiler_fence(Ordering::SeqCst);
 }

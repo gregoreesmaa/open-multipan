@@ -520,11 +520,15 @@ impl PendingOnOffMap {
 /// O(M + T) two-pointer safety check over sorted `members` and sorted `targets`:
 /// every group member must be either in `targets` or freshly known (within `state_ttl_us`)
 /// to be in `target_on` and NOT commanded to the opposite polarity in the same window.
+#[allow(clippy::too_many_arguments)]
 fn group_safe_two_pointer(
     members: &[u16],
     targets: &[u16],
     opposite_targets: &[u16],
     known_light_states: &FxHashMap<u16, (bool, u64)>,
+    unicast_queue: &VecDeque<UnicastTx>,
+    in_flight: &FxHashMap<(u16, u8), UnicastTx>,
+    pending_verifications: &[PendingVerification],
     target_on: bool,
     now_us: u64,
     state_ttl_us: u64,
@@ -542,13 +546,33 @@ fn group_safe_two_pointer(
             if !opposite_targets.is_empty() && opposite_targets.binary_search(&m).is_ok() {
                 return false;
             }
-            let fresh_match = state_ttl_us > 0
-                && matches!(
-                    known_light_states.get(&m),
-                    Some(&(state, updated_at_us))
-                        if state == target_on && now_us.saturating_sub(updated_at_us) < state_ttl_us
-                );
-            if !fresh_match {
+            let Some(&(state, updated_at_us)) = known_light_states.get(&m) else {
+                return false;
+            };
+            if state_ttl_us == 0
+                || state != target_on
+                || now_us.saturating_sub(updated_at_us) >= state_ttl_us
+            {
+                return false;
+            }
+            if unicast_queue
+                .iter()
+                .any(|tx| tx.dst_addr == m && tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1)
+            {
+                return false;
+            }
+            if in_flight.values().any(|tx| {
+                tx.dst_addr == m
+                    && tx.cluster_id == CLUSTER_ON_OFF
+                    && tx.dst_ep == 1
+                    && tx.last_tx_us >= updated_at_us
+            }) {
+                return false;
+            }
+            if pending_verifications
+                .iter()
+                .any(|v| v.dst_addr == m && v.expected_on != target_on)
+            {
                 return false;
             }
         }
@@ -764,9 +788,14 @@ impl StormShaper {
         {
             let pending = self.pending_verifications.swap_remove(pos);
             if let Some(cnt) = pending.probe_aps_counter {
-                self.in_flight.remove(&(short_addr, cnt));
-                if self.in_flight.is_empty() {
-                    self.next_in_flight_timeout_us = u64::MAX;
+                if matches!(
+                    self.in_flight.get(&(short_addr, cnt)),
+                    Some(tx) if tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1
+                ) {
+                    self.in_flight.remove(&(short_addr, cnt));
+                    if self.in_flight.is_empty() {
+                        self.next_in_flight_timeout_us = u64::MAX;
+                    }
                 }
             }
             if !pending.probe_sent {
@@ -810,15 +839,17 @@ impl StormShaper {
 
     fn cancel_on_off_unicasts(&mut self, short_addr: u16) {
         if !self.in_flight.is_empty() {
-            self.in_flight
-                .retain(|_, tx| !(tx.dst_addr == short_addr && tx.cluster_id == CLUSTER_ON_OFF));
+            self.in_flight.retain(|_, tx| {
+                !(tx.dst_addr == short_addr && tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1)
+            });
             if self.in_flight.is_empty() {
                 self.next_in_flight_timeout_us = u64::MAX;
             }
         }
         if !self.unicast_queue.is_empty() {
-            self.unicast_queue
-                .retain(|tx| !(tx.dst_addr == short_addr && tx.cluster_id == CLUSTER_ON_OFF));
+            self.unicast_queue.retain(|tx| {
+                !(tx.dst_addr == short_addr && tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1)
+            });
         }
     }
 
@@ -882,7 +913,7 @@ impl StormShaper {
                 self.next_in_flight_timeout_us = u64::MAX;
             }
         }
-        if cluster_id == CLUSTER_ON_OFF && !self.pending_verifications.is_empty() {
+        if cluster_id == CLUSTER_ON_OFF && dst_ep == 1 && !self.pending_verifications.is_empty() {
             let before = self.pending_verifications.len();
             self.pending_verifications
                 .retain(|v| v.dst_addr != dst_addr);
@@ -935,6 +966,13 @@ impl StormShaper {
     /// Notify the shaper that an APS ACK arrived from `src_addr` for `aps_counter`.
     pub fn on_aps_ack(&mut self, src_addr: u16, aps_counter: u8) -> bool {
         if self.in_flight.remove(&(src_addr, aps_counter)).is_some() {
+            if !self.pending_verifications.is_empty() {
+                for v in &mut self.pending_verifications {
+                    if v.dst_addr == src_addr && v.probe_aps_counter == Some(aps_counter) {
+                        v.probe_aps_counter = None;
+                    }
+                }
+            }
             if self.in_flight.is_empty() {
                 self.next_in_flight_timeout_us = u64::MAX;
             }
@@ -990,7 +1028,10 @@ impl StormShaper {
                         true
                     } else {
                         stats.aps_tx_failures += 1;
-                        if !pending_verifications.is_empty() {
+                        if tx.cluster_id == CLUSTER_ON_OFF
+                            && tx.dst_ep == 1
+                            && !pending_verifications.is_empty()
+                        {
                             let dst = tx.dst_addr;
                             let cnt = tx.aps_counter;
                             pending_verifications.retain(|v| {
@@ -1241,6 +1282,9 @@ impl StormShaper {
                         targets,
                         opposite_targets,
                         &self.known_light_states,
+                        &self.unicast_queue,
+                        &self.in_flight,
+                        &self.pending_verifications,
                         target_on,
                         now_us,
                         self.config.state_ttl_us,
@@ -1258,9 +1302,16 @@ impl StormShaper {
                     out.push_groupcast(gid, target_on);
                     self.schedule_group_verifications(gid, target_on, now_us);
                     if let Some(members) = self.groups.get(&gid) {
+                        for &addr in members {
+                            if matches!(self.known_light_states.get(&addr), Some(&(st, _)) if st != target_on)
+                            {
+                                self.known_light_states.remove(&addr);
+                            }
+                        }
                         if !self.in_flight.is_empty() {
                             self.in_flight.retain(|_, tx| {
                                 !(tx.cluster_id == CLUSTER_ON_OFF
+                                    && tx.dst_ep == 1
                                     && members.binary_search(&tx.dst_addr).is_ok())
                             });
                             if self.in_flight.is_empty() {
@@ -1270,6 +1321,7 @@ impl StormShaper {
                         if !self.unicast_queue.is_empty() {
                             self.unicast_queue.retain(|tx| {
                                 !(tx.cluster_id == CLUSTER_ON_OFF
+                                    && tx.dst_ep == 1
                                     && members.binary_search(&tx.dst_addr).is_ok())
                             });
                         }
@@ -1297,6 +1349,9 @@ impl StormShaper {
                 targets.sort_unstable();
             }
             for &addr in targets.iter() {
+                if matches!(self.known_light_states.get(&addr), Some(&(st, _)) if st != target_on) {
+                    self.known_light_states.remove(&addr);
+                }
                 let tsn = self.alloc_zcl_tsn();
                 let cmd = if target_on {
                     OnOffCmd::On

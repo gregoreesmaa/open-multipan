@@ -70,7 +70,8 @@ typedef enum {
 
 #define RAIL_TX_OPTIONS_DEFAULT            0u
 #define RAIL_RX_OPTION_STORE_CRC           (1u << 0)
-#define RAIL_RSSI_INVALID                  ((int16_t)-32768)
+#define RAIL_RSSI_INVALID_DBM              (-128)
+#define RAIL_RSSI_INVALID                  ((int16_t)(RAIL_RSSI_INVALID_DBM * 4))
 #define RAIL_FIFO_THRESHOLD_DISABLED       0xFFFFu
 #define RAIL_MAX_CSMA_EXPONENT             8u
 #define RAIL_MAX_LBT_TRIES                 15u

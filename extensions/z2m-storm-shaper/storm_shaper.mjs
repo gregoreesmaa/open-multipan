@@ -328,6 +328,39 @@ export class StormShaperCore {
                         uncovered.push(...activeMembers);
                         continue;
                     }
+                    const supersededInPass = byPolarity[targetState].filter(
+                        (entry) => this._getEpoch(entry.deviceId) !== entry.epoch,
+                    );
+                    if (supersededInPass.length > 0 || this._pendingBatch.size > 0) {
+                        const groupMembers =
+                            typeof this.transport.getGroupMembers === 'function'
+                                ? this.transport.getGroupMembers(groupId)
+                                : null;
+                        const hasSupersededInGroup = supersededInPass.some(
+                            (entry) =>
+                                entry.groupIds.includes(groupId) ||
+                                (Array.isArray(groupMembers) && groupMembers.includes(entry.deviceId)),
+                        );
+                        if (hasSupersededInGroup) {
+                            uncovered.push(...activeMembers);
+                            continue;
+                        }
+                        let hasOppositePendingInGroup = false;
+                        for (const pending of this._pendingBatch.values()) {
+                            if (
+                                pending.targetState !== targetState &&
+                                (pending.groupIds.includes(groupId) ||
+                                    (Array.isArray(groupMembers) && groupMembers.includes(pending.deviceId)))
+                            ) {
+                                hasOppositePendingInGroup = true;
+                                break;
+                            }
+                        }
+                        if (hasOppositePendingInGroup) {
+                            uncovered.push(...activeMembers);
+                            continue;
+                        }
+                    }
                     await this._dispatchGroupcast(groupId, targetState, activeMembers);
                 }
 

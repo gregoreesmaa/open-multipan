@@ -1269,9 +1269,47 @@ impl SimThreadHost {
         )
     }
 
+    /// Returns the host's next outgoing Thread MAC frame counter.
+    #[inline]
+    pub fn frame_counter(&self) -> u32 {
+        self.frame_counter
+    }
+
+    /// Sets the host's next outgoing Thread MAC frame counter.
+    #[inline]
+    pub fn set_frame_counter(&mut self, fc: u32) {
+        self.frame_counter = fc;
+    }
+
+    /// Advances the host's outgoing Thread MAC frame counter so it is at least `rcp_fc`,
+    /// unifying host pre-encrypted TX frames and RCP Enh-Acks on a single monotonic counter space.
+    #[inline]
+    pub fn sync_frame_counter(&mut self, rcp_fc: u32) {
+        if self.frame_counter < rcp_fc {
+            self.frame_counter = rcp_fc;
+        }
+    }
+
+    /// Emits a Spinel `IID 0` `PropValueSet(RcpMacFrameCounter)` frame
+    /// (`[frame_counter: u32 LE, set_if_larger: u8]`) to synchronize the RCP's
+    /// Thread MAC frame counter with host-encrypted transmissions.
+    pub fn set_rcp_frame_counter_spinel(&mut self, fc: u32, set_if_larger: bool) -> Vec<u8> {
+        let mut payload = [0u8; 5];
+        payload[0..4].copy_from_slice(&fc.to_le_bytes());
+        payload[4] = u8::from(set_if_larger);
+        self.encode_spinel(
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::RcpMacFrameCounter),
+            &payload,
+        )
+    }
+
     /// Emits a Spinel `IID 0` `PropValueSet(MacSecurityKey)` frame
-    /// (`[key_index: u8, key: [u8; 16], initial_fc: u32 LE]`).
+    /// (`[key_index: u8, key: [u8; 16], initial_fc: u32 LE]`) and aligns
+    /// [`SimThreadHost`]'s outgoing MAC frame counter with `initial_fc` so host TX
+    /// and RCP Enh-Acks share a single monotonic IEEE 802.15.4-2015 counter space.
     pub fn set_security_key_spinel(&mut self, initial_fc: u32) -> Vec<u8> {
+        self.sync_frame_counter(initial_fc);
         let mut payload = [0u8; 21];
         payload[0] = self.key_index;
         payload[1..17].copy_from_slice(&self.key);

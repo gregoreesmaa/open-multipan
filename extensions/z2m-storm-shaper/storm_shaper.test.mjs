@@ -1726,3 +1726,246 @@ test('topology cache reduces groupsIterator scans and invalidates immediately on
     assert.equal(groupsIteratorCalls, 2, 'groupCacheTtlMs: 0 must bypass topology cache');
     await uncachedExt.stop();
 });
+
+test('mid-flush supersede of overlapping group member blocks subsequent groupcast and falls back to unicasts', async () => {
+    // Case 1: Overlap known via entry.groupIds (group_a: [a1, a2, a3], group_b: [a1, b1, b2]).
+    {
+        const clock = new FakeClock();
+        const groupcasts = [];
+        const unicasts = [];
+        let resolveGroupA;
+
+        const core = new StormShaperCore(
+            {
+                sendGroupcast(groupId, targetState) {
+                    groupcasts.push({ groupId, targetState });
+                    if (groupId === 'group_a') {
+                        return new Promise((resolve) => {
+                            resolveGroupA = resolve;
+                        });
+                    }
+                    return Promise.resolve();
+                },
+                async sendUnicast(deviceId, targetState) {
+                    unicasts.push({ deviceId, targetState });
+                },
+                async readState() {
+                    return 'ON';
+                },
+            },
+            { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, maxRetries: 2, requireFullGroupMatch: false },
+            clock,
+        );
+
+        core.enqueue('a1', 'ON', ['group_a', 'group_b']);
+        core.enqueue('a2', 'ON', ['group_a']);
+        core.enqueue('a3', 'ON', ['group_a']);
+        core.enqueue('b1', 'ON', ['group_b']);
+        core.enqueue('b2', 'ON', ['group_b']);
+
+        await clock.advance(100);
+        assert.deepEqual(groupcasts, [{ groupId: 'group_a', targetState: 'ON' }]);
+
+        // Supersede a1 while group_a is in-flight; group_b's planned members are [b1, b2]
+        // but firing group_b would physically clobber superseded a1.
+        core.supersede('a1');
+        resolveGroupA();
+        await clock.flushMicrotasks();
+
+        assert.deepEqual(
+            groupcasts,
+            [{ groupId: 'group_a', targetState: 'ON' }],
+            'group_b must NOT groupcast after overlapping member a1 was superseded mid-flush (via groupIds)',
+        );
+        assert.deepEqual(
+            unicasts,
+            [
+                { deviceId: 'b1', targetState: 'ON' },
+                { deviceId: 'b2', targetState: 'ON' },
+            ],
+            'b1 and b2 must fall back to direct ON unicasts',
+        );
+    }
+
+    // Case 2: Overlap known via transport.getGroupMembers (group_a: [a1, a2], group_b: [a1, b1, b2]).
+    {
+        const clock = new FakeClock();
+        const groupcasts = [];
+        const unicasts = [];
+        let resolveGroupA;
+
+        const core = new StormShaperCore(
+            {
+                sendGroupcast(groupId, targetState) {
+                    groupcasts.push({ groupId, targetState });
+                    if (groupId === 'group_a') {
+                        return new Promise((resolve) => {
+                            resolveGroupA = resolve;
+                        });
+                    }
+                    return Promise.resolve();
+                },
+                async sendUnicast(deviceId, targetState) {
+                    unicasts.push({ deviceId, targetState });
+                },
+                async readState() {
+                    return 'ON';
+                },
+                getGroupMembers(groupId) {
+                    if (groupId === 'group_a') return ['a1', 'a2'];
+                    if (groupId === 'group_b') return ['a1', 'b1', 'b2'];
+                    return [];
+                },
+            },
+            { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, maxRetries: 2, requireFullGroupMatch: false },
+            clock,
+        );
+
+        core.enqueue('a1', 'ON', ['group_a']);
+        core.enqueue('a2', 'ON', ['group_a']);
+        core.enqueue('b1', 'ON', ['group_b']);
+        core.enqueue('b2', 'ON', ['group_b']);
+
+        await clock.advance(100);
+        assert.deepEqual(groupcasts, [{ groupId: 'group_a', targetState: 'ON' }]);
+
+        core.supersede('a1');
+        resolveGroupA();
+        await clock.flushMicrotasks();
+
+        assert.deepEqual(
+            groupcasts,
+            [{ groupId: 'group_a', targetState: 'ON' }],
+            'group_b must NOT groupcast after overlapping member a1 was superseded mid-flush (via getGroupMembers)',
+        );
+        assert.deepEqual(
+            unicasts,
+            [
+                { deviceId: 'b1', targetState: 'ON' },
+                { deviceId: 'b2', targetState: 'ON' },
+            ],
+            'b1 and b2 must fall back to direct ON unicasts',
+        );
+    }
+});
+
+test('mid-flush opposite-polarity pending enqueue blocks subsequent groupcast and falls back to unicasts', async () => {
+    // Case 1: c1 references group_b via pending.groupIds (group_a: [a1, a2], group_b: [b1, b2, c1]).
+    {
+        const clock = new FakeClock();
+        const groupcasts = [];
+        const unicasts = [];
+        let resolveGroupA;
+
+        const core = new StormShaperCore(
+            {
+                sendGroupcast(groupId, targetState) {
+                    groupcasts.push({ groupId, targetState });
+                    if (groupId === 'group_a') {
+                        return new Promise((resolve) => {
+                            resolveGroupA = resolve;
+                        });
+                    }
+                    return Promise.resolve();
+                },
+                async sendUnicast(deviceId, targetState) {
+                    unicasts.push({ deviceId, targetState });
+                },
+                async readState() {
+                    return 'ON';
+                },
+            },
+            { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, maxRetries: 2, requireFullGroupMatch: false },
+            clock,
+        );
+
+        core.enqueue('a1', 'ON', ['group_a']);
+        core.enqueue('a2', 'ON', ['group_a']);
+        core.enqueue('b1', 'ON', ['group_b']);
+        core.enqueue('b2', 'ON', ['group_b']);
+
+        await clock.advance(100);
+        assert.deepEqual(groupcasts, [{ groupId: 'group_a', targetState: 'ON' }]);
+
+        // While group_a is awaiting, enqueue opposite-polarity c1 OFF into _pendingBatch.
+        core.enqueue('c1', 'OFF', ['group_b']);
+        resolveGroupA();
+        await clock.flushMicrotasks();
+
+        assert.deepEqual(
+            groupcasts,
+            [{ groupId: 'group_a', targetState: 'ON' }],
+            'group_b must NOT groupcast when c1 OFF is pending in _pendingBatch (via groupIds)',
+        );
+        assert.deepEqual(
+            unicasts,
+            [
+                { deviceId: 'b1', targetState: 'ON' },
+                { deviceId: 'b2', targetState: 'ON' },
+            ],
+            'b1 and b2 must fall back to direct ON unicasts',
+        );
+    }
+
+    // Case 2: c1 omits group_b in groupIds, detected via transport.getGroupMembers.
+    {
+        const clock = new FakeClock();
+        const groupcasts = [];
+        const unicasts = [];
+        let resolveGroupA;
+
+        const core = new StormShaperCore(
+            {
+                sendGroupcast(groupId, targetState) {
+                    groupcasts.push({ groupId, targetState });
+                    if (groupId === 'group_a') {
+                        return new Promise((resolve) => {
+                            resolveGroupA = resolve;
+                        });
+                    }
+                    return Promise.resolve();
+                },
+                async sendUnicast(deviceId, targetState) {
+                    unicasts.push({ deviceId, targetState });
+                },
+                async readState() {
+                    return 'ON';
+                },
+                getGroupMembers(groupId) {
+                    if (groupId === 'group_a') return ['a1', 'a2'];
+                    if (groupId === 'group_b') return ['b1', 'b2', 'c1'];
+                    return [];
+                },
+            },
+            { coalesceWindowMs: 100, verifyDelayMs: 200, staggerMs: 25, maxRetries: 2, requireFullGroupMatch: false },
+            clock,
+        );
+
+        core.enqueue('a1', 'ON', ['group_a']);
+        core.enqueue('a2', 'ON', ['group_a']);
+        core.enqueue('b1', 'ON', ['group_b']);
+        core.enqueue('b2', 'ON', ['group_b']);
+
+        await clock.advance(100);
+        assert.deepEqual(groupcasts, [{ groupId: 'group_a', targetState: 'ON' }]);
+
+        // While group_a is awaiting, enqueue opposite-polarity c1 OFF without groupIds.
+        core.enqueue('c1', 'OFF', []);
+        resolveGroupA();
+        await clock.flushMicrotasks();
+
+        assert.deepEqual(
+            groupcasts,
+            [{ groupId: 'group_a', targetState: 'ON' }],
+            'group_b must NOT groupcast when c1 OFF is pending in _pendingBatch (via getGroupMembers)',
+        );
+        assert.deepEqual(
+            unicasts,
+            [
+                { deviceId: 'b1', targetState: 'ON' },
+                { deviceId: 'b2', targetState: 'ON' },
+            ],
+            'b1 and b2 must fall back to direct ON unicasts',
+        );
+    }
+});

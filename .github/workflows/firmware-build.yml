@@ -123,9 +123,21 @@ jobs:
             -o /tmp/test_spinel_iid_mux
           /tmp/test_spinel_iid_mux
 
+      - name: Cache ESP-IDF ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/esp-idf-ccache
+          key: esp32s3-ccache-${{ hashFiles('firmware/zbt2-stock-multipan/esp32s3/sdkconfig*', 'firmware/zbt2-stock-multipan/esp32s3/CMakeLists.txt') }}
+          restore-keys: |
+            esp32s3-ccache-
+
       - name: Build ESP32-S3 Dual-CDC firmware (ESP-IDF v5.4.1)
         run: |
+          mkdir -p "${{ runner.temp }}/esp-idf-ccache"
           docker run --rm \
+            -e IDF_CCACHE_ENABLE=1 \
+            -e CCACHE_DIR=/ccache \
+            -v "${{ runner.temp }}/esp-idf-ccache:/ccache" \
             -v "${{ github.workspace }}:/workspace" \
             -w /workspace/firmware/zbt2-stock-multipan/esp32s3 \
             espressif/idf:v5.4.1 \

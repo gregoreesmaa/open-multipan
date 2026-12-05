@@ -497,7 +497,8 @@ impl NwkAuxSecHeader {
 
     /// Security Control byte transmitted on the wire (`sec_level = 0` per Zigbee PRO §4.5.1.1).
     pub const fn sec_ctrl_wire(&self) -> u8 {
-        ((self.key_type as u8) << 3) | ((self.extended_nonce as u8) << 5)
+        let ext_nonce = self.extended_nonce && self.source_ieee.is_some();
+        ((self.key_type as u8) << 3) | ((ext_nonce as u8) << 5)
     }
 
     /// Security Control byte used in CCM* nonce and AAD (`sec_level = EncMic32 = 5`).

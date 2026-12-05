@@ -131,10 +131,7 @@ fn rw02_apple_home_10hz_slider_drag_supersedes_stale_in_flight() {
             .command_unicast_zcl(target_bulb, 1, CLUSTER_LEVEL_CONTROL, zcl);
 
         // Interleave a concurrent Thread light-off command on every slider step (10 total).
-        let sp = h
-            .thread_host
-            .build_light_command_spinel(thread_exts[(step - 1) as usize], false);
-        h.send_host_spinel(HostPort::Thread, &sp);
+        h.send_thread_light_command(thread_exts[(step - 1) as usize], false);
 
         // Flush this step's Zigbee unicast + concurrent Thread frame and let ACKs settle.
         tick_zigbee_and_step(&mut h, t, t + 50_000);
@@ -389,8 +386,7 @@ fn rw06_wall_switch_killed_bulbs_do_not_starve_thread_or_online_bulbs() {
     // Wave 1: Fire 10 concurrent Thread light-off commands alongside the Zigbee burst.
     let thread_exts: Vec<u64> = h.thread_nodes.iter().map(|n| n.ext_addr).collect();
     for &ext in &thread_exts {
-        let sp = h.thread_host.build_light_command_spinel(ext, false);
-        h.send_host_spinel(HostPort::Thread, &sp);
+        h.send_thread_light_command(ext, false);
     }
 
     // Step through Groupcast flush, staggered verification probes, and all 3 bounded APS retries
@@ -402,8 +398,7 @@ fn rw06_wall_switch_killed_bulbs_do_not_starve_thread_or_online_bulbs() {
         if !wave2_sent && t >= 2_500_000 {
             wave2_sent = true;
             for &ext in &thread_exts {
-                let sp = h.thread_host.build_light_command_spinel(ext, false);
-                h.send_host_spinel(HostPort::Thread, &sp);
+                h.send_thread_light_command(ext, false);
             }
         }
         tick_zigbee_and_step(&mut h, t, t + 25_000);
@@ -528,10 +523,7 @@ fn rw13_neighbor_foreign_pan_0xbeef_flood_on_shared_ch15() {
         let zcl_off = zigbee_host::aps_zcl::build_zcl_on_off((round as u8) + 1, OnOffCmd::Off);
         h.zigbee_host
             .command_unicast_zcl(zb_addr, 1, CLUSTER_ON_OFF, zcl_off);
-        let sp = h
-            .thread_host
-            .build_light_command_spinel(thread_exts[round as usize], false);
-        h.send_host_spinel(HostPort::Thread, &sp);
+        h.send_thread_light_command(thread_exts[round as usize], false);
 
         tick_zigbee_and_step(&mut h, t, t + 25_000);
         t += 25_000;
@@ -889,10 +881,7 @@ fn rw38_cross_pan_short_addr_collision_0x1001_isolation() {
     let zcl_off = zigbee_host::aps_zcl::build_zcl_on_off(1, OnOffCmd::Off);
     h.zigbee_host
         .command_unicast_zcl(shared_short, 1, CLUSTER_ON_OFF, zcl_off);
-    let th_cmd = h
-        .thread_host
-        .build_light_command_spinel(thread_0x1001_ext, false);
-    h.send_host_spinel(HostPort::Thread, &th_cmd);
+    h.send_thread_light_command(thread_0x1001_ext, false);
     tick_zigbee_and_step(&mut h, t, t + 40_000);
     t += 45_000;
 

@@ -766,7 +766,21 @@ impl ZigbeeHost {
             .collect();
         self.short_to_ieee
             .retain(|&s, &mut i| i != device_ieee || s == short_addr);
-        self.short_to_ieee.insert(short_addr, device_ieee);
+        let displaced_ieee = self.short_to_ieee.insert(short_addr, device_ieee);
+        if let Some(old_ieee) = displaced_ieee {
+            if old_ieee != device_ieee {
+                self.neighbors.remove(short_addr);
+                self.source_routes.remove(short_addr);
+                self.neighbor_link_costs.remove(&short_addr);
+                if self.indirect_tx_queue.contains_key(&old_ieee) {
+                    let frame = self.encode_spinel_remove(
+                        SpinelProp::MacSrcMatchShortEntries,
+                        &short_addr.to_le_bytes(),
+                    );
+                    self.immediate_tx.push_back(frame);
+                }
+            }
+        }
         let has_indirect = self.indirect_tx_queue.contains_key(&device_ieee);
         for old_short in evicted_shorts {
             self.neighbors.remove(old_short);
@@ -1365,17 +1379,17 @@ impl ZigbeeHost {
                     }
                     match cmd_id {
                         APS_CMD_UPDATE_DEVICE => {
-                            if !aps.security
-                                && (self.device_link_keys.contains_key(&aps_originator_ieee)
-                                    || self.install_code_keys.contains_key(&aps_originator_ieee))
-                            {
+                            let originator_has_unique_key =
+                                self.device_link_keys.contains_key(&aps_originator_ieee)
+                                    || self.install_code_keys.contains_key(&aps_originator_ieee);
+                            if !aps.security && originator_has_unique_key {
                                 return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                             }
                             let upd = UpdateDeviceCommand::parse(cmd_payload)?;
-                            if !aps.security
-                                && (upd.status == UpdateDeviceStatus::DeviceLeft
-                                    || self.device_link_keys.contains_key(&upd.device_ieee)
-                                    || self.install_code_keys.contains_key(&upd.device_ieee))
+                            if (upd.status == UpdateDeviceStatus::DeviceLeft
+                                || self.device_link_keys.contains_key(&upd.device_ieee)
+                                || self.install_code_keys.contains_key(&upd.device_ieee))
+                                && !(aps.security && originator_has_unique_key)
                             {
                                 return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                             }
@@ -1473,6 +1487,9 @@ impl ZigbeeHost {
                             if annce.nwk_addr != COORDINATOR_SHORT_ADDR && annce.nwk_addr < 0xFFF8 {
                                 self.bind_short_to_ieee(annce.nwk_addr, annce.ieee_addr);
                                 let dev_type = if annce.is_ffd() {
+                                    self.end_device_children.remove(&annce.ieee_addr);
+                                    self.current_end_device_children =
+                                        self.end_device_children.len().min(u8::MAX as usize) as u8;
                                     DeviceType::Router
                                 } else {
                                     DeviceType::EndDevice
@@ -1595,7 +1612,7 @@ impl ZigbeeHost {
                         if zcl_hdr.frame_type == ZclFrameType::Global {
                             if zcl_hdr.cmd_id == ZCL_CMD_REPORT_ATTRIBUTES {
                                 let (_, reports) = parse_zcl_report_attributes(aps_payload)?;
-                                if cluster_id == CLUSTER_ON_OFF {
+                                if cluster_id == CLUSTER_ON_OFF && src_ep == 1 {
                                     for r in &reports {
                                         if r.attr_id == ZCL_ATTR_ON_OFF {
                                             if let ZclValue::Bool(on) = r.value {
@@ -1613,7 +1630,7 @@ impl ZigbeeHost {
                                 });
                             } else if zcl_hdr.cmd_id == ZCL_CMD_READ_ATTRIBUTES_RESPONSE {
                                 let (_, records) = parse_zcl_read_attributes_response(aps_payload)?;
-                                if cluster_id == CLUSTER_ON_OFF {
+                                if cluster_id == CLUSTER_ON_OFF && src_ep == 1 {
                                     for rec in &records {
                                         if rec.attr_id == ZCL_ATTR_ON_OFF
                                             && rec.status == ZCL_STATUS_SUCCESS
@@ -1665,8 +1682,25 @@ impl ZigbeeHost {
                 self.immediate_tx.push_back(frame);
             }
         }
-        self.short_to_ieee
-            .retain(|&s, &mut i| s != short_addr && i != device_ieee);
+        let mut shorts_to_purge: Vec<u16> = self
+            .short_to_ieee
+            .iter()
+            .filter_map(|(&s, &i)| (i == device_ieee).then_some(s))
+            .collect();
+        if self
+            .short_to_ieee
+            .get(&short_addr)
+            .is_none_or(|&i| i == device_ieee)
+            && !shorts_to_purge.contains(&short_addr)
+        {
+            shorts_to_purge.push(short_addr);
+        }
+        for s in shorts_to_purge {
+            self.short_to_ieee.remove(&s);
+            self.source_routes.remove(s);
+            self.neighbors.remove(s);
+            self.neighbor_link_costs.remove(&s);
+        }
         if let Some(k) = self.device_link_keys.get_mut(&device_ieee) {
             k.zeroize();
         }
@@ -1675,14 +1709,11 @@ impl ZigbeeHost {
             k.zeroize();
         }
         self.pending_tclk_keys.remove(&device_ieee);
-        self.source_routes.remove(short_addr);
         self.incoming_frame_counters.remove(&device_ieee);
         self.incoming_aps_frame_counters.remove(&device_ieee);
-        self.neighbors.remove(short_addr);
         self.end_device_children.remove(&device_ieee);
         self.current_end_device_children =
             self.end_device_children.len().min(u8::MAX as usize) as u8;
-        self.neighbor_link_costs.remove(&short_addr);
     }
 
     /// Process an incoming APS `Update-Device` (`0x06`) command from `parent_short`.
@@ -1703,12 +1734,19 @@ impl ZigbeeHost {
             UpdateDeviceStatus::StandardUnsecuredJoin => {
                 if self.is_permit_join_open(now_us) {
                     if parent_short != COORDINATOR_SHORT_ADDR {
-                        self.end_device_children.remove(&upd.device_ieee);
+                        let was_direct_child = self.end_device_children.remove(&upd.device_ieee);
                         self.current_end_device_children =
                             self.end_device_children.len().min(u8::MAX as usize) as u8;
                         if self.indirect_tx_queue.remove(&upd.device_ieee).is_some() {
                             for frame in self.build_src_match_remove_frames(upd.device_ieee) {
                                 self.immediate_tx.push_back(frame);
+                            }
+                        }
+                        if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
+                            self.source_routes.remove(upd.device_short);
+                            if was_direct_child {
+                                self.neighbors.remove(upd.device_short);
+                                self.neighbor_link_costs.remove(&upd.device_short);
                             }
                         }
                     }
@@ -1761,12 +1799,19 @@ impl ZigbeeHost {
                     || self.install_code_keys.contains_key(&upd.device_ieee);
                 if is_known || self.is_permit_join_open(now_us) {
                     if parent_short != COORDINATOR_SHORT_ADDR {
-                        self.end_device_children.remove(&upd.device_ieee);
+                        let was_direct_child = self.end_device_children.remove(&upd.device_ieee);
                         self.current_end_device_children =
                             self.end_device_children.len().min(u8::MAX as usize) as u8;
                         if self.indirect_tx_queue.remove(&upd.device_ieee).is_some() {
                             for frame in self.build_src_match_remove_frames(upd.device_ieee) {
                                 self.immediate_tx.push_back(frame);
+                            }
+                        }
+                        if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
+                            self.source_routes.remove(upd.device_short);
+                            if was_direct_child {
+                                self.neighbors.remove(upd.device_short);
+                                self.neighbor_link_costs.remove(&upd.device_short);
                             }
                         }
                     }

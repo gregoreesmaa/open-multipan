@@ -64,6 +64,7 @@ static RAIL_RxPacketHandle_t mock_get_rx_packet_info_last_handle = RAIL_RX_PACKE
 static int mock_get_rx_time_frame_end_calls = 0;
 static uint16_t mock_get_rx_time_frame_end_last_total_bytes = 0u;
 static uint32_t mock_rx_time_frame_end_offset_us = 320u;
+static uint32_t mock_rx_isr_latency_us = 20u;
 static RAIL_Status_t mock_rx_time_frame_end_ret = RAIL_STATUS_NO_ERROR;
 static int mock_copy_rx_packet_calls = 0;
 static int mock_release_rx_packet_calls = 0;
@@ -121,6 +122,7 @@ static void reset_mocks(void)
     mock_get_rx_time_frame_end_calls = 0;
     mock_get_rx_time_frame_end_last_total_bytes = 0u;
     mock_rx_time_frame_end_offset_us = 320u;
+    mock_rx_isr_latency_us = 20u;
     mock_rx_time_frame_end_ret = RAIL_STATUS_NO_ERROR;
     mock_copy_rx_packet_calls = 0;
     mock_release_rx_packet_calls = 0;
@@ -390,9 +392,11 @@ RAIL_Status_t RAIL_GetRxPacketDetailsAlt(
 {
     (void)handle;
     (void)packetHandle;
-    /* Simulate real RAIL_GetRxPacketDetailsAlt overwriting timeReceived with raw sync timestamp. */
+    /* Simulate real RAIL_GetRxPacketDetailsAlt overwriting timeReceived with raw sync timestamp
+     * (offset by both frame duration and ISR dispatch latency relative to mock_time_us). */
     pPacketDetails->timeReceived.totalPacketBytes = 0u;
-    pPacketDetails->timeReceived.packetTime = mock_time_us - mock_rx_time_frame_end_offset_us;
+    pPacketDetails->timeReceived.packetTime =
+        mock_time_us - mock_rx_isr_latency_us - mock_rx_time_frame_end_offset_us;
     pPacketDetails->rssi = -55;
     pPacketDetails->lqi = 240u;
     return RAIL_STATUS_NO_ERROR;
@@ -818,6 +822,7 @@ static void test_i_p0_3_rx_time_frame_end_adjustment(void)
     assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_OK);
 
     mock_time_us = 50000u;
+    mock_rx_isr_latency_us = 20u;
     mock_rx_time_frame_end_offset_us = 416u;
     mock_rx_pkt_buf[0] = 5u;
     mock_rx_pkt_buf[1] = 0x02u;
@@ -832,7 +837,15 @@ static void test_i_p0_3_rx_time_frame_end_adjustment(void)
     assert(mock_get_rx_time_frame_end_calls == 1);
     assert(mock_get_rx_time_frame_end_last_total_bytes == 6u);
     assert(cb_rx_received_calls == 1);
-    /* GetRxPacketDetailsAlt returned (50000 - 416), GetRxTimeFrameEndAlt added +416 -> 50000. */
+    /* GetRxPacketDetailsAlt returned (50000 - 20 - 416 = 49564), GetRxTimeFrameEndAlt
+     * added +416 -> 49980 (distinct from both raw sync 49564 and now_us fallback 50000). */
+    assert(cb_rx_last_end_us == 49980ULL);
+
+    /* Error fallback: if GetRxTimeFrameEndAlt fails, shim must fall back to rail_hal_now_us(). */
+    mock_rx_time_frame_end_ret = RAIL_STATUS_INVALID_STATE;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+    assert(mock_get_rx_time_frame_end_calls == 2);
+    assert(cb_rx_received_calls == 2);
     assert(cb_rx_last_end_us == 50000ULL);
 
     printf("[PASS] test_i_p0_3_rx_time_frame_end_adjustment\n");

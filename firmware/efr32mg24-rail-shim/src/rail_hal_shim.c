@@ -380,7 +380,7 @@ uint64_t rail_hal_get_eui64(void)
 #ifdef EFR32MG24_GSDK_PRESENT
     return ((uint64_t)DEVINFO->EUI64H << 32) | (uint64_t)DEVINFO->EUI64L;
 #else
-    return 0x0200000000000001ULL;
+    return 0x020000005A425432ULL;
 #endif
 }
 

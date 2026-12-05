@@ -969,9 +969,10 @@ mod tests {
             }]
         );
 
-        // Unacknowledged groupcast MUST NOT optimistically overwrite known_light_states!
-        assert_eq!(shaper.known_light_state(0x2001), Some(true));
-        assert_eq!(shaper.known_light_state(0x2002), Some(true));
+        // Unacknowledged groupcast MUST NOT optimistically set known_light_states to false,
+        // and MUST evict the contradicting `true` entry so neither OFF nor fast toggle-back ON is locked out.
+        assert_eq!(shaper.known_light_state(0x2001), None);
+        assert_eq!(shaper.known_light_state(0x2002), None);
         // Re-sending OFF (e.g., if groupcast was dropped on air) is accepted, not locked out!
         assert!(shaper.enqueue_light_on_off(0x2001, false, 200_000));
 
@@ -2042,28 +2043,25 @@ mod tests {
         let child_key = host
             .register_install_code(child_ieee, &install_code)
             .unwrap();
+        let router_tclk = [0xA5u8; 16];
+        host.register_pending_tclk(router_ieee, router_tclk);
+        let (ok, _) = host
+            .handle_tclk_verify_key(
+                router_short,
+                &VerifyKeyCommand::for_tclk(router_ieee, &router_tclk),
+            )
+            .unwrap();
+        assert!(ok);
 
         let upd = UpdateDeviceCommand {
             device_ieee: child_ieee,
             device_short: child_short,
             status: UpdateDeviceStatus::StandardUnsecuredJoin,
         };
-        let upd_aps_closed = encrypt_aps_cmd_for_test(
-            1,
-            1,
-            router_ieee,
-            false,
-            &ZIGBEE_ALLIANCE_09_KEY,
-            &upd.encode(),
-        );
-        let upd_aps_open = encrypt_aps_cmd_for_test(
-            2,
-            2,
-            router_ieee,
-            false,
-            &ZIGBEE_ALLIANCE_09_KEY,
-            &upd.encode(),
-        );
+        let upd_aps_closed =
+            encrypt_aps_cmd_for_test(1, 1, router_ieee, false, &router_tclk, &upd.encode());
+        let upd_aps_open =
+            encrypt_aps_cmd_for_test(2, 2, router_ieee, false, &router_tclk, &upd.encode());
 
         // 1. While Permit-Join is CLOSED: Update-Device is reported, but NO network key is sent!
         let upd_rx_closed = wrap_device_spinel_data(
@@ -2119,6 +2117,14 @@ mod tests {
         let cfg2 = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
         let mut restarted = ZigbeeHost::new(cfg2);
         restarted.restore_incoming_frame_counters(&exported);
+        restarted.register_pending_tclk(router_ieee, router_tclk);
+        let (ok, _) = restarted
+            .handle_tclk_verify_key(
+                router_short,
+                &VerifyKeyCommand::for_tclk(router_ieee, &router_tclk),
+            )
+            .unwrap();
+        assert!(ok);
         assert_eq!(restarted.export_incoming_frame_counters(), exported);
 
         // Replaying counter 11 on restarted host MUST fail with ReplayDetected!
@@ -2786,6 +2792,15 @@ mod tests {
 
         let router_short = 0x2222u16;
         let router_ieee = 0x0015_8D00_AAAA_2222u64;
+        let router_tclk = [0x7Au8; 16];
+        host.register_pending_tclk(router_ieee, router_tclk);
+        let (ok, _) = host
+            .handle_tclk_verify_key(
+                router_short,
+                &VerifyKeyCommand::for_tclk(router_ieee, &router_tclk),
+            )
+            .unwrap();
+        assert!(ok);
         let child_short = 0x7777u16;
         let child_ieee = DEVICE_IEEE;
 
@@ -2825,14 +2840,8 @@ mod tests {
             device_short: child_short,
             status: UpdateDeviceStatus::TrustCenterRejoin,
         };
-        let tcr_aps = encrypt_aps_cmd_for_test(
-            1,
-            1,
-            router_ieee,
-            false,
-            &ZIGBEE_ALLIANCE_09_KEY,
-            &tcr.encode(),
-        );
+        let tcr_aps =
+            encrypt_aps_cmd_for_test(1, 1, router_ieee, false, &router_tclk, &tcr.encode());
         let tcr_rx = wrap_device_spinel_data(
             0x1A62,
             router_short,
@@ -2867,8 +2876,14 @@ mod tests {
             device_short: 0x7778,
             status: UpdateDeviceStatus::TrustCenterRejoin,
         };
-        let mut unk_aps = ApsHeader::command(2, false, false).encode();
-        unk_aps.extend_from_slice(&unknown_tcr.encode());
+        let unk_aps = encrypt_aps_cmd_for_test(
+            2,
+            2,
+            router_ieee,
+            false,
+            &router_tclk,
+            &unknown_tcr.encode(),
+        );
         let unk_rx = wrap_device_spinel_data(
             0x1A62,
             router_short,
@@ -2892,14 +2907,8 @@ mod tests {
             device_short: child_short,
             status: UpdateDeviceStatus::DeviceLeft,
         };
-        let left_aps = encrypt_aps_cmd_for_test(
-            3,
-            2,
-            router_ieee,
-            false,
-            &ZIGBEE_ALLIANCE_09_KEY,
-            &left.encode(),
-        );
+        let left_aps =
+            encrypt_aps_cmd_for_test(3, 3, router_ieee, false, &router_tclk, &left.encode());
         let left_rx = wrap_device_spinel_data(
             0x1A62,
             router_short,
@@ -6298,5 +6307,897 @@ mod tests {
         assert_eq!(shaper.pending_verifications(), 0);
         assert_eq!(shaper.in_flight_count(), 0);
         assert!(shaper.tick(5_000_000).is_empty());
+    }
+
+    #[test]
+    fn loop11_update_device_rejects_public_key_for_device_left_and_provisioned_target() {
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        let attacker_short = 0x6601u16;
+        let attacker_ieee = 0x0015_8D00_BAD0_0001u64;
+        let victim_short = 0x4401u16;
+        let victim_ieee = 0x0015_8D00_AAAA_4401u64;
+        let victim_tclk = [0x33u8; 16];
+        host.register_pending_tclk(victim_ieee, victim_tclk);
+        let (ok, _) = host
+            .handle_tclk_verify_key(
+                victim_short,
+                &VerifyKeyCommand::for_tclk(victim_ieee, &victim_tclk),
+            )
+            .unwrap();
+        assert!(ok);
+        host.restore_incoming_frame_counters(&[(victim_ieee, 42)]);
+
+        // 1. Unprovisioned attacker encrypting Update-Device(DeviceLeft) with public
+        //    ZIGBEE_ALLIANCE_09_KEY MUST be rejected with SecurityNotEnabled.
+        let fake_left = UpdateDeviceCommand {
+            device_ieee: victim_ieee,
+            device_short: victim_short,
+            status: UpdateDeviceStatus::DeviceLeft,
+        };
+        let left_aps = encrypt_aps_cmd_for_test(
+            1,
+            1,
+            attacker_ieee,
+            false,
+            &ZIGBEE_ALLIANCE_09_KEY,
+            &fake_left.encode(),
+        );
+        let left_rx = wrap_device_spinel_data(
+            0x1A62,
+            attacker_short,
+            attacker_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Data,
+            &left_aps,
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&left_rx, 1_000),
+            Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled))
+        );
+        assert_eq!(host.device_link_key(victim_ieee), victim_tclk);
+        assert!(host
+            .export_incoming_frame_counters()
+            .contains(&(victim_ieee, 42)));
+
+        // 2. Unprovisioned attacker encrypting Update-Device(TrustCenterRejoin) for a provisioned
+        //    target with public ZIGBEE_ALLIANCE_09_KEY MUST also be rejected.
+        let fake_tcr = UpdateDeviceCommand {
+            device_ieee: victim_ieee,
+            device_short: victim_short,
+            status: UpdateDeviceStatus::TrustCenterRejoin,
+        };
+        let tcr_aps = encrypt_aps_cmd_for_test(
+            2,
+            2,
+            attacker_ieee,
+            false,
+            &ZIGBEE_ALLIANCE_09_KEY,
+            &fake_tcr.encode(),
+        );
+        let tcr_rx = wrap_device_spinel_data(
+            0x1A62,
+            attacker_short,
+            attacker_ieee,
+            &TEST_NWK_KEY,
+            2,
+            NwkFrameType::Data,
+            &tcr_aps,
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&tcr_rx, 2_000),
+            Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled))
+        );
+        assert!(host.tick(2_000).is_empty());
+
+        // 3. Provisioned router encrypting Update-Device(DeviceLeft) with its unique link key succeeds.
+        let router_short = 0x2201u16;
+        let router_ieee = 0x0015_8D00_BBBB_2201u64;
+        let router_tclk = [0x88u8; 16];
+        host.register_pending_tclk(router_ieee, router_tclk);
+        let (ok, _) = host
+            .handle_tclk_verify_key(
+                router_short,
+                &VerifyKeyCommand::for_tclk(router_ieee, &router_tclk),
+            )
+            .unwrap();
+        assert!(ok);
+        let auth_left_aps =
+            encrypt_aps_cmd_for_test(3, 1, router_ieee, false, &router_tclk, &fake_left.encode());
+        let auth_left_rx = wrap_device_spinel_data(
+            0x1A62,
+            router_short,
+            router_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Data,
+            &auth_left_aps,
+        );
+        assert_eq!(
+            host.handle_spinel_rx(&auth_left_rx, 3_000).unwrap(),
+            HostEvent::DeviceLeft {
+                short_addr: victim_short,
+                ieee: victim_ieee,
+            }
+        );
+        assert_eq!(host.device_link_key(victim_ieee), ZIGBEE_ALLIANCE_09_KEY);
+    }
+
+    #[test]
+    fn loop11_bind_short_to_ieee_cleans_displaced_old_ieee_routing_and_src_match() {
+        let mut cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        cfg.max_end_device_children = 4;
+        let mut host = ZigbeeHost::new(cfg);
+        host.permit_join(60, 0);
+
+        let shared_short = 0x4444u16;
+        let old_ieee = 0x0015_8D00_1111_0001u64;
+        let new_ieee = 0x0015_8D00_2222_0002u64;
+
+        // Bind old_ieee to shared_short via DeviceAnnce, seed neighbor, link cost, source route,
+        // and queue an indirect TX frame for old_ieee.
+        let annce_old = DeviceAnnce {
+            tsn: 1,
+            nwk_addr: shared_short,
+            ieee_addr: old_ieee,
+            capability: 0b0000_0000,
+        };
+        let mut aps_old =
+            ApsHeader::zdo(ApsDeliveryMode::Broadcast, ZDO_DEVICE_ANNCE, 1, false).encode();
+        aps_old.extend_from_slice(&annce_old.encode());
+        let rx_old = wrap_device_spinel_data(
+            0x1A62,
+            shared_short,
+            old_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Data,
+            &aps_old,
+        );
+        host.handle_spinel_rx(&rx_old, 1_000).unwrap();
+
+        let ls_payload = build_link_status_cmd(
+            &[LinkStatusEntry {
+                neighbor_addr: COORDINATOR_SHORT_ADDR,
+                incoming_cost: 2,
+                outgoing_cost: 3,
+            }],
+            true,
+            true,
+        );
+        let ls_rx = wrap_device_spinel_data(
+            0x1A62,
+            shared_short,
+            old_ieee,
+            &TEST_NWK_KEY,
+            2,
+            NwkFrameType::Command,
+            &ls_payload,
+        );
+        host.handle_spinel_rx(&ls_rx, 1_100).unwrap();
+
+        let rr_payload = [NWK_CMD_ROUTE_RECORD, 1, 0x99, 0x99];
+        let rr_rx = wrap_device_spinel_data(
+            0x1A62,
+            shared_short,
+            old_ieee,
+            &TEST_NWK_KEY,
+            3,
+            NwkFrameType::Command,
+            &rr_payload,
+        );
+        host.handle_spinel_rx(&rr_rx, 1_200).unwrap();
+
+        host.enqueue_indirect_tx(old_ieee, vec![0xAA; 16]);
+        let _ = host.tick(1_300);
+
+        assert_eq!(host.short_to_ieee(shared_short), Some(old_ieee));
+        assert!(host.neighbors().get(shared_short).is_some());
+        assert!(host.source_routes().get(shared_short).is_some());
+        assert_eq!(host.neighbor_link_cost(shared_short), Some((2, 3)));
+
+        // Now new_ieee takes over shared_short via handle_update_device (router-mediated join).
+        let upd_new = UpdateDeviceCommand {
+            device_ieee: new_ieee,
+            device_short: shared_short,
+            status: UpdateDeviceStatus::StandardUnsecuredJoin,
+        };
+        host.handle_update_device(0x2222, upd_new, 2_000).unwrap();
+
+        assert_eq!(host.short_to_ieee(shared_short), Some(new_ieee));
+        assert!(
+            host.neighbors().get(shared_short).is_none(),
+            "displaced old_ieee neighbor entry must be evicted"
+        );
+        assert!(
+            host.source_routes().get(shared_short).is_none(),
+            "displaced old_ieee source route must be evicted"
+        );
+        assert_eq!(
+            host.neighbor_link_cost(shared_short),
+            None,
+            "displaced old_ieee link cost must be evicted"
+        );
+
+        let frames = host.tick(2_000);
+        let removed_short_match = frames.iter().any(|raw| {
+            let sp = decode_spinel_frame(raw).unwrap();
+            sp.cmd == SpinelCmd::PropValueRemove
+                && sp.prop == Some(SpinelProp::MacSrcMatchShortEntries)
+                && sp.payload == shared_short.to_le_bytes()
+        });
+        assert!(
+            removed_short_match,
+            "displaced old_ieee with queued indirect TX must emit MacSrcMatchShortEntries remove"
+        );
+    }
+
+    #[test]
+    fn loop11_purge_device_state_does_not_clobber_reassigned_short_addr() {
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        let shared_short = 0x5555u16;
+        let old_ieee = 0x0015_8D00_AAAA_5555u64;
+        let new_ieee = 0x0015_8D00_BBBB_5555u64;
+        let old_tclk = [0x11u8; 16];
+        host.register_pending_tclk(old_ieee, old_tclk);
+        let (ok, _) = host
+            .handle_tclk_verify_key(
+                shared_short,
+                &VerifyKeyCommand::for_tclk(old_ieee, &old_tclk),
+            )
+            .unwrap();
+        assert!(ok);
+
+        // new_ieee currently owns shared_short with neighbor, link cost, and source route.
+        let annce = DeviceAnnce {
+            tsn: 1,
+            nwk_addr: shared_short,
+            ieee_addr: new_ieee,
+            capability: 0b0000_1110,
+        };
+        let mut aps =
+            ApsHeader::zdo(ApsDeliveryMode::Broadcast, ZDO_DEVICE_ANNCE, 1, false).encode();
+        aps.extend_from_slice(&annce.encode());
+        let rx = wrap_device_spinel_data(
+            0x1A62,
+            shared_short,
+            new_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Data,
+            &aps,
+        );
+        host.handle_spinel_rx(&rx, 1_000).unwrap();
+
+        let ls_payload = build_link_status_cmd(
+            &[LinkStatusEntry {
+                neighbor_addr: COORDINATOR_SHORT_ADDR,
+                incoming_cost: 1,
+                outgoing_cost: 2,
+            }],
+            true,
+            true,
+        );
+        let ls_rx = wrap_device_spinel_data(
+            0x1A62,
+            shared_short,
+            new_ieee,
+            &TEST_NWK_KEY,
+            2,
+            NwkFrameType::Command,
+            &ls_payload,
+        );
+        host.handle_spinel_rx(&ls_rx, 1_100).unwrap();
+
+        let rr_payload = [NWK_CMD_ROUTE_RECORD, 1, 0x33, 0x33];
+        let rr_rx = wrap_device_spinel_data(
+            0x1A62,
+            shared_short,
+            new_ieee,
+            &TEST_NWK_KEY,
+            3,
+            NwkFrameType::Command,
+            &rr_payload,
+        );
+        host.handle_spinel_rx(&rr_rx, 1_200).unwrap();
+
+        // Delayed DeviceLeft arrives for old_ieee carrying stale shared_short.
+        host.handle_update_device(
+            0x2222,
+            UpdateDeviceCommand {
+                device_ieee: old_ieee,
+                device_short: shared_short,
+                status: UpdateDeviceStatus::DeviceLeft,
+            },
+            2_000,
+        )
+        .unwrap();
+
+        // old_ieee's key is purged, but new_ieee's mapping & routing at shared_short MUST survive!
+        assert_eq!(host.device_link_key(old_ieee), ZIGBEE_ALLIANCE_09_KEY);
+        assert_eq!(host.short_to_ieee(shared_short), Some(new_ieee));
+        assert!(host.neighbors().get(shared_short).is_some());
+        assert!(host.source_routes().get(shared_short).is_some());
+        assert_eq!(host.neighbor_link_cost(shared_short), Some((1, 2)));
+    }
+
+    #[test]
+    fn loop11_rfd_migration_to_router_same_short_clears_stale_neighbor_and_route() {
+        let mut cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        cfg.max_end_device_children = 4;
+        let mut host = ZigbeeHost::new(cfg);
+        host.permit_join(60, 0);
+
+        let rfd_ieee = 0x0015_8D00_CCCC_0001u64;
+        // Directly associate RFD with coordinator to populate end_device_children.
+        let assoc_req_payload = [MAC_CMD_ASSOCIATION_REQUEST, 0x80]; // RFD (device_type=0, allocate_addr=1)
+        let mac_builder = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::MacCommand,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: false,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(1),
+            dst_pan_id: Some(0x1A62),
+            dst_addr: Addr::Short(COORDINATOR_SHORT_ADDR),
+            src_pan_id: Some(0xFFFF),
+            src_addr: Addr::Extended(rfd_ieee),
+            aux_security: None,
+            header_ies: &[],
+            payload: &assoc_req_payload,
+        };
+        let mut psdu = [0u8; MAX_PSDU_LEN];
+        let psdu_len = build_frame(&mac_builder, &mut psdu).unwrap();
+        let sp = SpinelFrame {
+            header: SpinelHeader::new(Iid::Zigbee, 0),
+            cmd: SpinelCmd::PropValueIs,
+            prop: Some(SpinelProp::StreamRaw),
+            payload: &psdu[..psdu_len],
+        };
+        let mut raw = vec![0u8; psdu_len + 16];
+        let sp_len = encode_spinel_frame(&sp, &mut raw).unwrap();
+        raw.truncate(sp_len);
+        let rfd_short = match host.handle_spinel_rx(&raw, 500).unwrap() {
+            HostEvent::AssociationResponded { assigned_short, .. } => assigned_short,
+            other => panic!("expected AssociationResponded, got {other:?}"),
+        };
+        let _ = host.tick(500);
+
+        // Populate neighbor, link cost, and source route at rfd_short.
+        let ls_payload = build_link_status_cmd(
+            &[LinkStatusEntry {
+                neighbor_addr: COORDINATOR_SHORT_ADDR,
+                incoming_cost: 2,
+                outgoing_cost: 2,
+            }],
+            true,
+            true,
+        );
+        let ls_rx = wrap_device_spinel_data(
+            0x1A62,
+            rfd_short,
+            rfd_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Command,
+            &ls_payload,
+        );
+        host.handle_spinel_rx(&ls_rx, 1_000).unwrap();
+
+        let rr_payload = [NWK_CMD_ROUTE_RECORD, 1, 0x88, 0x88];
+        let rr_rx = wrap_device_spinel_data(
+            0x1A62,
+            rfd_short,
+            rfd_ieee,
+            &TEST_NWK_KEY,
+            2,
+            NwkFrameType::Command,
+            &rr_payload,
+        );
+        host.handle_spinel_rx(&rr_rx, 1_100).unwrap();
+
+        assert!(host.neighbors().get(rfd_short).is_some());
+        assert!(host.source_routes().get(rfd_short).is_some());
+        assert_eq!(host.neighbor_link_cost(rfd_short), Some((2, 2)));
+
+        // Migrate RFD to a router keeping the exact same rfd_short via TrustCenterRejoin.
+        host.handle_update_device(
+            0x2222,
+            UpdateDeviceCommand {
+                device_ieee: rfd_ieee,
+                device_short: rfd_short,
+                status: UpdateDeviceStatus::TrustCenterRejoin,
+            },
+            2_000,
+        )
+        .unwrap();
+
+        assert!(
+            host.source_routes().get(rfd_short).is_none(),
+            "stale source route must be cleared on router migration with same short addr"
+        );
+        assert!(
+            host.neighbors().get(rfd_short).is_none(),
+            "stale direct-child neighbor entry must be cleared on router migration"
+        );
+        assert_eq!(
+            host.neighbor_link_cost(rfd_short),
+            None,
+            "stale direct-child link cost must be cleared on router migration"
+        );
+    }
+
+    #[test]
+    fn loop11_nwk_aux_sec_header_clears_extended_nonce_without_source_ieee() {
+        let aux = NwkAuxSecHeader {
+            key_type: ZigbeeKeyType::NetworkKey,
+            extended_nonce: true,
+            frame_counter: 0x0102_0304,
+            source_ieee: None,
+            key_seq_num: Some(7),
+        };
+        assert_eq!(
+            aux.sec_ctrl_wire() & 0x20,
+            0,
+            "extended_nonce bit must be 0 when source_ieee is None"
+        );
+        assert_eq!(
+            aux.sec_ctrl_crypto() & 0x20,
+            0,
+            "crypto sec_ctrl extended_nonce bit must also be 0 when source_ieee is None"
+        );
+        assert_eq!(aux.encoded_len(), 6);
+        let wire = aux.encode_wire();
+        assert_eq!(wire.len(), 6);
+        let (parsed, consumed) = NwkAuxSecHeader::parse(&wire).unwrap();
+        assert_eq!(consumed, 6);
+        assert!(!parsed.extended_nonce);
+        assert_eq!(parsed.source_ieee, None);
+        assert_eq!(parsed.frame_counter, 0x0102_0304);
+        assert_eq!(parsed.key_seq_num, Some(7));
+    }
+
+    #[test]
+    fn loop11_storm_shaper_group_safety_probe_counter_clear_and_ep_isolation() {
+        // 1. P1 #7: group_safe_two_pointer must refuse partial groupcast when a cached non-target
+        //    member has (a) queued CLUSTER_ON_OFF unicast, (b) in-flight CLUSTER_ON_OFF unicast
+        //    with last_tx_us >= updated_at_us, or (c) pending verification with opposite expected_on.
+        {
+            let mut shaper = StormShaper::new(StormShaperConfig::default());
+            shaper.register_group(0x1001, [0x3001, 0x3002, 0x3003]);
+            shaper.update_light_state_at(0x3003, true, 1_000);
+
+            // (a) Queued CLUSTER_ON_OFF unicast for 0x3003 -> blocks groupcast ON for [0x3001, 0x3002].
+            let zcl_off = build_zcl_on_off(1, OnOffCmd::Off);
+            shaper.enqueue_unicast(0x3003, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl_off);
+            assert!(shaper.enqueue_light_on_off(0x3001, true, 2_000));
+            assert!(shaper.enqueue_light_on_off(0x3002, true, 2_500));
+            let out = shaper.tick(102_000);
+            assert!(
+                !out.iter()
+                    .any(|t| matches!(t, ScheduledTx::GroupcastOnOff { .. })),
+                "queued CLUSTER_ON_OFF unicast for non-target member must block partial groupcast"
+            );
+
+            // (b) Now 0x3003's CLUSTER_ON_OFF unicast was just transmitted at t=102_000 (>= updated_at_us=1_000)
+            //     and is in-flight! Drain the other two unicasts, then try partial groupcast again.
+            let _ = shaper.tick(150_000);
+            let _ = shaper.tick(200_000);
+            assert!(shaper.enqueue_light_on_off(0x3001, true, 210_000));
+            assert!(shaper.enqueue_light_on_off(0x3002, true, 211_000));
+            let out2 = shaper.tick(310_000);
+            assert!(
+                !out2
+                    .iter()
+                    .any(|t| matches!(t, ScheduledTx::GroupcastOnOff { .. })),
+                "in-flight CLUSTER_ON_OFF unicast with last_tx_us >= updated_at_us must block partial groupcast"
+            );
+        }
+
+        // (c) Pending verification with expected_on != target_on blocks partial groupcast.
+        {
+            let mut shaper = StormShaper::new(StormShaperConfig::default());
+            shaper.register_group(0x1001, [0x3001, 0x3002, 0x3003]);
+            shaper.register_group(0x1002, [0x3003, 0x3004]);
+            shaper.set_verification_sweep(true, 1_000_000, 50_000);
+
+            // Groupcast OFF to group 0x1002 -> schedules pending verification (expected_on = false) for 0x3003.
+            assert!(shaper.enqueue_light_on_off(0x3003, false, 0));
+            assert!(shaper.enqueue_light_on_off(0x3004, false, 1_000));
+            let gc_off = shaper.tick(100_000);
+            assert_eq!(
+                gc_off,
+                vec![ScheduledTx::GroupcastOnOff {
+                    group_id: 0x1002,
+                    on: false,
+                }]
+            );
+            // Stale cache still says 0x3003 is ON (updated_at_us = 100_000).
+            shaper.update_light_state_at(0x3003, true, 100_000);
+            assert!(shaper.enqueue_light_on_off(0x3001, true, 110_000));
+            assert!(shaper.enqueue_light_on_off(0x3002, true, 111_000));
+            let out = shaper.tick(210_000);
+            assert!(
+                !out.iter()
+                    .any(|t| matches!(t, ScheduledTx::GroupcastOnOff { .. })),
+                "pending verification with opposite expected_on must block partial groupcast"
+            );
+        }
+
+        // 2. P1 #8 & P2 #27: on_aps_ack clears probe_aps_counter so counter wraparound cannot
+        //    alias an unrelated in-flight frame; enqueue_unicast on dst_ep != 1 preserves ep 1 verification.
+        {
+            let mut shaper = StormShaper::new(StormShaperConfig::default());
+            shaper.register_group(0x2001, [0x4001, 0x4002]);
+            shaper.set_verification_sweep(true, 150_000, 50_000);
+
+            assert!(shaper.enqueue_light_on_off(0x4001, true, 0));
+            assert!(shaper.enqueue_light_on_off(0x4002, true, 1_000));
+            let _ = shaper.tick(100_000);
+            assert_eq!(shaper.pending_verifications(), 2);
+
+            // P2 #27: Unicast CLUSTER_ON_OFF to endpoint 2 MUST NOT prune endpoint 1's verification!
+            let zcl_ep2 = build_zcl_on_off(1, OnOffCmd::Off);
+            shaper.enqueue_unicast(0x4001, 2, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl_ep2);
+            assert_eq!(
+                shaper.pending_verifications(),
+                2,
+                "CLUSTER_ON_OFF unicast to dst_ep != 1 must not prune ep 1 pending verification"
+            );
+            // Drain and ACK ep 2 unicast.
+            let ep2_tx = shaper.tick(110_000);
+            assert_eq!(ep2_tx.len(), 1);
+            if let ScheduledTx::Unicast(u) = &ep2_tx[0] {
+                assert!(shaper.on_aps_ack(u.dst_addr, u.aps_counter));
+            } else {
+                panic!("expected ep 2 unicast");
+            }
+
+            // Fire verification probe for 0x4001 at t = 250_000.
+            let probe_out = shaper.tick(250_000);
+            assert_eq!(probe_out.len(), 1);
+            let probe_cnt = match &probe_out[0] {
+                ScheduledTx::Unicast(u) => {
+                    assert_eq!(u.dst_addr, 0x4001);
+                    u.aps_counter
+                }
+                other => panic!("expected verification probe, got {other:?}"),
+            };
+
+            // APS-ACK the probe (ZCL ReadAttributesResponse hasn't arrived yet).
+            assert!(shaper.on_aps_ack(0x4001, probe_cnt));
+            assert_eq!(shaper.in_flight_count(), 0);
+            assert_eq!(shaper.pending_verifications(), 2);
+
+            // Wrap APS counter 255 times so the next allocated counter equals `probe_cnt`.
+            for _ in 0..255 {
+                let _ = shaper.alloc_aps_counter();
+            }
+            // Enqueue an unrelated LevelControl unicast to 0x4001 -> gets the same `probe_cnt`!
+            shaper.enqueue_unicast(0x4001, 1, 1, 0x0008, PROFILE_HA, vec![0x01, 0x02, 0x00]);
+            let lvl_out = shaper.tick(280_000);
+            assert_eq!(lvl_out.len(), 1);
+            if let ScheduledTx::Unicast(u) = &lvl_out[0] {
+                assert_eq!(u.aps_counter, probe_cnt);
+            } else {
+                panic!("expected LevelControl unicast");
+            }
+            assert_eq!(shaper.in_flight_count(), 1);
+
+            // Now ZCL ReadAttributesResponse confirms 0x4001 -> MUST NOT remove the unrelated
+            // in-flight LevelControl transaction that reused `probe_cnt`!
+            shaper.confirm_light_state(0x4001, true, 285_000);
+            assert_eq!(shaper.pending_verifications(), 1);
+            assert_eq!(
+                shaper.in_flight_count(),
+                1,
+                "confirm_light_state must not delete unrelated in-flight frame after probe APS ACK"
+            );
+        }
+    }
+
+    #[test]
+    fn loop12_coalesce_polarity_evicts_contradicting_known_light_states() {
+        let mut shaper = StormShaper::new(StormShaperConfig::default());
+        shaper.register_group(0x1010, [0x5011, 0x5012, 0x5013]);
+
+        // 1. Unicast path: fast toggle-back after flush must NOT be deduplicated by stale cache.
+        shaper.confirm_light_state(0x5001, true, 0);
+        assert!(shaper.enqueue_light_on_off(0x5001, false, 10_000));
+        let off_tx = shaper.tick(110_000);
+        assert_eq!(off_tx.len(), 1);
+        assert!(matches!(&off_tx[0], ScheduledTx::Unicast(u) if u.dst_addr == 0x5001));
+
+        // Immediately toggle back ON within state_ttl_us -> must NOT be deduplicated!
+        assert!(
+            shaper.enqueue_light_on_off(0x5001, true, 120_000),
+            "fast toggle-back ON after unicast OFF flush must not be deduplicated"
+        );
+        let on_tx = shaper.tick(220_000);
+        assert_eq!(on_tx.len(), 1);
+        assert!(matches!(&on_tx[0], ScheduledTx::Unicast(u) if u.dst_addr == 0x5001));
+
+        // 2. Groupcast path: full OFF groupcast evicts stale ON cache so a subsequent partial ON
+        //    neither deduplicates nor emits a groupcast that would clobber the 3rd member.
+        shaper.confirm_light_state(0x5011, true, 300_000);
+        shaper.confirm_light_state(0x5012, true, 300_000);
+        shaper.confirm_light_state(0x5013, true, 300_000);
+
+        assert!(shaper.enqueue_light_on_off(0x5011, false, 310_000));
+        assert!(shaper.enqueue_light_on_off(0x5012, false, 310_000));
+        assert!(shaper.enqueue_light_on_off(0x5013, false, 310_000));
+        let gc_off = shaper.tick(410_000);
+        assert_eq!(
+            gc_off,
+            vec![ScheduledTx::GroupcastOnOff {
+                group_id: 0x1010,
+                on: false,
+            }]
+        );
+
+        // Immediately toggle 2 of 3 members back ON (within state_ttl_us).
+        assert!(
+            shaper.enqueue_light_on_off(0x5011, true, 420_000),
+            "0x5011 must not be deduplicated by stale pre-groupcast ON state"
+        );
+        assert!(
+            shaper.enqueue_light_on_off(0x5012, true, 420_000),
+            "0x5012 must not be deduplicated by stale pre-groupcast ON state"
+        );
+        let partial_on = shaper.tick(520_000);
+        assert!(
+            !partial_on
+                .iter()
+                .any(|tx| matches!(tx, ScheduledTx::GroupcastOnOff { .. })),
+            "partial ON after opposite groupcast must not emit a groupcast that clobbers 0x5013: {partial_on:?}"
+        );
+        let mut unicast_dsts: Vec<u16> = partial_on
+            .iter()
+            .filter_map(|tx| match tx {
+                ScheduledTx::Unicast(u) => Some(u.dst_addr),
+                _ => None,
+            })
+            .collect();
+        // Drain any paced second unicast.
+        let more = shaper.tick(600_000);
+        for tx in more {
+            if let ScheduledTx::Unicast(u) = tx {
+                unicast_dsts.push(u.dst_addr);
+            }
+        }
+        unicast_dsts.sort_unstable();
+        assert_eq!(unicast_dsts, vec![0x5011, 0x5012]);
+    }
+
+    #[test]
+    fn loop12_storm_shaper_preserves_ep2_on_off_unicasts_across_ep1_operations() {
+        // 1. cancel_on_off_unicasts (via enqueue_light_on_off) preserves ep-2 in-flight and queued unicasts.
+        let mut shaper = StormShaper::new(StormShaperConfig::default());
+        shaper.register_group(0x1020, [0x6001, 0x6002]);
+
+        let zcl_ep2_a = build_zcl_on_off(1, OnOffCmd::Off);
+        let zcl_ep3_b = build_zcl_on_off(2, OnOffCmd::On);
+        shaper.enqueue_unicast(0x6001, 2, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl_ep2_a);
+        let tx1 = shaper.tick(10_000);
+        assert_eq!(tx1.len(), 1);
+        assert!(
+            matches!(&tx1[0], ScheduledTx::Unicast(u) if u.dst_addr == 0x6001 && u.dst_ep == 2)
+        );
+        assert_eq!(shaper.in_flight_count(), 1);
+
+        // Queue a second non-ep1 CLUSTER_ON_OFF unicast on dst_ep=3 for 0x6001 (so it doesn't
+        // supersede the in-flight dst_ep=2 transaction on the same endpoint).
+        shaper.enqueue_unicast(0x6001, 3, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl_ep3_b);
+
+        // Enqueue ep-1 light ON for 0x6001 -> must NOT cancel ep-2 in-flight or ep-3 queued unicasts.
+        assert!(shaper.enqueue_light_on_off(0x6001, true, 15_000));
+        assert_eq!(
+            shaper.in_flight_count(),
+            1,
+            "ep-1 enqueue_light_on_off must not cancel in-flight ep-2 CLUSTER_ON_OFF unicast"
+        );
+
+        // 2. coalesce_polarity groupcast preserves ep-2 in-flight (0x6001) and queued (0x6001 ep3, 0x6002 ep2) unicasts.
+        let zcl_ep2_c = build_zcl_on_off(3, OnOffCmd::Off);
+        shaper.enqueue_unicast(0x6002, 2, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl_ep2_c);
+        assert!(shaper.enqueue_light_on_off(0x6002, true, 15_000));
+
+        let gc_and_tx = shaper.tick(120_000);
+        assert!(gc_and_tx.contains(&ScheduledTx::GroupcastOnOff {
+            group_id: 0x1020,
+            on: true,
+        }));
+        assert_eq!(
+            shaper.in_flight_count(),
+            1 + gc_and_tx
+                .iter()
+                .filter(|tx| matches!(tx, ScheduledTx::Unicast(_)))
+                .count(),
+            "coalesce_polarity groupcast must preserve in-flight ep-2 unicast"
+        );
+
+        // Drain remaining queued non-ep1 unicasts and verify both (0x6001, ep3) and (0x6002, ep2) were sent.
+        let mut non_ep1_dsts = Vec::new();
+        for tx in gc_and_tx {
+            if let ScheduledTx::Unicast(u) = tx {
+                if u.dst_ep != 1 {
+                    non_ep1_dsts.push((u.dst_addr, u.dst_ep));
+                }
+            }
+        }
+        for step in 1..=5 {
+            for tx in shaper.tick(120_000 + step * 50_000) {
+                if let ScheduledTx::Unicast(u) = tx {
+                    if u.dst_ep != 1 {
+                        non_ep1_dsts.push((u.dst_addr, u.dst_ep));
+                    }
+                }
+            }
+        }
+        non_ep1_dsts.sort_unstable();
+        assert_eq!(
+            non_ep1_dsts,
+            vec![(0x6001, 3), (0x6002, 2)],
+            "coalesce_polarity must preserve queued non-ep1 CLUSTER_ON_OFF unicasts"
+        );
+
+        // 3. group_safe_two_pointer ignores non-ep1 CLUSTER_ON_OFF unicasts (queued & in-flight) on
+        //    non-targeted members that are freshly confirmed in target_on state.
+        let mut shaper2 = StormShaper::new(StormShaperConfig::default());
+        shaper2.register_group(0x1021, [0x6011, 0x6012, 0x6013]);
+        shaper2.confirm_light_state(0x6013, true, 100_000);
+
+        // Put one ep-2 unicast in-flight (with last_tx_us >= updated_at_us) and one ep-3 unicast queued for 0x6013.
+        shaper2.enqueue_unicast(
+            0x6013,
+            2,
+            1,
+            CLUSTER_ON_OFF,
+            PROFILE_HA,
+            build_zcl_on_off(4, OnOffCmd::Off),
+        );
+        let in_flight_ep2 = shaper2.tick(110_000);
+        assert_eq!(in_flight_ep2.len(), 1);
+        shaper2.enqueue_unicast(
+            0x6013,
+            3,
+            1,
+            CLUSTER_ON_OFF,
+            PROFILE_HA,
+            build_zcl_on_off(5, OnOffCmd::On),
+        );
+
+        assert!(shaper2.enqueue_light_on_off(0x6011, true, 120_000));
+        assert!(shaper2.enqueue_light_on_off(0x6012, true, 120_000));
+        let out = shaper2.tick(220_000);
+        assert!(
+            out.contains(&ScheduledTx::GroupcastOnOff {
+                group_id: 0x1021,
+                on: true,
+            }),
+            "group_safe_two_pointer must not be blocked by ep-2 CLUSTER_ON_OFF unicasts on 0x6013: {out:?}"
+        );
+    }
+
+    #[test]
+    fn loop12_zdo_device_annce_ffd_frees_end_device_children_slot() {
+        let mut cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        cfg.max_end_device_children = 1;
+        let mut host = ZigbeeHost::new(cfg);
+        host.permit_join(60, 1_000);
+
+        let dev1_ieee = 0x0015_8D00_CC01_0001u64;
+        let dev2_ieee = 0x0015_8D00_CC02_0002u64;
+
+        let build_rfd_assoc_req = |src_ieee: u64| -> Vec<u8> {
+            let payload = [MAC_CMD_ASSOCIATION_REQUEST, 0b1000_0000]; // RFD
+            let builder = FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::MacCommand,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: false,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2003,
+                    src_addr_mode: AddrMode::Extended,
+                },
+                seq_num: Some(1),
+                dst_pan_id: Some(0x1A62),
+                dst_addr: Addr::Short(COORDINATOR_SHORT_ADDR),
+                src_pan_id: Some(0xFFFF),
+                src_addr: Addr::Extended(src_ieee),
+                aux_security: None,
+                header_ies: &[],
+                payload: &payload,
+            };
+            let mut psdu = [0u8; MAX_PSDU_LEN];
+            let psdu_len = build_frame(&builder, &mut psdu).unwrap();
+            let sp = SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &psdu[..psdu_len],
+            };
+            let mut raw = vec![0u8; psdu_len + 16];
+            let sp_len = encode_spinel_frame(&sp, &mut raw).unwrap();
+            raw.truncate(sp_len);
+            raw
+        };
+
+        // 1. dev1 associates as RFD -> occupies the single end_device_children slot.
+        let dev1_short = match host
+            .handle_spinel_rx(&build_rfd_assoc_req(dev1_ieee), 2_000)
+            .unwrap()
+        {
+            HostEvent::AssociationResponded {
+                assigned_short,
+                status: MAC_ASSOC_STATUS_SUCCESS,
+                ..
+            } => assigned_short,
+            other => panic!("expected dev1 assoc success, got {other:?}"),
+        };
+
+        // 2. dev2 is rejected while dev1 occupies the slot.
+        assert_eq!(
+            host.handle_spinel_rx(&build_rfd_assoc_req(dev2_ieee), 2_100)
+                .unwrap(),
+            HostEvent::AssociationResponded {
+                device_ieee: dev2_ieee,
+                assigned_short: 0xFFFF,
+                status: MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
+            }
+        );
+
+        // 3. dev1 sends ZDO Device_annce with FFD capability bit (0x02) -> frees end_device_children slot.
+        let mut aps_buf = [0u8; 32];
+        let hdr_len = ApsHeader::zdo(ApsDeliveryMode::Broadcast, ZDO_DEVICE_ANNCE, 1, false)
+            .try_encode_into(&mut aps_buf)
+            .unwrap();
+        let annce = DeviceAnnce {
+            tsn: 1,
+            nwk_addr: dev1_short,
+            ieee_addr: dev1_ieee,
+            capability: 0b0000_0010, // FFD / Router
+        }
+        .encode();
+        aps_buf[hdr_len..hdr_len + annce.len()].copy_from_slice(&annce);
+        let annce_rx = wrap_device_spinel_data(
+            0x1A62,
+            dev1_short,
+            dev1_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Data,
+            &aps_buf[..hdr_len + annce.len()],
+        );
+        assert!(matches!(
+            host.handle_spinel_rx(&annce_rx, 2_200).unwrap(),
+            HostEvent::DeviceAnnounced(a) if a.ieee_addr == dev1_ieee && a.is_ffd()
+        ));
+
+        // 4. Now dev2 can associate directly!
+        assert!(matches!(
+            host.handle_spinel_rx(&build_rfd_assoc_req(dev2_ieee), 2_300)
+                .unwrap(),
+            HostEvent::AssociationResponded {
+                device_ieee,
+                status: MAC_ASSOC_STATUS_SUCCESS,
+                ..
+            } if device_ieee == dev2_ieee
+        ));
     }
 }

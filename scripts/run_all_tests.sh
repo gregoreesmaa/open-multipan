@@ -55,10 +55,11 @@ run_gate() {
     echo "[GATE] ${label}"
     echo "================================================================"
     local rc=0
-    if "$@"; then
-        rc=0
-    else
-        rc=$?
+    set +e
+    ( set -euo pipefail; "$@" )
+    rc=$?
+    set -e
+    if [[ "$rc" -ne 0 ]]; then
         OVERALL_RC=1
     fi
     local elapsed=$((SECONDS - start_ts))
@@ -75,6 +76,7 @@ tier1_rust() {
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
     cargo check -p ieee802154-core -p esp32s3-bridge -p multipan-rcp --no-default-features
+    cargo test --workspace
     cargo test --workspace --all-features
     cargo test -p ieee802154-core --features small-crc
     cargo run --release -p virtual-rf-sim
@@ -174,7 +176,7 @@ run_gate "Tier 1: Rust Workspace, no_std, small-crc & Sim" tier1_rust
 if [[ "${RUN_TIER2_C99}" -eq 1 ]]; then
     run_gate "Tier 2: C99 RAIL Shim (12) + ESP32-S3 Mux (16) + ABI" tier2_c99_host
 fi
-run_gate "Tier 3: Z2M JS (18), Canary Py (21), Backups (6), Hygiene" tier3_tooling
+run_gate "Tier 3: Z2M JS (20), Canary Py (21), Backups (6), Hygiene" tier3_tooling
 if [[ "${RUN_TIER4_FIRMWARE}" -eq 1 ]]; then
     run_gate "Tier 4: Real Hardware .gbl + ESP32-S3 .bin + ELF Gates" tier4_firmware
 fi

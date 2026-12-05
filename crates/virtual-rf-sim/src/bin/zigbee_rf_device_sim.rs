@@ -28,9 +28,9 @@ use ieee802154_core::frame::{
 };
 use zigbee_host::aps_zcl::{
     build_aps_ack, build_zcl_read_attributes_response, parse_zcl_add_group,
-    parse_zcl_move_to_level_with_on_off, parse_zcl_on_off, parse_zcl_read_attributes,
+    parse_zcl_move_to_level_with_on_off, parse_zcl_on_off, parse_zcl_read_attributes, ApsFrameType,
     ReadAttributeStatusRecord, ZclFrameType, ZclHeader, ZclValue, CLUSTER_GROUPS,
-    CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, ZCL_ATTR_ON_OFF, ZCL_STATUS_SUCCESS,
+    CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, PROFILE_HA, ZCL_ATTR_ON_OFF, ZCL_STATUS_SUCCESS,
 };
 use zigbee_host::{
     decrypt_nwk_frame_with_cipher, encrypt_nwk_frame_with_cipher, ApsDeliveryMode, ApsHeader,
@@ -583,7 +583,10 @@ impl VirtualZigbeeBulb {
         let Some(ref aux) = nwk.aux_sec else {
             return (tx_frames, events);
         };
-        let sender_key = aux.source_ieee.unwrap_or(u64::from(nwk.header.src_addr));
+        let sender_key = aux
+            .source_ieee
+            .or(nwk.header.src_ieee)
+            .unwrap_or(u64::from(nwk.header.src_addr));
         if self
             .last_rx_fc
             .get(&sender_key)
@@ -669,63 +672,50 @@ impl VirtualZigbeeBulb {
         let reply_dst = nwk.header.src_addr;
         let zcl_bytes = &nwk.payload[aps_len..];
 
-        // 5. Execute ZCL cluster handlers (OnOff, LevelControl, Groups).
+        // 5. Execute ZCL cluster handlers (OnOff, LevelControl, Groups) only for HA APS Data frames.
         let mut read_attr_rsp: Option<(u16, Vec<u8>)> = None;
 
-        match aps.cluster_id {
-            Some(CLUSTER_ON_OFF) => {
-                if let Ok((_zcl_hdr, cmd)) = parse_zcl_on_off(zcl_bytes) {
-                    match cmd {
-                        OnOffCmd::Off => self.on = false,
-                        OnOffCmd::On => self.on = true,
-                        OnOffCmd::Toggle => self.on = !self.on,
-                    }
-                    events.push(format!(
-                        "ZIGBEE_SIM_ONOFF state={} short_addr=0x{:04X} src=0x{:04X} mode={}",
-                        self.state_str(),
-                        self.short_addr,
-                        reply_dst,
-                        mode_str
-                    ));
-                } else if let Ok((zcl_hdr, attr_ids)) = parse_zcl_read_attributes(zcl_bytes) {
-                    if attr_ids.contains(&ZCL_ATTR_ON_OFF) {
-                        let rsp = build_zcl_read_attributes_response(
-                            zcl_hdr.tsn,
-                            &[ReadAttributeStatusRecord {
-                                attr_id: ZCL_ATTR_ON_OFF,
-                                status: ZCL_STATUS_SUCCESS,
-                                value: Some(ZclValue::Bool(self.on)),
-                            }],
-                        );
+        if aps.frame_type == ApsFrameType::Data && aps.profile_id == Some(PROFILE_HA) {
+            match aps.cluster_id {
+                Some(CLUSTER_ON_OFF) => {
+                    if let Ok((_zcl_hdr, cmd)) = parse_zcl_on_off(zcl_bytes) {
+                        match cmd {
+                            OnOffCmd::Off => self.on = false,
+                            OnOffCmd::On => self.on = true,
+                            OnOffCmd::Toggle => self.on = !self.on,
+                        }
                         events.push(format!(
-                            "ZIGBEE_SIM_READ_ATTR_RSP state={} attr=0x{:04X} tsn={} short_addr=0x{:04X}",
+                            "ZIGBEE_SIM_ONOFF state={} short_addr=0x{:04X} src=0x{:04X} mode={}",
                             self.state_str(),
-                            ZCL_ATTR_ON_OFF,
-                            zcl_hdr.tsn,
-                            self.short_addr
+                            self.short_addr,
+                            reply_dst,
+                            mode_str
                         ));
-                        read_attr_rsp = Some((CLUSTER_ON_OFF, rsp));
+                    } else if let Ok((zcl_hdr, attr_ids)) = parse_zcl_read_attributes(zcl_bytes) {
+                        if attr_ids.contains(&ZCL_ATTR_ON_OFF) {
+                            let rsp = build_zcl_read_attributes_response(
+                                zcl_hdr.tsn,
+                                &[ReadAttributeStatusRecord {
+                                    attr_id: ZCL_ATTR_ON_OFF,
+                                    status: ZCL_STATUS_SUCCESS,
+                                    value: Some(ZclValue::Bool(self.on)),
+                                }],
+                            );
+                            events.push(format!(
+                                "ZIGBEE_SIM_READ_ATTR_RSP state={} attr=0x{:04X} tsn={} short_addr=0x{:04X}",
+                                self.state_str(),
+                                ZCL_ATTR_ON_OFF,
+                                zcl_hdr.tsn,
+                                self.short_addr
+                            ));
+                            read_attr_rsp = Some((CLUSTER_ON_OFF, rsp));
+                        }
                     }
                 }
-            }
-            Some(CLUSTER_LEVEL_CONTROL) => {
-                if let Ok((_zcl_hdr, cmd)) = parse_zcl_move_to_level_with_on_off(zcl_bytes) {
-                    self.level = cmd.level;
-                    self.on = cmd.level > 0;
-                    events.push(format!(
-                        "ZIGBEE_SIM_LEVEL level={} state={} short_addr=0x{:04X} src=0x{:04X} mode={}",
-                        self.level,
-                        self.state_str(),
-                        self.short_addr,
-                        reply_dst,
-                        mode_str
-                    ));
-                } else if let Ok((zcl_hdr, pos)) = ZclHeader::parse(zcl_bytes) {
-                    if zcl_hdr.frame_type == ZclFrameType::ClusterSpecific
-                        && zcl_hdr.cmd_id == ZCL_CMD_MOVE_TO_LEVEL
-                        && zcl_bytes.len() >= pos + 3
-                    {
-                        self.level = zcl_bytes[pos];
+                Some(CLUSTER_LEVEL_CONTROL) => {
+                    if let Ok((_zcl_hdr, cmd)) = parse_zcl_move_to_level_with_on_off(zcl_bytes) {
+                        self.level = cmd.level;
+                        self.on = cmd.level > 0;
                         events.push(format!(
                             "ZIGBEE_SIM_LEVEL level={} state={} short_addr=0x{:04X} src=0x{:04X} mode={}",
                             self.level,
@@ -734,43 +724,58 @@ impl VirtualZigbeeBulb {
                             reply_dst,
                             mode_str
                         ));
-                    } else if let Ok((hdr, attr_ids)) = parse_zcl_read_attributes(zcl_bytes) {
-                        if attr_ids.contains(&ZCL_ATTR_CURRENT_LEVEL) {
-                            let rsp = build_zcl_read_attributes_response(
-                                hdr.tsn,
-                                &[ReadAttributeStatusRecord {
-                                    attr_id: ZCL_ATTR_CURRENT_LEVEL,
-                                    status: ZCL_STATUS_SUCCESS,
-                                    value: Some(ZclValue::Uint8(self.level)),
-                                }],
-                            );
+                    } else if let Ok((zcl_hdr, pos)) = ZclHeader::parse(zcl_bytes) {
+                        if zcl_hdr.frame_type == ZclFrameType::ClusterSpecific
+                            && zcl_hdr.cmd_id == ZCL_CMD_MOVE_TO_LEVEL
+                            && zcl_bytes.len() >= pos + 3
+                        {
+                            self.level = zcl_bytes[pos];
                             events.push(format!(
-                                "ZIGBEE_SIM_READ_ATTR_RSP state={} level={} attr=0x{:04X} tsn={} short_addr=0x{:04X}",
-                                self.state_str(),
+                                "ZIGBEE_SIM_LEVEL level={} state={} short_addr=0x{:04X} src=0x{:04X} mode={}",
                                 self.level,
-                                ZCL_ATTR_CURRENT_LEVEL,
-                                hdr.tsn,
-                                self.short_addr
+                                self.state_str(),
+                                self.short_addr,
+                                reply_dst,
+                                mode_str
                             ));
-                            read_attr_rsp = Some((CLUSTER_LEVEL_CONTROL, rsp));
+                        } else if let Ok((hdr, attr_ids)) = parse_zcl_read_attributes(zcl_bytes) {
+                            if attr_ids.contains(&ZCL_ATTR_CURRENT_LEVEL) {
+                                let rsp = build_zcl_read_attributes_response(
+                                    hdr.tsn,
+                                    &[ReadAttributeStatusRecord {
+                                        attr_id: ZCL_ATTR_CURRENT_LEVEL,
+                                        status: ZCL_STATUS_SUCCESS,
+                                        value: Some(ZclValue::Uint8(self.level)),
+                                    }],
+                                );
+                                events.push(format!(
+                                    "ZIGBEE_SIM_READ_ATTR_RSP state={} level={} attr=0x{:04X} tsn={} short_addr=0x{:04X}",
+                                    self.state_str(),
+                                    self.level,
+                                    ZCL_ATTR_CURRENT_LEVEL,
+                                    hdr.tsn,
+                                    self.short_addr
+                                ));
+                                read_attr_rsp = Some((CLUSTER_LEVEL_CONTROL, rsp));
+                            }
                         }
                     }
                 }
-            }
-            Some(CLUSTER_GROUPS) => {
-                if let Ok((_zcl_hdr, cmd)) = parse_zcl_add_group(zcl_bytes) {
-                    self.groups.insert(cmd.group_id);
-                    events.push(format!(
-                        "ZIGBEE_SIM_GROUP_ADD group=0x{:04X} name={:?} short_addr=0x{:04X}",
-                        cmd.group_id, cmd.group_name, self.short_addr
-                    ));
+                Some(CLUSTER_GROUPS) => {
+                    if let Ok((_zcl_hdr, cmd)) = parse_zcl_add_group(zcl_bytes) {
+                        self.groups.insert(cmd.group_id);
+                        events.push(format!(
+                            "ZIGBEE_SIM_GROUP_ADD group=0x{:04X} name={:?} short_addr=0x{:04X}",
+                            cmd.group_id, cmd.group_name, self.short_addr
+                        ));
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
 
-        // 6. Send encrypted APS ACK when requested on unicast frames.
-        if is_unicast && aps.ack_request {
+        // 6. Send encrypted APS ACK when requested on unicast non-ACK frames.
+        if is_unicast && aps.frame_type != ApsFrameType::Ack && aps.ack_request {
             let aps_ack_bytes = build_aps_ack(&aps);
             if let Some(frame) = self.build_encrypted_mac_reply(reply_dst, &aps_ack_bytes) {
                 tx_frames.push(frame);
@@ -858,8 +863,9 @@ mod tests {
     use std::net::TcpListener;
     use zigbee_host::aps_zcl::{
         build_zcl_add_group, build_zcl_move_to_level_with_on_off, build_zcl_on_off,
-        build_zcl_read_attributes, parse_zcl_read_attributes_response, ApsFrameType,
+        build_zcl_read_attributes, parse_zcl_read_attributes_response, PROFILE_ZDO,
     };
+    use zigbee_host::nwk::ZigbeeKeyType;
 
     const COORD_IEEE: u64 = 0x0012_4B00_0002_0001;
 
@@ -1382,5 +1388,232 @@ mod tests {
         assert_eq!(out[0].channel, 15);
         assert_eq!(out[0].rssi, -55);
         assert_eq!(out[0].as_slice(), &psdu);
+    }
+
+    #[test]
+    fn test_compact_aux_sec_replay_rejected() {
+        let cfg = test_config();
+        let mut bulb = VirtualZigbeeBulb::new(&cfg);
+        let aes = Aes128::new(&cfg.nwk_key);
+        assert!(bulb.on);
+
+        // 1. Legitimate standard frame (aux.source_ieee = Some(COORD_IEEE)) at FC=500 turns bulb OFF.
+        let zcl_off = build_zcl_on_off(0x01, OnOffCmd::Off);
+        let first_psdu = build_coord_unicast_zcl(
+            cfg.pan_id,
+            cfg.short_addr,
+            CLUSTER_ON_OFF,
+            0x60,
+            0x20,
+            500,
+            0x30,
+            true,
+            &zcl_off,
+            &cfg.nwk_key,
+        );
+        let (_replies1, _events1) = bulb.handle_rx_psdu(&first_psdu);
+        assert!(!bulb.on, "initial standard frame must turn bulb OFF");
+
+        // Helper to build a compact-AuxSec frame (`aux.source_ieee = None`, `nwk.header.src_ieee = Some(COORD_IEEE)`).
+        let build_compact_aux = |mac_seq: u8, nwk_seq: u8, nwk_fc: u32, cmd: OnOffCmd| -> Vec<u8> {
+            let zcl = build_zcl_on_off(0x02, cmd);
+            let mut aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 0x31, true).encode();
+            aps.extend_from_slice(&zcl);
+
+            let mut frame_ctrl = NwkFrameControl::data_secured();
+            frame_ctrl.src_ieee = true;
+            let nwk_hdr = NwkHeader {
+                frame_ctrl,
+                dst_addr: cfg.short_addr,
+                src_addr: 0x0000,
+                radius: 10,
+                seq_num: nwk_seq,
+                dst_ieee: None,
+                src_ieee: Some(COORD_IEEE),
+                multicast_ctrl: None,
+                source_route: None,
+            };
+            let aux = NwkAuxSecHeader {
+                key_type: ZigbeeKeyType::NetworkKey,
+                extended_nonce: false,
+                frame_counter: nwk_fc,
+                source_ieee: None,
+                key_seq_num: Some(0),
+            };
+            let enc_nwk =
+                encrypt_nwk_frame_with_cipher(&nwk_hdr, &aux, &aps, &aes).expect("compact nwk enc");
+            let mac_fb = FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::Data,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2003,
+                    src_addr_mode: AddrMode::Short,
+                },
+                seq_num: Some(mac_seq),
+                dst_pan_id: Some(cfg.pan_id),
+                dst_addr: Addr::Short(cfg.short_addr),
+                src_pan_id: None,
+                src_addr: Addr::Short(0x0000),
+                aux_security: None,
+                header_ies: &[],
+                payload: &enc_nwk,
+            };
+            let mut psdu = [0u8; MAX_PSDU_LEN];
+            let n = build_frame(&mac_fb, &mut psdu).expect("mac build");
+            psdu[..n].to_vec()
+        };
+
+        // 2. Compact-AuxSec replay at FC=500 must be rejected under COORD_IEEE anti-replay key.
+        let replay_psdu = build_compact_aux(0x61, 0x21, 500, OnOffCmd::On);
+        let (replay_tx, replay_ev) = bulb.handle_rx_psdu(&replay_psdu);
+        assert!(
+            !bulb.on,
+            "compact-AuxSec replay with FC=500 must be rejected and not mutate bulb state"
+        );
+        assert_eq!(
+            replay_tx.len(),
+            1,
+            "replayed frame should emit only MAC Imm-Ack, no APS ACK"
+        );
+        assert_eq!(replay_tx[0].len(), 5);
+        assert!(replay_ev.is_empty());
+
+        // 3. Fresh compact-AuxSec frame at FC=501 is accepted and turns bulb ON,
+        //    then replaying FC=501 is rejected.
+        let fresh_psdu = build_compact_aux(0x62, 0x22, 501, OnOffCmd::On);
+        let (fresh_tx, fresh_ev) = bulb.handle_rx_psdu(&fresh_psdu);
+        assert!(bulb.on, "fresh compact-AuxSec frame at FC=501 must succeed");
+        assert_eq!(fresh_tx.len(), 2, "expected Imm-Ack + APS ACK");
+        assert!(fresh_ev
+            .iter()
+            .any(|e| e.contains("ZIGBEE_SIM_ONOFF state=ON")));
+
+        let replay2_psdu = build_compact_aux(0x63, 0x23, 501, OnOffCmd::Off);
+        let (replay2_tx, replay2_ev) = bulb.handle_rx_psdu(&replay2_psdu);
+        assert!(bulb.on, "replayed compact-AuxSec FC=501 must be rejected");
+        assert_eq!(replay2_tx.len(), 1);
+        assert!(replay2_ev.is_empty());
+    }
+
+    #[test]
+    fn test_zdo_match_desc_req_and_aps_ack_do_not_mutate_on_off() {
+        let cfg = test_config();
+        let mut bulb = VirtualZigbeeBulb::new(&cfg);
+        let aes = Aes128::new(&cfg.nwk_key);
+        assert!(bulb.on);
+
+        let wrap_aps_in_mac =
+            |aps_bytes: &[u8], mac_seq: u8, nwk_seq: u8, nwk_fc: u32| -> Vec<u8> {
+                let nwk_hdr = NwkHeader {
+                    frame_ctrl: NwkFrameControl::data_secured(),
+                    dst_addr: cfg.short_addr,
+                    src_addr: 0x0000,
+                    radius: 10,
+                    seq_num: nwk_seq,
+                    dst_ieee: None,
+                    src_ieee: None,
+                    multicast_ctrl: None,
+                    source_route: None,
+                };
+                let aux = NwkAuxSecHeader::network_key(nwk_fc, COORD_IEEE, 0);
+                let enc_nwk = encrypt_nwk_frame_with_cipher(&nwk_hdr, &aux, aps_bytes, &aes)
+                    .expect("nwk enc");
+                let mac_fb = FrameBuilder {
+                    fcf: FrameControl {
+                        frame_type: FrameType::Data,
+                        security_enabled: false,
+                        frame_pending: false,
+                        ack_request: true,
+                        pan_id_compression: true,
+                        seq_num_suppression: false,
+                        ie_present: false,
+                        dst_addr_mode: AddrMode::Short,
+                        frame_version: FrameVersion::Ieee2003,
+                        src_addr_mode: AddrMode::Short,
+                    },
+                    seq_num: Some(mac_seq),
+                    dst_pan_id: Some(cfg.pan_id),
+                    dst_addr: Addr::Short(cfg.short_addr),
+                    src_pan_id: None,
+                    src_addr: Addr::Short(0x0000),
+                    aux_security: None,
+                    header_ies: &[],
+                    payload: &enc_nwk,
+                };
+                let mut psdu = [0u8; MAX_PSDU_LEN];
+                let n = build_frame(&mac_fb, &mut psdu).expect("mac build");
+                psdu[..n].to_vec()
+            };
+
+        // 1. ZDO MatchDescReq (profile_id = PROFILE_ZDO = 0x0000, cluster_id = 0x0006 == CLUSTER_ON_OFF)
+        //    carrying bytes that would decode as ZCL OnOff::Off if dispatched to HA ZCL.
+        let zdo_hdr = ApsHeader {
+            frame_type: ApsFrameType::Data,
+            delivery_mode: ApsDeliveryMode::Unicast,
+            ack_format: false,
+            security: false,
+            ack_request: true,
+            extended_header: false,
+            dst_endpoint: Some(0),
+            group_id: None,
+            cluster_id: Some(CLUSTER_ON_OFF), // 0x0006 == ZDO Match_Desc_req
+            profile_id: Some(PROFILE_ZDO),
+            src_endpoint: Some(0),
+            aps_counter: 0x41,
+        };
+        let mut zdo_aps = zdo_hdr.encode();
+        zdo_aps.extend_from_slice(&build_zcl_on_off(0x11, OnOffCmd::Off));
+        let zdo_psdu = wrap_aps_in_mac(&zdo_aps, 0x70, 0x30, 600);
+
+        let (zdo_tx, zdo_ev) = bulb.handle_rx_psdu(&zdo_psdu);
+        assert!(
+            bulb.on,
+            "ZDO MatchDescReq (profile 0x0000, cluster 0x0006) must NOT mutate bulb on state"
+        );
+        assert!(
+            zdo_ev.is_empty(),
+            "ZDO MatchDescReq must not emit ZCL events, got {zdo_ev:?}"
+        );
+        assert_eq!(
+            zdo_tx.len(),
+            2,
+            "unicast ZDO Data with ack_request=true should still emit Imm-Ack + APS ACK"
+        );
+
+        // 2. APS ACK frame with ack_request=true and HA profile / CLUSTER_ON_OFF must NOT
+        //    mutate bulb state AND must NOT generate a nested APS ACK.
+        let aps_ack_hdr = ApsHeader {
+            frame_type: ApsFrameType::Ack,
+            delivery_mode: ApsDeliveryMode::Unicast,
+            ack_format: false,
+            security: false,
+            ack_request: true,
+            extended_header: false,
+            dst_endpoint: Some(1),
+            group_id: None,
+            cluster_id: Some(CLUSTER_ON_OFF),
+            profile_id: Some(PROFILE_HA),
+            src_endpoint: Some(1),
+            aps_counter: 0x42,
+        };
+        let mut ack_aps = aps_ack_hdr.encode();
+        ack_aps.extend_from_slice(&build_zcl_on_off(0x12, OnOffCmd::Off));
+        let ack_psdu = wrap_aps_in_mac(&ack_aps, 0x71, 0x31, 601);
+
+        let (ack_tx, ack_ev) = bulb.handle_rx_psdu(&ack_psdu);
+        assert!(bulb.on, "APS ACK frame must NOT mutate bulb on state");
+        assert!(ack_ev.is_empty());
+        assert_eq!(
+            ack_tx.len(),
+            1,
+            "APS ACK must NOT trigger an APS ACK reply (only 5-byte MAC Imm-Ack)"
+        );
+        assert_eq!(ack_tx[0].len(), 5);
     }
 }

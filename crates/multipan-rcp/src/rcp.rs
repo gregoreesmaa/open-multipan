@@ -135,6 +135,9 @@ pub const fn next_mac_key_id(key_id: u8) -> u8 {
 
 /// Extracts `(SecurityLevel, Option<key_index>)` from an IEEE 802.15.4 Auxiliary Security
 /// Header starting at `bytes[header_len..]` when enough bytes are available.
+///
+/// Restricted to Key ID Mode 1 (`KeyIdentifier::KeyIndex(k)`); returns `None` for key_id on
+/// Modes 0, 2, and 3.
 #[inline]
 fn extract_incoming_aux_sec(
     bytes: &[u8],
@@ -147,13 +150,11 @@ fn extract_incoming_aux_sec(
     let sec_level = SecurityLevel::from_u8(sec_ctrl & 0x07);
     let fc_len = if (sec_ctrl & 0x20) != 0 { 0 } else { 4 };
     let key_id_mode = (sec_ctrl >> 3) & 0x03;
-    let key_idx_offset = match key_id_mode {
-        1 => Some(header_len + 1 + fc_len),
-        2 => Some(header_len + 1 + fc_len + 4),
-        3 => Some(header_len + 1 + fc_len + 8),
-        _ => None,
+    let key_id = if key_id_mode == 1 {
+        bytes.get(header_len + 1 + fc_len).copied()
+    } else {
+        None
     };
-    let key_id = key_idx_offset.and_then(|off| bytes.get(off).copied());
     (sec_level, key_id)
 }
 
@@ -335,7 +336,7 @@ impl PanConfig {
             return true;
         }
         match src_addr {
-            Addr::Short(s) => s != 0xFFFF && s == self.csl_peer_short_addr,
+            Addr::Short(s) => s != 0xFFFF && s != 0xFFFE && s == self.csl_peer_short_addr,
             Addr::Extended(e) => e != 0 && e == self.csl_peer_ext_addr,
             Addr::None => false,
         }
@@ -574,6 +575,7 @@ pub struct PendingAckPlan {
     pub ack_len: u8,
     pub ack_tx_time_us: Option<u64>,
     pub csl_phase: Option<u16>,
+    pub csl_period: Option<u16>,
 }
 
 impl PendingAckPlan {
@@ -592,6 +594,7 @@ impl PendingAckPlan {
         ack_len: 0,
         ack_tx_time_us: None,
         csl_phase: None,
+        csl_period: None,
     };
 
     /// Returns the pre-built ACK frame bytes (including trailing 2-byte FCS).
@@ -896,8 +899,14 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     }
 
     /// Returns a mutable [`PanConfig`] for `iid` (`Thread` or `Zigbee`).
+    ///
+    /// Invalidates any pending `BCMATCH` ACK plan for `iid` so mutations cannot leave a
+    /// stale pre-built ACK cached.
     #[inline]
     pub fn pan_config_mut(&mut self, iid: Iid) -> Option<&mut PanConfig> {
+        if self.pending_ack_valid && self.pending_ack.iid == iid {
+            self.clear_pending_ack();
+        }
         match iid {
             Iid::Thread => Some(&mut self.pans[0]),
             Iid::Zigbee => Some(&mut self.pans[1]),
@@ -1021,8 +1030,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     }
 
     /// Returns a mutable reference to the O(1) source-match table.
+    ///
+    /// Invalidates any pending `BCMATCH` ACK plan so FPB changes take effect immediately.
     #[inline]
     pub fn src_match_mut(&mut self) -> &mut SourceMatchTable<256> {
+        self.clear_pending_ack();
         &mut self.src_match
     }
 
@@ -1125,6 +1137,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             &prefix,
             incoming_sec_level,
             incoming_key_id,
+            true,
             rx_start_us,
             expected_rx_end_us,
         ) {
@@ -1179,7 +1192,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 let (body_sec_level, body_key_id) = extract_incoming_aux_sec(body, hdr_len);
                 body_sec_level.is_some()
                     && body_sec_level == plan.sec_level
-                    && body_key_id.is_none_or(|k| plan.key_id == Some(k))
+                    && body_key_id.is_some_and(|k| k != 0 && plan.key_id == Some(k))
             } else {
                 true
             };
@@ -1273,8 +1286,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         let (iid, is_unicast) = matches[0].unwrap();
 
         if prefix.fcf.frame_type == FrameType::Ack {
+            let is_addrless_imm_ack =
+                prefix.dst_pan_id.is_none() && matches!(prefix.dst_addr, Addr::None);
             for entry in matches[..count].iter().flatten() {
-                if self.arbiter.active_tx_iid_at(rx_end_us) == Some(entry.0) {
+                let addressed_to_iid =
+                    entry.1 || (is_addrless_imm_ack && self.pans[(entry.0 as usize) & 1].enabled);
+                if addressed_to_iid && self.arbiter.active_tx_iid_at(rx_end_us) == Some(entry.0) {
                     self.arbiter.mark_tx_complete();
                 }
             }
@@ -1301,19 +1318,25 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 Iid::Zigbee => 1,
                 _ => 0,
             };
-            let actual_csl_phase = if prefix.fcf.frame_version == FrameVersion::Ieee2015
+            let (actual_csl_phase, actual_csl_period) = if prefix.fcf.frame_version
+                == FrameVersion::Ieee2015
                 && self.pans[idx].should_emit_csl_ie(prefix.src_addr)
             {
-                Some(compute_csl_phase(
-                    &self.pans[idx],
-                    tx_time.saturating_add(192),
-                ))
+                (
+                    Some(compute_csl_phase(
+                        &self.pans[idx],
+                        tx_time.saturating_add(192),
+                    )),
+                    Some(self.pans[idx].csl_period),
+                )
             } else {
-                None
+                (None, None)
             };
 
             let reuse_pending = self.pending_ack_valid && {
                 let p = &self.pending_ack;
+                let pan = &self.pans[idx];
+                let cache = &self.pending_hdr_cache;
                 p.iid == iid
                     && p.seq_num == prefix.seq_num
                     && p.src_addr == prefix.src_addr
@@ -1322,8 +1345,15 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     && (!p.is_enh_ack
                         || (p.sec_level == incoming_sec_level
                             && (!prefix.fcf.security_enabled
-                                || incoming_key_id.is_none_or(|k| p.key_id == Some(k)))))
+                                || incoming_key_id.is_some_and(|k| k != 0 && p.key_id == Some(k)))))
                     && p.csl_phase == actual_csl_phase
+                    && p.csl_period == actual_csl_period
+                    && pan.pan_id == cache.pan_id
+                    && pan.ext_addr == cache.ext_addr
+                    && pan.csl_period == cache.csl_period
+                    && pan.csl_phase_ref_us == cache.csl_phase_ref_us
+                    && pan.csl_peer_short_addr == cache.csl_peer_short_addr
+                    && pan.csl_peer_ext_addr == cache.csl_peer_ext_addr
             };
 
             if reuse_pending {
@@ -1371,6 +1401,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     &prefix,
                     incoming_sec_level,
                     incoming_key_id,
+                    false,
                     rx_end_us,
                     Some(rx_end_us),
                 ) {
@@ -1733,7 +1764,16 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 self.reply_prop(iid, tid, SpinelProp::PhyChanSupported, &PHY_CHANNELS_24GHZ)
             }
             SpinelProp::PhyChanPreferred => {
-                self.reply_prop(iid, tid, SpinelProp::PhyChanPreferred, &PHY_CHANNELS_24GHZ)
+                let sibling_active = match iid {
+                    Iid::Thread => self.pans[1].enabled && self.pans[1].phy_enabled,
+                    Iid::Zigbee => self.pans[0].enabled && self.pans[0].phy_enabled,
+                    _ => false,
+                };
+                if sibling_active {
+                    self.reply_prop(iid, tid, SpinelProp::PhyChanPreferred, &[self.channel])
+                } else {
+                    self.reply_prop(iid, tid, SpinelProp::PhyChanPreferred, &PHY_CHANNELS_24GHZ)
+                }
             }
             SpinelProp::PhyTxPower => {
                 self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[self.tx_power_dbm as u8])
@@ -1935,6 +1975,9 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 self.reply_prop(iid, tid, SpinelProp::PhyChan, &[self.channel])
             }
             SpinelProp::PhyTxPower => {
+                if self.pan_config(iid).is_none() {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
                 if payload.len() != 1 {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
@@ -1946,6 +1989,9 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 self.reply_prop(iid, tid, SpinelProp::PhyTxPower, &[self.tx_power_dbm as u8])
             }
             SpinelProp::PhyCcaThreshold => {
+                if self.pan_config(iid).is_none() {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
                 if payload.len() != 1 {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
@@ -1958,6 +2004,9 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 )
             }
             SpinelProp::PhyRegionCode => {
+                if self.pan_config(iid).is_none() {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
                 if payload.len() != 2 {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
@@ -2252,6 +2301,10 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
                 pan.csl_period = period_ten_symbols;
+                if period_ten_symbols == 0 {
+                    pan.csl_peer_short_addr = 0xFFFF;
+                    pan.csl_peer_ext_addr = 0;
+                }
                 if self.pending_ack_valid && self.pending_ack.iid == iid {
                     self.clear_pending_ack();
                 }
@@ -2546,6 +2599,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                             )
                         };
 
+                        if aux.sec_level != SecurityLevel::None
+                            && (aux.asn_in_nonce || aux.frame_counter.is_none())
+                        {
+                            return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                        }
+
                         let needs_key_id_stamp = !meta.is_header_updated
                             && matches!(aux.key_id, KeyIdentifier::KeyIndex(0));
                         let effective_key_id = if needs_key_id_stamp {
@@ -2674,9 +2733,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     stamped_fc,
                 ) {
                     Ok(()) => self.reply_status(iid, tid, SPINEL_STATUS_OK),
-                    Err(ArbiterError::EmptyFrame | ArbiterError::InvalidFrameLen) => {
-                        self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
-                    }
+                    Err(
+                        ArbiterError::EmptyFrame
+                        | ArbiterError::InvalidFrameLen
+                        | ArbiterError::UnsupportedIid,
+                    ) => self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT),
                     Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_NOMEM),
                 }
             }
@@ -2701,9 +2762,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     .enqueue_raw(iid, priority, frame, Some(tx_time_us), tid)
                 {
                     Ok(()) => self.reply_status(iid, tid, SPINEL_STATUS_OK),
-                    Err(ArbiterError::EmptyFrame | ArbiterError::InvalidFrameLen) => {
-                        self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT)
-                    }
+                    Err(
+                        ArbiterError::EmptyFrame
+                        | ArbiterError::InvalidFrameLen
+                        | ArbiterError::UnsupportedIid,
+                    ) => self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT),
                     Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_NOMEM),
                 }
             }
@@ -3039,6 +3102,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         prefix: &HeaderPrefix,
         incoming_sec_level: Option<SecurityLevel>,
         incoming_key_id: Option<u8>,
+        speculative_aux: bool,
         rx_start_us: u64,
         expected_rx_end_us: Option<u64>,
     ) -> bool {
@@ -3080,61 +3144,60 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 (None, None)
             };
 
-            let (security, sec_level, ack_key_id, cached_cipher, used_fc) =
-                if prefix.fcf.security_enabled {
-                    // Never silently downgrade a secured frame to an unsecured Enh-Ack.
-                    let (effective_key_id, key) = match incoming_key_id {
-                        Some(0) => return false,
-                        Some(k) => match self.pans[idx].key_for_id(k) {
-                            Some(key) => (k, key),
-                            None if self.pans[idx].security_key_prev.is_none()
-                                && self.pans[idx].security_key_next.is_none() =>
-                            {
-                                let Some(ref key) = self.pans[idx].security_key else {
-                                    return false;
-                                };
-                                (self.pans[idx].key_index, key)
-                            }
-                            None => return false,
-                        },
-                        None => {
-                            let Some(ref key) = self.pans[idx].security_key else {
-                                return false;
-                            };
-                            (self.pans[idx].key_index, key)
-                        }
-                    };
-                    let fc = self.pans[idx].frame_counter;
-                    if fc == u32::MAX {
-                        return false;
+            let (security, sec_level, ack_key_id, cached_cipher, used_fc) = if prefix
+                .fcf
+                .security_enabled
+            {
+                // Never silently downgrade a secured frame to an unsecured Enh-Ack.
+                if !speculative_aux && (incoming_sec_level.is_none() || incoming_key_id.is_none()) {
+                    return false;
+                }
+                let (effective_key_id, key) = match incoming_key_id {
+                    Some(0) => return false,
+                    Some(k) => {
+                        let Some(key) = self.pans[idx].key_for_id(k) else {
+                            return false;
+                        };
+                        (k, key)
                     }
-                    let level = incoming_sec_level.unwrap_or(SecurityLevel::EncMic32);
-                    if level.mic_len() == 0 {
-                        return false;
+                    None => {
+                        let Some(ref key) = self.pans[idx].security_key else {
+                            return false;
+                        };
+                        (self.pans[idx].key_index, key)
                     }
-                    let cached = self.cached_aes[idx]
-                        .as_ref()
-                        .filter(|c| c.matches_key(key))
-                        .map(|c| &c.cipher);
-                    (
-                        Some(EnhAckSecurity {
-                            key: *key,
-                            source_ext_addr: self.pans[idx].ext_addr,
-                            aux_security: AuxSecurityHeader {
-                                sec_level: level,
-                                key_id: KeyIdentifier::KeyIndex(effective_key_id),
-                                frame_counter: Some(fc),
-                                asn_in_nonce: false,
-                            },
-                        }),
-                        Some(level),
-                        Some(effective_key_id),
-                        cached,
-                        Some(fc),
-                    )
-                } else {
-                    (None, None, None, None, None)
                 };
+                let fc = self.pans[idx].frame_counter;
+                if fc == u32::MAX {
+                    return false;
+                }
+                let level = incoming_sec_level.unwrap_or(SecurityLevel::EncMic32);
+                if level.mic_len() == 0 {
+                    return false;
+                }
+                let cached = self.cached_aes[idx]
+                    .as_ref()
+                    .filter(|c| c.matches_key(key))
+                    .map(|c| &c.cipher);
+                (
+                    Some(EnhAckSecurity {
+                        key: *key,
+                        source_ext_addr: self.pans[idx].ext_addr,
+                        aux_security: AuxSecurityHeader {
+                            sec_level: level,
+                            key_id: KeyIdentifier::KeyIndex(effective_key_id),
+                            frame_counter: Some(fc),
+                            asn_in_nonce: false,
+                        },
+                    }),
+                    Some(level),
+                    Some(effective_key_id),
+                    cached,
+                    Some(fc),
+                )
+            } else {
+                (None, None, None, None, None)
+            };
 
             let mut params = EnhAckParams {
                 seq_num: prefix.seq_num,
@@ -3177,6 +3240,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     slot.ack_len = ack_len as u8;
                     slot.ack_tx_time_us = ack_tx_time_us;
                     slot.csl_phase = csl_phase;
+                    slot.csl_period = csl_ie.map(|ie| ie.csl_period);
                     self.pending_ack_valid = true;
                     true
                 }
@@ -3208,6 +3272,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             slot.ack_len = 5;
             slot.ack_tx_time_us = ack_tx_time_us;
             slot.csl_phase = None;
+            slot.csl_period = None;
             self.pending_ack_valid = true;
             true
         }

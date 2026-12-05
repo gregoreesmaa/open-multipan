@@ -370,17 +370,37 @@ pub struct AuxSecurityHeader {
 }
 
 impl AuxSecurityHeader {
-    /// Parse an Auxiliary Security Header from `bytes`, returning `(header, bytes_consumed)`.
+    /// Parse an Auxiliary Security Header from `bytes` using IEEE 802.15.4-2015 rules,
+    /// returning `(header, bytes_consumed)`.
     #[inline]
     pub fn parse(bytes: &[u8]) -> Result<(Self, usize), FrameError> {
+        Self::parse_for_version(bytes, FrameVersion::Ieee2015)
+    }
+
+    /// Parse an Auxiliary Security Header from `bytes` according to `frame_version`,
+    /// returning `(header, bytes_consumed)`.
+    ///
+    /// Per IEEE 802.15.4-2006 §7.6.2.1, bits 5-6 of Security Control (`fc_suppressed` and
+    /// `asn_in_nonce`) are reserved and ignored on [`FrameVersion::Ieee2006`] (always reading
+    /// the 4-byte frame counter). [`FrameVersion::Ieee2003`] has no Auxiliary Security Header
+    /// and is rejected with [`FrameError::InvalidSecurityHeader`].
+    #[inline]
+    pub fn parse_for_version(
+        bytes: &[u8],
+        frame_version: FrameVersion,
+    ) -> Result<(Self, usize), FrameError> {
+        if frame_version == FrameVersion::Ieee2003 {
+            return Err(FrameError::InvalidSecurityHeader);
+        }
         let Some((&sc, mut rem)) = bytes.split_first() else {
             return Err(FrameError::TooShort);
         };
         let sec_level =
             SecurityLevel::from_u8(sc & 0x07).ok_or(FrameError::InvalidSecurityHeader)?;
         let key_id_mode = KeyIdMode::from_u8((sc >> 3) & 0x03)?;
-        let fc_suppressed = (sc & (1 << 5)) != 0;
-        let asn_in_nonce = (sc & (1 << 6)) != 0;
+        let is_2015 = frame_version == FrameVersion::Ieee2015;
+        let fc_suppressed = is_2015 && (sc & (1 << 5)) != 0;
+        let asn_in_nonce = is_2015 && (sc & (1 << 6)) != 0;
 
         let frame_counter = if fc_suppressed {
             None
@@ -717,7 +737,11 @@ pub fn parse_frame_without_fcs_check(bytes: &[u8]) -> Result<ParsedFrame<'_>, Fr
     let mut pos = prefix.header_len;
 
     let aux_security = if prefix.fcf.security_enabled {
-        let (aux, consumed) = AuxSecurityHeader::parse(&body[pos..])?;
+        if prefix.fcf.frame_version == FrameVersion::Ieee2003 {
+            return Err(FrameError::InvalidSecurityHeader);
+        }
+        let (aux, consumed) =
+            AuxSecurityHeader::parse_for_version(&body[pos..], prefix.fcf.frame_version)?;
         pos += consumed;
         Some(aux)
     } else {
@@ -2051,7 +2075,7 @@ mod tests {
             let src_mode = modes[(rng.next_u64() as usize) % modes.len()];
             let pan_id_compression = rng.next_bool();
             let seq_num_suppression = version == FrameVersion::Ieee2015 && rng.next_bool();
-            let security_enabled = rng.next_bool();
+            let security_enabled = version != FrameVersion::Ieee2003 && rng.next_bool();
             let ie_present = version == FrameVersion::Ieee2015 && rng.next_bool();
 
             let fcf = FrameControl {
@@ -2093,16 +2117,16 @@ mod tests {
                         key_index: rng.next_u64() as u8,
                     },
                 };
-                let frame_counter = if rng.next_bool() {
-                    Some(rng.next_u64() as u32)
-                } else {
+                let frame_counter = if version == FrameVersion::Ieee2015 && rng.next_bool() {
                     None
+                } else {
+                    Some(rng.next_u64() as u32)
                 };
                 Some(AuxSecurityHeader {
                     sec_level,
                     key_id,
                     frame_counter,
-                    asn_in_nonce: rng.next_bool(),
+                    asn_in_nonce: version == FrameVersion::Ieee2015 && rng.next_bool(),
                 })
             } else {
                 None
@@ -2322,5 +2346,102 @@ mod tests {
         let custom_len = build_enh_ack_with_backend(&ok_params, Some(&backend), &mut out).unwrap();
         assert_eq!(custom_len, ref_len);
         assert_eq!(&out[..custom_len], &ref_out[..ref_len]);
+    }
+
+    #[test]
+    fn parse_frame_rejects_ieee2003_secured_frame() {
+        let fcf = FrameControl {
+            frame_type: FrameType::Data,
+            security_enabled: true,
+            frame_pending: false,
+            ack_request: false,
+            pan_id_compression: true,
+            seq_num_suppression: false,
+            ie_present: false,
+            dst_addr_mode: AddrMode::Short,
+            frame_version: FrameVersion::Ieee2003,
+            src_addr_mode: AddrMode::Short,
+        };
+        let mut frame = [0u8; 32];
+        let fcf_bytes = fcf.to_u16().to_le_bytes();
+        frame[0..2].copy_from_slice(&fcf_bytes);
+        frame[2] = 0x42; // seq
+        frame[3..5].copy_from_slice(&0x1234u16.to_le_bytes()); // dst PAN
+        frame[5..7].copy_from_slice(&0x0001u16.to_le_bytes()); // dst short
+        frame[7..9].copy_from_slice(&0x0002u16.to_le_bytes()); // src short
+                                                               // Fake AuxSec (EncMic32, KeyIndex(1), fc=1) + 4-byte MIC
+        frame[9] = (SecurityLevel::EncMic32 as u8) | ((KeyIdMode::KeyIndex as u8) << 3);
+        frame[10..14].copy_from_slice(&1u32.to_le_bytes());
+        frame[14] = 1;
+        let body_len = 15 + 4;
+        let fcs = crate::crc::ieee802154_fcs(&frame[..body_len]);
+        frame[body_len..body_len + 2].copy_from_slice(&fcs.to_le_bytes());
+        let total = body_len + 2;
+
+        assert_eq!(
+            parse_frame(&frame[..total]),
+            Err(FrameError::InvalidSecurityHeader)
+        );
+        assert_eq!(
+            parse_frame_without_fcs_check(&frame[..total]),
+            Err(FrameError::InvalidSecurityHeader)
+        );
+        assert_eq!(
+            AuxSecurityHeader::parse_for_version(&frame[9..15], FrameVersion::Ieee2003),
+            Err(FrameError::InvalidSecurityHeader)
+        );
+    }
+
+    #[test]
+    fn parse_frame_ieee2006_ignores_reserved_aux_sec_bits_5_and_6() {
+        let fcf = FrameControl {
+            frame_type: FrameType::Data,
+            security_enabled: true,
+            frame_pending: false,
+            ack_request: false,
+            pan_id_compression: true,
+            seq_num_suppression: false,
+            ie_present: false,
+            dst_addr_mode: AddrMode::Short,
+            frame_version: FrameVersion::Ieee2006,
+            src_addr_mode: AddrMode::Short,
+        };
+        let mut frame = [0u8; 32];
+        let fcf_bytes = fcf.to_u16().to_le_bytes();
+        frame[0..2].copy_from_slice(&fcf_bytes);
+        frame[2] = 0x55; // seq
+        frame[3..5].copy_from_slice(&0xBEEFu16.to_le_bytes()); // dst PAN
+        frame[5..7].copy_from_slice(&0x1111u16.to_le_bytes()); // dst short
+        frame[7..9].copy_from_slice(&0x2222u16.to_le_bytes()); // src short
+                                                               // Security Control with bits 5 (fc_suppressed) and 6 (asn_in_nonce) set — reserved in 2006!
+        let sc = (SecurityLevel::EncMic32 as u8)
+            | ((KeyIdMode::KeyIndex as u8) << 3)
+            | (1 << 5)
+            | (1 << 6);
+        frame[9] = sc;
+        frame[10..14].copy_from_slice(&0x0102_0304u32.to_le_bytes()); // 4-byte FC
+        frame[14] = 7; // key index
+        frame[15..17].copy_from_slice(&[0xAA, 0xBB]); // 2-byte payload
+        frame[17..21].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]); // 4-byte MIC
+        let body_len = 21;
+        let fcs = crate::crc::ieee802154_fcs(&frame[..body_len]);
+        frame[body_len..body_len + 2].copy_from_slice(&fcs.to_le_bytes());
+        let total = body_len + 2;
+
+        let parsed = parse_frame(&frame[..total]).unwrap();
+        let aux = parsed.aux_security.unwrap();
+        assert_eq!(aux.sec_level, SecurityLevel::EncMic32);
+        assert_eq!(aux.frame_counter, Some(0x0102_0304));
+        assert_eq!(aux.key_id, KeyIdentifier::KeyIndex(7));
+        assert!(!aux.asn_in_nonce);
+        assert_eq!(parsed.payload, &[0xAA, 0xBB]);
+        assert_eq!(parsed.mic, &[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        // Same AuxSec bytes parsed with 2015 rules would treat bit 5 as fc_suppressed and bit 6 as asn_in_nonce.
+        let (aux_2015, consumed_2015) =
+            AuxSecurityHeader::parse_for_version(&frame[9..15], FrameVersion::Ieee2015).unwrap();
+        assert_eq!(aux_2015.frame_counter, None);
+        assert!(aux_2015.asn_in_nonce);
+        assert_eq!(consumed_2015, 2);
     }
 }

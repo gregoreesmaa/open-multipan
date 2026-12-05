@@ -79,6 +79,7 @@ static const uint64_t MAGIC_CMDMODE_TRIGGER_TIMEOUT_MICROS = 5000000ULL;
 /* Atomic frame ringbuffer for UART TX (holds multiple max-size HDLC frames) */
 #define UART_TX_FRAME_RINGBUF_SIZE  4096
 #define BOOT_RAW_CHUNK_SIZE         512
+#define RX_SCRATCH_BUF_SIZE         256
 
 #define CFG_BAUD_RATE(b) (b)
 #define CFG_STOP_BITS(s) (((s)==2)?UART_STOP_BITS_2:(((s)==1)?UART_STOP_BITS_1_5:UART_STOP_BITS_1))
@@ -302,6 +303,9 @@ void tud_resume_cb(void)
 void tud_cdc_tx_complete_cb(const uint8_t itf)
 {
     ESP_LOGD(TAG, "USB CDC%u TX completed", (unsigned)itf);
+    if (!s_shutting_down && (itf < SPINEL_MUX_NUM_PORTS) && (s_usb_tx_handle[itf] != NULL)) {
+        xTaskNotifyGive(s_usb_tx_handle[itf]);
+    }
 }
 
 static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
@@ -388,48 +392,53 @@ static void tinyusb_cdc_rx_callback(int itf, cdcacm_event_t *event)
         return;
     }
 
-    static uint8_t rx_buf[USB_RX_BUF_SIZE];
+    static uint8_t rx_buf[RX_SCRATCH_BUF_SIZE];
     static uint8_t encoded_frame[SPINEL_HDLC_MAX_ENCODED];
 
-    size_t rx_size = 0;
-    esp_err_t ret = tinyusb_cdcacm_read((tinyusb_cdcacm_itf_t)itf, rx_buf, sizeof(rx_buf), &rx_size);
-    if ((ret != ESP_OK) || (rx_size == 0U)) {
-        return;
-    }
-
-    ESP_LOGD(TAG, "CDC%d RX (%u bytes)", itf, (unsigned)rx_size);
-    ESP_LOG_BUFFER_HEXDUMP(TAG, rx_buf, rx_size, ESP_LOG_VERBOSE);
-
-    /* CDC 0 owns command mode and MG24 Gecko Bootloader raw pass-through */
-    if (itf == TINYUSB_CDC_ACM_0) {
-        if (s_cmd_mode_enabled) {
-            handle_cmd_mode_rx(rx_buf, rx_size);
+    while (!s_shutting_down && (tud_cdc_n_available((uint8_t)itf) > 0U)) {
+        size_t rx_size = 0;
+        esp_err_t ret = tinyusb_cdcacm_read((tinyusb_cdcacm_itf_t)itf, rx_buf, sizeof(rx_buf), &rx_size);
+        if ((ret != ESP_OK) || (rx_size == 0U)) {
             return;
         }
-        if (s_in_boot) {
-            /* Raw XMODEM-CRC pass-through to MG24 bootloader */
-            size_t offset = 0U;
-            while (offset < rx_size) {
-                size_t chunk = MIN(rx_size - offset, (size_t)BOOT_RAW_CHUNK_SIZE);
-                uart_tx_enqueue_frame(rx_buf + offset, chunk);
-                offset += chunk;
+
+        ESP_LOGD(TAG, "CDC%d RX (%u bytes)", itf, (unsigned)rx_size);
+        ESP_LOG_BUFFER_HEXDUMP(TAG, rx_buf, rx_size, ESP_LOG_VERBOSE);
+
+        /* CDC 0 owns command mode and MG24 Gecko Bootloader raw pass-through */
+        if (itf == TINYUSB_CDC_ACM_0) {
+            if (s_cmd_mode_enabled) {
+                handle_cmd_mode_rx(rx_buf, rx_size);
+                if (!s_cmd_mode_enabled) {
+                    return;
+                }
+                continue;
             }
-            return;
+            if (s_in_boot) {
+                /* Raw XMODEM-CRC pass-through to MG24 bootloader */
+                size_t offset = 0U;
+                while (offset < rx_size) {
+                    size_t chunk = MIN(rx_size - offset, (size_t)BOOT_RAW_CHUNK_SIZE);
+                    uart_tx_enqueue_frame(rx_buf + offset, chunk);
+                    offset += chunk;
+                }
+                continue;
+            }
+        } else if (s_in_boot) {
+            /* Drop CDC 1 (Zigbee) bytes while MG24 is in Gecko Bootloader */
+            continue;
         }
-    } else if (s_in_boot) {
-        /* Drop CDC 1 (Zigbee) bytes while MG24 is in Gecko Bootloader */
-        return;
-    }
 
-    /* Normal MultiPAN mode: HDLC decode -> in-place stamp port IID -> HDLC encode -> UART TX */
-    uint8_t port_iid = (uint8_t)itf;
-    spinel_hdlc_decoder_t *dec = &s_cdc_decoders[port_iid];
-    cdc_rx_frame_ctx_t frame_ctx = {
-        .port_iid = port_iid,
-        .encoded_frame = encoded_frame,
-        .encoded_cap = sizeof(encoded_frame),
-    };
-    spinel_hdlc_decoder_feed_buf(dec, rx_buf, rx_size, on_cdc_rx_frame, &frame_ctx);
+        /* Normal MultiPAN mode: HDLC decode -> in-place stamp port IID -> HDLC encode -> UART TX */
+        uint8_t port_iid = (uint8_t)itf;
+        spinel_hdlc_decoder_t *dec = &s_cdc_decoders[port_iid];
+        cdc_rx_frame_ctx_t frame_ctx = {
+            .port_iid = port_iid,
+            .encoded_frame = encoded_frame,
+            .encoded_cap = sizeof(encoded_frame),
+        };
+        spinel_hdlc_decoder_feed_buf(dec, rx_buf, rx_size, on_cdc_rx_frame, &frame_ctx);
+    }
 }
 
 static void tinyusb_cdc_line_state_changed_callback(int itf, cdcacm_event_t *event)
@@ -562,6 +571,8 @@ static void usb_tx_task(void *arg)
             ESP_LOG_BUFFER_HEXDUMP(TAG, data, tx_data_size, ESP_LOG_VERBOSE);
 
             const uint8_t *data_head = data;
+            const TickType_t start_ticks = xTaskGetTickCount();
+            const TickType_t timeout_ticks = pdMS_TO_TICKS(75);
             while ((tx_data_size > 0U) && !s_shutting_down) {
                 if (!tud_cdc_n_ready((uint8_t)itf)) {
                     break;
@@ -570,11 +581,18 @@ static void usb_tx_task(void *arg)
                 tx_data_size -= queued;
                 data_head += queued;
 
-                esp_err_t flush_ret = tinyusb_cdcacm_write_flush(itf, pdMS_TO_TICKS(75));
-                if (flush_ret != ESP_OK) {
+                (void)tud_cdc_n_write_flush((uint8_t)itf);
+
+                if (tx_data_size == 0U) {
+                    break;
+                }
+
+                TickType_t elapsed = xTaskGetTickCount() - start_ticks;
+                if (elapsed >= timeout_ticks) {
                     ESP_LOGD(TAG, "CDC%d TX flush timeout/disconnected", (int)itf);
                     break;
                 }
+                ulTaskNotifyTake(pdTRUE, timeout_ticks - elapsed);
             }
 
             vRingbufferReturnItem(s_usb_tx_ringbuf[itf], (void *)data);
@@ -614,7 +632,7 @@ static void uart_rx_task(void *arg)
 {
     QueueHandle_t uart_queue = (QueueHandle_t)arg;
 
-    static uint8_t rx_buf[UART_RX_BUF_SIZE];
+    static uint8_t rx_buf[RX_SCRATCH_BUF_SIZE];
     static spinel_hdlc_decoder_t uart_decoder;
     static uint8_t encoded_frame[SPINEL_HDLC_MAX_ENCODED];
 
@@ -644,7 +662,7 @@ static void uart_rx_task(void *arg)
             case UART_DATA:
                 while (!s_shutting_down) {
                     int rx_data_size = uart_read_bytes(
-                        BOARD_UART_PORT, rx_buf, UART_RX_BUF_SIZE, 0
+                        BOARD_UART_PORT, rx_buf, sizeof(rx_buf), 0
                     );
                     if (rx_data_size <= 0) {
                         break;

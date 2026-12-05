@@ -52,7 +52,9 @@ jobs:
           cargo check --target thumbv8m.main-none-eabihf -p ieee802154-core --no-default-features --features small-crc
 
       - name: Tier 1 — Run workspace tests (default, all-features, and small-crc)
+        shell: bash
         run: |
+          cargo test --workspace
           cargo test --workspace --all-features
           cargo test -p ieee802154-core --features small-crc
 
@@ -98,14 +100,6 @@ jobs:
               print("ERROR: CR bytes found in:", bad, file=sys.stderr)
               sys.exit(1)
           '
-
-      - name: Check embedded crates with all features
-        run: >
-          cargo check
-          -p ieee802154-core
-          -p esp32s3-bridge
-          -p multipan-rcp
-          --all-features
 
       - name: Check rustdoc (warnings denied)
         env:

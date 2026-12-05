@@ -30,6 +30,7 @@ pub const THREAD_PAN_ID: u16 = 0xB18F;
 pub const THREAD_COORD_SHORT: u16 = 0x0400;
 pub const THREAD_COORD_EXT: u64 = 0xDEAD_BEEF_CAFE_0001;
 pub const THREAD_KEY_INDEX: u8 = 2;
+pub const THREAD_RCP_INITIAL_FC: u32 = 0x0000_0100;
 pub const THREAD_CSL_PERIOD: u16 = 3125; // 500 ms in 160 us units
 pub const THREAD_CSL_PHASE_REF_US: u64 = 500_000;
 pub const THREAD_KEY: [u8; 16] = [
@@ -271,7 +272,12 @@ impl SimHarness {
         self.pump_bridge_to_hosts();
 
         // Configure Thread MAC security & CSL parameters on the RCP strictly via Spinel IID 0.
-        let sec_key_sp = self.thread_host.set_security_key_spinel(0x0000_0100);
+        // Both RCP Enh-Acks and `SimThreadHost` TX commands share a single monotonic IEEE 802.15.4-2015
+        // frame counter space starting at `THREAD_RCP_INITIAL_FC`, synchronized via
+        // `SimHarness::sync_thread_frame_counter` and `SpinelProp::RcpMacFrameCounter(set_if_larger = 1)`.
+        let sec_key_sp = self
+            .thread_host
+            .set_security_key_spinel(THREAD_RCP_INITIAL_FC);
         let csl_cfg_sp = self
             .thread_host
             .set_csl_config_spinel(THREAD_CSL_PERIOD, THREAD_CSL_PHASE_REF_US);
@@ -364,6 +370,50 @@ impl SimHarness {
         let n = HdlcEncoder::encode(spinel_frame, &mut wire).expect("HDLC encode host->bridge");
         let count = self.bridge.feed_host_bytes(port, &wire[..n]);
         assert_eq!(count, 1, "bridge should accept valid HDLC frame");
+    }
+
+    /// Synchronizes [`SimThreadHost`]'s outgoing Thread MAC frame counter with the RCP's
+    /// current Enh-Ack frame counter so host TX and RCP Enh-Acks share a single strictly
+    /// monotonic counter space under the coordinator's extended address.
+    pub fn sync_thread_frame_counter(&mut self) {
+        if let Some(pan) = self.rcp.pan_config(Iid::Thread) {
+            self.thread_host.sync_frame_counter(pan.frame_counter);
+        }
+    }
+
+    /// Syncs the unified Thread MAC frame counter from the RCP, emits a pre-encrypted
+    /// Thread/Matter light command, advances the RCP's `RcpMacFrameCounter` (`set_if_larger = 1`),
+    /// and feeds both Spinel `IID 0` frames into `DualCdcBridge`.
+    pub fn send_thread_light_command(&mut self, dst_ext: u64, on: bool) {
+        self.sync_thread_frame_counter();
+        let sp = self.thread_host.build_light_command_spinel(dst_ext, on);
+        let next_fc = self.thread_host.frame_counter();
+        let fc_sync = self.thread_host.set_rcp_frame_counter_spinel(next_fc, true);
+        self.send_host_spinel(HostPort::Thread, &fc_sync);
+        self.send_host_spinel(HostPort::Thread, &sp);
+    }
+
+    /// Syncs the unified Thread MAC frame counter from the RCP, emits a scheduled
+    /// `StreamRawScheduled` Thread/Matter light command, advances the RCP's `RcpMacFrameCounter`
+    /// (`set_if_larger = 1`), and feeds both Spinel `IID 0` frames into `DualCdcBridge`.
+    pub fn send_thread_scheduled_light_command(
+        &mut self,
+        dst_ext: u64,
+        on: bool,
+        tx_time_us: u64,
+        high_priority: bool,
+    ) {
+        self.sync_thread_frame_counter();
+        let sp = self.thread_host.build_scheduled_light_command_spinel(
+            dst_ext,
+            on,
+            tx_time_us,
+            high_priority,
+        );
+        let next_fc = self.thread_host.frame_counter();
+        let fc_sync = self.thread_host.set_rcp_frame_counter_spinel(next_fc, true);
+        self.send_host_spinel(HostPort::Thread, &fc_sync);
+        self.send_host_spinel(HostPort::Thread, &sp);
     }
 
     /// Pumps all queued HDLC frames from `DualCdcBridge` -> `MultipanRcp` and feeds replies back.
@@ -816,8 +866,7 @@ pub fn scenario_siri_20_bulb_plus_10_thread_burst() -> ScenarioMetrics {
     // Simultaneously fire 10 encrypted IEEE 802.15.4-2015 Thread light-off commands!
     let thread_exts: Vec<u64> = h.thread_nodes.iter().map(|n| n.ext_addr).collect();
     for ext in thread_exts {
-        let sp = h.thread_host.build_light_command_spinel(ext, false);
-        h.send_host_spinel(HostPort::Thread, &sp);
+        h.send_thread_light_command(ext, false);
     }
 
     // Step through the Thread burst + Zigbee 100 ms coalescing window.
@@ -899,8 +948,7 @@ pub fn scenario_zigbee_crash_hot_restart_zero_thread_loss() -> ScenarioMetrics {
     // Enqueue 4 Thread commands before the crash, plus a stale Zigbee frame in the bridge TX ring.
     for i in 0..4 {
         let ext = h.thread_nodes[i].ext_addr;
-        let sp = h.thread_host.build_light_command_spinel(ext, false);
-        h.send_host_spinel(HostPort::Thread, &sp);
+        h.send_thread_light_command(ext, false);
     }
     let stale_zb = h.zigbee_host.init_spinel_frames()[0].clone();
     h.send_host_spinel(HostPort::Zigbee, &stale_zb);
@@ -919,8 +967,7 @@ pub fn scenario_zigbee_crash_hot_restart_zero_thread_loss() -> ScenarioMetrics {
     // Enqueue 4 more Thread commands while Zigbee is down!
     for i in 4..8 {
         let ext = h.thread_nodes[i].ext_addr;
-        let sp = h.thread_host.build_light_command_spinel(ext, false);
-        h.send_host_spinel(HostPort::Thread, &sp);
+        h.send_thread_light_command(ext, false);
     }
 
     h.step_to(100_000);
@@ -935,7 +982,7 @@ pub fn scenario_zigbee_crash_hot_restart_zero_thread_loss() -> ScenarioMetrics {
     );
     assert_eq!(
         h.rcp.pan_config(Iid::Thread).unwrap().frame_counter,
-        thread_fc_before
+        thread_fc_before + 8
     );
     assert_eq!(
         h.thread_host.rx_enh_ack_count, 8,
@@ -1180,10 +1227,7 @@ pub fn scenario_csl_window_protection_and_pcap_export(pcap_path: &Path) -> Scena
     // Enqueue high-priority Thread CSL frame scheduled inside the protected window at t = 52_000
     // strictly via Spinel IID 0 `StreamRawScheduled` through DualCdcBridge.
     let target_ext = h.thread_nodes[0].ext_addr;
-    let csl_sp = h
-        .thread_host
-        .build_scheduled_light_command_spinel(target_ext, false, 52_000, true);
-    h.send_host_spinel(HostPort::Thread, &csl_sp);
+    h.send_thread_scheduled_light_command(target_ext, false, 52_000, true);
     h.pump_bridge_to_rcp();
     h.pump_bridge_to_hosts();
 
@@ -1619,8 +1663,7 @@ pub fn scenario_apartment_door_26_bulb_burst_and_verification_sweep() -> Scenari
     // Simultaneously fire 10 encrypted IEEE 802.15.4-2015 Thread light-off commands!
     let thread_exts: Vec<u64> = h.thread_nodes.iter().map(|n| n.ext_addr).collect();
     for ext in thread_exts {
-        let sp = h.thread_host.build_light_command_spinel(ext, false);
-        h.send_host_spinel(HostPort::Thread, &sp);
+        h.send_thread_light_command(ext, false);
     }
 
     // Drive simulation in 10 ms ticks up to 8.5 seconds so:
@@ -1882,18 +1925,14 @@ pub fn scenario_coordinator_reboot_nv_frame_counter_persistence() -> ScenarioMet
 
     // 2. Concurrent Thread traffic + ZigbeeHost crash via USB CDC DTR/RTS drop -> SoftResetIid!
     for i in 0..4 {
-        let sp = h
-            .thread_host
-            .build_light_command_spinel(h.thread_nodes[i].ext_addr, false);
-        h.send_host_spinel(HostPort::Thread, &sp);
+        let ext = h.thread_nodes[i].ext_addr;
+        h.send_thread_light_command(ext, false);
     }
     h.bridge
         .on_control_line_state(HostPort::Zigbee, false, false);
     for i in 4..8 {
-        let sp = h
-            .thread_host
-            .build_light_command_spinel(h.thread_nodes[i].ext_addr, false);
-        h.send_host_spinel(HostPort::Thread, &sp);
+        let ext = h.thread_nodes[i].ext_addr;
+        h.send_thread_light_command(ext, false);
     }
     h.step_to(110_000);
     assert_eq!(h.rcp.telemetry().soft_resets, 1);
@@ -2280,8 +2319,7 @@ pub fn scenario_dirigera_closed_door_stubborn_desk_lamp() -> ScenarioMetrics {
         }
         while next_th < thread_schedule.len() && thread_schedule[next_th].0 <= t {
             let ext = thread_schedule[next_th].1;
-            let sp = h.thread_host.build_light_command_spinel(ext, false);
-            h.send_host_spinel(HostPort::Thread, &sp);
+            h.send_thread_light_command(ext, false);
             next_th += 1;
         }
         h.step_to(t);
@@ -2323,8 +2361,7 @@ pub fn scenario_dirigera_closed_door_stubborn_desk_lamp() -> ScenarioMetrics {
     while t <= 2_500_000 {
         while next_th < thread_schedule.len() && thread_schedule[next_th].0 <= t {
             let ext = thread_schedule[next_th].1;
-            let sp = h.thread_host.build_light_command_spinel(ext, false);
-            h.send_host_spinel(HostPort::Thread, &sp);
+            h.send_thread_light_command(ext, false);
             next_th += 1;
         }
         h.step_to(t);
@@ -2522,10 +2559,7 @@ pub fn scenario_megascale_200_zigbee_200_thread() -> ScenarioMetrics {
 
         // Backpressure-paced Thread TX feeding (like real otbr-agent respecting RCP queue depth).
         while next_th < thread_exts.len() && h.rcp.arbiter().pending_count(Iid::Thread) < 4 {
-            let sp = h
-                .thread_host
-                .build_light_command_spinel(thread_exts[next_th], false);
-            h.send_host_spinel(HostPort::Thread, &sp);
+            h.send_thread_light_command(thread_exts[next_th], false);
             h.pump_bridge_to_rcp();
             next_th += 1;
         }
@@ -3722,10 +3756,7 @@ mod tests {
 
         // At t = 49_000, enqueue a Thread CSL frame scheduled inside [50_000, 60_000) at 52_000.
         let target_ext = h.thread_nodes[0].ext_addr;
-        let csl_sp = h
-            .thread_host
-            .build_scheduled_light_command_spinel(target_ext, false, 52_000, true);
-        h.send_host_spinel(HostPort::Thread, &csl_sp);
+        h.send_thread_scheduled_light_command(target_ext, false, 52_000, true);
         h.pump_bridge_to_rcp();
 
         // Enqueuing Thread CSL frame must wake rcp_poll_ready_us immediately.
@@ -3761,5 +3792,159 @@ mod tests {
             "deferred Zigbee frame must complete after 60_000"
         );
         assert_eq!(h.medium.borrow().collision_count(), 0);
+    }
+
+    #[test]
+    fn thread_host_and_rcp_frame_counters_are_disjoint_with_zero_nonce_reuse() {
+        use std::collections::HashSet;
+
+        let mut h = SimHarness::new();
+        let rcp_fc_init = h.rcp.pan_config(Iid::Thread).unwrap().frame_counter;
+        let host_fc_init = h.thread_host.frame_counter();
+        assert_eq!(rcp_fc_init, THREAD_RCP_INITIAL_FC);
+        assert_eq!(
+            host_fc_init, THREAD_RCP_INITIAL_FC,
+            "SimThreadHost and RCP must start unified at THREAD_RCP_INITIAL_FC"
+        );
+
+        // 1. Trigger Thread uplinks from nodes 0..5 so RCP generates Enh-Acks at FC 0x100..0x104.
+        let mut t = 10_000u64;
+        for i in 0..5 {
+            let (seq, frame) = h.thread_nodes[i].build_uplink_frame(b"uplink-ping");
+            let nid = h.thread_nodes[i].node_id();
+            h.schedule_device_tx(t, nid, frame, Some(seq));
+            t += 5_000;
+        }
+        h.step_to(t + 10_000);
+        t += 10_000;
+        for i in 0..5 {
+            assert_eq!(h.thread_nodes[i].enh_acks_verified, 1);
+            assert_eq!(h.thread_nodes[i].replay_drops, 0);
+            assert_eq!(h.thread_nodes[i].crypto_errors, 0);
+        }
+
+        // 2. Interleave downlink -> uplink (Enh-Ack) -> downlink -> uplink (Enh-Ack) on nodes 0..5.
+        //    Under IEEE 802.15.4-2015 §9.2.4, each node enforces a single monotonic incoming FC
+        //    from the coordinator; a split host/RCP counter range would drop every Enh-Ack after
+        //    the first downlink as a replay.
+        let mut total_host_cmds = 0u64;
+        for round in 0..2u64 {
+            for i in 0..5 {
+                let ext = h.thread_nodes[i].ext_addr;
+                let cmds_before = h.thread_nodes[i].rx_commands;
+                h.send_thread_light_command(ext, round % 2 == 1);
+                h.pump_bridge_to_rcp();
+                total_host_cmds += 1;
+                t += 5_000;
+                h.step_to(t);
+                assert_eq!(
+                    h.thread_nodes[i].rx_commands,
+                    cmds_before + 1,
+                    "node {i} round {round} downlink must be accepted"
+                );
+                assert_eq!(h.thread_nodes[i].replay_drops, 0);
+                assert_eq!(h.thread_nodes[i].crypto_errors, 0);
+
+                let acks_before = h.thread_nodes[i].enh_acks_verified;
+                let (seq, frame) = h.thread_nodes[i].build_uplink_frame(b"interleaved-uplink");
+                let nid = h.thread_nodes[i].node_id();
+                h.schedule_device_tx(t, nid, frame, Some(seq));
+                t += 5_000;
+                h.step_to(t);
+                assert_eq!(
+                    h.thread_nodes[i].enh_acks_verified,
+                    acks_before + 1,
+                    "node {i} round {round} Enh-Ack after downlink must pass anti-replay"
+                );
+                assert_eq!(h.thread_nodes[i].replay_drops, 0);
+                assert_eq!(h.thread_nodes[i].crypto_errors, 0);
+            }
+        }
+
+        // 3. Send 300 SimThreadHost TX commands (exceeding the old 0x100 gap) across nodes 0..10.
+        let burst_cmds = 300usize;
+        for step in 0..burst_cmds {
+            let ext = h.thread_nodes[step % h.thread_nodes.len()].ext_addr;
+            h.send_thread_light_command(ext, step % 2 == 1);
+            h.pump_bridge_to_rcp();
+            total_host_cmds += 1;
+            t += 5_000;
+            h.step_to(t);
+        }
+        h.step_to(t + 20_000);
+        t += 20_000;
+
+        // 4. Follow the 300-command downlink burst with uplinks from all 10 nodes to verify
+        //    RCP Enh-Acks continue monotonically above the host TX burst.
+        for i in 0..h.thread_nodes.len() {
+            let acks_before = h.thread_nodes[i].enh_acks_verified;
+            let (seq, frame) = h.thread_nodes[i].build_uplink_frame(b"post-burst-uplink");
+            let nid = h.thread_nodes[i].node_id();
+            h.schedule_device_tx(t, nid, frame, Some(seq));
+            t += 5_000;
+            h.step_to(t);
+            assert_eq!(
+                h.thread_nodes[i].enh_acks_verified,
+                acks_before + 1,
+                "node {i} post-burst Enh-Ack must pass anti-replay"
+            );
+        }
+
+        assert_eq!(h.thread_host.rx_enh_ack_count, total_host_cmds);
+        assert_eq!(h.thread_host.crypto_errors, 0);
+        assert_eq!(h.thread_host.replay_drops, 0);
+        for (i, node) in h.thread_nodes.iter().enumerate() {
+            let expected_enh_acks = if i < 5 { 4 } else { 1 };
+            assert_eq!(
+                node.enh_acks_verified, expected_enh_acks,
+                "node 0x{:04X} enh_acks_verified",
+                node.short_addr
+            );
+            assert_eq!(
+                node.crypto_errors, 0,
+                "node 0x{:04X} crypto_errors",
+                node.short_addr
+            );
+            assert_eq!(
+                node.replay_drops, 0,
+                "node 0x{:04X} replay_drops",
+                node.short_addr
+            );
+        }
+
+        // 5. Verify every secured IEEE 802.15.4-2015 frame transmitted by RCP (both host Data
+        //    and RCP Enh-Ack) used a strictly unique, strictly increasing CCM* frame counter.
+        let mut seen_coord_fcs = HashSet::new();
+        let mut prev_fc: Option<u32> = None;
+        for frame in h.medium.borrow().transmissions() {
+            if frame.sender != NodeId::Rcp {
+                continue;
+            }
+            if let Ok(parsed) = parse_frame(&frame.bytes) {
+                if parsed.prefix.fcf.frame_version == FrameVersion::Ieee2015
+                    && parsed.prefix.fcf.security_enabled
+                {
+                    if let Some(fc) = parsed.aux_security.and_then(|a| a.frame_counter) {
+                        assert!(
+                            seen_coord_fcs.insert(fc),
+                            "duplicate Thread coordinator CCM* frame_counter 0x{fc:08X} detected on air!"
+                        );
+                        if let Some(prev) = prev_fc {
+                            assert!(
+                                fc > prev,
+                                "non-monotonic Thread coordinator FC: 0x{fc:08X} after 0x{prev:08X}"
+                            );
+                        }
+                        prev_fc = Some(fc);
+                    }
+                }
+            }
+        }
+        let expected_min_frames = (total_host_cmds as usize) + 5 + 10 + 10;
+        assert!(
+            seen_coord_fcs.len() >= expected_min_frames,
+            "expected at least {expected_min_frames} unique coordinator FCs, saw {}",
+            seen_coord_fcs.len()
+        );
     }
 }
