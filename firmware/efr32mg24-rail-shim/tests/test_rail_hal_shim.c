@@ -2237,6 +2237,21 @@ static void test_aa_abort_tx_ack_guard_in_flight_tx_power_cache_and_hardening(vo
     rail_hal_set_tx_power(8); /* cached -> no-op */
     assert(mock_set_tx_power_dbm_calls == 2);
 
+    /* 1b. Regulatory ceiling: +20 dBm clamps to +10 dBm on Ch 15, rolls off to 0 dBm on Ch 26,
+     * and restores +10 dBm when returning to Ch 15. */
+    rail_hal_set_tx_power(20);
+    assert(mock_set_tx_power_dbm_calls == 3);
+    assert(mock_set_tx_power_dbm_last == 100);
+    rail_hal_set_channel(26u);
+    assert(mock_set_tx_power_dbm_calls == 4);
+    assert(mock_set_tx_power_dbm_last == 0);
+    rail_hal_set_channel(15u);
+    assert(mock_set_tx_power_dbm_calls == 5);
+    assert(mock_set_tx_power_dbm_last == 100);
+    rail_hal_set_tx_power(6);
+    assert(mock_set_tx_power_dbm_calls == 6);
+    assert(mock_set_tx_power_dbm_last == 60);
+
     /* 2. rail_hal_is_host_tx_in_flight() tracks host TX lifecycle accurately. */
     assert(rail_hal_is_host_tx_in_flight() == false);
     assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);

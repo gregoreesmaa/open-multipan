@@ -63,7 +63,32 @@
 static rail_hal_rx_callbacks_t g_callbacks;
 static uint8_t g_active_channel = 15u;
 static int8_t g_active_tx_power_dbm = INT8_MIN;
+static int8_t g_requested_tx_power_dbm = INT8_MIN;
 static int8_t g_cca_threshold_dbm = RAIL_HAL_CCA_THRESHOLD_DBM;
+
+/* Regulatory conducted TX power ceilings for Home Assistant Connect ZBT-2
+ * (4.16 dBi external dipole, FCC ID 2A8ZE04 / CE ETSI EN 300 328):
+ * - Channels 11..25: hard ceiling 10 dBm conducted (matches ZBT-2 spec max;
+ *   prevents host misconfiguration from driving the 20 dBm PA above limits).
+ * - Channel 26 (2480 MHz): 0 dBm conducted band-edge roll-off to protect the
+ *   2483.5 MHz FCC Part 15.247 / ETSI restricted band. */
+#define RAIL_HAL_MAX_TX_POWER_DBM      10
+#define RAIL_HAL_CH26_MAX_TX_POWER_DBM 0
+#define RAIL_HAL_MIN_TX_POWER_DBM      (-30)
+
+static int8_t rail_hal_clamp_tx_power_dbm(uint8_t channel, int8_t dbm)
+{
+    int8_t max_dbm = (channel == 26u)
+        ? (int8_t)RAIL_HAL_CH26_MAX_TX_POWER_DBM
+        : (int8_t)RAIL_HAL_MAX_TX_POWER_DBM;
+    if (dbm > max_dbm) {
+        return max_dbm;
+    }
+    if (dbm < (int8_t)RAIL_HAL_MIN_TX_POWER_DBM) {
+        return (int8_t)RAIL_HAL_MIN_TX_POWER_DBM;
+    }
+    return dbm;
+}
 static int8_t g_last_valid_rssi_dbm = -95;
 static volatile rail_hal_tx_poll_t g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
 static volatile bool g_ack_tx_in_flight = false;
@@ -424,6 +449,7 @@ rail_hal_status_t rail_hal_init(
     }
     g_active_channel = (initial_channel >= 11u && initial_channel <= 26u) ? initial_channel : 15u;
     g_active_tx_power_dbm = INT8_MIN;
+    g_requested_tx_power_dbm = INT8_MIN;
     g_cca_threshold_dbm = RAIL_HAL_CCA_THRESHOLD_DBM;
     g_last_valid_rssi_dbm = -95;
     g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
@@ -608,6 +634,10 @@ void rail_hal_set_channel(uint8_t channel)
         return;
     }
     g_active_channel = channel;
+    /* Re-apply channel-dependent regulatory TX power ceiling (e.g. Ch 26 band-edge). */
+    if (g_requested_tx_power_dbm != INT8_MIN) {
+        rail_hal_set_tx_power(g_requested_tx_power_dbm);
+    }
 #ifdef EFR32MG24_GSDK_PRESENT
     if (g_rail_handle != NULL) {
         (void)RAIL_StartRx(g_rail_handle, g_active_channel, NULL);
@@ -617,20 +647,22 @@ void rail_hal_set_channel(uint8_t channel)
 
 void rail_hal_set_tx_power(int8_t dbm)
 {
-    if (g_active_tx_power_dbm == dbm) {
+    g_requested_tx_power_dbm = dbm;
+    int8_t clamped = rail_hal_clamp_tx_power_dbm(g_active_channel, dbm);
+    if (g_active_tx_power_dbm == clamped) {
         return;
     }
 #ifdef EFR32MG24_GSDK_PRESENT
     if (g_rail_handle != NULL) {
         /* RAIL uses deci-dBm (tenths of a dBm). */
-        if (RAIL_SetTxPowerDbm(g_rail_handle, (RAIL_TxPower_t)((int16_t)dbm * 10))
+        if (RAIL_SetTxPowerDbm(g_rail_handle, (RAIL_TxPower_t)((int16_t)clamped * 10))
             == RAIL_STATUS_NO_ERROR) {
-            g_active_tx_power_dbm = dbm;
+            g_active_tx_power_dbm = clamped;
         }
         return;
     }
 #endif
-    g_active_tx_power_dbm = dbm;
+    g_active_tx_power_dbm = clamped;
 }
 
 void rail_hal_set_cca_threshold(int8_t dbm)

@@ -124,7 +124,7 @@ advanced:
   channel: 15                 # MUST match your OTBR Thread channel
   adapter_concurrent: 2       # Bounds simultaneous Zigbee transactions on shared radio
   adapter_delay: 25           # 25 ms pacing prevents starving Thread CSL / Enh-Ack
-  transmit_power: 10          # Keep within regional FCC / EU-ETSI regulatory limits
+  transmit_power: 6           # EU/ETSI: 6 dBm (+4.16 dBi dipole ~= 10 dBm EIRP); FCC/US: <= 8 dBm. Firmware hard-clamps <= 10 dBm (Ch 11-25) & <= 0 dBm (Ch 26).
   enable_external_js: true    # Optional: required only if installing storm_shaper.mjs
 ```
 
