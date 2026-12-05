@@ -195,7 +195,9 @@ if not sdk_m or not gbl_m or sdk_m.group(1) != gbl_m.group(1):
     raise SystemExit(f"SDK version mismatch between SLCP ({sdk_m and sdk_m.group(1)}) and build_gbl.sh ({gbl_m and gbl_m.group(1)})")
 
 for macro, val in [
+    ("SL_IOSTREAM_EUSART_VCOM_BAUDRATE", "460800"),
     ("SL_IOSTREAM_EUSART_VCOM_FLOW_CONTROL_TYPE", "SL_IOSTREAM_EUSART_UART_FLOW_CTRL_NONE"),
+    ("SL_IOSTREAM_EUSART_VCOM_CONVERT_BY_DEFAULT_LF_TO_CRLF", "0"),
     ("SL_IOSTREAM_EUSART_VCOM_TX_PORT", "SL_GPIO_PORT_A"),
     ("SL_IOSTREAM_EUSART_VCOM_TX_PIN", "8"),
     ("SL_IOSTREAM_EUSART_VCOM_RX_PORT", "SL_GPIO_PORT_A"),
@@ -238,6 +240,14 @@ if buf:
 for rule in joined_rules:
     if "ATTRS{idVendor}" in rule and "ATTRS{bInterfaceNumber}" in rule:
         raise SystemExit(f"udev regression: forbidden combined ATTRS{{idVendor}} + ATTRS{{bInterfaceNumber}} in rule: {rule}")
+    if "SUBSYSTEM==\"usb\"" in rule:
+        if "ACTION==\"add|change|move|bind\"" not in rule:
+            raise SystemExit(f"udev regression: SUBSYSTEM==\"usb\" rule missing ACTION==\"add|change|move|bind\": {rule}")
+        if "ENV{ID_MM_DEVICE_IGNORE}=\"1\"" not in rule:
+            raise SystemExit(f"udev regression: SUBSYSTEM==\"usb\" rule missing ENV{{ID_MM_DEVICE_IGNORE}}=\"1\": {rule}")
+    if "SUBSYSTEM==\"tty\"" in rule:
+        if "ENV{ID_MM_PORT_IGNORE}=\"1\"" not in rule:
+            raise SystemExit(f"udev regression: SUBSYSTEM==\"tty\" rule missing ENV{{ID_MM_PORT_IGNORE}}=\"1\": {rule}")
 
 for vid, pid in [("303a", "831a"), ("303a", "4001"), ("303a", "8001"), ("303a", "1001"), ("10c4", "ea60")]:
     if not any(
@@ -282,7 +292,7 @@ tier5_docker_e2e() {
 
 run_gate "Tier 1: Rust Workspace, no_std, small-crc & Sim" tier1_rust
 if [[ "${RUN_TIER2_C99}" -eq 1 ]]; then
-    run_gate "Tier 2: C99 RAIL Shim (17) + ESP32-S3 Mux (20) + ABI" tier2_c99_host
+    run_gate "Tier 2: C99 RAIL Shim (17) + ESP32-S3 Mux (21) + ABI" tier2_c99_host
 fi
 run_gate "Tier 3: Z2M JS (25), Canary (24), Backups (11), OSS Gate" tier3_tooling
 if [[ "${RUN_TIER4_FIRMWARE}" -eq 1 ]]; then

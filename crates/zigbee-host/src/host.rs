@@ -1314,6 +1314,12 @@ impl ZigbeeHost {
                 let mut aps_dec_len: Option<usize> = None;
                 if aps.frame_type == ApsFrameType::Data {
                     if aps.security {
+                        let (aps_aux, _) = NwkAuxSecHeader::parse(&nwk_payload[aps_len..])?;
+                        if aps_aux.key_type != ZigbeeKeyType::DataKey {
+                            return Err(HostError::ApsZcl(ApsZclError::Nwk(
+                                NwkError::InvalidKeyType(aps_aux.key_type as u8),
+                            )));
+                        }
                         let active_key = self.device_link_key_ref(aps_originator_ieee);
                         let (aps_fc, dec_len) = decrypt_aps_command_payload_into(
                             nwk_payload,
@@ -1383,6 +1389,7 @@ impl ZigbeeHost {
                                 }
                             }
                         }
+                        aps_dec_len = Some(dec_len);
                         &aps_dec_buf[..dec_len]
                     } else {
                         &nwk_payload[aps_len..]

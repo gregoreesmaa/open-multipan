@@ -347,6 +347,118 @@ static void test_packed_uint21_cmd_validation_and_overlong_reset_isolation(void)
     ASSERT_EQ_U(out[4], 0xBBU);
 }
 
+static void test_soft_reset_iid_canonicalization(void)
+{
+    uint8_t out[16];
+
+    /* 1) CDC 0 (Thread) sending SoftResetIid targeting sibling IID 1 -> canonicalized to IID 0 */
+    const uint8_t cdc0_sibling[] = {
+        0x85U, SPINEL_CMD_SOFT_RESET_IID_B0, SPINEL_CMD_SOFT_RESET_IID_B1, SPINEL_MUX_IID_ZIGBEE
+    };
+    size_t len = spinel_mux_host_to_rcp(
+        SPINEL_MUX_IID_THREAD, cdc0_sibling, sizeof(cdc0_sibling), out, sizeof(out)
+    );
+    ASSERT_EQ_U(len, 4U);
+    ASSERT_EQ_U(out[0], 0x85U); /* IID 0, TID 5 preserved */
+    ASSERT_EQ_U(out[1], SPINEL_CMD_SOFT_RESET_IID_B0);
+    ASSERT_EQ_U(out[2], SPINEL_CMD_SOFT_RESET_IID_B1);
+    ASSERT_EQ_U(out[3], SPINEL_MUX_IID_THREAD);
+
+    /* 2) CDC 1 (Zigbee) sending SoftResetIid targeting sibling IID 0 -> canonicalized to IID 1 */
+    const uint8_t cdc1_sibling[] = {
+        0x8AU, SPINEL_CMD_SOFT_RESET_IID_B0, SPINEL_CMD_SOFT_RESET_IID_B1, SPINEL_MUX_IID_THREAD
+    };
+    len = spinel_mux_host_to_rcp(
+        SPINEL_MUX_IID_ZIGBEE, cdc1_sibling, sizeof(cdc1_sibling), out, sizeof(out)
+    );
+    ASSERT_EQ_U(len, 4U);
+    ASSERT_EQ_U(out[0], 0x9AU); /* IID 1 stamped, TID A preserved */
+    ASSERT_EQ_U(out[1], SPINEL_CMD_SOFT_RESET_IID_B0);
+    ASSERT_EQ_U(out[2], SPINEL_CMD_SOFT_RESET_IID_B1);
+    ASSERT_EQ_U(out[3], SPINEL_MUX_IID_ZIGBEE);
+
+    /* 3) Empty payload (3-byte frame) on both CDC 0 and CDC 1 -> expanded to 4 bytes with port_iid */
+    const uint8_t cdc0_empty[] = {
+        0x81U, SPINEL_CMD_SOFT_RESET_IID_B0, SPINEL_CMD_SOFT_RESET_IID_B1
+    };
+    len = spinel_mux_host_to_rcp(
+        SPINEL_MUX_IID_THREAD, cdc0_empty, sizeof(cdc0_empty), out, sizeof(out)
+    );
+    ASSERT_EQ_U(len, 4U);
+    ASSERT_EQ_U(out[0], 0x81U);
+    ASSERT_EQ_U(out[1], SPINEL_CMD_SOFT_RESET_IID_B0);
+    ASSERT_EQ_U(out[2], SPINEL_CMD_SOFT_RESET_IID_B1);
+    ASSERT_EQ_U(out[3], SPINEL_MUX_IID_THREAD);
+
+    const uint8_t cdc1_empty[] = {
+        0x82U, SPINEL_CMD_SOFT_RESET_IID_B0, SPINEL_CMD_SOFT_RESET_IID_B1
+    };
+    len = spinel_mux_host_to_rcp(
+        SPINEL_MUX_IID_ZIGBEE, cdc1_empty, sizeof(cdc1_empty), out, sizeof(out)
+    );
+    ASSERT_EQ_U(len, 4U);
+    ASSERT_EQ_U(out[0], 0x92U);
+    ASSERT_EQ_U(out[1], SPINEL_CMD_SOFT_RESET_IID_B0);
+    ASSERT_EQ_U(out[2], SPINEL_CMD_SOFT_RESET_IID_B1);
+    ASSERT_EQ_U(out[3], SPINEL_MUX_IID_ZIGBEE);
+
+    /* 4) Trailing bytes on both CDC 0 and CDC 1 -> truncated/canonicalized to exact 4 bytes */
+    const uint8_t cdc0_trailing[] = {
+        0x83U, SPINEL_CMD_SOFT_RESET_IID_B0, SPINEL_CMD_SOFT_RESET_IID_B1,
+        SPINEL_MUX_IID_ZIGBEE, 0xDEU, 0xADU
+    };
+    len = spinel_mux_host_to_rcp(
+        SPINEL_MUX_IID_THREAD, cdc0_trailing, sizeof(cdc0_trailing), out, sizeof(out)
+    );
+    ASSERT_EQ_U(len, 4U);
+    ASSERT_EQ_U(out[0], 0x83U);
+    ASSERT_EQ_U(out[1], SPINEL_CMD_SOFT_RESET_IID_B0);
+    ASSERT_EQ_U(out[2], SPINEL_CMD_SOFT_RESET_IID_B1);
+    ASSERT_EQ_U(out[3], SPINEL_MUX_IID_THREAD);
+
+    const uint8_t cdc1_trailing[] = {
+        0x84U, SPINEL_CMD_SOFT_RESET_IID_B0, SPINEL_CMD_SOFT_RESET_IID_B1,
+        SPINEL_MUX_IID_THREAD, 0xBEU, 0xEFU
+    };
+    len = spinel_mux_host_to_rcp(
+        SPINEL_MUX_IID_ZIGBEE, cdc1_trailing, sizeof(cdc1_trailing), out, sizeof(out)
+    );
+    ASSERT_EQ_U(len, 4U);
+    ASSERT_EQ_U(out[0], 0x94U);
+    ASSERT_EQ_U(out[1], SPINEL_CMD_SOFT_RESET_IID_B0);
+    ASSERT_EQ_U(out[2], SPINEL_CMD_SOFT_RESET_IID_B1);
+    ASSERT_EQ_U(out[3], SPINEL_MUX_IID_ZIGBEE);
+
+    /* 5) Insufficient out_cap (< 4U) -> returns 0U on both CDC 0 and CDC 1 */
+    ASSERT_EQ_U(
+        spinel_mux_host_to_rcp(
+            SPINEL_MUX_IID_THREAD, cdc0_sibling, sizeof(cdc0_sibling), out, 3U
+        ),
+        0U
+    );
+    ASSERT_EQ_U(
+        spinel_mux_host_to_rcp(
+            SPINEL_MUX_IID_ZIGBEE, cdc1_empty, sizeof(cdc1_empty), out, 3U
+        ),
+        0U
+    );
+    ASSERT_EQ_U(
+        spinel_mux_host_to_rcp(
+            SPINEL_MUX_IID_ZIGBEE, cdc1_trailing, sizeof(cdc1_trailing), out, 0U
+        ),
+        0U
+    );
+
+    /* 6) In-place expansion from 3-byte empty payload to 4 bytes succeeds when out_cap >= 4U */
+    uint8_t inplace[4] = {0x87U, SPINEL_CMD_SOFT_RESET_IID_B0, SPINEL_CMD_SOFT_RESET_IID_B1, 0xFFU};
+    len = spinel_mux_host_to_rcp(SPINEL_MUX_IID_ZIGBEE, inplace, 3U, inplace, sizeof(inplace));
+    ASSERT_EQ_U(len, 4U);
+    ASSERT_EQ_U(inplace[0], 0x97U);
+    ASSERT_EQ_U(inplace[1], SPINEL_CMD_SOFT_RESET_IID_B0);
+    ASSERT_EQ_U(inplace[2], SPINEL_CMD_SOFT_RESET_IID_B1);
+    ASSERT_EQ_U(inplace[3], SPINEL_MUX_IID_ZIGBEE);
+}
+
 static void test_rcp_to_host_demux_and_stripping(void)
 {
     uint8_t port_iid = 0xFFU;
@@ -1725,6 +1837,7 @@ int main(void)
     RUN_TEST(test_host_to_rcp_iid_stamping);
     RUN_TEST(test_zigbee_cmd_reset_normalization);
     RUN_TEST(test_packed_uint21_cmd_validation_and_overlong_reset_isolation);
+    RUN_TEST(test_soft_reset_iid_canonicalization);
     RUN_TEST(test_rcp_to_host_demux_and_stripping);
     RUN_TEST(test_dtr_reset_stack_builder);
     RUN_TEST(test_cmd_mode_parser);

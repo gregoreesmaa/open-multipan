@@ -28,9 +28,9 @@ mpan_log "=== PHY-Faulted Thread 1.4 + SED + ZoH E2E (+-40ppm drift, 15% ACK dro
 mpan_ensure_network "$NET"
 
 # u32::MAX - 10_000_000 = 4284967295 -> crosses u32 wraparound at t+10s during active SED join/pings.
-LEADER_START_S=$SECONDS
 mpan_start_otbr "$LEADER_CONT" "$NET" \
     "--node-id 1 --rf-hub-listen 0.0.0.0:19998 --zigbee-tcp 0.0.0.0:19999 --sim-time-offset-us 4284967295 --rf-clock-drift-ppm 40 --rf-ack-drop-pct 15"
+LEADER_START_S=$SECONDS
 mpan_start_otbr "$SED_CONT" "$NET" \
     "--node-id 2 --rf-hub-connect ${LEADER_CONT}:19998 --rf-clock-drift-ppm -40 --rf-ack-drop-pct 15"
 

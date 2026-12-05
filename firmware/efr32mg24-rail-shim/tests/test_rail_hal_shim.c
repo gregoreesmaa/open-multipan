@@ -60,6 +60,9 @@ static RAIL_Status_t mock_config_tx_power_ret = RAIL_STATUS_NO_ERROR;
 static int mock_set_tx_power_dbm_calls = 0;
 static RAIL_TxPower_t mock_set_tx_power_dbm_last = 0;
 static RAIL_Status_t mock_set_tx_power_dbm_ret = RAIL_STATUS_NO_ERROR;
+static int mock_config_rx_options_calls = 0;
+static RAIL_RxOptions_t mock_last_rx_options_mask = 0u;
+static RAIL_RxOptions_t mock_last_rx_options_val = 0u;
 static RAIL_Status_t mock_config_rx_options_ret = RAIL_STATUS_NO_ERROR;
 
 static int mock_reset_fifo_calls = 0;
@@ -141,6 +144,9 @@ static void reset_mocks(void)
     mock_set_tx_power_dbm_calls = 0;
     mock_set_tx_power_dbm_last = 0;
     mock_set_tx_power_dbm_ret = RAIL_STATUS_NO_ERROR;
+    mock_config_rx_options_calls = 0;
+    mock_last_rx_options_mask = 0u;
+    mock_last_rx_options_val = 0u;
     mock_config_rx_options_ret = RAIL_STATUS_NO_ERROR;
 
     mock_reset_fifo_calls = 0;
@@ -272,8 +278,9 @@ RAIL_Status_t RAIL_SetTxPowerDbm(RAIL_Handle_t handle, RAIL_TxPower_t power)
 RAIL_Status_t RAIL_ConfigRxOptions(RAIL_Handle_t handle, RAIL_RxOptions_t mask, RAIL_RxOptions_t options)
 {
     (void)handle;
-    (void)mask;
-    (void)options;
+    mock_config_rx_options_calls++;
+    mock_last_rx_options_mask = mask;
+    mock_last_rx_options_val = options;
     return mock_config_rx_options_ret;
 }
 
@@ -593,6 +600,9 @@ static void test_a_init_configures_pa_and_tx_power(void)
     assert(mock_config_tx_power_last_cfg == &g_mock_pa_cfg);
     assert(mock_set_tx_power_dbm_calls == 1);
     assert(mock_set_tx_power_dbm_last == 80); /* 8 dBm = 80 deci-dBm */
+    assert(mock_config_rx_options_calls == 1
+           && mock_last_rx_options_mask == RAIL_RX_OPTION_STORE_CRC
+           && mock_last_rx_options_val == RAIL_RX_OPTION_STORE_CRC);
     assert(mock_atomic_depth == 0);
 
     /* Failure in RAIL_ConfigTxPower must fail init. */
@@ -611,6 +621,7 @@ static void test_a_init_configures_pa_and_tx_power(void)
     reset_mocks();
     mock_config_rx_options_ret = RAIL_STATUS_INVALID_PARAMETER;
     assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_ERR_HARDWARE_FAULT);
+    assert(mock_config_rx_options_calls == 1);
 
     printf("[PASS] test_a_init_configures_pa_and_tx_power\n");
 }

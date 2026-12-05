@@ -74,14 +74,14 @@ PARSED_METRICS="$(
             }
         }
         END {
-            printf "%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%d\n", \
+            printf "%d\037%d\037%d\037%d\037%s\037%s\037%s\037%s\037%s\037%d\n", \
                 total + 0, malformed + 0, fcs_bad + 0, decrypt_fail + 0, \
                 csl_phases, csl_periods, aps_clusters, zcl_cmds, nwk_cmds, thread_oracle + 0
         }
     '
 )"
 
-IFS=$'\t' read -r TOTAL_PKTS MALFORMED_PKTS FCS_BAD_PKTS DECRYPT_FAIL_PKTS \
+IFS=$'\x1f' read -r TOTAL_PKTS MALFORMED_PKTS FCS_BAD_PKTS DECRYPT_FAIL_PKTS \
     CSL_PHASES CSL_PERIODS APS_CLUSTERS ZCL_CMDS NWK_CMDS THREAD_ORACLE_FOUND <<< "$PARSED_METRICS"
 
 echo "=== Wireshark tshark Wire-Format Oracle Summary ==="
@@ -104,7 +104,7 @@ if [[ "$TOTAL_PKTS" -ne 10 ]]; then
 fi
 if [[ "$MALFORMED_PKTS" -ne 0 ]]; then
     echo "FAIL: found $MALFORMED_PKTS malformed packets" >&2
-    tshark -r "$PCAP_PATH" -Y "_ws.malformed" >&2 || true
+    tshark -r "$PCAP_PATH" --disable-protocol 6lowpan -Y "_ws.malformed" >&2 || true
     FAIL=1
 fi
 if [[ "$FCS_BAD_PKTS" -ne 0 ]]; then

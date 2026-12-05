@@ -8015,4 +8015,157 @@ mod tests {
         );
         assert!(host.tick(4_000).is_empty());
     }
+
+    #[test]
+    fn unhandled_aps_encrypted_command_falls_through_with_decrypted_plaintext() {
+        use ieee802154_core::aes_ccm::{ccm_star_encrypt, SecurityLevel};
+
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        let dev_short = 0x3344u16;
+        let dev_ic: [u8; 18] = [
+            0x83, 0xFE, 0xD3, 0x40, 0x7A, 0x93, 0x97, 0x23, 0xA5, 0xC6, 0x39, 0xB2, 0x69, 0x16,
+            0xD5, 0x05, 0xC3, 0xB5,
+        ];
+        let dev_key = host.register_install_code(DEVICE_IEEE, &dev_ic).unwrap();
+
+        // Unhandled APS Command: Switch-Key (cmd_id = 0x09, key_seq_num = 0x02).
+        let plaintext = [0x09u8, 0x02];
+        let aps_hdr = ApsHeader::command(5, true, true);
+        let aps_hdr_bytes = aps_hdr.encode();
+        let aps_aux = NwkAuxSecHeader {
+            key_type: ZigbeeKeyType::DataKey,
+            extended_nonce: true,
+            frame_counter: 10,
+            source_ieee: Some(DEVICE_IEEE),
+            key_seq_num: None,
+        };
+        let mut aad = Vec::with_capacity(aps_hdr_bytes.len() + aps_aux.encoded_len());
+        aad.extend_from_slice(&aps_hdr_bytes);
+        aad.extend_from_slice(&aps_aux.encode_crypto());
+        let mut ct = plaintext.to_vec();
+        let nonce = build_zigbee_nonce(DEVICE_IEEE, 10, aps_aux.sec_ctrl_crypto());
+        let mut mic = [0u8; 4];
+        ccm_star_encrypt(
+            &dev_key,
+            &nonce,
+            &aad,
+            &mut ct,
+            SecurityLevel::EncMic32,
+            &mut mic,
+        )
+        .unwrap();
+
+        let mut aps_bytes = aps_hdr_bytes;
+        aps_bytes.extend_from_slice(&aps_aux.encode_wire());
+        aps_bytes.extend_from_slice(&ct);
+        aps_bytes.extend_from_slice(&mic);
+
+        let rx = wrap_device_spinel_data(
+            0x1A62,
+            dev_short,
+            DEVICE_IEEE,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Data,
+            &aps_bytes,
+        );
+        let event = host.handle_spinel_rx(&rx, 1_000).unwrap();
+        assert_eq!(
+            event,
+            HostEvent::ZclFrame {
+                src_addr: dev_short,
+                src_ep: 0,
+                cluster_id: 0,
+                payload: plaintext.to_vec(),
+            }
+        );
+    }
+
+    #[test]
+    fn aps_encrypted_data_rejects_non_data_key_type() {
+        use ieee802154_core::aes_ccm::{ccm_star_encrypt, SecurityLevel};
+
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        let dev_short = 0x3355u16;
+        let dev_ic: [u8; 18] = [
+            0x83, 0xFE, 0xD3, 0x40, 0x7A, 0x93, 0x97, 0x23, 0xA5, 0xC6, 0x39, 0xB2, 0x69, 0x16,
+            0xD5, 0x05, 0xC3, 0xB5,
+        ];
+        let dev_key = host.register_install_code(DEVICE_IEEE, &dev_ic).unwrap();
+
+        let cases = [
+            (
+                ZigbeeKeyType::KeyLoadKey,
+                derive_key_load_key(&dev_key),
+                1u32,
+                10u8,
+            ),
+            (
+                ZigbeeKeyType::KeyTransportKey,
+                *zigbee_alliance_09_key_transport_key(),
+                2u32,
+                11u8,
+            ),
+        ];
+
+        for (key_type, enc_key, nwk_fc, aps_counter) in cases {
+            let mut aps_hdr = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, aps_counter, true);
+            aps_hdr.security = true;
+            let aps_hdr_bytes = aps_hdr.encode();
+            let aps_aux = NwkAuxSecHeader {
+                key_type,
+                extended_nonce: true,
+                frame_counter: 20 + nwk_fc,
+                source_ieee: Some(DEVICE_IEEE),
+                key_seq_num: None,
+            };
+            let mut aad = Vec::with_capacity(aps_hdr_bytes.len() + aps_aux.encoded_len());
+            aad.extend_from_slice(&aps_hdr_bytes);
+            aad.extend_from_slice(&aps_aux.encode_crypto());
+            let mut ct = build_zcl_report_attributes(
+                7,
+                &[AttributeReport {
+                    attr_id: ZCL_ATTR_ON_OFF,
+                    value: ZclValue::Bool(true),
+                }],
+            );
+            let nonce = build_zigbee_nonce(DEVICE_IEEE, 20 + nwk_fc, aps_aux.sec_ctrl_crypto());
+            let mut mic = [0u8; 4];
+            ccm_star_encrypt(
+                &enc_key,
+                &nonce,
+                &aad,
+                &mut ct,
+                SecurityLevel::EncMic32,
+                &mut mic,
+            )
+            .unwrap();
+
+            let mut aps_bytes = aps_hdr_bytes;
+            aps_bytes.extend_from_slice(&aps_aux.encode_wire());
+            aps_bytes.extend_from_slice(&ct);
+            aps_bytes.extend_from_slice(&mic);
+
+            let rx = wrap_device_spinel_data(
+                0x1A62,
+                dev_short,
+                DEVICE_IEEE,
+                &TEST_NWK_KEY,
+                nwk_fc,
+                NwkFrameType::Data,
+                &aps_bytes,
+            );
+            assert_eq!(
+                host.handle_spinel_rx(&rx, u64::from(nwk_fc) * 1_000),
+                Err(HostError::ApsZcl(ApsZclError::Nwk(
+                    NwkError::InvalidKeyType(key_type as u8)
+                )))
+            );
+            assert!(host.tick(u64::from(nwk_fc) * 1_000).is_empty());
+        }
+    }
 }

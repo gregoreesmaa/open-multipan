@@ -50,7 +50,11 @@ find_python() {
 compute_sha256() {
     local file="$1"
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum -b < "$file" | awk '{print tolower($1)}'
+        if sha256sum -b /dev/null >/dev/null 2>&1; then
+            sha256sum -b < "$file" | awk '{print tolower($1)}'
+        else
+            sha256sum < "$file" | awk '{print tolower($1)}'
+        fi
     elif command -v shasum >/dev/null 2>&1; then
         shasum -a 256 < "$file" | awk '{print tolower($1)}'
     else

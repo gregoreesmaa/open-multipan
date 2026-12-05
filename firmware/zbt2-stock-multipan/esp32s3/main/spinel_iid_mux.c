@@ -454,6 +454,22 @@ size_t spinel_mux_host_to_rcp(
         return 3U;
     }
 
+    /*
+     * Isolate both ports on vendor SoftResetIid (0x3C00): canonicalize to exact
+     * 4-byte [stamped_hdr, 0x80, 0x78, port_iid] so neither host can soft-reset
+     * its sibling IID (or pass empty/trailing payload bytes).
+     */
+    if (cmd == SPINEL_CMD_SOFT_RESET_IID) {
+        if (out_cap < 4U) {
+            return 0U;
+        }
+        out_frame[0] = stamped_hdr;
+        out_frame[1] = SPINEL_CMD_SOFT_RESET_IID_B0;
+        out_frame[2] = SPINEL_CMD_SOFT_RESET_IID_B1;
+        out_frame[3] = port_iid;
+        return 4U;
+    }
+
     if (in_len > out_cap) {
         return 0U;
     }

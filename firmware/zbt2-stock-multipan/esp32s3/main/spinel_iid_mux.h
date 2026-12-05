@@ -52,6 +52,11 @@ extern "C" {
 #define SPINEL_RESET_STACK         ((uint8_t)0x02U)
 #define SPINEL_RESET_BOOTLOADER    ((uint8_t)0x03U)
 
+/* Vendor SoftResetIid command (packed uint21 0x3C00 -> LEB128 0x80 0x78) */
+#define SPINEL_CMD_SOFT_RESET_IID    ((uint32_t)0x3C00U)
+#define SPINEL_CMD_SOFT_RESET_IID_B0 ((uint8_t)0x80U)
+#define SPINEL_CMD_SOFT_RESET_IID_B1 ((uint8_t)0x78U)
+
 /* Supported CDC ports / Spinel IIDs */
 #define SPINEL_MUX_IID_THREAD      ((uint8_t)0U)
 #define SPINEL_MUX_IID_ZIGBEE      ((uint8_t)1U)
@@ -146,6 +151,9 @@ size_t spinel_hdlc_encode(
  * - If port_iid == 1 (Zigbee) and command == CMD_RESET (0x01), rewrites the
  *   reset type to RESET_STACK (0x02) (expanding 2-byte bare CMD_RESET to 3 bytes)
  *   so Zigbee can never trigger a chip-wide hardware reset of Thread.
+ * - If command == SPINEL_CMD_SOFT_RESET_IID (0x3C00) on either port, canonicalizes
+ *   to 4-byte [stamped_hdr, 0x80, 0x78, port_iid] so neither stack can soft-reset
+ *   its sibling IID.
  *
  * Returns output payload length (> 0) on success, or 0 if dropped/invalid.
  */
