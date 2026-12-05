@@ -13,7 +13,7 @@ use ieee802154_core::spinel::{
 use multipan_rcp::{
     ArbiterDecision, ArbiterError, HalError, MatchAddr, MultipanRcp, RadioHal, RxOutcome,
     SourceMatchTable, TxArbiter, TxPollOutcome, TxPriority, TxRequest, A_TURNAROUND_TIME_US,
-    SPINEL_STATUS_FAILURE, SPINEL_STATUS_RESET_SOFTWARE,
+    SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_RESET_SOFTWARE,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
