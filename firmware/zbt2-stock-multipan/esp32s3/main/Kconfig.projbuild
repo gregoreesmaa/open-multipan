@@ -30,5 +30,15 @@ menu "ZBT-2 Dual-CDC MultiPAN Bridge"
     config USB_TX_BUF_SIZE
         int "USB TX buffer size per CDC port (Bytes)"
         default 2048
+    config MULTIPAN_ONBOARD_ZIGBEE_NCP
+        bool "Enable onboard Zigbee 3.0 ZNP NCP on CDC 1 (Rust zigbee-ncp)"
+        default n
+        help
+            When disabled (default), CDC 1 passes Spinel IID 1 frames through
+            to the host (e.g., Zigbee2MQTT with adapter: zoh).
+            When enabled, CDC 1 exposes a native Z-Stack 3.x.0 ZNP coordinator
+            interface backed by the onboard Rust zigbee-ncp staticlib talking
+            Spinel IID 1 internally to the MG24 RCP, while CDC 0 Thread and
+            bootloader command mode remain unchanged.
 
 endmenu

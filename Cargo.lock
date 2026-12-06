@@ -140,5 +140,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zigbee-ncp"
+version = "0.1.0"
+dependencies = [
+ "ieee802154-core",
+ "zeroize",
+ "zigbee-host",
+ "zigbee-znp",
+]
+
+[[package]]
 name = "zigbee-znp"
 version = "0.1.0"

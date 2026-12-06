@@ -6,6 +6,7 @@ members = [
     "crates/multipan-rcp",
     "crates/zigbee-host",
     "crates/zigbee-znp",
+    "crates/zigbee-ncp",
     "crates/virtual-rf-sim",
 ]
 

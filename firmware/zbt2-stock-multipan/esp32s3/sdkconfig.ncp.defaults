@@ -1,0 +1,8 @@
+# ESP-IDF Overlay Configuration for ZBT-2 Onboard Zigbee 3.0 ZNP NCP
+# Usage:
+#   idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" build
+CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP=y
+CONFIG_ESPTOOLPY_FLASHSIZE_2MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_ncp.csv"
+CONFIG_PARTITION_TABLE_FILENAME="partitions_ncp.csv"

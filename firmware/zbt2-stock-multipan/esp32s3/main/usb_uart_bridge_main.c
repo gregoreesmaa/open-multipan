@@ -51,6 +51,9 @@
 #include "bridge_ctrl_fsm.h"
 #include "cmd_mode_parser.h"
 #include "spinel_iid_mux.h"
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+#include "zigbee_ncp_task.h"
+#endif
 
 static const char *TAG = "ZBT2_MPAN";
 
@@ -400,7 +403,11 @@ void tud_umount_cb(void)
         uart_tx_request_reset_stack(SPINEL_MUX_IID_THREAD);
     }
     if ((act & BRIDGE_ACT_SEND_ZIGBEE_RESET_STACK) != 0U) {
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+        zigbee_ncp_notify_host_disconnect();
+#else
         uart_tx_request_reset_stack(SPINEL_MUX_IID_ZIGBEE);
+#endif
     }
     ESP_LOGI(TAG, "USB Unmounted");
 }
@@ -599,6 +606,13 @@ static void tinyusb_cdc_rx_callback(int itf, cdcacm_event_t *event)
             /* Drop CDC 1 (Zigbee) bytes while MG24 is in Gecko Bootloader */
             continue;
         }
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+        if (itf == TINYUSB_CDC_ACM_1) {
+            /* Onboard Zigbee 3.0 ZNP NCP: forward raw ZNP bytes from Host CDC 1 */
+            zigbee_ncp_enqueue_znp_rx(rx_buf, rx_size);
+            continue;
+        }
+#endif
 
         /* Normal MultiPAN mode: HDLC decode -> in-place stamp port IID -> HDLC encode -> UART TX */
         uint8_t port_iid = (uint8_t)itf;
@@ -644,8 +658,13 @@ static void tinyusb_cdc_line_state_changed_callback(int itf, cdcacm_event_t *eve
         uart_tx_request_reset_stack(SPINEL_MUX_IID_THREAD);
     }
     if ((act & BRIDGE_ACT_SEND_ZIGBEE_RESET_STACK) != 0U) {
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+        ESP_LOGI(TAG, "CDC1 DTR fell: notifying onboard Zigbee NCP of host disconnect");
+        zigbee_ncp_notify_host_disconnect();
+#else
         ESP_LOGI(TAG, "CDC1 DTR fell: scheduling IID 1 CMD_RESET(RESET_STACK)");
         uart_tx_request_reset_stack(SPINEL_MUX_IID_ZIGBEE);
+#endif
     }
 }
 
@@ -856,6 +875,13 @@ static void on_uart_rx_frame(uint8_t *frame, size_t len, void *ctx)
         frame, len, &port_iid, frame, SPINEL_HDLC_MAX_FRAME
     );
     if (stripped_len > 0U) {
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+        if (port_iid == SPINEL_MUX_IID_ZIGBEE) {
+            /* Route decoded IID 1 Spinel frame directly to onboard Zigbee NCP */
+            zigbee_ncp_enqueue_spinel_rx(frame, stripped_len);
+            return;
+        }
+#endif
         /* Keep CDC 0 output clean while host is in command mode */
         if ((port_iid == TINYUSB_CDC_ACM_0) &&
             atomic_load_explicit(&s_cmd_mode_enabled, memory_order_acquire)) {
@@ -1138,6 +1164,26 @@ static void bootloader_reset_task(void *arg)
     }
 }
 
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+static void ncp_bridge_usb_tx(const uint8_t *data, size_t len)
+{
+    size_t offset = 0U;
+    while (offset < len) {
+        size_t chunk = MIN(len - offset, (size_t)BOOT_RAW_CHUNK_SIZE);
+        usb_tx_enqueue(TINYUSB_CDC_ACM_1, data + offset, chunk);
+        offset += chunk;
+    }
+}
+
+static void ncp_bridge_uart_tx(const uint8_t *hdlc_frame, size_t len)
+{
+    if (atomic_load_explicit(&s_in_boot, memory_order_acquire)) {
+        return;
+    }
+    uart_tx_enqueue_frame(SPINEL_MUX_IID_ZIGBEE, hdlc_frame, len);
+}
+#endif
+
 void app_main(void)
 {
     spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
@@ -1269,10 +1315,18 @@ void app_main(void)
         bootloader_reset_task, "bootloader_reset", 4096, NULL, 2, NULL, 0
     );
 
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+    ESP_ERROR_CHECK(zigbee_ncp_task_start(ncp_bridge_usb_tx, ncp_bridge_uart_tx));
+#endif
+
     uart_flush_input(BOARD_UART_PORT);
     xTaskCreatePinnedToCore(
         uart_rx_task, "uart_rx", stack_size, (void *)uart_queue, 6, NULL, 0
     );
 
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+    ESP_LOGI(TAG, "ZBT-2 Dual-CDC MultiPAN bridge initialized (CDC0=Thread IID0, CDC1=Onboard Zigbee ZNP NCP -> IID1)");
+#else
     ESP_LOGI(TAG, "ZBT-2 Dual-CDC MultiPAN bridge initialized (CDC0=Thread IID0, CDC1=Zigbee IID1)");
+#endif
 }
