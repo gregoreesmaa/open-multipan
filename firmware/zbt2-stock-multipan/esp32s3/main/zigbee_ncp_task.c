@@ -316,6 +316,8 @@ static void zigbee_ncp_task(void *arg)
         return;
     }
 
+    zigbee_ncp_set_ot_stream_raw_meta(handle, true);
+
     ESP_LOGI(TAG, "Onboard Zigbee 3.0 ZNP NCP started (IEEE=0x%016" PRIx64 ")", coordinator_ieee);
 
     uint64_t last_tick_us = (uint64_t)esp_timer_get_time();
