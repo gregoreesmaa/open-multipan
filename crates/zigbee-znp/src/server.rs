@@ -1721,9 +1721,11 @@ impl<N: NvStore> ZnpServer<N> {
             (NV_SYS_ID_ZSTACK, EX_APS_KEY_DATA_TABLE, 0..16) => Some(vec![0u8; 24]),
             // NWK Security Material table: 12 B per entry (FrameCounter[4] + extendedPanID[8]), >= 2 slots (primary + generic).
             (NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0..2) => Some(vec![0u8; 12]),
-            // Security Manager table (legacy OSAL item 0x004C): 16 * 5 B (`feff000000` empty sentinel).
+            // Security Manager table (legacy OSAL item 0x004C): 2-byte LE inline header
+            // (entry count = 16) + 16 * 5 B (`feff000000` empty sentinel) = 82 bytes.
             (NV_SYS_ID_OSAL, NV_APS_LINK_KEY_TABLE, NV_OSAL_SUB_ID) => {
-                let mut buf = Vec::with_capacity(16 * 5);
+                let mut buf = Vec::with_capacity(2 + 16 * 5);
+                buf.extend_from_slice(&16u16.to_le_bytes());
                 for _ in 0..16 {
                     buf.extend_from_slice(&[0xFE, 0xFF, 0x00, 0x00, 0x00]);
                 }
