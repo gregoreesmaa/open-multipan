@@ -538,8 +538,9 @@ impl SpinelPacket {
         // `t(C L)` ACK-security struct on `PROP_STREAM_RAW` RX even when
         // `SPINEL_MD_FLAG_ACKED_SEC` is unset. Omitting it causes
         // `Handle radio frame failed: Parse` and drops 100% of Thread RX frames.
-        // At 2,000,000 bps internal UART, those 7 bytes cost only 35 us.
-        let include_ack_sec = true;
+        // For Zigbee (IID 1, IEEE 802.15.4-2006 Imm-Acks have no ACK security),
+        // omit the 7-byte trailer to save 152 us per Zigbee RX frame at 460,800 bps.
+        let include_ack_sec = iid == Iid::Thread;
         let tail_len = 18 + err_len + if include_ack_sec { 7 } else { 0 };
         let payload_len = (2 + tail_len)
             .checked_add(raw_frame.len())
@@ -1210,8 +1211,9 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             if is_2015 {
                 DEFAULT_ACK_TIMEOUT_US
             } else {
-                // IEEE 802.15.4-2006 macAckWaitDuration (864 us) + Imm-Ack airtime (352 us) = 1,216 us.
-                2_000
+                // IEEE 802.15.4-2006 macAckWaitDuration (864 us) + Imm-Ack airtime (352 us) = 1,216 us;
+                // 1,400 us leaves +184 us margin while saving 600 us per NO_ACK.
+                1_400
             }
         } else {
             self.ack_timeout_us
@@ -1748,6 +1750,10 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 ) else {
                     return RxOutcome::DroppedInvalidFrame;
                 };
+                self.arbiter.record_airtime_us(
+                    rx_end_us,
+                    (192u64 + (raw_frame.len() as u64) * 32u64) as u32,
+                );
                 self.telemetry.rx_frames += 1;
                 return RxOutcome::Received {
                     iid,
@@ -1794,17 +1800,22 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         None
                     };
                     let ack_ts = rx_end_us.saturating_sub(32u64 + (raw_frame.len() as u64) * 32u64);
-                    self.pending_tx_done = self.build_tx_done_spinel_with_meta(
-                        wait_iid,
-                        wait_tid,
-                        SPINEL_STATUS_OK,
-                        Some(raw_frame),
-                        rssi_dbm,
-                        self.hal.ambient_rssi_dbm(),
-                        lqi,
-                        ack_ts,
-                        header_sec,
-                    );
+                    // Per Spinel §3.1, TID = 0 is fire-and-forget: suppress LastStatus reply.
+                    self.pending_tx_done = if wait_tid == 0 {
+                        None
+                    } else {
+                        self.build_tx_done_spinel_with_meta(
+                            wait_iid,
+                            wait_tid,
+                            SPINEL_STATUS_OK,
+                            Some(raw_frame),
+                            rssi_dbm,
+                            self.hal.ambient_rssi_dbm(),
+                            lqi,
+                            ack_ts,
+                            header_sec,
+                        )
+                    };
 
                     // Deliver to a promiscuous sibling observer if enabled, but do NOT
                     // duplicate our own matched ACK as an unsolicited StreamRaw RX on `wait.iid`.
@@ -1833,6 +1844,10 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                             count = 1;
                         }
                     }
+                    self.arbiter.record_airtime_us(
+                        rx_end_us,
+                        (192u64 + (raw_frame.len() as u64) * 32u64) as u32,
+                    );
                     self.telemetry.rx_frames += 1;
                     return RxOutcome::Received {
                         iid: wait_iid,
@@ -1849,6 +1864,10 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         let (matches, count) = self.match_pan(&prefix, rx_end_us);
         if count == 0 {
             self.clear_pending_ack();
+            self.arbiter.record_airtime_us(
+                rx_end_us,
+                (192u64 + (raw_frame.len() as u64) * 32u64) as u32,
+            );
             self.telemetry.pan_filter_drops += 1;
             return RxOutcome::DroppedPanFilter;
         }
@@ -2092,6 +2111,10 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             *slot = Some(pkt);
         }
 
+        self.arbiter.record_airtime_us(
+            rx_end_us,
+            (192u64 + (raw_frame.len() as u64) * 32u64) as u32,
+        );
         self.telemetry.rx_frames += 1;
         RxOutcome::Received {
             iid,
@@ -2128,6 +2151,10 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         status: u8,
         out_spinel: &mut [u8],
     ) -> Option<usize> {
+        // Per Spinel §3.1, TID = 0 is fire-and-forget: suppress unused LastStatus replies.
+        if tid == 0 {
+            return None;
+        }
         let required_len =
             6 + if status == SPINEL_STATUS_OK {
                 STREAM_RAW_RX_META_OVERHEAD
@@ -2204,9 +2231,15 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         let need_arm = H::ASYNC_TX && !wait.tx_sent;
                         let is_2015 = wait.tx_req.is_2015_frame();
                         let wait_iid = wait.iid;
+                        let tx_airtime_us = (192u64 + (wait.tx_req.len as u64) * 32u64) as u32;
+                        let cca_enabled = wait.tx_req.csma_ca_enabled;
+                        let now = self.hal.now_us();
                         self.active_tx_req = None;
+                        self.arbiter.record_airtime_us(now, tx_airtime_us);
+                        if cca_enabled {
+                            self.arbiter.record_cca_result(now, true);
+                        }
                         if need_arm {
-                            let now = self.hal.now_us();
                             let ack_timeout = self.effective_ack_timeout_us(is_2015);
                             let deadline = now.saturating_add(ack_timeout);
                             if let Some(wait_mut) = self.pending_ack_wait.as_mut() {
@@ -2219,6 +2252,14 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         let completed_req = self.active_tx_req.take();
                         self.last_tx_seq_num = None;
                         self.arbiter.mark_tx_complete();
+                        if let Some(ref req) = completed_req {
+                            let now = self.hal.now_us();
+                            let tx_airtime_us = (192u64 + (req.len as u64) * 32u64) as u32;
+                            self.arbiter.record_airtime_us(now, tx_airtime_us);
+                            if req.csma_ca_enabled {
+                                self.arbiter.record_cca_result(now, true);
+                            }
+                        }
                         if H::ASYNC_TX {
                             if let Some(req) = completed_req {
                                 self.record_tx_header_metadata(&req);
@@ -2251,6 +2292,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     if let Some(req) = failed_req {
                         let now = self.hal.now_us();
                         if matches!(err, HalError::ChannelBusy) {
+                            self.arbiter.record_cca_result(now, false);
                             // Found on real ZBT-2 hardware (2026-12-05): With HW_CSMA_BACKOFF = true,
                             // allow 1 software CSMA retry (max 2 hardware CSMA bursts = 10 CCA tries,
                             // capped ~25 ms) before emitting SPINEL_STATUS_CCA_FAILURE, eliminating
@@ -2566,10 +2608,16 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     self.hal.set_tx_power(pan_tx_power);
                     let _ = self.hal.set_cca_threshold(pan_cca);
                 }
+                let base_csma = if req.tx_time_us().is_none() {
+                    self.arbiter.recommended_csma()
+                } else {
+                    CsmaParams::DEFAULT_802154
+                };
                 let csma = CsmaParams {
                     max_backoffs: req.max_csma_retries,
+                    min_be: base_csma.min_be,
+                    max_be: base_csma.max_be,
                     cca_enabled: req.csma_ca_enabled,
-                    ..CsmaParams::DEFAULT_802154
                 };
                 let tx_res = self
                     .hal
@@ -2577,6 +2625,13 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
 
                 match tx_res {
                     Ok(()) => {
+                        if !H::ASYNC_TX {
+                            let tx_airtime_us = (192u64 + (req.len as u64) * 32u64) as u32;
+                            self.arbiter.record_airtime_us(now, tx_airtime_us);
+                            if req.csma_ca_enabled {
+                                self.arbiter.record_cca_result(now, true);
+                            }
+                        }
                         let start = req.tx_time_us().map_or(now, |ts| ts.max(now));
                         let mut until = start.saturating_add(
                             TxArbiter::<DEFAULT_QUEUE_CAP>::airtime_us_for_frame(
@@ -2635,6 +2690,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         }
                     }
                     Err(HalError::ChannelBusy) => {
+                        self.arbiter.record_cca_result(now, false);
                         // Found on real ZBT-2 hardware (2026-12-05): Allow 1 software CSMA retry
                         // when HW_CSMA_BACKOFF is true (2 hardware CSMA bursts max) before failing.
                         if H::HW_CSMA_BACKOFF
@@ -3865,6 +3921,10 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             None
         };
         let priority = if iid == Iid::Thread && scheduled.is_some() {
+            TxPriority::High
+        } else if iid == Iid::Zigbee && matches!(frame[0] & 0x07, 0x00 | 0x03) {
+            // Route Zigbee MAC Beacons (0x00) and MAC Commands (0x03, e.g., Association Response)
+            // to `zigbee_high` (still strictly subordinate to `thread_high` and Thread CSL windows).
             TxPriority::High
         } else {
             TxPriority::Normal
@@ -6240,7 +6300,7 @@ mod tests {
         // 1. Verify `effective_ack_timeout_us(true)` is restored to `DEFAULT_ACK_TIMEOUT_US` (4000 us).
         assert_eq!(rcp.effective_ack_timeout_us(true), DEFAULT_ACK_TIMEOUT_US);
         assert_eq!(rcp.effective_ack_timeout_us(true), 4_000);
-        assert_eq!(rcp.effective_ack_timeout_us(false), 2_000);
+        assert_eq!(rcp.effective_ack_timeout_us(false), 1_400);
 
         // 2. Verify `set_tx_power_dbm(10)` syncs cached `tx_power_dbm`.
         rcp.set_tx_power_dbm(10);
@@ -7020,5 +7080,462 @@ mod tests {
         let outcome3 = rcp.on_frame_received(&raw[..len], 40_000);
         assert_eq!(rcp.hal().acks_tx, 1);
         assert!(matches!(outcome3, RxOutcome::DroppedPanFilter));
+    }
+
+    #[test]
+    fn tid_zero_suppresses_tx_done_last_status_on_immediate_and_matched_ack() {
+        use ieee802154_core::frame::{build_frame, AddrMode, FrameBuilder, FrameControl};
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        struct TestHal {
+            now_us: u64,
+        }
+        impl RadioHal for TestHal {
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(TestHal { now_us: 10_000 });
+        {
+            let pan = rcp.pan_config_mut(Iid::Zigbee).unwrap();
+            pan.enabled = true;
+            pan.phy_enabled = true;
+            pan.stream_raw_ot_metadata = true;
+            pan.pan_id = 0x1A2B;
+            pan.short_addr = 0x0000;
+        }
+        rcp.set_no_ack_retry_backoff_enabled(false);
+
+        let default_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: true,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+
+        // 1. AckReq == 0 with TID == 0 -> transmitted, LastStatus suppressed (`None`), state cleared.
+        let bcast = [0x41u8, 0x88, 0x11, 0x2B, 0x1A, 0xFF, 0xFF, 0x00, 0x00, 0, 0];
+        let mut sp = [0u8; 64];
+        let sp_len = encode_stream_raw_tx(&bcast, &default_meta, &mut sp).unwrap();
+        let mut cmd = [0u8; 96];
+        let cmd_len = encode_spinel_frame(
+            &SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueSet,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &sp[..sp_len],
+            },
+            &mut cmd,
+        )
+        .unwrap();
+        assert!(rcp.handle_spinel_frame(&cmd[..cmd_len]).unwrap().is_none());
+
+        let mut out = [0u8; 128];
+        let (outcome, written) = rcp.poll_tx_with_spinel(&mut out);
+        assert_eq!(
+            outcome,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Zigbee,
+                tid: 0
+            }
+        );
+        assert!(written.is_none(), "TID=0 must suppress LastStatus");
+        assert!(!rcp.has_pending_ack_wait());
+        assert!(rcp.active_tx_req.is_none());
+
+        // Advance past TX airtime so arbiter is idle.
+        rcp.hal_mut().now_us += 5_000;
+
+        // 2. AckReq == 1 with TID == 0 + matched Imm-Ack -> clears pending_ack_wait & arbiter,
+        //    leaves pending_tx_done == None.
+        let unicast = [0x61u8, 0x88, 0x22, 0x2B, 0x1A, 0x34, 0x12, 0x00, 0x00, 0, 0];
+        let sp_len2 = encode_stream_raw_tx(&unicast, &default_meta, &mut sp).unwrap();
+        let cmd_len2 = encode_spinel_frame(
+            &SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueSet,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &sp[..sp_len2],
+            },
+            &mut cmd,
+        )
+        .unwrap();
+        assert!(rcp.handle_spinel_frame(&cmd[..cmd_len2]).unwrap().is_none());
+        let (outcome2, written2) = rcp.poll_tx_with_spinel(&mut out);
+        assert_eq!(
+            outcome2,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Zigbee,
+                tid: 0
+            }
+        );
+        assert!(written2.is_none());
+        assert!(rcp.has_pending_ack_wait());
+
+        let mut ack_buf = [0u8; 16];
+        let ack_len = build_frame(
+            &FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::Ack,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: false,
+                    pan_id_compression: false,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::None,
+                    frame_version: FrameVersion::Ieee2006,
+                    src_addr_mode: AddrMode::None,
+                },
+                seq_num: Some(0x22),
+                dst_pan_id: None,
+                dst_addr: Addr::None,
+                src_pan_id: None,
+                src_addr: Addr::None,
+                aux_security: None,
+                header_ies: &[],
+                payload: &[],
+            },
+            &mut ack_buf,
+        )
+        .unwrap();
+        let rx_time = rcp.hal().now_us + 700;
+        let _ = rcp.on_frame_received_with_rssi(&ack_buf[..ack_len], rx_time, -55, 240);
+        assert!(!rcp.has_pending_ack_wait());
+        assert!(rcp.active_tx_req.is_none());
+        assert!(rcp.pending_tx_done.is_none());
+        assert_eq!(rcp.poll_tx_with_spinel(&mut out), (TxPollOutcome::Idle, None));
+
+        // 3. Contrast: non-zero TID == 5 still emits LastStatus normally.
+        let sp_len3 = encode_stream_raw_tx(&bcast, &default_meta, &mut sp).unwrap();
+        let cmd_len3 = encode_spinel_frame(
+            &SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 5),
+                cmd: SpinelCmd::PropValueSet,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &sp[..sp_len3],
+            },
+            &mut cmd,
+        )
+        .unwrap();
+        assert!(rcp.handle_spinel_frame(&cmd[..cmd_len3]).unwrap().is_none());
+        let (outcome3, written3) = rcp.poll_tx_with_spinel(&mut out);
+        assert_eq!(
+            outcome3,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Zigbee,
+                tid: 5
+            }
+        );
+        assert!(written3.is_some(), "TID != 0 must still emit LastStatus");
+    }
+
+    #[test]
+    fn from_stream_raw_with_rx_meta_omits_ack_sec_trailer_on_zigbee_only() {
+        use ieee802154_core::spinel::{
+            decode_stream_raw_rx, encode_stream_raw_rx, STREAM_RAW_RX_META_OVERHEAD,
+        };
+        let payload = [0x61u8, 0x88, 0x55, 0x34, 0x12, 0x00, 0x00, 0xCD, 0xAB];
+        let meta = StreamRawRxMeta {
+            rssi: -60,
+            noise_floor: -95,
+            flags: SPINEL_MD_FLAG_ACKED_FP,
+            channel: 15,
+            lqi: 240,
+            timestamp_us: 123_456,
+            rx_error: 0,
+            ack_key_id: 0,
+            ack_frame_counter: 0,
+        };
+
+        // Thread (IID 0): retains full 7-byte `t(C L)` ACK-Sec trailer (bit-for-bit identical).
+        let th_pkt =
+            SpinelPacket::from_stream_raw_with_rx_meta(Iid::Thread, &payload, &meta).unwrap();
+        assert_eq!(th_pkt.len(), 3 + payload.len() + STREAM_RAW_RX_META_OVERHEAD);
+        let mut expected = [0u8; MAX_SPINEL_PACKET_LEN];
+        let n = encode_stream_raw_rx(&payload, &meta, &mut expected).unwrap();
+        assert_eq!(&th_pkt.as_bytes()[3..], &expected[..n]);
+
+        // Zigbee (IID 1): omits 7-byte `t(C L)` trailer, still decodes cleanly.
+        let zb_pkt =
+            SpinelPacket::from_stream_raw_with_rx_meta(Iid::Zigbee, &payload, &meta).unwrap();
+        assert_eq!(
+            zb_pkt.len(),
+            3 + payload.len() + STREAM_RAW_RX_META_OVERHEAD - 7
+        );
+        let (dec_psdu, dec_meta) = decode_stream_raw_rx(&zb_pkt.as_bytes()[3..]).unwrap();
+        assert_eq!(dec_psdu, &payload);
+        assert_eq!(dec_meta, meta);
+    }
+
+    #[test]
+    fn zigbee_mac_beacon_and_command_route_to_zigbee_high_lane() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        struct RecordingHal {
+            now_us: u64,
+            tx_seq_nums: [u8; 8],
+            tx_count: usize,
+        }
+        impl RadioHal for RecordingHal {
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn transmit_at(&mut self, _tx_time_us: u64, frame: &[u8]) -> Result<(), HalError> {
+                if self.tx_count < self.tx_seq_nums.len() && frame.len() >= 3 {
+                    self.tx_seq_nums[self.tx_count] = frame[2];
+                    self.tx_count += 1;
+                }
+                Ok(())
+            }
+            fn transmit_immediate(&mut self, frame: &[u8]) -> Result<(), HalError> {
+                self.transmit_at(self.now_us, frame)
+            }
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(RecordingHal {
+            now_us: 10_000,
+            tx_seq_nums: [0; 8],
+            tx_count: 0,
+        });
+        for iid in [Iid::Thread, Iid::Zigbee] {
+            let pan = rcp.pan_config_mut(iid).unwrap();
+            pan.enabled = true;
+            pan.phy_enabled = true;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        let base_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: true,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+
+        let send_raw = |rcp: &mut MultipanRcp<RecordingHal>,
+                            iid: Iid,
+                            tid: u8,
+                            psdu: &[u8],
+                            meta: &StreamRawTxMeta| {
+            let mut sp = [0u8; 64];
+            let sp_len = encode_stream_raw_tx(psdu, meta, &mut sp).unwrap();
+            let mut cmd = [0u8; 96];
+            let cmd_len = encode_spinel_frame(
+                &SpinelFrame {
+                    header: SpinelHeader::new(iid, tid),
+                    cmd: SpinelCmd::PropValueSet,
+                    prop: Some(SpinelProp::StreamRaw),
+                    payload: &sp[..sp_len],
+                },
+                &mut cmd,
+            )
+            .unwrap();
+            rcp.handle_spinel_frame(&cmd[..cmd_len]).unwrap();
+        };
+
+        // Enqueue Zigbee Data (seq=0x01, ftype=0x01) FIRST, then MAC Command (seq=0x02, ftype=0x03)
+        // and MAC Beacon (seq=0x03, ftype=0x00).
+        let zb_data = [0x41u8, 0x88, 0x01, 0x2B, 0x1A, 0x34, 0x12, 0x00, 0x00, 0, 0];
+        let zb_cmd = [0x43u8, 0x88, 0x02, 0x2B, 0x1A, 0x34, 0x12, 0x00, 0x00, 0x02, 0, 0];
+        let zb_beacon = [0x00u8, 0x80, 0x03, 0x2B, 0x1A, 0x00, 0x00, 0, 0];
+        send_raw(&mut rcp, Iid::Zigbee, 1, &zb_data, &base_meta);
+        send_raw(&mut rcp, Iid::Zigbee, 2, &zb_cmd, &base_meta);
+        send_raw(&mut rcp, Iid::Zigbee, 3, &zb_beacon, &base_meta);
+
+        // Also enqueue a scheduled Thread frame (seq=0xAA) due right at now_us = 10_000 -> must win first!
+        let th_sched = [0x41u8, 0x88, 0xAA, 0x8F, 0xB1, 0x11, 0x11, 0x00, 0x00, 0, 0];
+        let sched_meta = StreamRawTxMeta {
+            tx_delay_us: 1,
+            tx_delay_base_time_us: 9_999,
+            ..base_meta
+        };
+        send_raw(&mut rcp, Iid::Thread, 4, &th_sched, &sched_meta);
+
+        let mut out = [0u8; 128];
+        for _ in 0..4 {
+            let (outcome, _) = rcp.poll_tx_with_spinel(&mut out);
+            assert!(matches!(outcome, TxPollOutcome::Transmitted { .. }));
+            rcp.hal_mut().now_us += 5_000;
+        }
+        assert_eq!(rcp.hal().tx_count, 4);
+        // Order: thread_high (0xAA) -> zigbee_high MAC Command (0x02) -> zigbee_high Beacon (0x03) -> zigbee_normal Data (0x01).
+        assert_eq!(&rcp.hal().tx_seq_nums[..4], &[0xAA, 0x02, 0x03, 0x01]);
+    }
+
+    #[test]
+    fn channel_load_estimator_widens_csma_be_for_unscheduled_tx_only() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        struct CsmaSpyHal {
+            now_us: u64,
+            fail_next_cca: bool,
+            last_csma: Option<CsmaParams>,
+        }
+        impl RadioHal for CsmaSpyHal {
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_with_cca(
+                &mut self,
+                _tx_time_us: Option<u64>,
+                _frame: &[u8],
+                csma: CsmaParams,
+            ) -> Result<(), HalError> {
+                self.last_csma = Some(csma);
+                if self.fail_next_cca {
+                    self.fail_next_cca = false;
+                    return Err(HalError::ChannelBusy);
+                }
+                Ok(())
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(CsmaSpyHal {
+            now_us: 10_000,
+            fail_next_cca: false,
+            last_csma: None,
+        });
+        {
+            let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+            pan.enabled = true;
+            pan.phy_enabled = true;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        // Trigger a CCA failure in window 0, then advance past the 250 ms window so EWMA
+        // folds 100% CCA fail -> 50% (> 5%), activating WIDENED_CSMA_PARAMS (min_be=4, max_be=6).
+        rcp.hal_mut().fail_next_cca = true;
+        let psdu = [0x41u8, 0x88, 0x10, 0x8F, 0xB1, 0xFF, 0xFF, 0x00, 0x00, 0, 0];
+        let unsched_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 2,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: true,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut sp = [0u8; 64];
+        let mut cmd = [0u8; 96];
+        let sp_len = encode_stream_raw_tx(&psdu, &unsched_meta, &mut sp).unwrap();
+        let cmd_len = encode_spinel_frame(
+            &SpinelFrame {
+                header: SpinelHeader::new(Iid::Thread, 1),
+                cmd: SpinelCmd::PropValueSet,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &sp[..sp_len],
+            },
+            &mut cmd,
+        )
+        .unwrap();
+        rcp.handle_spinel_frame(&cmd[..cmd_len]).unwrap();
+
+        let mut out = [0u8; 128];
+        let (o1, _) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(o1, TxPollOutcome::CcaRetryQueued { .. }));
+        assert_eq!(
+            rcp.hal().last_csma,
+            Some(CsmaParams {
+                max_backoffs: 2,
+                min_be: 3,
+                max_be: 5,
+                cca_enabled: true,
+            })
+        );
+
+        // Advance past 250 ms rolling window and feed a valid RX frame so ChannelLoadEstimator folds.
+        rcp.hal_mut().now_us += 260_000;
+        let rx_now = rcp.hal().now_us;
+        let mut rx_frame = [0x41u8, 0x88, 0x77, 0x8F, 0xB1, 0xFF, 0xFF, 0x22, 0x22, 0, 0];
+        let fcs = ieee802154_fcs(&rx_frame[..9]).to_le_bytes();
+        rx_frame[9] = fcs[0];
+        rx_frame[10] = fcs[1];
+        let _ = rcp.on_frame_received(&rx_frame, rx_now);
+
+        // Retry of the unscheduled frame must now use widened min_be=4, max_be=6 while keeping
+        // max_backoffs=2 and cca_enabled=true.
+        let (o2, _) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(o2, TxPollOutcome::Transmitted { .. }));
+        assert_eq!(
+            rcp.hal().last_csma,
+            Some(CsmaParams {
+                max_backoffs: 2,
+                min_be: 4,
+                max_be: 6,
+                cca_enabled: true,
+            })
+        );
+
+        // Scheduled frame (`tx_time_us.is_some()`) must keep DEFAULT_802154 min_be=3, max_be=5.
+        rcp.hal_mut().now_us += 5_000;
+        let now = rcp.hal().now_us;
+        let sched_meta = StreamRawTxMeta {
+            tx_delay_us: 1,
+            tx_delay_base_time_us: (now - 1) as u32,
+            ..unsched_meta
+        };
+        let sp_len2 = encode_stream_raw_tx(&psdu, &sched_meta, &mut sp).unwrap();
+        let cmd_len2 = encode_spinel_frame(
+            &SpinelFrame {
+                header: SpinelHeader::new(Iid::Thread, 2),
+                cmd: SpinelCmd::PropValueSet,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &sp[..sp_len2],
+            },
+            &mut cmd,
+        )
+        .unwrap();
+        rcp.handle_spinel_frame(&cmd[..cmd_len2]).unwrap();
+        let (o3, _) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(o3, TxPollOutcome::Transmitted { .. }));
+        assert_eq!(
+            rcp.hal().last_csma,
+            Some(CsmaParams {
+                max_backoffs: 2,
+                min_be: 3,
+                max_be: 5,
+                cca_enabled: true,
+            })
+        );
     }
 }

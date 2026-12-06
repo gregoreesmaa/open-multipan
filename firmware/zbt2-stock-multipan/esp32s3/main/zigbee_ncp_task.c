@@ -12,7 +12,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
@@ -36,18 +35,18 @@ static const char *TAG = "ZIGBEE_NCP";
 #define ZIGBEE_NCP_TASK_CORE                0
 
 #define ZIGBEE_NCP_TICK_PERIOD_MS           20U
-#define ZIGBEE_NCP_TICK_PERIOD_US           20000ULL
+#define ZIGBEE_NCP_TICK_PERIOD_US           ((uint64_t)ZIGBEE_NCP_TICK_PERIOD_MS * 1000ULL)
 #define ZIGBEE_NCP_MAX_DRAIN_PER_ITER       16U
+#define ZIGBEE_NCP_MAX_CONSECUTIVE_BURSTS   4U
 #define ZIGBEE_NCP_LOG_RATE_LIMIT_US        (1000LL * 1000LL)
 
 #define ZIGBEE_NCP_ZNP_RX_RINGBUF_SIZE      4096U
 #define ZIGBEE_NCP_SPINEL_RX_RINGBUF_SIZE   8192U
-#define ZIGBEE_NCP_ZNP_RX_CHUNK_SIZE        256U
+#define ZIGBEE_NCP_ZNP_RX_CHUNK_SIZE        512U
 
 #define ZIGBEE_NCP_NVS_NAMESPACE            "znp_nv"
 #define ZIGBEE_NCP_NVS_TCLK_KEY             "tclk_seed"
 #define ZIGBEE_NCP_NVS_KEY_CAP              16U
-#define ZIGBEE_NCP_NVS_CMP_BUF_SIZE         512U
 
 typedef struct {
     _Atomic int64_t last_log_us;
@@ -69,7 +68,8 @@ static nvs_handle_t s_nvs_handle = 0;
 
 /* Accessed exclusively from the single zigbee_ncp task context */
 static bool s_nvs_dirty = false;
-static uint8_t s_nv_cmp_buf[ZIGBEE_NCP_NVS_CMP_BUF_SIZE];
+/* Shared 512 B scratch between ncp_nv_write (NVS compare) and ncp_spinel_tx_cb (IID stamp) */
+static uint8_t s_ncp_scratch[SPINEL_HDLC_MAX_FRAME];
 
 static bool ncp_log_rate_limit_allow(ncp_log_rate_limit_t *rl, uint32_t *suppressed_out)
 {
@@ -94,8 +94,20 @@ static void format_nv_key(char key[ZIGBEE_NCP_NVS_KEY_CAP],
                           uint16_t sub_id)
 {
     /* 12 hex/underscore chars + NUL = 13 bytes (fits ESP-IDF's 15-char NVS key limit) */
-    (void)snprintf(key, ZIGBEE_NCP_NVS_KEY_CAP, "%02x_%04x_%04x",
-                   (unsigned)sys_id, (unsigned)item_id, (unsigned)sub_id);
+    static const char k_hex[] = "0123456789abcdef";
+    key[0]  = k_hex[(sys_id >> 4) & 0x0FU];
+    key[1]  = k_hex[sys_id & 0x0FU];
+    key[2]  = '_';
+    key[3]  = k_hex[(item_id >> 12) & 0x0FU];
+    key[4]  = k_hex[(item_id >> 8) & 0x0FU];
+    key[5]  = k_hex[(item_id >> 4) & 0x0FU];
+    key[6]  = k_hex[item_id & 0x0FU];
+    key[7]  = '_';
+    key[8]  = k_hex[(sub_id >> 12) & 0x0FU];
+    key[9]  = k_hex[(sub_id >> 8) & 0x0FU];
+    key[10] = k_hex[(sub_id >> 4) & 0x0FU];
+    key[11] = k_hex[sub_id & 0x0FU];
+    key[12] = '\0';
 }
 
 static int32_t ncp_nv_read(void *ctx,
@@ -141,20 +153,13 @@ static int32_t ncp_nv_write(void *ctx,
     char key[ZIGBEE_NCP_NVS_KEY_CAP];
     format_nv_key(key, sys_id, item_id, sub_id);
 
-    /* Skip flash write if existing blob is identical to avoid unnecessary wear */
-    size_t existing_len = 0U;
-    esp_err_t probe_err = nvs_get_blob(nvs, key, NULL, &existing_len);
-    if ((probe_err == ESP_OK) && (existing_len == len)) {
-        if (len == 0U) {
+    /* Single-lookup skip if existing blob is identical (avoid unnecessary flash wear) */
+    if (len <= sizeof(s_ncp_scratch)) {
+        size_t read_len = sizeof(s_ncp_scratch);
+        esp_err_t read_err = nvs_get_blob(nvs, key, s_ncp_scratch, &read_len);
+        if ((read_err == ESP_OK) && (read_len == len) &&
+            ((len == 0U) || (memcmp(s_ncp_scratch, data, len) == 0))) {
             return 0;
-        }
-        if (len <= sizeof(s_nv_cmp_buf)) {
-            size_t read_len = len;
-            if ((nvs_get_blob(nvs, key, s_nv_cmp_buf, &read_len) == ESP_OK) &&
-                (read_len == len) &&
-                (memcmp(s_nv_cmp_buf, data, len) == 0)) {
-                return 0;
-            }
         }
     }
 
@@ -231,18 +236,17 @@ static void ncp_spinel_tx_cb(const uint8_t *data, size_t len, void *ctx)
     }
 
     /* Accessed exclusively from the single zigbee_ncp task context */
-    static uint8_t stamped[SPINEL_HDLC_MAX_FRAME];
     static uint8_t encoded[SPINEL_HDLC_MAX_ENCODED];
 
     size_t stamped_len = spinel_mux_host_to_rcp(
-        SPINEL_MUX_IID_ZIGBEE, data, len, stamped, sizeof(stamped)
+        SPINEL_MUX_IID_ZIGBEE, data, len, s_ncp_scratch, sizeof(s_ncp_scratch)
     );
     if (stamped_len == 0U) {
         ESP_LOGW(TAG, "Dropped invalid outbound Spinel frame (%u B)", (unsigned)len);
         return;
     }
 
-    size_t enc_len = spinel_hdlc_encode(stamped, stamped_len, encoded, sizeof(encoded));
+    size_t enc_len = spinel_hdlc_encode(s_ncp_scratch, stamped_len, encoded, sizeof(encoded));
     if (enc_len == 0U) {
         ESP_LOGW(TAG, "Failed to HDLC-encode outbound Spinel frame (%u B)", (unsigned)stamped_len);
         return;
@@ -318,18 +322,20 @@ static void zigbee_ncp_task(void *arg)
 
     zigbee_ncp_set_ot_stream_raw_meta(handle, true);
 
-    ESP_LOGI(TAG, "Onboard Zigbee 3.0 ZNP NCP started (IEEE=0x%016" PRIx64 ")", coordinator_ieee);
+    ESP_LOGI(TAG, "Onboard Zigbee 3.0 ZNP NCP started (IEEE=0x%016" PRIx64 ", stack_hwm=%u B)",
+             coordinator_ieee,
+             (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
 
     uint64_t last_tick_us = (uint64_t)esp_timer_get_time();
+    uint32_t consecutive_bursts = 0U;
 
     while (1) {
-        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ZIGBEE_NCP_TICK_PERIOD_MS));
-
         if (atomic_exchange_explicit(&s_host_disconnect_pending, false, memory_order_acq_rel)) {
             zigbee_ncp_on_host_disconnect(handle);
         }
 
         bool more_pending = false;
+        uint64_t now_us = (uint64_t)esp_timer_get_time();
 
         /* 1) Drain up to 16 decoded Spinel IID 1 frames from MG24 */
         uint32_t spinel_drained = 0U;
@@ -340,9 +346,7 @@ static void zigbee_ncp_task(void *arg)
                 break;
             }
             if (frame_len > 0U) {
-                zigbee_ncp_feed_spinel_frame(
-                    handle, frame, frame_len, (uint64_t)esp_timer_get_time()
-                );
+                zigbee_ncp_feed_spinel_frame(handle, frame, frame_len, now_us);
             }
             vRingbufferReturnItem(s_ncp_spinel_rx_ringbuf, (void *)frame);
             spinel_drained++;
@@ -362,9 +366,7 @@ static void zigbee_ncp_task(void *arg)
                 break;
             }
             if (rx_len > 0U) {
-                zigbee_ncp_feed_znp_bytes(
-                    handle, chunk, rx_len, (uint64_t)esp_timer_get_time()
-                );
+                zigbee_ncp_feed_znp_bytes(handle, chunk, rx_len, now_us);
             }
             vRingbufferReturnItem(s_znp_rx_ringbuf, (void *)chunk);
             znp_drained++;
@@ -374,25 +376,43 @@ static void zigbee_ncp_task(void *arg)
         }
 
         /* 3) Periodic 20 ms state-machine tick + coalesced NVS commit */
-        uint64_t now_us = (uint64_t)esp_timer_get_time();
+        now_us = (uint64_t)esp_timer_get_time();
         if ((now_us - last_tick_us) >= ZIGBEE_NCP_TICK_PERIOD_US) {
             if (!atomic_load_explicit(&s_mg24_in_boot, memory_order_acquire)) {
                 zigbee_ncp_tick(handle, now_us);
             }
             if (s_nvs_dirty) {
                 esp_err_t commit_err = nvs_commit(s_nvs_handle);
-                if (commit_err != ESP_OK) {
+                if (commit_err == ESP_OK) {
+                    s_nvs_dirty = false;
+                } else {
                     ESP_LOGW(TAG, "Coalesced NVS commit failed: %s", esp_err_to_name(commit_err));
                 }
-                s_nvs_dirty = false;
             }
             last_tick_us = now_us;
         }
 
-        /* Yield to prevent TWDT starvation during heavy bursts, then immediately resume */
+        /* Under sustained bursts, loop immediately up to 4 times, then sleep 1 tick
+         * so IDLE0 can run and feed the Task Watchdog Timer. */
         if (more_pending) {
-            taskYIELD();
-            xTaskNotifyGive(xTaskGetCurrentTaskHandle());
+            consecutive_bursts++;
+            if (consecutive_bursts >= ZIGBEE_NCP_MAX_CONSECUTIVE_BURSTS) {
+                consecutive_bursts = 0U;
+                vTaskDelay(1);
+            }
+            continue;
+        }
+
+        consecutive_bursts = 0U;
+        uint64_t elapsed_us = now_us - last_tick_us;
+        if (elapsed_us < ZIGBEE_NCP_TICK_PERIOD_US) {
+            uint64_t remain_us = ZIGBEE_NCP_TICK_PERIOD_US - elapsed_us;
+            uint64_t remain_ms = (remain_us + 999ULL) / 1000ULL;
+            TickType_t wait_ticks = pdMS_TO_TICKS((uint32_t)remain_ms);
+            if (wait_ticks == 0) {
+                wait_ticks = 1;
+            }
+            (void)ulTaskNotifyTake(pdTRUE, wait_ticks);
         }
     }
 }
@@ -450,10 +470,18 @@ esp_err_t zigbee_ncp_task_start(zigbee_ncp_usb_tx_fn usb_tx_fn,
     return ESP_OK;
 }
 
-void zigbee_ncp_enqueue_znp_rx(const uint8_t *data, size_t len)
+void zigbee_ncp_notify_rx(void)
+{
+    TaskHandle_t task = s_ncp_task_handle;
+    if (task != NULL) {
+        xTaskNotifyGive(task);
+    }
+}
+
+bool zigbee_ncp_push_znp_rx(const uint8_t *data, size_t len)
 {
     if ((s_znp_rx_ringbuf == NULL) || (data == NULL) || (len == 0U)) {
-        return;
+        return false;
     }
     if (xRingbufferSend(s_znp_rx_ringbuf, data, len, 0) != pdTRUE) {
         uint32_t suppressed = 0U;
@@ -461,18 +489,22 @@ void zigbee_ncp_enqueue_znp_rx(const uint8_t *data, size_t len)
             ESP_LOGW(TAG, "ZNP RX ringbuf full, dropped %u bytes (suppressed %" PRIu32 ")",
                      (unsigned)len, suppressed);
         }
-        return;
+        return false;
     }
-    TaskHandle_t task = s_ncp_task_handle;
-    if (task != NULL) {
-        xTaskNotifyGive(task);
+    return true;
+}
+
+void zigbee_ncp_enqueue_znp_rx(const uint8_t *data, size_t len)
+{
+    if (zigbee_ncp_push_znp_rx(data, len)) {
+        zigbee_ncp_notify_rx();
     }
 }
 
-void zigbee_ncp_enqueue_spinel_rx(const uint8_t *frame, size_t len)
+bool zigbee_ncp_push_spinel_rx(const uint8_t *frame, size_t len)
 {
     if ((s_ncp_spinel_rx_ringbuf == NULL) || (frame == NULL) || (len == 0U)) {
-        return;
+        return false;
     }
     if (xRingbufferSend(s_ncp_spinel_rx_ringbuf, frame, len, 0) != pdTRUE) {
         uint32_t suppressed = 0U;
@@ -480,11 +512,15 @@ void zigbee_ncp_enqueue_spinel_rx(const uint8_t *frame, size_t len)
             ESP_LOGW(TAG, "NCP Spinel RX ringbuf full, dropped %u-byte frame (suppressed %" PRIu32 ")",
                      (unsigned)len, suppressed);
         }
-        return;
+        return false;
     }
-    TaskHandle_t task = s_ncp_task_handle;
-    if (task != NULL) {
-        xTaskNotifyGive(task);
+    return true;
+}
+
+void zigbee_ncp_enqueue_spinel_rx(const uint8_t *frame, size_t len)
+{
+    if (zigbee_ncp_push_spinel_rx(frame, len)) {
+        zigbee_ncp_notify_rx();
     }
 }
 

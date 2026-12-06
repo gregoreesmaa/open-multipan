@@ -31,11 +31,16 @@ esp_err_t zigbee_ncp_task_start(
     zigbee_ncp_uart_tx_fn uart_tx_fn
 );
 
-/* Enqueue raw ZNP bytes received from Host CDC 1. */
+/* Enqueue raw ZNP bytes received from Host CDC 1 (push-only + explicit notify for batching). */
+bool zigbee_ncp_push_znp_rx(const uint8_t *data, size_t len);
 void zigbee_ncp_enqueue_znp_rx(const uint8_t *data, size_t len);
 
 /* Enqueue a decoded Spinel frame from MG24 IID 1 (with IID 1 header bits preserved). */
+bool zigbee_ncp_push_spinel_rx(const uint8_t *frame, size_t len);
 void zigbee_ncp_enqueue_spinel_rx(const uint8_t *frame, size_t len);
+
+/* Wake the zigbee_ncp task once after batch-pushing ZNP or Spinel RX items. */
+void zigbee_ncp_notify_rx(void);
 
 /* Notify the onboard NCP that Host CDC 1 disconnected (DTR fell / USB unmount). */
 void zigbee_ncp_notify_host_disconnect(void);

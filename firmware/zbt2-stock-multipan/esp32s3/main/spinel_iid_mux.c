@@ -9,7 +9,8 @@
 #ifdef ESP_PLATFORM
 #include "esp_attr.h"
 #define SPINEL_DRAM_ATTR DRAM_ATTR
-#define SPINEL_IRAM_ATTR IRAM_ATTR
+/* Non-ISR HDLC functions stay in flash to avoid spilling .iram0.text into DIRAM */
+#define SPINEL_IRAM_ATTR
 #else
 #define SPINEL_DRAM_ATTR
 #define SPINEL_IRAM_ATTR

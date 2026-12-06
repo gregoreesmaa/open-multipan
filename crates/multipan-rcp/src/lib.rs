@@ -9245,22 +9245,22 @@ mod tests {
         assert!(w_wait.is_none());
         assert!(rcp.has_pending_ack_wait());
 
-        // TX_PACKET_SENT fires -> arms 2_000 us Imm-Ack timeout from now_us.
+        // TX_PACKET_SENT fires -> arms 1_400 us Imm-Ack timeout from now_us.
         rcp.hal_mut().tx_complete = Some(Ok(()));
         let (out_sent, w_sent) = rcp.poll_tx_with_spinel(&mut tx_done);
         assert_eq!(out_sent, TxPollOutcome::Busy);
         assert!(w_sent.is_none());
         assert!(rcp.has_pending_ack_wait());
 
-        // 1_500 us later -> still waiting for ACK (2_000 us window for 2006 Imm-Ack).
-        rcp.hal_mut().now_us += 1_500;
+        // 1_200 us later -> still waiting for ACK (1_400 us window for 2006 Imm-Ack).
+        rcp.hal_mut().now_us += 1_200;
         assert_eq!(
             rcp.poll_tx_with_spinel(&mut tx_done),
             (TxPollOutcome::Busy, None)
         );
 
-        // 600 us later (total 2_100 us > 2_000 us) -> NO_ACK emitted!
-        rcp.hal_mut().now_us += 600;
+        // 250 us later (total 1_450 us > 1_400 us) -> NO_ACK emitted!
+        rcp.hal_mut().now_us += 250;
         let (_, w_noack) = rcp.poll_tx_with_spinel(&mut tx_done);
         let n2 = w_noack.expect("ACK timeout after TX_PACKET_SENT must emit NO_ACK");
         assert_eq!(

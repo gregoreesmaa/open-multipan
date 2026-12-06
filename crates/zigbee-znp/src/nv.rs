@@ -45,7 +45,7 @@ pub const NV_NWK_ALTERN_KEY_INFO: u16 = 0x003B;
 pub const NV_APS_USE_EXT_PANID: u16 = 0x0047;
 /// APS allow insecure join flag (1 byte).
 pub const NV_APS_USE_INSECURE_JOIN: u16 = 0x0048;
-/// Legacy OSAL APS link key (security manager) table (`0x004C` = 76; 5 bytes per entry).
+/// Legacy APS link key table (2-byte LE count header + 16 entries × 5 B = 82 bytes).
 pub const NV_APS_LINK_KEY_TABLE: u16 = 0x004C;
 /// BDB node-is-on-a-network flag (1 byte).
 pub const NV_BDBNODEISONANETWORK: u16 = 0x0055;
@@ -142,8 +142,9 @@ pub trait NvStore {
     }
 }
 
+/// Pack `(sys_id, item_id, sub_id)` into a single 64-bit NV key.
 #[inline]
-const fn pack_key(sys_id: u8, item_id: u16, sub_id: u16) -> u64 {
+pub const fn pack_key(sys_id: u8, item_id: u16, sub_id: u16) -> u64 {
     ((sys_id as u64) << 32) | ((item_id as u64) << 16) | (sub_id as u64)
 }
 

@@ -153,7 +153,12 @@ static TaskHandle_t s_usb_tx_handle[SPINEL_MUX_NUM_PORTS] = {NULL, NULL};
 static TaskHandle_t s_uart_tx_handle = NULL;
 
 /* Per-CDC streaming HDLC decoders, control FSM, and command-mode parser (TinyUSB task context only) */
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+/* CDC 1 carries raw ZNP to the onboard NCP, so only CDC 0 needs an HDLC decoder (saves 544 B .bss). */
+static spinel_hdlc_decoder_t s_cdc_decoders[1];
+#else
 static spinel_hdlc_decoder_t s_cdc_decoders[SPINEL_MUX_NUM_PORTS];
+#endif
 static bridge_ctrl_fsm_t s_ctrl_fsm;
 static cmd_mode_parser_t s_cmd_parser;
 
@@ -401,9 +406,11 @@ void tud_umount_cb(void)
     if ((act & BRIDGE_ACT_RESET_CDC0_DECODER) != 0U) {
         spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
     }
+#ifndef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
     if ((act & BRIDGE_ACT_RESET_CDC1_DECODER) != 0U) {
         spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
     }
+#endif
     if ((act & BRIDGE_ACT_RESET_CMD_PARSER) != 0U) {
         cmd_mode_parser_init(&s_cmd_parser);
     }
@@ -482,9 +489,11 @@ static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
                 if ((act & BRIDGE_ACT_RESET_CDC0_DECODER) != 0U) {
                     spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
                 }
+#ifndef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
                 if ((act & BRIDGE_ACT_RESET_CDC1_DECODER) != 0U) {
                     spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
                 }
+#endif
                 if ((act & BRIDGE_ACT_RESET_CMD_PARSER) != 0U) {
                     cmd_mode_parser_init(&s_cmd_parser);
                 }
@@ -579,13 +588,16 @@ static void tinyusb_cdc_rx_callback(int itf, cdcacm_event_t *event)
 
     static uint8_t rx_buf[RX_SCRATCH_BUF_SIZE];
     static uint8_t encoded_frame[SPINEL_HDLC_MAX_ENCODED];
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+    bool ncp_znp_pushed = false;
+#endif
 
     while (!atomic_load_explicit(&s_shutting_down, memory_order_acquire) &&
            (tud_cdc_n_available((uint8_t)itf) > 0U)) {
         size_t rx_size = 0;
         esp_err_t ret = tinyusb_cdcacm_read((tinyusb_cdcacm_itf_t)itf, rx_buf, sizeof(rx_buf), &rx_size);
         if ((ret != ESP_OK) || (rx_size == 0U)) {
-            return;
+            break;
         }
 
         ESP_LOGD(TAG, "CDC%d RX (%u bytes)", itf, (unsigned)rx_size);
@@ -616,15 +628,21 @@ static void tinyusb_cdc_rx_callback(int itf, cdcacm_event_t *event)
         }
 #ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
         if (itf == TINYUSB_CDC_ACM_1) {
-            /* Onboard Zigbee 3.0 ZNP NCP: forward raw ZNP bytes from Host CDC 1 */
-            zigbee_ncp_enqueue_znp_rx(rx_buf, rx_size);
+            /* Onboard Zigbee 3.0 ZNP NCP: batch-push raw ZNP bytes from Host CDC 1 */
+            if (zigbee_ncp_push_znp_rx(rx_buf, rx_size)) {
+                ncp_znp_pushed = true;
+            }
             continue;
         }
 #endif
 
         /* Normal MultiPAN mode: HDLC decode -> in-place stamp port IID -> HDLC encode -> UART TX */
         uint8_t port_iid = (uint8_t)itf;
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+        spinel_hdlc_decoder_t *dec = &s_cdc_decoders[0];
+#else
         spinel_hdlc_decoder_t *dec = &s_cdc_decoders[port_iid];
+#endif
         cdc_rx_frame_ctx_t frame_ctx = {
             .port_iid = port_iid,
             .encoded_frame = encoded_frame,
@@ -632,6 +650,12 @@ static void tinyusb_cdc_rx_callback(int itf, cdcacm_event_t *event)
         };
         spinel_hdlc_decoder_feed_buf(dec, rx_buf, rx_size, on_cdc_rx_frame, &frame_ctx);
     }
+
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+    if (ncp_znp_pushed) {
+        zigbee_ncp_notify_rx();
+    }
+#endif
 }
 
 static void tinyusb_cdc_line_state_changed_callback(int itf, cdcacm_event_t *event)
@@ -658,9 +682,11 @@ static void tinyusb_cdc_line_state_changed_callback(int itf, cdcacm_event_t *eve
     if ((act & BRIDGE_ACT_RESET_CDC0_DECODER) != 0U) {
         spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
     }
+#ifndef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
     if ((act & BRIDGE_ACT_RESET_CDC1_DECODER) != 0U) {
         spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
     }
+#endif
     if ((act & BRIDGE_ACT_SEND_THREAD_RESET_STACK) != 0U) {
         ESP_LOGI(TAG, "CDC0 DTR fell: scheduling IID 0 CMD_RESET(RESET_STACK)");
         uart_tx_request_reset_stack(SPINEL_MUX_IID_THREAD);
@@ -713,9 +739,11 @@ static void tinyusb_cdc_line_coding_changed_callback(int itf, cdcacm_event_t *ev
         if ((act & BRIDGE_ACT_RESET_CDC0_DECODER) != 0U) {
             spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
         }
+#ifndef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
         if ((act & BRIDGE_ACT_RESET_CDC1_DECODER) != 0U) {
             spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
         }
+#endif
         if ((act & BRIDGE_ACT_RESET_CMD_PARSER) != 0U) {
             cmd_mode_parser_init(&s_cmd_parser);
             atomic_store_explicit(&s_cmd_mode_enabled, false, memory_order_release);
@@ -873,6 +901,9 @@ typedef struct {
     uint8_t *encoded_frame;
     size_t encoded_cap;
     uint8_t notify_mask;
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+    bool notify_ncp;
+#endif
 } uart_rx_frame_ctx_t;
 
 static void on_uart_rx_frame(uint8_t *frame, size_t len, void *ctx)
@@ -888,7 +919,9 @@ static void on_uart_rx_frame(uint8_t *frame, size_t len, void *ctx)
             /* Route decoded IID 1 Spinel frame directly to onboard Zigbee NCP:
              * restore IID 1 header bits so ZigbeeHost::handle_spinel_rx sees Iid::Zigbee. */
             frame[0] |= (uint8_t)(SPINEL_MUX_IID_ZIGBEE << SPINEL_HEADER_IID_SHIFT);
-            zigbee_ncp_enqueue_spinel_rx(frame, stripped_len);
+            if (zigbee_ncp_push_spinel_rx(frame, stripped_len)) {
+                c->notify_ncp = true;
+            }
             return;
         }
 #endif
@@ -958,6 +991,9 @@ static void uart_rx_task(void *arg)
                         .encoded_frame = encoded_frame,
                         .encoded_cap = sizeof(encoded_frame),
                         .notify_mask = 0U,
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+                        .notify_ncp = false,
+#endif
                     };
                     spinel_hdlc_decoder_feed_buf(
                         &uart_decoder, rx_buf, (size_t)rx_data_size, on_uart_rx_frame, &frame_ctx
@@ -968,6 +1004,11 @@ static void uart_rx_task(void *arg)
                             xTaskNotifyGive(s_usb_tx_handle[p]);
                         }
                     }
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+                    if (frame_ctx.notify_ncp) {
+                        zigbee_ncp_notify_rx();
+                    }
+#endif
                 }
                 break;
 
@@ -1177,11 +1218,17 @@ static void bootloader_reset_task(void *arg)
 #ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
 static void ncp_bridge_usb_tx(const uint8_t *data, size_t len)
 {
+    if (atomic_load_explicit(&s_shutting_down, memory_order_acquire) || (len == 0U)) {
+        return;
+    }
     size_t offset = 0U;
     while (offset < len) {
         size_t chunk = MIN(len - offset, (size_t)BOOT_RAW_CHUNK_SIZE);
-        usb_tx_enqueue(TINYUSB_CDC_ACM_1, data + offset, chunk);
+        usb_tx_ringbuf_push(TINYUSB_CDC_ACM_1, data + offset, chunk);
         offset += chunk;
+    }
+    if (s_usb_tx_handle[TINYUSB_CDC_ACM_1] != NULL) {
+        xTaskNotifyGive(s_usb_tx_handle[TINYUSB_CDC_ACM_1]);
     }
 }
 
@@ -1197,7 +1244,9 @@ static void ncp_bridge_uart_tx(const uint8_t *hdlc_frame, size_t len)
 void app_main(void)
 {
     spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_THREAD]);
+#ifndef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
     spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
+#endif
     bridge_ctrl_init(&s_ctrl_fsm, BOARD_UART_DEFAULT_BAUD);
     cmd_mode_parser_init(&s_cmd_parser);
 
