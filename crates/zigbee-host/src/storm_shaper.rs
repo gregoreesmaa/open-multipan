@@ -4,7 +4,9 @@
 //! - State-aware command deduplication (skips lights already known to be in the target state)
 //! - Paced unicast TX queue with APS ACK tracking, bounded retries (max 3 retries, 1,500 ms timeout), and dedup
 
-use std::collections::VecDeque;
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 
 use crate::aps_zcl::{
     build_zcl_on_off, build_zcl_read_attributes, OnOffCmd, CLUSTER_ON_OFF, PROFILE_HA,
@@ -481,7 +483,6 @@ impl PendingOnOffMap {
 
     #[cold]
     fn spill_to_overflow(&mut self) {
-        self.overflow.reserve(self.active_len + 1);
         for &slot in &self.occupied[..self.occupied_len] {
             let idx = usize::from(slot);
             let st = self.states[idx];
@@ -499,7 +500,7 @@ impl PendingOnOffMap {
     #[inline]
     fn drain_split(&mut self, off_out: &mut Vec<u16>, on_out: &mut Vec<u16>) {
         if !self.overflow.is_empty() {
-            for (addr, on) in self.overflow.drain() {
+            for (addr, on) in core::mem::take(&mut self.overflow) {
                 if on {
                     on_out.push(addr);
                 } else {
@@ -1245,8 +1246,8 @@ impl StormShaper {
         self.pending_on_off
             .drain_split(&mut self.targets_off_scratch, &mut self.targets_on_scratch);
 
-        let mut targets_off = std::mem::take(&mut self.targets_off_scratch);
-        let mut targets_on = std::mem::take(&mut self.targets_on_scratch);
+        let mut targets_off = core::mem::take(&mut self.targets_off_scratch);
+        let mut targets_on = core::mem::take(&mut self.targets_on_scratch);
         let mixed = !targets_off.is_empty() && !targets_on.is_empty();
         if mixed {
             targets_off.sort_unstable();

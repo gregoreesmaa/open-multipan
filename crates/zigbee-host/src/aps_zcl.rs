@@ -1,13 +1,20 @@
-//! Zigbee APS, ZDO, and ZCL Layers:
-//! - APS Header, Delivery Modes (`Unicast`, `Broadcast`, `Group`), and APS ACK builder/parser
-//! - Zigbee 3.0 Trust Center Link Key (`ZigBeeAlliance09`), AES-MMO Key-Transport Key derivation,
-//!   and APS-encrypted `Transport-Key` command builder/parser
-//! - ZDO `Device_annce` (`0x0013`), `Active_EP_req` (`0x0005`), `Simple_Desc_req` (`0x0004`)
+//! Zigbee APS, ZDO, and ZCL Layers (Zigbee PRO `05-3474-23` §2.2, §2.4, §4.4 & BDB `13-0402` §10):
+//! - APS Header, Delivery Modes (`Unicast`, `Broadcast`, `Group`), and APS ACK builder/parser (§2.2.5)
+//! - Zigbee 3.0 Trust Center Link Key (`ZigBeeAlliance09`), AES-MMO Key-Transport / Key-Load Key
+//!   derivation, and APS-encrypted `Transport-Key` / `Request-Key` / `Verify-Key` / `Confirm-Key`
+//!   / `Update-Device` / `Tunnel-Data` command codecs (§4.4.9, BDB §10)
+//! - ZDO `Device_annce` (`0x0013`), `Node_Desc`, `Active_EP` (`0x0005`), `Simple_Desc` (`0x0004`),
+//!   `Match_Desc` (`0x0006`), `Mgmt_Permit_Joining` (`0x0036`) (§2.4)
 //! - ZCL Header (defaulting to `disable_default_response = true` to cut airtime ~40%)
 //! - ZCL `OnOff` (`0x0006`), `LevelControl` (`0x0008`), `Groups` (`0x0004`),
 //!   `ConfigureReporting` (`0x06`, with `0xFFFF` disable support), and `ReportAttributes` (`0x0A`)
 
-use std::sync::OnceLock;
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::fxhash::FxHashMap;
 
 use ieee802154_core::aes_ccm::{
     ccm_star_decrypt, ccm_star_encrypt, Aes128, CcmError, SecurityLevel,
@@ -54,8 +61,16 @@ pub const APS_STATUS_SECURITY_FAIL: u8 = 0xAD;
 
 /// ZDO Status: Success (`0x00`).
 pub const ZDO_STATUS_SUCCESS: u8 = 0x00;
+/// ZDO Status: Invalid Endpoint (`0x82`).
+pub const ZDO_STATUS_INVALID_EP: u8 = 0x82;
+/// ZDO Cluster ID: NWK_addr_req (`0x0000`).
+pub const ZDO_NWK_ADDR_REQ: u16 = 0x0000;
+/// ZDO Cluster ID: IEEE_addr_req (`0x0001`).
+pub const ZDO_IEEE_ADDR_REQ: u16 = 0x0001;
 /// ZDO Cluster ID: Node_Desc_req (`0x0002`).
 pub const ZDO_NODE_DESC_REQ: u16 = 0x0002;
+/// ZDO Cluster ID: Power_Desc_req (`0x0003`).
+pub const ZDO_POWER_DESC_REQ: u16 = 0x0003;
 /// ZDO Cluster ID: Simple_Desc_req (`0x0004`).
 pub const ZDO_SIMPLE_DESC_REQ: u16 = 0x0004;
 /// ZDO Cluster ID: Active_EP_req (`0x0005`).
@@ -64,14 +79,35 @@ pub const ZDO_ACTIVE_EP_REQ: u16 = 0x0005;
 pub const ZDO_MATCH_DESC_REQ: u16 = 0x0006;
 /// ZDO Cluster ID: Device_annce (`0x0013`).
 pub const ZDO_DEVICE_ANNCE: u16 = 0x0013;
+/// ZDO Cluster ID: Mgmt_Lqi_req (`0x0031`).
+pub const ZDO_MGMT_LQI_REQ: u16 = 0x0031;
 /// ZDO Cluster ID: Mgmt_Permit_Joining_req (`0x0036`).
 pub const ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ: u16 = 0x0036;
+/// ZDO Cluster ID: NWK_addr_rsp (`0x8000`).
+pub const ZDO_NWK_ADDR_RSP: u16 = 0x8000;
+/// ZDO Cluster ID: IEEE_addr_rsp (`0x8001`).
+pub const ZDO_IEEE_ADDR_RSP: u16 = 0x8001;
 /// ZDO Cluster ID: Node_Desc_rsp (`0x8002`).
 pub const ZDO_NODE_DESC_RSP: u16 = 0x8002;
+/// ZDO Cluster ID: Power_Desc_rsp (`0x8003`).
+pub const ZDO_POWER_DESC_RSP: u16 = 0x8003;
+/// ZDO Cluster ID: Simple_Desc_rsp (`0x8004`).
+pub const ZDO_SIMPLE_DESC_RSP: u16 = 0x8004;
 /// ZDO Cluster ID: Active_EP_rsp (`0x8005`).
 pub const ZDO_ACTIVE_EP_RSP: u16 = 0x8005;
 /// ZDO Cluster ID: Match_Desc_rsp (`0x8006`).
 pub const ZDO_MATCH_DESC_RSP: u16 = 0x8006;
+/// ZDO Cluster ID: Mgmt_Lqi_rsp (`0x8031`).
+pub const ZDO_MGMT_LQI_RSP: u16 = 0x8031;
+
+/// Default APS duplicate rejection window (`8 s` = `8_000_000` us, Zigbee PRO §2.2.8.4.2).
+pub const APS_DUP_TTL_US: u64 = 8_000_000;
+
+/// Maximum neighbor entries carried per `Mgmt_Lqi_rsp` frame to fit inside the 127-byte 802.15.4 MTU.
+pub const MGMT_LQI_MAX_ENTRIES_PER_RSP: usize = 2;
+
+/// Coordinator Power Descriptor (mains-powered, 100%, receiver always on: `0xC110`).
+pub const COORDINATOR_POWER_DESC: u16 = 0xC110;
 
 /// ZCL Cluster ID: Groups (`0x0004`).
 pub const CLUSTER_GROUPS: u16 = 0x0004;
@@ -175,8 +211,8 @@ impl core::fmt::Display for ApsZclError {
     }
 }
 
-impl std::error::Error for ApsZclError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for ApsZclError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Nwk(e) => Some(e),
             Self::Crypto(e) => Some(e),
@@ -584,6 +620,77 @@ pub fn parse_aps_ack(bytes: &[u8]) -> Result<ApsHeader, ApsZclError> {
     Ok(hdr)
 }
 
+/// O(1) amortized APS duplicate rejection table keyed by `(src16, aps_counter)` with
+/// insertion-order front-pruning (default TTL = [`APS_DUP_TTL_US`] = 8 s, Zigbee PRO §2.2.8.4.2).
+#[derive(Clone, Debug)]
+pub struct ApsDupTable {
+    ttl_us: u64,
+    entries: FxHashMap<(u16, u8), u64>,
+    order: VecDeque<((u16, u8), u64)>,
+}
+
+impl Default for ApsDupTable {
+    fn default() -> Self {
+        Self::new(APS_DUP_TTL_US)
+    }
+}
+
+impl ApsDupTable {
+    /// Create a new APS duplicate rejection table with the given TTL in microseconds.
+    pub fn new(ttl_us: u64) -> Self {
+        Self {
+            ttl_us,
+            entries: FxHashMap::default(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Front-prune expired entries in O(1) amortized time.
+    fn prune_expired(&mut self, now_us: u64) {
+        while let Some(&(key, ts)) = self.order.front() {
+            if now_us.saturating_sub(ts) < self.ttl_us {
+                break;
+            }
+            self.order.pop_front();
+            if self.entries.get(&key) == Some(&ts) {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    /// Check whether `(src_addr, aps_counter)` was already seen within the TTL window.
+    ///
+    /// Returns `true` if the frame is a duplicate (and leaves the table unchanged),
+    /// or `false` if fresh (inserting `(src_addr, aps_counter)` at `now_us`).
+    pub fn check_and_insert(&mut self, src_addr: u16, aps_counter: u8, now_us: u64) -> bool {
+        self.prune_expired(now_us);
+        let key = (src_addr, aps_counter);
+        if let Some(&prev_ts) = self.entries.get(&key) {
+            if now_us.saturating_sub(prev_ts) < self.ttl_us {
+                return true;
+            }
+        }
+        self.entries.insert(key, now_us);
+        self.order.push_back((key, now_us));
+        false
+    }
+
+    /// Remove all tracked entries for `src_addr` (e.g., when a device leaves or rejoins).
+    pub fn remove_src(&mut self, src_addr: u16) {
+        self.entries.retain(|&(s, _), _| s != src_addr);
+    }
+
+    /// Return the number of active (non-expired) entries in the table.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Return `true` if the table has no active entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 #[inline]
 fn aes_mmo_compress(hash: &mut [u8; 16], block: &[u8; 16]) {
     let aes = Aes128::new(hash);
@@ -631,17 +738,26 @@ pub fn aes_mmo_hash(data: &[u8]) -> [u8; 16] {
     hash
 }
 
-static ZIGBEE_ALLIANCE_09_KTK: OnceLock<[u8; 16]> = OnceLock::new();
-static ZIGBEE_ALLIANCE_09_KLK: OnceLock<[u8; 16]> = OnceLock::new();
+/// Precomputed Key-Transport Key derived from [`ZIGBEE_ALLIANCE_09_KEY`] via
+/// `HMAC-AES-MMO-128(ZigBeeAlliance09, 0x00)` (Zigbee PRO `05-3474-23` §4.5.3).
+pub const ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY: [u8; 16] = [
+    0x4B, 0xAB, 0x0F, 0x17, 0x3E, 0x14, 0x34, 0xA2, 0xD5, 0x72, 0xE1, 0xC1, 0xEF, 0x47, 0x87, 0x82,
+];
 
-/// Return the cached Key-Transport Key derived from [`ZIGBEE_ALLIANCE_09_KEY`].
-pub fn zigbee_alliance_09_key_transport_key() -> &'static [u8; 16] {
-    ZIGBEE_ALLIANCE_09_KTK.get_or_init(|| derive_key_transport_key(&ZIGBEE_ALLIANCE_09_KEY))
+/// Precomputed Key-Load Key derived from [`ZIGBEE_ALLIANCE_09_KEY`] via
+/// `HMAC-AES-MMO-128(ZigBeeAlliance09, 0x02)` (Zigbee PRO `05-3474-23` §4.5.3).
+pub const ZIGBEE_ALLIANCE_09_KEY_LOAD_KEY: [u8; 16] = [
+    0xC5, 0xA4, 0x70, 0x35, 0xC3, 0x32, 0xCC, 0xBF, 0x25, 0x15, 0x71, 0xD8, 0xBA, 0xDE, 0xD1, 0x88,
+];
+
+/// Return the precomputed Key-Transport Key derived from [`ZIGBEE_ALLIANCE_09_KEY`].
+pub const fn zigbee_alliance_09_key_transport_key() -> &'static [u8; 16] {
+    &ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY
 }
 
-/// Return the cached Key-Load Key derived from [`ZIGBEE_ALLIANCE_09_KEY`].
-pub fn zigbee_alliance_09_key_load_key() -> &'static [u8; 16] {
-    ZIGBEE_ALLIANCE_09_KLK.get_or_init(|| derive_key_load_key(&ZIGBEE_ALLIANCE_09_KEY))
+/// Return the precomputed Key-Load Key derived from [`ZIGBEE_ALLIANCE_09_KEY`].
+pub const fn zigbee_alliance_09_key_load_key() -> &'static [u8; 16] {
+    &ZIGBEE_ALLIANCE_09_KEY_LOAD_KEY
 }
 
 /// Compute the IEEE 802.15.4 / Zigbee BDB §10.1 CRC-16-CCITT FCS
@@ -1861,6 +1977,435 @@ pub fn parse_zdo_mgmt_permit_joining_req(bytes: &[u8]) -> Result<(u8, u8, bool),
         return Err(ApsZclError::TooShort);
     }
     Ok((bytes[0], bytes[1], bytes[2] != 0))
+}
+
+/// ZDO `NWK_addr_req` (`0x0000`) payload (Zigbee PRO §2.4.3.1.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NwkAddrReq {
+    pub tsn: u8,
+    pub ieee_addr: u64,
+    pub request_type: u8,
+    pub start_index: u8,
+}
+
+impl NwkAddrReq {
+    pub fn encode(&self) -> [u8; 11] {
+        let mut out = [0u8; 11];
+        out[0] = self.tsn;
+        out[1..9].copy_from_slice(&self.ieee_addr.to_le_bytes());
+        out[9] = self.request_type;
+        out[10] = self.start_index;
+        out
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        if bytes.len() < 11 {
+            return Err(ApsZclError::TooShort);
+        }
+        let mut ieee = [0u8; 8];
+        ieee.copy_from_slice(&bytes[1..9]);
+        Ok(Self {
+            tsn: bytes[0],
+            ieee_addr: u64::from_le_bytes(ieee),
+            request_type: bytes[9],
+            start_index: bytes[10],
+        })
+    }
+}
+
+/// ZDO `IEEE_addr_req` (`0x0001`) payload (Zigbee PRO §2.4.3.1.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IeeeAddrReq {
+    pub tsn: u8,
+    pub nwk_addr_of_interest: u16,
+    pub request_type: u8,
+    pub start_index: u8,
+}
+
+impl IeeeAddrReq {
+    pub fn encode(&self) -> [u8; 5] {
+        let addr = self.nwk_addr_of_interest.to_le_bytes();
+        [
+            self.tsn,
+            addr[0],
+            addr[1],
+            self.request_type,
+            self.start_index,
+        ]
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        if bytes.len() < 5 {
+            return Err(ApsZclError::TooShort);
+        }
+        Ok(Self {
+            tsn: bytes[0],
+            nwk_addr_of_interest: u16::from_le_bytes([bytes[1], bytes[2]]),
+            request_type: bytes[3],
+            start_index: bytes[4],
+        })
+    }
+}
+
+/// ZDO `NWK_addr_rsp` (`0x8000`) / `IEEE_addr_rsp` (`0x8001`) payload (Zigbee PRO §2.4.4.1.1 / §2.4.4.1.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddrRsp {
+    pub tsn: u8,
+    pub status: u8,
+    pub ieee_addr: u64,
+    pub nwk_addr: u16,
+    /// Optional extended response fields `(num_assoc_dev, start_index, assoc_dev_list)`.
+    pub extended: Option<(u8, u8, Vec<u16>)>,
+}
+
+impl AddrRsp {
+    pub fn encode(&self) -> Vec<u8> {
+        let extra = self
+            .extended
+            .as_ref()
+            .map_or(0, |(_, _, list)| 2 + list.len() * 2);
+        let mut out = Vec::with_capacity(12 + extra);
+        out.push(self.tsn);
+        out.push(self.status);
+        out.extend_from_slice(&self.ieee_addr.to_le_bytes());
+        out.extend_from_slice(&self.nwk_addr.to_le_bytes());
+        if let Some((num_assoc, start_idx, list)) = &self.extended {
+            out.push(*num_assoc);
+            out.push(*start_idx);
+            for &short in list {
+                out.extend_from_slice(&short.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        if bytes.len() < 12 {
+            return Err(ApsZclError::TooShort);
+        }
+        let tsn = bytes[0];
+        let status = bytes[1];
+        let mut ieee = [0u8; 8];
+        ieee.copy_from_slice(&bytes[2..10]);
+        let nwk_addr = u16::from_le_bytes([bytes[10], bytes[11]]);
+        let extended = if bytes.len() >= 14 {
+            let num_assoc = bytes[12];
+            let start_idx = bytes[13];
+            let rem = &bytes[14..];
+            let (pairs, _) = rem.as_chunks::<2>();
+            let mut list = Vec::with_capacity(pairs.len());
+            for &pair in pairs {
+                list.push(u16::from_le_bytes(pair));
+            }
+            Some((num_assoc, start_idx, list))
+        } else {
+            None
+        };
+        Ok(Self {
+            tsn,
+            status,
+            ieee_addr: u64::from_le_bytes(ieee),
+            nwk_addr,
+            extended,
+        })
+    }
+}
+
+/// Build a ZDO `Power_Desc_req` (`0x0003`) payload.
+pub fn build_power_desc_req(tsn: u8, nwk_addr_of_interest: u16) -> [u8; 3] {
+    let addr = nwk_addr_of_interest.to_le_bytes();
+    [tsn, addr[0], addr[1]]
+}
+
+/// Parse a ZDO `Power_Desc_req` (`0x0003`) payload -> `(tsn, nwk_addr_of_interest)`.
+pub fn parse_power_desc_req(bytes: &[u8]) -> Result<(u8, u16), ApsZclError> {
+    if bytes.len() < 3 {
+        return Err(ApsZclError::TooShort);
+    }
+    Ok((bytes[0], u16::from_le_bytes([bytes[1], bytes[2]])))
+}
+
+/// ZDO `Power_Desc_rsp` (`0x8003`) payload (6 bytes, Zigbee PRO §2.4.4.1.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerDescRsp {
+    pub tsn: u8,
+    pub status: u8,
+    pub nwk_addr_of_interest: u16,
+    pub power_descriptor: u16,
+}
+
+impl PowerDescRsp {
+    pub const fn coordinator(tsn: u8) -> Self {
+        Self {
+            tsn,
+            status: ZDO_STATUS_SUCCESS,
+            nwk_addr_of_interest: 0x0000,
+            power_descriptor: COORDINATOR_POWER_DESC,
+        }
+    }
+
+    pub fn encode(&self) -> [u8; 6] {
+        let addr = self.nwk_addr_of_interest.to_le_bytes();
+        let pd = self.power_descriptor.to_le_bytes();
+        [self.tsn, self.status, addr[0], addr[1], pd[0], pd[1]]
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        if bytes.len() < 6 {
+            return Err(ApsZclError::TooShort);
+        }
+        Ok(Self {
+            tsn: bytes[0],
+            status: bytes[1],
+            nwk_addr_of_interest: u16::from_le_bytes([bytes[2], bytes[3]]),
+            power_descriptor: u16::from_le_bytes([bytes[4], bytes[5]]),
+        })
+    }
+}
+
+/// Zigbee PRO Simple Descriptor (Zigbee PRO §2.3.2.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimpleDescriptor {
+    pub endpoint: u8,
+    pub profile_id: u16,
+    pub device_id: u16,
+    pub device_version: u8,
+    pub in_clusters: Vec<u16>,
+    pub out_clusters: Vec<u16>,
+}
+
+impl SimpleDescriptor {
+    /// Default coordinator endpoint 1 Simple Descriptor (HA profile `0x0104`, Home Gateway `0x0050`).
+    pub fn coordinator_ep1() -> Self {
+        Self {
+            endpoint: 1,
+            profile_id: PROFILE_HA,
+            device_id: 0x0050,
+            device_version: 0x01,
+            in_clusters: vec![0x0000, 0x0003, 0x000A, 0x0019],
+            out_clusters: vec![CLUSTER_GROUPS, CLUSTER_ON_OFF, CLUSTER_LEVEL_CONTROL],
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let in_cnt = self.in_clusters.len().min(u8::MAX as usize);
+        let out_cnt = self.out_clusters.len().min(u8::MAX as usize);
+        let mut out = Vec::with_capacity(8 + (in_cnt + out_cnt) * 2);
+        out.push(self.endpoint);
+        out.extend_from_slice(&self.profile_id.to_le_bytes());
+        out.extend_from_slice(&self.device_id.to_le_bytes());
+        out.push(self.device_version);
+        out.push(in_cnt as u8);
+        for &c in self.in_clusters.iter().take(in_cnt) {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        out.push(out_cnt as u8);
+        for &c in self.out_clusters.iter().take(out_cnt) {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        if bytes.len() < 8 {
+            return Err(ApsZclError::TooShort);
+        }
+        let endpoint = bytes[0];
+        let profile_id = u16::from_le_bytes([bytes[1], bytes[2]]);
+        let device_id = u16::from_le_bytes([bytes[3], bytes[4]]);
+        let device_version = bytes[5];
+        let in_cnt = bytes[6] as usize;
+        let mut pos = 7;
+        if bytes.len() < pos + in_cnt * 2 + 1 {
+            return Err(ApsZclError::TooShort);
+        }
+        let mut in_clusters = Vec::with_capacity(in_cnt);
+        for _ in 0..in_cnt {
+            in_clusters.push(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
+            pos += 2;
+        }
+        let out_cnt = bytes[pos] as usize;
+        pos += 1;
+        if bytes.len() < pos + out_cnt * 2 {
+            return Err(ApsZclError::TooShort);
+        }
+        let mut out_clusters = Vec::with_capacity(out_cnt);
+        for _ in 0..out_cnt {
+            out_clusters.push(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
+            pos += 2;
+        }
+        Ok(Self {
+            endpoint,
+            profile_id,
+            device_id,
+            device_version,
+            in_clusters,
+            out_clusters,
+        })
+    }
+}
+
+/// ZDO `Simple_Desc_rsp` (`0x8004`) payload (Zigbee PRO §2.4.4.1.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimpleDescRsp {
+    pub tsn: u8,
+    pub status: u8,
+    pub nwk_addr_of_interest: u16,
+    pub descriptor: Option<SimpleDescriptor>,
+}
+
+impl SimpleDescRsp {
+    pub fn encode(&self) -> Vec<u8> {
+        let desc_bytes = self
+            .descriptor
+            .as_ref()
+            .map(SimpleDescriptor::encode)
+            .unwrap_or_default();
+        let desc_len = desc_bytes.len().min(u8::MAX as usize);
+        let mut out = Vec::with_capacity(5 + desc_len);
+        out.push(self.tsn);
+        out.push(self.status);
+        out.extend_from_slice(&self.nwk_addr_of_interest.to_le_bytes());
+        out.push(desc_len as u8);
+        out.extend_from_slice(&desc_bytes[..desc_len]);
+        out
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        if bytes.len() < 5 {
+            return Err(ApsZclError::TooShort);
+        }
+        let tsn = bytes[0];
+        let status = bytes[1];
+        let nwk_addr_of_interest = u16::from_le_bytes([bytes[2], bytes[3]]);
+        let desc_len = bytes[4] as usize;
+        if bytes.len() < 5 + desc_len {
+            return Err(ApsZclError::TooShort);
+        }
+        let descriptor = if desc_len > 0 {
+            Some(SimpleDescriptor::parse(&bytes[5..5 + desc_len])?)
+        } else {
+            None
+        };
+        Ok(Self {
+            tsn,
+            status,
+            nwk_addr_of_interest,
+            descriptor,
+        })
+    }
+}
+
+/// Build a ZDO `Mgmt_Lqi_req` (`0x0031`) payload.
+pub fn build_mgmt_lqi_req(tsn: u8, start_index: u8) -> [u8; 2] {
+    [tsn, start_index]
+}
+
+/// Parse a ZDO `Mgmt_Lqi_req` (`0x0031`) payload -> `(tsn, start_index)`.
+pub fn parse_mgmt_lqi_req(bytes: &[u8]) -> Result<(u8, u8), ApsZclError> {
+    if bytes.len() < 2 {
+        return Err(ApsZclError::TooShort);
+    }
+    Ok((bytes[0], bytes[1]))
+}
+
+/// Single 22-byte Neighbor Table entry inside ZDO `Mgmt_Lqi_rsp` (`0x8031`, PRO Table 2-128).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MgmtLqiNeighborEntry {
+    pub extended_pan_id: u64,
+    pub extended_addr: u64,
+    pub network_addr: u16,
+    /// Bits 0..2 = device_type, bits 2..4 = rx_on_when_idle, bits 4..7 = relationship.
+    pub flags1: u8,
+    /// Bits 0..2 = permit_joining.
+    pub flags2: u8,
+    pub depth: u8,
+    pub lqi: u8,
+}
+
+impl MgmtLqiNeighborEntry {
+    pub fn encode(&self) -> [u8; 22] {
+        let mut out = [0u8; 22];
+        out[0..8].copy_from_slice(&self.extended_pan_id.to_le_bytes());
+        out[8..16].copy_from_slice(&self.extended_addr.to_le_bytes());
+        out[16..18].copy_from_slice(&self.network_addr.to_le_bytes());
+        out[18] = self.flags1;
+        out[19] = self.flags2;
+        out[20] = self.depth;
+        out[21] = self.lqi;
+        out
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        if bytes.len() < 22 {
+            return Err(ApsZclError::TooShort);
+        }
+        let mut epan = [0u8; 8];
+        epan.copy_from_slice(&bytes[0..8]);
+        let mut ext = [0u8; 8];
+        ext.copy_from_slice(&bytes[8..16]);
+        Ok(Self {
+            extended_pan_id: u64::from_le_bytes(epan),
+            extended_addr: u64::from_le_bytes(ext),
+            network_addr: u16::from_le_bytes([bytes[16], bytes[17]]),
+            flags1: bytes[18],
+            flags2: bytes[19],
+            depth: bytes[20],
+            lqi: bytes[21],
+        })
+    }
+}
+
+/// ZDO `Mgmt_Lqi_rsp` (`0x8031`) payload (Zigbee PRO §2.4.4.3.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MgmtLqiRsp {
+    pub tsn: u8,
+    pub status: u8,
+    pub neighbor_table_entries: u8,
+    pub start_index: u8,
+    pub entries: Vec<MgmtLqiNeighborEntry>,
+}
+
+impl MgmtLqiRsp {
+    pub fn encode(&self) -> Vec<u8> {
+        let count = self.entries.len().min(u8::MAX as usize);
+        let mut out = Vec::with_capacity(5 + count * 22);
+        out.push(self.tsn);
+        out.push(self.status);
+        out.push(self.neighbor_table_entries);
+        out.push(self.start_index);
+        out.push(count as u8);
+        for entry in self.entries.iter().take(count) {
+            out.extend_from_slice(&entry.encode());
+        }
+        out
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        if bytes.len() < 5 {
+            return Err(ApsZclError::TooShort);
+        }
+        let tsn = bytes[0];
+        let status = bytes[1];
+        let neighbor_table_entries = bytes[2];
+        let start_index = bytes[3];
+        let count = bytes[4] as usize;
+        if bytes.len() < 5 + count * 22 {
+            return Err(ApsZclError::TooShort);
+        }
+        let mut entries = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = 5 + i * 22;
+            entries.push(MgmtLqiNeighborEntry::parse(&bytes[base..base + 22])?);
+        }
+        Ok(Self {
+            tsn,
+            status,
+            neighbor_table_entries,
+            start_index,
+            entries,
+        })
+    }
 }
 
 /// ZCL Frame Type (bits 0..2 of ZCL Frame Control).

@@ -1,8 +1,11 @@
-//! Zigbee PRO Network (NWK) Layer:
-//! - NWK Header & Frame Control encoding/decoding
-//! - Zigbee NWK Auxiliary Security Header & real AES-128-CCM* encryption/decryption
-//! - Zigbee PRO Beacon payload encoder with `MAX_END_DEVICE_CHILDREN = 0` (`end_device_capacity = false`)
-//! - Neighbor / Router table, Source Route cache, `Link Status` (`0x08`), `MTORR` (`0x01`), and `Route Record` (`0x05`)
+//! Zigbee PRO Network (NWK) Layer (Zigbee PRO `05-3474-23` Chapter 3 & §4.3):
+//! - NWK Header & Frame Control encoding/decoding (§3.3.1)
+//! - Zigbee NWK Auxiliary Security Header & real AES-128-CCM* encryption/decryption (§4.3, §4.5)
+//! - Zigbee PRO Beacon payload encoder with `MAX_END_DEVICE_CHILDREN = 0` (`end_device_capacity = false`) (§3.6.7)
+//! - Neighbor / Router table, Source Route cache, `Link Status` (`0x08`), `MTORR` (`0x01`), and `Route Record` (`0x05`) (§3.4, §3.6.3)
+
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::fxhash::FxHashMap;
 
@@ -46,6 +49,30 @@ pub const NWK_CMD_REJOIN_REQUEST: u8 = 0x06;
 pub const NWK_CMD_REJOIN_RESPONSE: u8 = 0x07;
 /// NWK Command ID: Link Status.
 pub const NWK_CMD_LINK_STATUS: u8 = 0x08;
+/// NWK Command ID: End Device Timeout Request (Zigbee PRO r22 §3.4.11 / Table 3-54).
+pub const NWK_CMD_END_DEVICE_TIMEOUT_REQ: u8 = 0x0B;
+/// NWK Command ID: End Device Timeout Response (Zigbee PRO r22 §3.4.12).
+pub const NWK_CMD_END_DEVICE_TIMEOUT_RSP: u8 = 0x0C;
+
+/// End Device Timeout Response Status: Success (`0x00`).
+pub const ED_TIMEOUT_STATUS_SUCCESS: u8 = 0x00;
+/// End Device Timeout Response Status: Incorrect Value (`0x01`).
+pub const ED_TIMEOUT_STATUS_INCORRECT_VALUE: u8 = 0x01;
+
+/// End Device Timeout Response Parent Information bit 0: MAC Data Poll Keepalive supported.
+pub const ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE: u8 = 0x01;
+/// End Device Timeout Response Parent Information bit 1: End Device Timeout Request Keepalive supported.
+pub const ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE: u8 = 0x02;
+
+/// Maximum number of distinct source routes cached per destination short address (`K <= 3`).
+pub const MAX_SOURCE_ROUTES_PER_DEST: usize = 3;
+
+/// Periodic Link Status broadcast interval (`15 s` per Zigbee PRO §3.4.8 `nwkLinkStatusPeriod`).
+pub const LINK_STATUS_PERIOD_US: u64 = 15_000_000;
+/// Maximum router entries included in a single Link Status frame (Top-20 per Zigbee PRO §3.4.8).
+pub const LINK_STATUS_MAX_ENTRIES: usize = 20;
+/// Number of missed Link Status intervals before evicting a stale router (`3` misses).
+pub const LINK_STATUS_MAX_MISSED: u8 = 3;
 
 /// NWK Network Status Code: No Route Available (`0x00`).
 pub const NWK_STATUS_NO_ROUTE_AVAILABLE: u8 = 0x00;
@@ -92,8 +119,8 @@ impl core::fmt::Display for NwkError {
     }
 }
 
-impl std::error::Error for NwkError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for NwkError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Crypto(e) => Some(e),
             _ => None,
@@ -1098,7 +1125,41 @@ impl NeighborTable {
         self.entries.is_empty()
     }
 
-    /// Return all router neighbors sorted by short address (as required by Zigbee Link Status).
+    /// Iterate over all neighbor entries.
+    pub fn iter(&self) -> impl Iterator<Item = &NeighborEntry> {
+        self.entries.values()
+    }
+
+    /// Reset a router neighbor's age to `0` and update its `last_seen_us` timestamp.
+    pub fn touch(&mut self, short_addr: u16, now_us: u64) {
+        if let Some(entry) = self.entries.get_mut(&short_addr) {
+            entry.age = 0;
+            entry.last_seen_us = now_us;
+        }
+    }
+
+    /// Increment `age` on all router neighbors and evict those that reached `max_age` missed
+    /// Link Status intervals (e.g. `LINK_STATUS_MAX_MISSED = 3`). Returns evicted short addresses.
+    // EDGE-CASE: Filter RFDs, evict stale routers after 3 misses, cap to Top-20 sorted ascending by short addr per PRO §3.4.8.
+    pub fn age_and_evict_stale_routers(&mut self, max_age: u8) -> Vec<u16> {
+        let mut evicted = Vec::new();
+        self.entries.retain(|&short_addr, entry| {
+            if entry.device_type != DeviceType::Router {
+                return true;
+            }
+            entry.age = entry.age.saturating_add(1);
+            if entry.age >= max_age {
+                evicted.push(short_addr);
+                false
+            } else {
+                true
+            }
+        });
+        evicted.sort_unstable();
+        evicted
+    }
+
+    /// Return all router neighbors sorted ascending by short address (as required by Zigbee Link Status).
     pub fn sorted_routers(&self) -> Vec<NeighborEntry> {
         let mut routers: Vec<NeighborEntry> = self
             .entries
@@ -1106,6 +1167,43 @@ impl NeighborTable {
             .copied()
             .filter(|e| e.device_type == DeviceType::Router)
             .collect();
+        routers.sort_by_key(|e| e.short_addr);
+        routers
+    }
+
+    /// Return at most `max_entries` (typically `LINK_STATUS_MAX_ENTRIES = 20`) strongest FFD
+    /// router neighbors, sorted ascending by `short_addr` per Zigbee PRO §3.4.8.
+    ///
+    /// RFDs (`DeviceType::EndDevice`) and the coordinator are excluded. When more than
+    /// `max_entries` routers exist, the best links (lowest non-zero `incoming_cost`, highest
+    /// `lqi`) are selected first and then re-sorted ascending by `short_addr`.
+    // EDGE-CASE: Filter RFDs, evict stale routers after 3 misses, cap to Top-20 sorted ascending by short addr per PRO §3.4.8.
+    pub fn top_k_routers_sorted(&self, max_entries: usize) -> Vec<NeighborEntry> {
+        let mut routers: Vec<NeighborEntry> = self
+            .entries
+            .values()
+            .copied()
+            .filter(|e| e.device_type == DeviceType::Router)
+            .collect();
+        if routers.len() > max_entries {
+            routers.sort_by(|a, b| {
+                let cost_a = if a.incoming_cost == 0 {
+                    8
+                } else {
+                    a.incoming_cost
+                };
+                let cost_b = if b.incoming_cost == 0 {
+                    8
+                } else {
+                    b.incoming_cost
+                };
+                cost_a
+                    .cmp(&cost_b)
+                    .then_with(|| b.lqi.cmp(&a.lqi))
+                    .then_with(|| a.short_addr.cmp(&b.short_addr))
+            });
+            routers.truncate(max_entries);
+        }
         routers.sort_by_key(|e| e.short_addr);
         routers
     }
@@ -1119,10 +1217,10 @@ pub struct SourceRouteEntry {
     pub updated_us: u64,
 }
 
-/// Many-to-One Source Route cache.
+/// Bounded Many-to-One Multi-Route Source Route cache (`K <= MAX_SOURCE_ROUTES_PER_DEST` per dest).
 #[derive(Clone, Debug, Default)]
 pub struct SourceRouteCache {
-    routes: FxHashMap<u16, SourceRouteEntry>,
+    routes: FxHashMap<u16, Vec<SourceRouteEntry>>,
 }
 
 impl SourceRouteCache {
@@ -1130,28 +1228,43 @@ impl SourceRouteCache {
         Self::default()
     }
 
+    /// Insert or refresh a source route for `dst_addr`, promoting it to the primary slot (index 0)
+    /// while retaining up to [`MAX_SOURCE_ROUTES_PER_DEST`] (`3`) distinct backup routes.
     pub fn insert(&mut self, dst_addr: u16, relays: Vec<u16>, now_us: u64) {
-        self.routes.insert(
-            dst_addr,
+        let list = self.routes.entry(dst_addr).or_default();
+        if let Some(pos) = list.iter().position(|e| e.relays == relays) {
+            list.remove(pos);
+        }
+        list.insert(
+            0,
             SourceRouteEntry {
                 dst_addr,
                 relays,
                 updated_us: now_us,
             },
         );
+        if list.len() > MAX_SOURCE_ROUTES_PER_DEST {
+            list.truncate(MAX_SOURCE_ROUTES_PER_DEST);
+        }
     }
 
+    /// Return the primary cached source route for `dst_addr`.
     pub fn get(&self, dst_addr: u16) -> Option<&SourceRouteEntry> {
-        self.routes.get(&dst_addr)
+        self.routes.get(&dst_addr).and_then(|v| v.first())
     }
 
-    /// Borrow the cached relay slice for `dst_addr` (if non-empty) without cloning.
+    /// Return all cached source routes (up to [`MAX_SOURCE_ROUTES_PER_DEST`]) for `dst_addr`.
+    pub fn get_all(&self, dst_addr: u16) -> &[SourceRouteEntry] {
+        self.routes.get(&dst_addr).map_or(&[], Vec::as_slice)
+    }
+
+    /// Borrow the primary cached relay slice for `dst_addr` (if non-empty) without cloning.
     #[inline]
     pub fn get_relays(&self, dst_addr: u16) -> Option<&[u16]> {
         if self.routes.is_empty() {
             return None;
         }
-        let entry = self.routes.get(&dst_addr)?;
+        let entry = self.routes.get(&dst_addr)?.first()?;
         if entry.relays.is_empty() {
             None
         } else {
@@ -1159,13 +1272,36 @@ impl SourceRouteCache {
         }
     }
 
-    pub fn remove(&mut self, dst_addr: u16) -> Option<SourceRouteEntry> {
-        self.routes.remove(&dst_addr)
+    /// Remove the failed primary route for `dst_addr` and promote the next backup route if one
+    /// exists. Returns `true` if a backup route was promoted, `false` if no routes remain.
+    pub fn failover(&mut self, dst_addr: u16) -> bool {
+        let Some(list) = self.routes.get_mut(&dst_addr) else {
+            return false;
+        };
+        if !list.is_empty() {
+            list.remove(0);
+        }
+        if list.is_empty() {
+            self.routes.remove(&dst_addr);
+            false
+        } else {
+            true
+        }
     }
 
-    /// Build a [`SourceRouteSubframe`] ready to attach to an outbound [`NwkHeader`].
+    pub fn remove(&mut self, dst_addr: u16) -> Option<SourceRouteEntry> {
+        self.routes.remove(&dst_addr).and_then(|mut v| {
+            if v.is_empty() {
+                None
+            } else {
+                Some(v.remove(0))
+            }
+        })
+    }
+
+    /// Build a [`SourceRouteSubframe`] from the primary route ready to attach to an outbound [`NwkHeader`].
     pub fn build_subframe(&self, dst_addr: u16) -> Option<SourceRouteSubframe> {
-        let entry = self.routes.get(&dst_addr)?;
+        let entry = self.get(dst_addr)?;
         if entry.relays.is_empty() {
             return None;
         }
@@ -1177,8 +1313,10 @@ impl SourceRouteCache {
 
     /// Expire cached source routes older than `max_age_us`.
     pub fn expire_stale(&mut self, now_us: u64, max_age_us: u64) {
-        self.routes
-            .retain(|_, v| now_us.saturating_sub(v.updated_us) <= max_age_us);
+        self.routes.retain(|_, list| {
+            list.retain(|v| now_us.saturating_sub(v.updated_us) <= max_age_us);
+            !list.is_empty()
+        });
     }
 }
 
@@ -1532,5 +1670,85 @@ pub fn parse_rejoin_response_cmd(bytes: &[u8]) -> Result<RejoinResponseCmd, NwkE
     Ok(RejoinResponseCmd {
         network_addr: u16::from_le_bytes([bytes[1], bytes[2]]),
         status: bytes[3],
+    })
+}
+
+/// Convert a Zigbee PRO Table 3-54 End Device Timeout index (`0..=14`) to seconds.
+pub const fn end_device_timeout_secs(index: u8) -> Option<u64> {
+    match index {
+        0 => Some(10),
+        1 => Some(2 * 60),
+        2 => Some(4 * 60),
+        3 => Some(8 * 60),
+        4 => Some(16 * 60),
+        5 => Some(32 * 60),
+        6 => Some(64 * 60),
+        7 => Some(128 * 60),
+        8 => Some(256 * 60),
+        9 => Some(512 * 60),
+        10 => Some(1024 * 60),
+        11 => Some(2048 * 60),
+        12 => Some(4096 * 60),
+        13 => Some(8192 * 60),
+        14 => Some(16384 * 60),
+        _ => None,
+    }
+}
+
+/// Decoded Zigbee NWK `End Device Timeout Request` (`0x0B`) payload (Zigbee PRO r22 §3.4.11 / Table 3-54).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EndDeviceTimeoutReqCmd {
+    /// Timeout index `0..=14` per Zigbee PRO Table 3-54.
+    pub requested_timeout: u8,
+    /// End Device Configuration bitmask (reserved = `0x00` in PRO r22).
+    pub end_device_config: u8,
+}
+
+/// Build a 3-byte Zigbee NWK `End Device Timeout Request` (`0x0B`) command payload.
+pub fn build_end_device_timeout_req_cmd(cmd: &EndDeviceTimeoutReqCmd) -> [u8; 3] {
+    [
+        NWK_CMD_END_DEVICE_TIMEOUT_REQ,
+        cmd.requested_timeout,
+        cmd.end_device_config,
+    ]
+}
+
+/// Parse a 3-byte Zigbee NWK `End Device Timeout Request` (`0x0B`) command payload.
+pub fn parse_end_device_timeout_req_cmd(bytes: &[u8]) -> Result<EndDeviceTimeoutReqCmd, NwkError> {
+    if bytes.len() < 3 {
+        return Err(NwkError::TooShort);
+    }
+    if bytes[0] != NWK_CMD_END_DEVICE_TIMEOUT_REQ {
+        return Err(NwkError::InvalidCommand(bytes[0]));
+    }
+    Ok(EndDeviceTimeoutReqCmd {
+        requested_timeout: bytes[1],
+        end_device_config: bytes[2],
+    })
+}
+
+/// Decoded Zigbee NWK `End Device Timeout Response` (`0x0C`) payload (Zigbee PRO r22 §3.4.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EndDeviceTimeoutRspCmd {
+    pub status: u8,
+    pub parent_info: u8,
+}
+
+/// Build a 3-byte Zigbee NWK `End Device Timeout Response` (`0x0C`) command payload.
+pub fn build_end_device_timeout_rsp_cmd(cmd: &EndDeviceTimeoutRspCmd) -> [u8; 3] {
+    [NWK_CMD_END_DEVICE_TIMEOUT_RSP, cmd.status, cmd.parent_info]
+}
+
+/// Parse a 3-byte Zigbee NWK `End Device Timeout Response` (`0x0C`) command payload.
+pub fn parse_end_device_timeout_rsp_cmd(bytes: &[u8]) -> Result<EndDeviceTimeoutRspCmd, NwkError> {
+    if bytes.len() < 3 {
+        return Err(NwkError::TooShort);
+    }
+    if bytes[0] != NWK_CMD_END_DEVICE_TIMEOUT_RSP {
+        return Err(NwkError::InvalidCommand(bytes[0]));
+    }
+    Ok(EndDeviceTimeoutRspCmd {
+        status: bytes[1],
+        parent_info: bytes[2],
     })
 }
