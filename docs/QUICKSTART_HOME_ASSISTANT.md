@@ -5,7 +5,7 @@ This guide walks you through flashing **Open-MultiPAN** onto a **Home Assistant 
 > [!WARNING]
 > **Read Before Starting**
 > - **Same-channel requirement:** Your Thread network and Zigbee network **must** share the exact same 802.15.4 channel (e.g., Channel `15`). Cross-channel operation (such as Apple HomePod Ch `25` + Zigbee Ch `15`) is physically impossible on a single radio.
-> - **Operating envelope:** Recommended for **`< 35–40` aggregate Thread + Zigbee devices** in a clean 2.4 GHz environment.
+> - **Operating envelope:** Practical real-world capacity is **~100–150+ typical Thread + Zigbee devices** on a **clean, Wi-Fi-free channel** (Ch 15/20/25 between 20 MHz Wi-Fi 1/6/11) with `StormShaper` (`virtual-rf-sim` passes 400+ normal devices on a clean 1-hop channel; `SourceMatchTable` holds 256 direct sleepy children). Capacity is much lower on Wi-Fi-congested channels or with heavy 1 Hz power-monitoring chatter — use two radios on orthogonal channels if CCA failures exceed 5%.
 > - **Unofficial firmware:** Do not open Nabu Casa support tickets while running Open-MultiPAN. You can revert to official stock firmware in `< 60 s` at any time via [REVERT_TO_STOCK.md](REVERT_TO_STOCK.md).
 
 ---

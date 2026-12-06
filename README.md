@@ -21,7 +21,7 @@
 | :--- | :--- |
 | **What Works Today** | Simultaneous stock Home Assistant **OTBR** (`if00` / `IID 0`) + stock **Zigbee2MQTT** (`adapter: zoh`, `if02` / `IID 1`) on a single **Connect ZBT-2** over a shared IEEE 802.15.4 channel (e.g. Ch 15), with zero `cpcd`/`zigbeed` host daemons, per-IID crash isolation, and an unbrickable `< 60 s` revert path to stock firmware. |
 | **Requirements** | Home Assistant Connect **ZBT-2** (EFR32MG24 + ESP32-S3), Home Assistant OTBR `3.5.0+`, Zigbee2MQTT `2.14.4+` (`zigbee-herdsman 11.3.0+` with `adapter: zoh`), and **both Thread and Zigbee on the exact same 802.15.4 channel**. |
-| **Known Limitations (When NOT to Use)** | • **Same-channel only:** Cannot run Thread on Apple HomePod Ch 25 and Zigbee on Ch 15 simultaneously.<br>• **Hard single-radio ceiling (`< 35–40` total devices):** Above ~35–40 Thread + Zigbee devices, or in congested 2.4 GHz environments, use two separate physical radios on orthogonal channels.<br>• **Hardware scope:** Prebuilt firmware targets **Connect ZBT-2 only** today (not ZBT-1/SkyConnect, Sonoff, or SLZB-06).<br>• **`zoh` maturity:** `zigbee-herdsman`'s `adapter: zoh` (`zigbee-on-host`) is newer than `ember`/`zstack`; expect occasional upstream edge cases and keep backups. |
+| **Known Limitations (When NOT to Use)** | • **Same-channel only:** Cannot run Thread on Apple HomePod Ch 25 and Zigbee on Ch 15 simultaneously.<br>• **Shared 250 kbps airtime & 2.4 GHz Wi-Fi hygiene:** Practical capacity is bounded by **airtime (~20–25% CSMA-CA knee)** and **2.4 GHz Wi-Fi interference**, not a flat 35–40 device wall. On a clean channel (Ch 15/20/25) with `StormShaper`, expect **~100–150+ typical smart-home devices** in real-world multi-hop homes (**400+ devices** verified in clean-channel `virtual-rf-sim`, **256** direct sleepy-child `SourceMatchTable` slots). Use two separate physical radios on orthogonal channels on Wi-Fi-congested channels, above ~150–200 real-world devices / heavy 1 Hz power-plug chatter, or for mission-critical locks/heating.<br>• **Hardware scope:** Prebuilt firmware targets **Connect ZBT-2 only** today (not ZBT-1/SkyConnect, Sonoff, or SLZB-06).<br>• **`zoh` maturity:** `zigbee-herdsman`'s `adapter: zoh` (`zigbee-on-host`) is newer than `ember`/`zstack`; expect occasional upstream edge cases and keep backups. |
 
 ---
 
@@ -49,7 +49,7 @@ Measured on real Connect ZBT-2 silicon (`open_multipan_zbt2.gbl` + ESP32-S3 Dual
 | **Stock HA OTBR** (`if00`) + **Zigbee2MQTT `adapter: zoh`** (`if02`) | **Supported** | Configure `adapter: zoh` in `configuration.yaml` (see Quickstart) |
 | **ZHA (`zigpy-ziggurat`)** on `if02` | **Experimental** | Verified in Docker E2E; Z2M `zoh` is the primary tested HA path |
 | **Cross-channel** MultiPAN (e.g., Apple HomePod Ch 25 + Zigbee Ch 15) | **Unsupported** | Blocked by single-synthesizer physics; use two physical radios |
-| **> 40 aggregate devices** or mission-critical locks/heating | **Unsupported** | Use dedicated dual-radio hardware (e.g., ZBT-2 + PoE SLZB-06) |
+| **Congested 2.4 GHz / > 150–200 real-world devices** or mission-critical locks/heating | **Use Dual Radios** | Shared 250 kbps CSMA-CA airtime & Wi-Fi interference bound real-world multi-hop networks; use dedicated dual-radio hardware (e.g., ZBT-2 + PoE SLZB-06) |
 | **Connect ZBT-1 / SkyConnect / Sonoff / SLZB-06** | **Unsupported** | Different MCU/USB bridge hardware; no prebuilt binaries |
 | **Direct Philips Hue Green Power (ZGP)** at coordinator | **Unsupported** | `< 20 ms` `RxOffset` requires a nearby GPPB mains router or Hue Bridge |
 
@@ -193,6 +193,25 @@ docker run --rm --network=container:open-multipan-otbr open-multipan-zoh-client
 10. **MegaScale-400 (200 Zigbee Bulbs + 200 Encrypted Thread Nodes):** Stress-tests 10 Zigbee room groups (200 bulbs) concurrently with 200 encrypted Thread nodes under 192 µs Enh-Ack and CSL scheduling.
 11. **Adversarial Kitchen-Sink Coexistence:** Combines a concurrent 10-fragment 1280 B Matter 6LoWPAN uplink burst, a 20-bulb Zigbee scene (with 2 wall-switch-offline bulbs + verification sweep), 5 Thread SED polls, and a protected Thread CSL window on shared Channel 15 — asserting **0 missed Enh-Acks**, **0 CSL violations**, **0 RF collisions**, and **100% online bulb delivery** (18/18 OFF) with bounded retry exhaustion for the 2 offline bulbs.
 12. **Matter 200-Light Burst & MRP Coexistence:** Stress-tests a 200-light Matter-over-Thread burst with Message Reliability Protocol (MRP) retransmission dynamics concurrently with active Zigbee traffic on shared Channel 15.
+
+### Capacity, Hard Firmware Limits & Empirical Scaling (`tests/scaling_limits.rs`)
+
+Because `open-multipan` runs both host stacks (`otbr-agent` + `zigbee-herdsman` `adapter: zoh`) in Linux RAM with zero 32-entry NCP table caps, **device capacity is bounded by three concrete limits** rather than an arbitrary 35–40 device cutoff:
+
+1. **Hard Firmware & Protocol Table Limits:**
+   - **`SourceMatchTable<256>` (`multipan-rcp`):** **256** direct sleepy-child indirect-TX slots in SRAM (`12 B/slot` = 3 KiB, shared across Thread + Zigbee; 257th returns `SrcMatchError::TableFull` / `SPINEL_STATUS_NOMEM`). With `MAX_END_DEVICE_CHILDREN = 0`, Zigbee SEDs attach to mains routers (**0** coordinator slots used), leaving all **256** slots for direct Thread SEDs (Thread SEDs behind peer routers consume 0 BR slots).
+   - **`TxArbiter` & `DualCdcBridge`:** 16-frame bounded TX queue per IID, 8 concurrent CSL windows, `2:1` Thread/Zigbee anti-starvation, and 4 KiB SPSC USB CDC rings with USB OUT NAK backpressure.
+   - **Protocol Spec:** Thread 1.3/1.4 caps active Thread Routers at **32 per partition** regardless of MultiPAN; `zoh` host-side Zigbee tables live in host RAM.
+
+2. **Empirical `virtual-rf-sim` Scaling Sweep (Channel 15, 250 kbps, 10 s autonomous traffic + CSL + concurrent Siri 20-bulb / 10-Thread burst):**
+
+| Workload / RF Profile | Verified Passing Range | Measured Breaking Point & Failure Mode |
+| :--- | :--- | :--- |
+| **Clean Ch 15 — Normal Smart-Home Chatter** *(0% Wi-Fi; 15 s ZB Link Status, 16 s Thread MLE, 20–30 s reports, 5 s Thread SED polls)* | **40 → 400+ devices** (`0.9% → 7.5%` airtime, `0` collisions, `0` dropped Enh-Acks; stays within SLOs even at `1,000` devices / `18.0%` airtime) | Normal smart-home chatter is only `~0.13 fps/device` (`< 1%` airtime at 40 devices); clean 1-hop airtime does not saturate until `> 1,000` normal devices. |
+| **Clean Ch 15 — 6× High-Chatter** *(0% Wi-Fi; ~3 s power-plug reports, ~0.8 s SED polls)* | **40 → 200 devices** (`3.6% → 17.6%` airtime, `< 2%` CCA drops, `100%` burst delivery) | **Fails at 300 devices** (`26.0%` airtime, `~192 fps`, `2.14%` CSMA-CA CCA drops, `2.70%` RF collisions) — empirically pinpointing the IEEE 802.15.4 CSMA-CA saturation knee at **~20–25% channel utilization (`~150–200 fps`)**. |
+| **Congested Ch 15 — 25% Uncoordinated 2.4 GHz Wi-Fi** *(normal chatter + uncoordinated 4 ms Wi-Fi bursts)* | **Unreliable even at 40 devices** | **Fails at 40 devices** (`1.0%` 802.15.4 airtime): uncoordinated Wi-Fi bursts collide mid-frame with unacknowledged Groupcasts (`10/20` ZB) and Thread unicasts (`8–9/10` TH). |
+
+3. **Real-World 2.4 GHz Hardware Boundary:** `virtual-rf-sim` models exact 250 kbps airtime, half-duplex TX-blinds-RX, and CSMA-CA on a clean 1-hop channel — it does **not** model real-world 2–3× multi-hop relay airtime amplification, hidden nodes, multipath fading, or neighbor Wi-Fi sidelobes. In real homes with a clean channel plan (Ch 15/20/25 between 20 MHz Wi-Fi 1/6/11) and `StormShaper`, expect **~100–150+ typical Thread + Zigbee devices** comfortably on one Connect ZBT-2; migrate to dual orthogonal radios whenever live CCA failures exceed `5%`, FPB indirect drops appear, or p99 actuation latency exceeds `250 ms`.
 
 ### Release-Mode Micro-Benchmarks
 
