@@ -3042,7 +3042,7 @@ pub fn export_oracle_pcap(pcap_path: &Path) -> std::io::Result<usize> {
     let ls_tx = host.tick(ts_us);
     assert_eq!(ls_tx.len(), 1);
     pcap.record_frame(ts_us, &extract_psdu(&ls_tx[0]));
-    ts_us += 5_000;
+    ts_us += 500_000;
 
     // 8. Encrypted Zigbee PRO NWK MTORR (Route Request 0x01)
     assert!(host.enqueue_mtorr(true));
