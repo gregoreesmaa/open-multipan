@@ -37,20 +37,26 @@ pub const NV_ADDRMGR: u16 = 0x0023;
 pub const NV_POLLRATE: u16 = 0x0024;
 /// 64-bit extended PAN ID (8 bytes, LE).
 pub const NV_EXTENDED_PAN_ID: u16 = 0x002D;
+/// Active network key descriptor (`keySeqNum(1) + key(16)` = 17 bytes).
+pub const NV_NWK_ACTIVE_KEY_INFO: u16 = 0x003A;
 /// APS use extended PAN ID (8 bytes, LE).
 pub const NV_APS_USE_EXT_PANID: u16 = 0x0047;
 /// APS allow insecure join flag (1 byte).
 pub const NV_APS_USE_INSECURE_JOIN: u16 = 0x0048;
 /// BDB node-is-on-a-network flag (1 byte).
 pub const NV_BDBNODEISONANETWORK: u16 = 0x0055;
+/// Host-managed Z-Stack 3.x configuration sentinel (`ZCD_NV_ZNP_HAS_CONFIGURED_ZSTACK3`).
+pub const NV_ZNP_HAS_CONFIGURED_ZSTACK3: u16 = 0x0060;
+/// Security level (1 byte, typically `0x05`).
+pub const NV_SECURITY_LEVEL: u16 = 0x0061;
 /// Preconfigured 128-bit network key (16 bytes).
 pub const NV_PRECFGKEY: u16 = 0x0062;
 /// Enable preconfigured key distribution (1 byte).
 pub const NV_PRECFGKEYS_ENABLE: u16 = 0x0063;
-/// Security level (1 byte, typically `0x05`).
-pub const NV_SECURITY_LEVEL: u16 = 0x0064;
 /// Use default Trust Center link key (1 byte).
 pub const NV_USE_DEFAULT_TCLK: u16 = 0x006D;
+/// Legacy active network key + frame counter (`keySeqNum(1) + key(16) + fc(4)` = 21 bytes unaligned).
+pub const NV_NWKKEY: u16 = 0x0082;
 /// 16-bit PAN ID (2 bytes, LE).
 pub const NV_PANID: u16 = 0x0083;
 /// 32-bit IEEE 802.15.4 channel bitmask (4 bytes, LE).
@@ -59,8 +65,6 @@ pub const NV_CHANLIST: u16 = 0x0084;
 pub const NV_LOGICAL_TYPE: u16 = 0x0087;
 /// Enable direct ZDO callbacks to host (1 byte).
 pub const NV_ZDO_DIRECT_CB: u16 = 0x008F;
-/// Host-managed Z-Stack 3.x configuration sentinel.
-pub const NV_ZNP_HAS_CONFIGURED_ZSTACK3: u16 = 0x00F0;
 /// Host-managed Z-Stack 1.2 configuration sentinel.
 pub const NV_ZNP_HAS_CONFIGURED_ZSTACK1: u16 = 0x0F00;
 
@@ -68,6 +72,8 @@ pub const NV_ZNP_HAS_CONFIGURED_ZSTACK1: u16 = 0x0F00;
 // Well-known Z-Stack 3.x extended NV item IDs (sys_id = 0x01)
 // ---------------------------------------------------------------------------
 
+/// Legacy ZNP items table (`sys_id = 0x01`).
+pub const EX_LEGACY_ZNP: u16 = 0x0000;
 /// Extended address manager table (`sys_id = 0x01`).
 pub const EX_ADDRMGR: u16 = 0x0001;
 /// Extended binding table (`sys_id = 0x01`).
@@ -76,10 +82,10 @@ pub const EX_BINDING_TABLE: u16 = 0x0002;
 pub const EX_DEVICE_LIST: u16 = 0x0003;
 /// Trust Center link key table (`sys_id = 0x01`).
 pub const EX_TCLK_TABLE: u16 = 0x0004;
+/// Trust Center install code table (`sys_id = 0x01`).
+pub const EX_TCLK_IC_TABLE: u16 = 0x0005;
 /// APS key data table (`sys_id = 0x01`).
-pub const EX_APS_KEY_DATA_TABLE: u16 = 0x0005;
-/// Legacy ZNP items table (`sys_id = 0x01`).
-pub const EX_LEGACY_ZNP: u16 = 0x0006;
+pub const EX_APS_KEY_DATA_TABLE: u16 = 0x0006;
 /// Network security material table (`sys_id = 0x01`).
 pub const EX_NWK_SEC_MATERIAL_TABLE: u16 = 0x0007;
 

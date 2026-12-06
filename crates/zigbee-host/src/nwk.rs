@@ -66,6 +66,8 @@ pub const ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE: u8 = 0x02;
 
 /// Maximum number of distinct source routes cached per destination short address (`K <= 3`).
 pub const MAX_SOURCE_ROUTES_PER_DEST: usize = 3;
+/// Maximum number of relay hops permitted in a Zigbee PRO source route (`12`, fitting inside 802.15.4 MTU).
+pub const MAX_SOURCE_ROUTE_HOPS: usize = 12;
 
 /// Periodic Link Status broadcast interval (`15 s` per Zigbee PRO §3.4.8 `nwkLinkStatusPeriod`).
 pub const LINK_STATUS_PERIOD_US: u64 = 15_000_000;
@@ -487,11 +489,14 @@ impl ZigbeeKeyType {
     }
 }
 
-/// Zigbee NWK / APS Auxiliary Security Header (Zigbee PRO 05-3474r22 §4.5.1).
+/// Zigbee NWK / APS Auxiliary Security Header (Zigbee PRO 05-3474r22/r23 §4.5.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NwkAuxSecHeader {
     pub key_type: ZigbeeKeyType,
     pub extended_nonce: bool,
+    /// Upper security control bits (`sc & 0xC0`), e.g. Zigbee PRO r22/r23 bit 6
+    /// (`reqVerifiedFc = 0x40`), preserved across parse/encode and CCM* AAD/nonce.
+    pub sec_ctrl_upper: u8,
     pub frame_counter: u32,
     pub source_ieee: Option<u64>,
     pub key_seq_num: Option<u8>,
@@ -503,6 +508,7 @@ impl NwkAuxSecHeader {
         Self {
             key_type: ZigbeeKeyType::NetworkKey,
             extended_nonce: true,
+            sec_ctrl_upper: 0,
             frame_counter,
             source_ieee: Some(source_ieee),
             key_seq_num: Some(key_seq_num),
@@ -520,16 +526,18 @@ impl NwkAuxSecHeader {
         Self {
             key_type: ZigbeeKeyType::NetworkKey,
             extended_nonce: false,
+            sec_ctrl_upper: 0,
             frame_counter,
             source_ieee: Some(source_ieee),
             key_seq_num: Some(key_seq_num),
         }
     }
 
-    /// Security Control byte transmitted on the wire (`sec_level = 0` per Zigbee PRO §4.5.1.1).
+    /// Security Control byte transmitted on the wire (`sec_level = 0` per Zigbee PRO §4.5.1.1,
+    /// preserving upper r22/r23 bits `sc & 0xC0` such as `reqVerifiedFc = 0x40`).
     pub const fn sec_ctrl_wire(&self) -> u8 {
         let ext_nonce = self.extended_nonce && self.source_ieee.is_some();
-        ((self.key_type as u8) << 3) | ((ext_nonce as u8) << 5)
+        ((self.key_type as u8) << 3) | ((ext_nonce as u8) << 5) | (self.sec_ctrl_upper & 0xC0)
     }
 
     /// Security Control byte used in CCM* nonce and AAD (`sec_level = EncMic32 = 5`).
@@ -605,6 +613,7 @@ impl NwkAuxSecHeader {
         let sc = bytes[0];
         let key_type = ZigbeeKeyType::from_u8((sc >> 3) & 0x03)?;
         let extended_nonce = (sc & (1 << 5)) != 0;
+        let sec_ctrl_upper = sc & 0xC0;
         let frame_counter = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
         let mut pos = 5;
 
@@ -635,6 +644,7 @@ impl NwkAuxSecHeader {
             Self {
                 key_type,
                 extended_nonce,
+                sec_ctrl_upper,
                 frame_counter,
                 source_ieee,
                 key_seq_num,
@@ -1138,6 +1148,14 @@ impl NeighborTable {
         }
     }
 
+    /// Update a neighbor's `outgoing_cost` (e.g., from a neighbor's Link Status entry for
+    /// the coordinator per Zigbee PRO §3.4.8).
+    pub fn set_outgoing_cost(&mut self, short_addr: u16, outgoing_cost: u8) {
+        if let Some(entry) = self.entries.get_mut(&short_addr) {
+            entry.outgoing_cost = outgoing_cost;
+        }
+    }
+
     /// Increment `age` on all router neighbors and evict those that reached `max_age` missed
     /// Link Status intervals (e.g. `LINK_STATUS_MAX_MISSED = 3`). Returns evicted short addresses.
     // EDGE-CASE: Filter RFDs, evict stale routers after 3 misses, cap to Top-20 sorted ascending by short addr per PRO §3.4.8.
@@ -1230,7 +1248,12 @@ impl SourceRouteCache {
 
     /// Insert or refresh a source route for `dst_addr`, promoting it to the primary slot (index 0)
     /// while retaining up to [`MAX_SOURCE_ROUTES_PER_DEST`] (`3`) distinct backup routes.
+    ///
+    /// Routes exceeding [`MAX_SOURCE_ROUTE_HOPS`] (`12`) are ignored.
     pub fn insert(&mut self, dst_addr: u16, relays: Vec<u16>, now_us: u64) {
+        if relays.len() > MAX_SOURCE_ROUTE_HOPS {
+            return;
+        }
         let list = self.routes.entry(dst_addr).or_default();
         if let Some(pos) = list.iter().position(|e| e.relays == relays) {
             list.remove(pos);
@@ -1256,6 +1279,11 @@ impl SourceRouteCache {
     /// Return all cached source routes (up to [`MAX_SOURCE_ROUTES_PER_DEST`]) for `dst_addr`.
     pub fn get_all(&self, dst_addr: u16) -> &[SourceRouteEntry] {
         self.routes.get(&dst_addr).map_or(&[], Vec::as_slice)
+    }
+
+    /// Iterate over the primary source route entry for every cached destination.
+    pub fn iter_primary(&self) -> impl Iterator<Item = &SourceRouteEntry> {
+        self.routes.values().filter_map(|v| v.first())
     }
 
     /// Borrow the primary cached relay slice for `dst_addr` (if non-empty) without cloning.
@@ -1401,6 +1429,9 @@ pub fn parse_route_record_cmd(bytes: &[u8]) -> Result<Vec<u16>, NwkError> {
         return Err(NwkError::InvalidCommand(bytes[0]));
     }
     let relay_count = bytes[1] as usize;
+    if relay_count > MAX_SOURCE_ROUTE_HOPS {
+        return Err(NwkError::BufferTooSmall);
+    }
     if bytes.len() < 2 + relay_count * 2 {
         return Err(NwkError::TooShort);
     }

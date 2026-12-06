@@ -117,12 +117,14 @@ pub struct ZnpServer<N: NvStore> {
     device_state: ZdoDeviceState,
     tx_power: i8,
     tc_require_key_exchange: bool,
+    join_uses_install_code_key: bool,
     version: SysVersionRsp,
     capabilities: u16,
     endpoints: BTreeMap<u8, AfEndpoint>,
     zdo_callbacks: BTreeSet<u16>,
     addr_mgr: BTreeMap<[u8; 8], u16>,
     assoc_devices: Vec<u16>,
+    groups: BTreeMap<(u8, u16), Vec<u8>>,
 }
 
 impl<N: NvStore> ZnpServer<N> {
@@ -131,6 +133,11 @@ impl<N: NvStore> ZnpServer<N> {
         // Seed NV_EXTADDR if not already persisted.
         if nv.get_osal(NV_EXTADDR).is_none() {
             nv.set_osal(NV_EXTADDR, &ieee_addr);
+        }
+        // Pre-seed NV_NWKKEY (0x0082, 21 zero bytes) so Z2M AdapterNvMemory.init()
+        // detects unaligned Z-Stack 3.x NV struct layout.
+        if nv.get_osal(NV_NWKKEY).is_none() {
+            nv.set_osal(NV_NWKKEY, &[0u8; 21]);
         }
         let persisted_ieee = nv
             .get_osal(NV_EXTADDR)
@@ -178,12 +185,14 @@ impl<N: NvStore> ZnpServer<N> {
             device_state: ZdoDeviceState::Hold,
             tx_power: DEFAULT_TX_POWER_DBM,
             tc_require_key_exchange: true,
+            join_uses_install_code_key: false,
             version: SysVersionRsp::zstack_3x0_default(),
             capabilities: mt_cap::DEFAULT,
             endpoints: BTreeMap::new(),
             zdo_callbacks: BTreeSet::new(),
             addr_mgr: BTreeMap::new(),
             assoc_devices: Vec::new(),
+            groups: BTreeMap::new(),
         }
     }
 
@@ -284,9 +293,73 @@ impl<N: NvStore> ZnpServer<N> {
         self.channel = channel;
         self.device_state = ZdoDeviceState::ZbCoord;
 
+        self.nv.set_osal(NV_EXTADDR, &self.ieee_addr);
         self.nv.set_osal(NV_PANID, &pan_id.to_le_bytes());
         self.nv.set_osal(NV_EXTENDED_PAN_ID, &extended_pan_id);
         self.nv.set_osal(NV_BDBNODEISONANETWORK, &[0x01]);
+
+        let security_level = self
+            .nv
+            .get_osal(NV_SECURITY_LEVEL)
+            .and_then(|v| v.first().copied())
+            .unwrap_or(DEFAULT_SECURITY_LEVEL);
+
+        // Populate NV_NIB (0x0021) — 106-byte unaligned Z-Stack 3.x NIB.
+        let nib = build_unaligned_nib(
+            self.short_addr,
+            self.ieee_addr,
+            pan_id,
+            extended_pan_id,
+            channel,
+            security_level,
+        );
+        self.nv.set_osal(NV_NIB, &nib);
+
+        // Populate NV_NWK_ACTIVE_KEY_INFO (0x003A, 17 B) and NV_NWKKEY (0x0082, 21 B).
+        let active_key = self
+            .nv
+            .get_osal(NV_PRECFGKEY)
+            .and_then(|v| <[u8; 16]>::try_from(v.as_slice()).ok())
+            .or_else(|| {
+                self.nv.get_osal(NV_NWK_ACTIVE_KEY_INFO).and_then(|v| {
+                    if v.len() >= 17 {
+                        <[u8; 16]>::try_from(&v[1..17]).ok()
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or([0u8; 16]);
+        let mut active_key_info = [0u8; 17];
+        active_key_info[0] = 0x00; // keySeqNum
+        active_key_info[1..17].copy_from_slice(&active_key);
+        self.nv.set_osal(NV_NWK_ACTIVE_KEY_INFO, &active_key_info);
+
+        let existing_fc = self
+            .nv
+            .get(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0)
+            .and_then(|v| {
+                if v.len() >= 4 {
+                    Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        let mut nwk_key = [0u8; 21];
+        nwk_key[0] = 0x00; // keySeqNum
+        nwk_key[1..17].copy_from_slice(&active_key);
+        nwk_key[17..21].copy_from_slice(&existing_fc.to_le_bytes());
+        self.nv.set_osal(NV_NWKKEY, &nwk_key);
+
+        // Populate EX_NWK_SEC_MATERIAL_TABLE (sys_id=1, item_id=7, sub_id=0, 12 B):
+        // FrameCounter (u32 LE) + extendedPanID (8 B).
+        let mut sec_mat = [0u8; 12];
+        sec_mat[0..4].copy_from_slice(&existing_fc.to_le_bytes());
+        sec_mat[4..12].copy_from_slice(&extended_pan_id);
+        self.nv
+            .set(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0, &sec_mat);
 
         vec![
             ZdoStateChangeInd {
@@ -624,22 +697,42 @@ impl<N: NvStore> ZnpServer<N> {
                     ));
                 }
             },
-            sys_cmd::SET_TX_POWER => match SysSetTxPowerReq::decode(&frame.payload) {
+            sys_cmd::STACK_TUNE => match SysStackTuneReq::decode(&frame.payload) {
                 Ok(req) => {
-                    self.tx_power = req.tx_power;
-                    out.actions
-                        .push(ZnpAction::SetTxPower { dbm: req.tx_power });
+                    if req.operation == 0x00 {
+                        self.tx_power = req.value;
+                        out.actions.push(ZnpAction::SetTxPower { dbm: req.value });
+                    }
                     out.responses.push(MtFrame::srsp(
                         MtSubsys::Sys,
-                        sys_cmd::SET_TX_POWER,
-                        vec![self.tx_power as u8],
+                        sys_cmd::STACK_TUNE,
+                        vec![req.value as u8],
                     ));
                 }
                 Err(_) => {
                     out.responses.push(MtFrame::srsp(
                         MtSubsys::Sys,
-                        sys_cmd::SET_TX_POWER,
+                        sys_cmd::STACK_TUNE,
                         vec![self.tx_power as u8],
+                    ));
+                }
+            },
+            sys_cmd::SET_TX_POWER => match SysSetTxPowerReq::decode(&frame.payload) {
+                Ok(req) => {
+                    self.tx_power = req.tx_power;
+                    out.actions
+                        .push(ZnpAction::SetTxPower { dbm: req.tx_power });
+                    out.responses.push(status_srsp(
+                        MtSubsys::Sys,
+                        sys_cmd::SET_TX_POWER,
+                        ZnpStatus::Success.as_u8(),
+                    ));
+                }
+                Err(_) => {
+                    out.responses.push(status_srsp(
+                        MtSubsys::Sys,
+                        sys_cmd::SET_TX_POWER,
+                        ZnpStatus::InvalidParam.as_u8(),
                     ));
                 }
             },
@@ -963,6 +1056,98 @@ impl<N: NvStore> ZnpServer<N> {
                     ));
                 }
             },
+            zdo_cmd::NWK_ADDR_REQ
+            | zdo_cmd::IEEE_ADDR_REQ
+            | zdo_cmd::NODE_DESC_REQ
+            | zdo_cmd::SIMPLE_DESC_REQ
+            | zdo_cmd::ACTIVE_EP_REQ
+            | zdo_cmd::BIND_REQ
+            | zdo_cmd::UNBIND_REQ
+            | zdo_cmd::MGMT_LQI_REQ
+            | zdo_cmd::MGMT_RTG_REQ
+            | zdo_cmd::MGMT_BIND_REQ
+            | zdo_cmd::MGMT_LEAVE_REQ
+            | zdo_cmd::EXT_ROUTE_DISC
+            | zdo_cmd::EXT_ROUTE_CHECK => {
+                out.actions.push(ZnpAction::SendZdo {
+                    cluster_id: u16::from(frame.cmd1),
+                    payload: frame.payload.clone(),
+                });
+                out.responses.push(status_srsp(
+                    MtSubsys::Zdo,
+                    frame.cmd1,
+                    ZnpStatus::Success.as_u8(),
+                ));
+            }
+            zdo_cmd::EXT_FIND_GROUP => match ZdoExtFindGroupReq::decode(&frame.payload) {
+                Ok(req) => {
+                    let rsp = match self.groups.get(&(req.endpoint, req.group_id)) {
+                        Some(name) => ZdoExtFindGroupRsp {
+                            status: ZnpStatus::Success.as_u8(),
+                            group_id: req.group_id,
+                            group_name: name.clone(),
+                        },
+                        None => ZdoExtFindGroupRsp {
+                            status: ZnpStatus::Failure.as_u8(),
+                            group_id: 0x0000,
+                            group_name: Vec::new(),
+                        },
+                    };
+                    out.responses.push(rsp.to_frame());
+                }
+                Err(_) => {
+                    out.responses.push(
+                        ZdoExtFindGroupRsp {
+                            status: ZnpStatus::InvalidParam.as_u8(),
+                            group_id: 0x0000,
+                            group_name: Vec::new(),
+                        }
+                        .to_frame(),
+                    );
+                }
+            },
+            zdo_cmd::EXT_ADD_GROUP => match ZdoExtAddGroupReq::decode(&frame.payload) {
+                Ok(req) => {
+                    let status = if let alloc::collections::btree_map::Entry::Vacant(e) =
+                        self.groups.entry((req.endpoint, req.group_id))
+                    {
+                        e.insert(req.group_name);
+                        ZnpStatus::Success.as_u8()
+                    } else {
+                        ZnpStatus::DuplicateEntry.as_u8()
+                    };
+                    out.responses
+                        .push(status_srsp(MtSubsys::Zdo, zdo_cmd::EXT_ADD_GROUP, status));
+                }
+                Err(_) => {
+                    out.responses.push(status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::EXT_ADD_GROUP,
+                        ZnpStatus::InvalidParam.as_u8(),
+                    ));
+                }
+            },
+            zdo_cmd::EXT_REMOVE_GROUP => match ZdoExtRemoveGroupReq::decode(&frame.payload) {
+                Ok(req) => {
+                    let status = if self.groups.remove(&(req.endpoint, req.group_id)).is_some() {
+                        ZnpStatus::Success.as_u8()
+                    } else {
+                        ZnpStatus::Failure.as_u8()
+                    };
+                    out.responses.push(status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::EXT_REMOVE_GROUP,
+                        status,
+                    ));
+                }
+                Err(_) => {
+                    out.responses.push(status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::EXT_REMOVE_GROUP,
+                        ZnpStatus::InvalidParam.as_u8(),
+                    ));
+                }
+            },
             zdo_cmd::EXT_NWK_INFO => {
                 out.responses.push(
                     ZdoExtNwkInfoRsp {
@@ -972,7 +1157,7 @@ impl<N: NvStore> ZnpServer<N> {
                         parent_addr: 0xFFFE,
                         extended_pan_id: self.extended_pan_id,
                         extended_parent_addr: [0u8; 8],
-                        channel: u16::from(self.channel),
+                        channel: self.channel,
                     }
                     .to_frame(),
                 );
@@ -1070,6 +1255,42 @@ impl<N: NvStore> ZnpServer<N> {
                     .to_frame(),
                 );
             }
+            util_cmd::LED_CONTROL => match UtilLedControlReq::decode(&frame.payload) {
+                Ok(_) => {
+                    out.responses.push(status_srsp(
+                        MtSubsys::Util,
+                        util_cmd::LED_CONTROL,
+                        ZnpStatus::Success.as_u8(),
+                    ));
+                }
+                Err(_) => {
+                    out.responses.push(status_srsp(
+                        MtSubsys::Util,
+                        util_cmd::LED_CONTROL,
+                        ZnpStatus::InvalidParam.as_u8(),
+                    ));
+                }
+            },
+            util_cmd::ASSOC_FIND_DEVICE => match UtilAssocFindDeviceReq::decode(&frame.payload) {
+                Ok(req) => {
+                    let idx = usize::from(req.number);
+                    let rsp = if let Some(&short_addr) = self.assoc_devices.get(idx) {
+                        UtilAssocFindDeviceRsp {
+                            short_addr,
+                            addr_idx: idx as u16,
+                            node_relation: 0x02,
+                            ..UtilAssocFindDeviceRsp::not_found()
+                        }
+                    } else {
+                        UtilAssocFindDeviceRsp::not_found()
+                    };
+                    out.responses.push(rsp.to_frame());
+                }
+                Err(_) => {
+                    out.responses
+                        .push(UtilAssocFindDeviceRsp::not_found().to_frame());
+                }
+            },
             util_cmd::ADDRMGR_EXT_ADDR_LOOKUP => {
                 match UtilAddrMgrExtAddrLookupReq::decode(&frame.payload) {
                     Ok(req) => {
@@ -1182,6 +1403,25 @@ impl<N: NvStore> ZnpServer<N> {
                         out.responses.push(status_srsp(
                             MtSubsys::AppCnf,
                             app_cnf_cmd::BDB_ADD_INSTALLCODE,
+                            ZnpStatus::InvalidParam.as_u8(),
+                        ));
+                    }
+                }
+            }
+            app_cnf_cmd::BDB_SET_JOIN_USES_INSTALL_CODE_KEY => {
+                match AppCnfBdbSetJoinUsesInstallCodeKeyReq::decode(&frame.payload) {
+                    Ok(req) => {
+                        self.join_uses_install_code_key = req.join_uses_install_code_key;
+                        out.responses.push(status_srsp(
+                            MtSubsys::AppCnf,
+                            app_cnf_cmd::BDB_SET_JOIN_USES_INSTALL_CODE_KEY,
+                            ZnpStatus::Success.as_u8(),
+                        ));
+                    }
+                    Err(_) => {
+                        out.responses.push(status_srsp(
+                            MtSubsys::AppCnf,
+                            app_cnf_cmd::BDB_SET_JOIN_USES_INSTALL_CODE_KEY,
                             ZnpStatus::InvalidParam.as_u8(),
                         ));
                     }
@@ -1383,4 +1623,70 @@ impl<N: NvStore> ZnpServer<N> {
 /// Extract the lowest IEEE 802.15.4 channel (11..=26) set in `mask`.
 fn first_channel_from_mask(mask: u32) -> Option<u8> {
     (11u8..=26u8).find(|&ch| (mask & (1u32 << ch)) != 0)
+}
+
+/// Build the 106-byte unaligned Z-Stack 3.x Network Information Base (`NV_NIB` = `0x0021`).
+fn build_unaligned_nib(
+    short_addr: u16,
+    coord_ieee: [u8; 8],
+    pan_id: u16,
+    extended_pan_id: [u8; 8],
+    channel: u8,
+    security_level: u8,
+) -> [u8; 106] {
+    let mut nib = [0u8; 106];
+    nib[0] = 0; // SequenceNum
+    nib[1] = 5; // PassiveAckTimeout
+    nib[2] = 2; // MaxBroadcastRetries
+    nib[3] = 20; // MaxChildren
+    nib[4] = 20; // MaxDepth
+    nib[5] = 6; // MaxRouters
+    nib[6] = 0; // dummyNeighborTable
+    nib[7] = 30; // BroadcastDeliveryTime
+    nib[8] = 0; // ReportConstantCost
+    nib[9] = 3; // RouteDiscRetries
+    nib[10] = 0; // dummyRoutingTable
+    nib[11] = 1; // SecureAllFrames
+    nib[12] = security_level; // SecurityLevel
+    nib[13] = 1; // SymLink
+    nib[14] = 0x8F; // CapabilityFlags (Coordinator, FFD, mains, rxOnWhenIdle, allocAddr)
+    nib[15..17].copy_from_slice(&0x01F4u16.to_le_bytes()); // TransactionPersistenceTime
+    nib[17] = 2; // nwkProtocolVersion (Zigbee PRO)
+    nib[18] = 13; // RouteDiscoveryTime
+    nib[19] = 30; // RouteExpiryTime
+    nib[20..22].copy_from_slice(&short_addr.to_le_bytes()); // nwkDevAddress
+    nib[22] = channel; // nwkLogicalChannel
+    nib[23..25].copy_from_slice(&0x0000u16.to_le_bytes()); // nwkCoordAddress
+    nib[25..33].copy_from_slice(&coord_ieee); // nwkCoordExtAddress
+    nib[33..35].copy_from_slice(&pan_id.to_le_bytes()); // nwkPanId
+    nib[35] = 8; // nwkState (NWK_ROUTER)
+    let chan_mask = if (11..=26).contains(&channel) {
+        1u32 << channel
+    } else {
+        DEFAULT_CHANNEL_MASK
+    };
+    nib[36..40].copy_from_slice(&chan_mask.to_le_bytes()); // channelList
+    nib[40] = 15; // beaconOrder
+    nib[41] = 15; // superFrameOrder
+    nib[42] = 5; // scanDuration
+    nib[43] = 0; // battLifeExt
+    nib[44..46].copy_from_slice(&1u16.to_le_bytes()); // allocatedRouterAddresses
+    nib[46..48].copy_from_slice(&1u16.to_le_bytes()); // allocatedEndDeviceAddresses
+    nib[48] = 0; // nodeDepth
+    nib[49..57].copy_from_slice(&extended_pan_id); // extendedPANID
+    nib[57] = 1; // nwkKeyLoaded
+                 // 58..75: spare1 (17 bytes, zeros)
+                 // 75..92: spare2 (17 bytes, zeros)
+                 // 92: spare3 = 0, 93: spare4 = 0
+    nib[94] = 15; // nwkLinkStatusPeriod
+    nib[95] = 3; // nwkRouterAgeLimit
+    nib[96] = 0; // nwkUseMultiCast
+    nib[97] = 1; // nwkIsConcentrator
+    nib[98] = 0; // nwkConcentratorDiscoveryTime
+    nib[99] = 10; // nwkConcentratorRadius
+    nib[100] = 1; // nwkAllFresh
+    nib[101..103].copy_from_slice(&0x0000u16.to_le_bytes()); // nwkManagerAddr
+    nib[103..105].copy_from_slice(&0u16.to_le_bytes()); // nwkTotalTransmissions
+    nib[105] = 0; // nwkUpdateId
+    nib
 }

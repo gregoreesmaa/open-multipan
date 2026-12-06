@@ -1840,6 +1840,7 @@ pub fn scenario_coordinator_reboot_nv_frame_counter_persistence() -> ScenarioMet
             let aux = NwkAuxSecHeader {
                 key_type: ZigbeeKeyType::DataKey,
                 extended_nonce: true,
+                sec_ctrl_upper: 0,
                 frame_counter: aps_fc,
                 source_ieee: Some(src_ieee),
                 key_seq_num: None,

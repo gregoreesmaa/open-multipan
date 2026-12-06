@@ -16,8 +16,12 @@ if(CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP)
             esp_app_format
             esp_event
             esp_hw_support
+            esp_ringbuf
+            esp_rom
             esp_timer
+            esp_tinyusb
             nvs_flash
+            soc
     )
 
     set(ZIGBEE_NCP_LIB "${CMAKE_CURRENT_LIST_DIR}/../prebuilt/libzigbee_ncp.a"

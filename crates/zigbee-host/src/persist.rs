@@ -410,9 +410,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
     let mut nwk_update_id: u8 = 0;
     let mut network_key: Option<[u8; 16]> = None;
     let mut network_key_seq_num: u8 = 0;
-    let mut outgoing_nwk_fc: u32 = 1;
+    let mut outgoing_nwk_fc: Option<u32> = None;
     let mut tc_link_key: Option<[u8; 16]> = None;
-    let mut outgoing_aps_fc: u32 = 1;
+    let mut outgoing_aps_fc: Option<u32> = None;
     let mut devices = Vec::new();
 
     let mut pos = SNAPSHOT_HEADER_LEN;
@@ -458,7 +458,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
                 network_key_seq_num = val[0];
             }
             TAG_OUTGOING_NWK_FC if len == 4 => {
-                outgoing_nwk_fc = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
+                outgoing_nwk_fc = Some(u32::from_le_bytes([val[0], val[1], val[2], val[3]]));
             }
             TAG_TC_LINK_KEY if len == 16 => {
                 let mut k = [0u8; 16];
@@ -466,7 +466,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
                 tc_link_key = Some(k);
             }
             TAG_OUTGOING_APS_FC if len == 4 => {
-                outgoing_aps_fc = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
+                outgoing_aps_fc = Some(u32::from_le_bytes([val[0], val[1], val[2], val[3]]));
             }
             TAG_DEVICE_ENTRY => {
                 if len < 19 {
@@ -513,9 +513,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
         nwk_update_id,
         network_key: network_key.ok_or(NvError::BackendError)?,
         network_key_seq_num,
-        outgoing_nwk_fc,
+        outgoing_nwk_fc: outgoing_nwk_fc.ok_or(NvError::BackendError)?,
         tc_link_key: tc_link_key.ok_or(NvError::BackendError)?,
-        outgoing_aps_fc,
+        outgoing_aps_fc: outgoing_aps_fc.ok_or(NvError::BackendError)?,
         devices,
     })
 }

@@ -1,6 +1,7 @@
 #ifndef ZIGBEE_NCP_FFI_H
 #define ZIGBEE_NCP_FFI_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -144,6 +145,12 @@ void zigbee_ncp_tick(ZigbeeNcpHandle *handle, uint64_t now_us);
  * tearing down the formed Zigbee network or Spinel IID 1 radio state.
  */
 void zigbee_ncp_on_host_disconnect(ZigbeeNcpHandle *handle);
+
+/**
+ * Enable or disable OpenThread `StreamRaw` TX metadata framing
+ * (`u16 LE psdu_len || psdu || StreamRawTxMeta`) on outbound Spinel IID 1 frames.
+ */
+void zigbee_ncp_set_ot_stream_raw_meta(ZigbeeNcpHandle *handle, bool enabled);
 
 #ifdef __cplusplus
 }

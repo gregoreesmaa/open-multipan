@@ -1436,6 +1436,7 @@ mod tests {
             let aux = NwkAuxSecHeader {
                 key_type: ZigbeeKeyType::NetworkKey,
                 extended_nonce: false,
+                sec_ctrl_upper: 0,
                 frame_counter: nwk_fc,
                 source_ieee: None,
                 key_seq_num: Some(0),

@@ -116,6 +116,7 @@ fn build_device_encrypted_spinel(
     let aux = NwkAuxSecHeader {
         key_type: ZigbeeKeyType::NetworkKey,
         extended_nonce,
+        sec_ctrl_upper: 0,
         frame_counter,
         source_ieee: Some(nonce_ieee),
         key_seq_num: Some(0),
@@ -330,6 +331,7 @@ fn cr12_cr39_nwk_frame_counter_exhaustion_and_unsecured_reject() {
         let aux = NwkAuxSecHeader {
             key_type: ZigbeeKeyType::NetworkKey,
             extended_nonce: true,
+            sec_ctrl_upper: 0,
             frame_counter: 11,
             source_ieee: Some(DEVICE_IEEE),
             key_seq_num: Some(0),

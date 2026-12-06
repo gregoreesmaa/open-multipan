@@ -7,6 +7,7 @@
 #ifndef ZIGBEE_NCP_TASK_H
 #define ZIGBEE_NCP_TASK_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -23,7 +24,7 @@ typedef void (*zigbee_ncp_uart_tx_fn)(const uint8_t *hdlc_frame, size_t len);
 /*
  * Initialize NVS ("znp_nv"), allocate RX ringbuffers, derive coordinator IEEE
  * address and persistent TCLK seed, and spawn the `zigbee_ncp` FreeRTOS task
- * (Core 0, priority 4, 12 KB stack).
+ * (Core 0, priority 4, 16 KB stack).
  */
 esp_err_t zigbee_ncp_task_start(
     zigbee_ncp_usb_tx_fn usb_tx_fn,
@@ -33,11 +34,14 @@ esp_err_t zigbee_ncp_task_start(
 /* Enqueue raw ZNP bytes received from Host CDC 1. */
 void zigbee_ncp_enqueue_znp_rx(const uint8_t *data, size_t len);
 
-/* Enqueue a decoded Spinel frame from MG24 IID 1 (IID already stripped to 0). */
+/* Enqueue a decoded Spinel frame from MG24 IID 1 (with IID 1 header bits preserved). */
 void zigbee_ncp_enqueue_spinel_rx(const uint8_t *frame, size_t len);
 
 /* Notify the onboard NCP that Host CDC 1 disconnected (DTR fell / USB unmount). */
 void zigbee_ncp_notify_host_disconnect(void);
+
+/* Gate periodic zigbee_ncp_tick() while the MG24 is in Gecko Bootloader mode. */
+void zigbee_ncp_set_mg24_bootloader(bool in_boot);
 
 #ifdef __cplusplus
 }

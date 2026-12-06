@@ -327,10 +327,18 @@ static void set_uart_line_coding(uint32_t baud, uint8_t stop_bits, uint8_t parit
     }
 }
 
+static void set_mg24_in_boot(bool in_boot)
+{
+    atomic_store_explicit(&s_in_boot, in_boot, memory_order_release);
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+    zigbee_ncp_set_mg24_bootloader(in_boot);
+#endif
+}
+
 static void enter_mg24_bootloader(void)
 {
     ESP_LOGW(TAG, "Invoking MG24 Gecko Bootloader (115200 8N1, raw pass-through)");
-    atomic_store_explicit(&s_in_boot, true, memory_order_release);
+    set_mg24_in_boot(true);
 
     gpio_set_level(BOARD_MG24_BTL_PIN, 1);
     gpio_set_level(BOARD_MG24_RESET_PIN, 0);
@@ -366,7 +374,7 @@ static void reboot_mg24(void)
     }
     uart_flush_input(BOARD_UART_PORT);
     atomic_store_explicit(&s_reset_uart_decoder, true, memory_order_release);
-    atomic_store_explicit(&s_in_boot, false, memory_order_release);
+    set_mg24_in_boot(false);
 
     vTaskDelay(pdMS_TO_TICKS(15));
     gpio_set_level(BOARD_MG24_RESET_PIN, 1);
@@ -458,7 +466,7 @@ static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
                 if ((act & BRIDGE_ACT_RESET_CMD_PARSER) != 0U) {
                     cmd_mode_parser_init(&s_cmd_parser);
                 }
-                atomic_store_explicit(&s_in_boot, true, memory_order_release);
+                set_mg24_in_boot(true);
                 atomic_store_explicit(&s_cmd_mode_enabled, false, memory_order_release);
                 post_ctrl_action(CTRL_ACTION_MG24_BOOTLOADER);
                 ESP_LOGW(TAG, "Exited command mode");
@@ -481,7 +489,7 @@ static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
                     cmd_mode_parser_init(&s_cmd_parser);
                 }
                 atomic_store_explicit(&s_reset_uart_decoder, true, memory_order_release);
-                atomic_store_explicit(&s_in_boot, false, memory_order_release);
+                set_mg24_in_boot(false);
                 atomic_store_explicit(&s_cmd_mode_enabled, false, memory_order_release);
                 post_ctrl_action(CTRL_ACTION_MG24_REBOOT);
                 ESP_LOGW(TAG, "Exited command mode");
@@ -725,7 +733,7 @@ static void tinyusb_cdc_line_coding_changed_callback(int itf, cdcacm_event_t *ev
         set_uart_line_coding(BOARD_UART_DEFAULT_BAUD, 0U, 0U, 8U);
         uart_flush_input(BOARD_UART_PORT);
         atomic_store_explicit(&s_reset_uart_decoder, true, memory_order_release);
-        atomic_store_explicit(&s_in_boot, false, memory_order_release);
+        set_mg24_in_boot(false);
         return;
     }
 
@@ -877,7 +885,9 @@ static void on_uart_rx_frame(uint8_t *frame, size_t len, void *ctx)
     if (stripped_len > 0U) {
 #ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
         if (port_iid == SPINEL_MUX_IID_ZIGBEE) {
-            /* Route decoded IID 1 Spinel frame directly to onboard Zigbee NCP */
+            /* Route decoded IID 1 Spinel frame directly to onboard Zigbee NCP:
+             * restore IID 1 header bits so ZigbeeHost::handle_spinel_rx sees Iid::Zigbee. */
+            frame[0] |= (uint8_t)(SPINEL_MUX_IID_ZIGBEE << SPINEL_HEADER_IID_SHIFT);
             zigbee_ncp_enqueue_spinel_rx(frame, stripped_len);
             return;
         }
@@ -1280,6 +1290,12 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(tinyusb_driver_install(&tusb_cfg));
 
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+    /* Start onboard Zigbee NCP before tusb_cdc_acm_init() so RX ringbuffers
+     * and task handle exist before any TinyUSB CDC callbacks can fire. */
+    ESP_ERROR_CHECK(zigbee_ncp_task_start(ncp_bridge_usb_tx, ncp_bridge_uart_tx));
+#endif
+
     /* Initialize both CDC-ACM ports (CDC 0 = Thread IID 0, CDC 1 = Zigbee IID 1) */
     for (int port = 0; port < (int)SPINEL_MUX_NUM_PORTS; port++) {
         tinyusb_config_cdcacm_t acm_cfg = {
@@ -1314,10 +1330,6 @@ void app_main(void)
     xTaskCreatePinnedToCore(
         bootloader_reset_task, "bootloader_reset", 4096, NULL, 2, NULL, 0
     );
-
-#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
-    ESP_ERROR_CHECK(zigbee_ncp_task_start(ncp_bridge_usb_tx, ncp_bridge_uart_tx));
-#endif
 
     uart_flush_input(BOARD_UART_PORT);
     xTaskCreatePinnedToCore(

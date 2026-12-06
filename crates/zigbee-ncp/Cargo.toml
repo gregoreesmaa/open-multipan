@@ -16,6 +16,12 @@ crate-type = ["rlib"]
 [features]
 default = ["ffi"]
 ffi = []
+std = []
+
+[[bin]]
+name = "zigbee-ncp-host"
+path = "src/bin/zigbee_ncp_host.rs"
+required-features = ["std"]
 
 [dependencies]
 ieee802154-core = { version = "0.1.0", path = "../ieee802154-core" }

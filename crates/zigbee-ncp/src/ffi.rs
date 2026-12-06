@@ -330,3 +330,21 @@ pub unsafe extern "C" fn zigbee_ncp_on_host_disconnect(handle: *mut ZigbeeNcpHan
     let h = unsafe { &mut *handle };
     h.ncp.on_host_disconnect();
 }
+
+/// Enable or disable OpenThread `StreamRaw` TX metadata framing on outbound
+/// Spinel `IID 1` `PROP_STREAM_RAW` frames.
+///
+/// # Safety
+/// `handle` must be `NULL` or a valid pointer from [`zigbee_ncp_create`].
+#[no_mangle]
+pub unsafe extern "C" fn zigbee_ncp_set_ot_stream_raw_meta(
+    handle: *mut ZigbeeNcpHandle,
+    enabled: bool,
+) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: Non-null handle from `zigbee_ncp_create`.
+    let h = unsafe { &mut *handle };
+    h.ncp.set_ot_stream_raw_meta(enabled);
+}

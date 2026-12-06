@@ -81,6 +81,8 @@ pub const ZDO_MATCH_DESC_REQ: u16 = 0x0006;
 pub const ZDO_DEVICE_ANNCE: u16 = 0x0013;
 /// ZDO Cluster ID: Mgmt_Lqi_req (`0x0031`).
 pub const ZDO_MGMT_LQI_REQ: u16 = 0x0031;
+/// ZDO Cluster ID: Mgmt_Rtg_req (`0x0032`).
+pub const ZDO_MGMT_RTG_REQ: u16 = 0x0032;
 /// ZDO Cluster ID: Mgmt_Permit_Joining_req (`0x0036`).
 pub const ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ: u16 = 0x0036;
 /// ZDO Cluster ID: NWK_addr_rsp (`0x8000`).
@@ -99,12 +101,16 @@ pub const ZDO_ACTIVE_EP_RSP: u16 = 0x8005;
 pub const ZDO_MATCH_DESC_RSP: u16 = 0x8006;
 /// ZDO Cluster ID: Mgmt_Lqi_rsp (`0x8031`).
 pub const ZDO_MGMT_LQI_RSP: u16 = 0x8031;
+/// ZDO Cluster ID: Mgmt_Rtg_rsp (`0x8032`).
+pub const ZDO_MGMT_RTG_RSP: u16 = 0x8032;
 
 /// Default APS duplicate rejection window (`8 s` = `8_000_000` us, Zigbee PRO §2.2.8.4.2).
 pub const APS_DUP_TTL_US: u64 = 8_000_000;
 
 /// Maximum neighbor entries carried per `Mgmt_Lqi_rsp` frame to fit inside the 127-byte 802.15.4 MTU.
 pub const MGMT_LQI_MAX_ENTRIES_PER_RSP: usize = 2;
+/// Maximum routing entries carried per `Mgmt_Rtg_rsp` frame to fit inside the 127-byte 802.15.4 MTU.
+pub const MGMT_RTG_MAX_ENTRIES_PER_RSP: usize = 10;
 
 /// Coordinator Power Descriptor (mains-powered, 100%, receiver always on: `0xC110`).
 pub const COORDINATOR_POWER_DESC: u16 = 0xC110;
@@ -937,6 +943,7 @@ pub fn build_transport_key_aps(
     let aux = NwkAuxSecHeader {
         key_type: ZigbeeKeyType::KeyTransportKey,
         extended_nonce: true,
+        sec_ctrl_upper: 0,
         frame_counter: aps_frame_counter,
         source_ieee: Some(cmd.src_ieee),
         key_seq_num: None,
@@ -1126,6 +1133,7 @@ pub fn build_transport_link_key_aps(
     let aux = NwkAuxSecHeader {
         key_type: ZigbeeKeyType::KeyLoadKey,
         extended_nonce: true,
+        sec_ctrl_upper: 0,
         frame_counter: aps_frame_counter,
         source_ieee: Some(cmd.src_ieee),
         key_seq_num: None,
@@ -2402,6 +2410,100 @@ impl MgmtLqiRsp {
             tsn,
             status,
             neighbor_table_entries,
+            start_index,
+            entries,
+        })
+    }
+}
+
+/// Build a ZDO `Mgmt_Rtg_req` (`0x0032`) payload.
+pub fn build_mgmt_rtg_req(tsn: u8, start_index: u8) -> [u8; 2] {
+    [tsn, start_index]
+}
+
+/// Parse a ZDO `Mgmt_Rtg_req` (`0x0032`) payload -> `(tsn, start_index)`.
+pub fn parse_mgmt_rtg_req(bytes: &[u8]) -> Result<(u8, u8), ApsZclError> {
+    if bytes.len() < 2 {
+        return Err(ApsZclError::TooShort);
+    }
+    Ok((bytes[0], bytes[1]))
+}
+
+/// Single 5-byte Routing Table entry inside ZDO `Mgmt_Rtg_rsp` (`0x8032`, PRO Table 2-129).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MgmtRtgEntry {
+    pub destination_addr: u16,
+    /// Bits 0..3 = status (`0` = ACTIVE), bit 3 = memory_constrained, bit 4 = many_to_one,
+    /// bit 5 = route_record_required.
+    pub status_and_flags: u8,
+    pub next_hop_addr: u16,
+}
+
+impl MgmtRtgEntry {
+    pub fn encode(&self) -> [u8; 5] {
+        let dst = self.destination_addr.to_le_bytes();
+        let nh = self.next_hop_addr.to_le_bytes();
+        [dst[0], dst[1], self.status_and_flags, nh[0], nh[1]]
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        if bytes.len() < 5 {
+            return Err(ApsZclError::TooShort);
+        }
+        Ok(Self {
+            destination_addr: u16::from_le_bytes([bytes[0], bytes[1]]),
+            status_and_flags: bytes[2],
+            next_hop_addr: u16::from_le_bytes([bytes[3], bytes[4]]),
+        })
+    }
+}
+
+/// ZDO `Mgmt_Rtg_rsp` (`0x8032`) payload (Zigbee PRO §2.4.4.3.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MgmtRtgRsp {
+    pub tsn: u8,
+    pub status: u8,
+    pub routing_table_entries: u8,
+    pub start_index: u8,
+    pub entries: Vec<MgmtRtgEntry>,
+}
+
+impl MgmtRtgRsp {
+    pub fn encode(&self) -> Vec<u8> {
+        let count = self.entries.len().min(u8::MAX as usize);
+        let mut out = Vec::with_capacity(5 + count * 5);
+        out.push(self.tsn);
+        out.push(self.status);
+        out.push(self.routing_table_entries);
+        out.push(self.start_index);
+        out.push(count as u8);
+        for entry in self.entries.iter().take(count) {
+            out.extend_from_slice(&entry.encode());
+        }
+        out
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        if bytes.len() < 5 {
+            return Err(ApsZclError::TooShort);
+        }
+        let tsn = bytes[0];
+        let status = bytes[1];
+        let routing_table_entries = bytes[2];
+        let start_index = bytes[3];
+        let count = bytes[4] as usize;
+        if bytes.len() < 5 + count * 5 {
+            return Err(ApsZclError::TooShort);
+        }
+        let mut entries = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = 5 + i * 5;
+            entries.push(MgmtRtgEntry::parse(&bytes[base..base + 5])?);
+        }
+        Ok(Self {
+            tsn,
+            status,
+            routing_table_entries,
             start_index,
             entries,
         })
