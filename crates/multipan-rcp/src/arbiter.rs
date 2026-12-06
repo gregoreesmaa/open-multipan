@@ -821,6 +821,22 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         self.csma_guard_us = guard_us;
     }
 
+    /// Returns the effective CSMA backoff guard band (us) used in `poll_next` and
+    /// `csl_overlap_end`. When `self.csma_guard_us > 0`, scales dynamically with
+    /// [`ChannelLoadEstimator::recommended_csma`] (`2_500` us at `min_be = 3`,
+    /// `5_060` us at `min_be = 4`) so widened CSMA-CA backoffs do not collide
+    /// with Thread CSL windows or scheduled Thread deadlines.
+    #[inline]
+    pub fn effective_csma_guard_us(&self) -> u64 {
+        if self.csma_guard_us > 0 {
+            let min_be = self.load_estimator.recommended_csma().min_be;
+            self.csma_guard_us
+                .max(((1u64 << min_be) - 1) * A_UNIT_BACKOFF_PERIOD_US + 260)
+        } else {
+            0
+        }
+    }
+
     /// Returns the configured lead time (us) before `tx_time_us` at which scheduled
     /// transmissions are dispatched to the radio HAL (default `0`).
     #[inline]
@@ -1537,7 +1553,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 );
                 zb_high_csl_overlap_cached = Some(csl_end);
                 let zb_guard = if zb_head.csma_ca_enabled {
-                    self.csma_guard_us
+                    self.effective_csma_guard_us()
                 } else {
                     0
                 };
@@ -1560,7 +1576,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 );
                 zb_norm_csl_overlap_cached = Some(csl_end);
                 let zb_guard = if zb_head.csma_ca_enabled {
-                    self.csma_guard_us
+                    self.effective_csma_guard_us()
                 } else {
                     0
                 };
@@ -1602,7 +1618,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 ),
             };
             let zb_guard = if zb_head.csma_ca_enabled {
-                self.csma_guard_us
+                self.effective_csma_guard_us()
             } else {
                 0
             };
@@ -1634,7 +1650,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 th_norm_head,
                 th_high_sched,
                 if th_norm_head.csma_ca_enabled {
-                    self.csma_guard_us
+                    self.effective_csma_guard_us()
                 } else {
                     0
                 },
@@ -1664,7 +1680,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 ),
             };
             let zb_guard = if zb_head.csma_ca_enabled {
-                self.csma_guard_us
+                self.effective_csma_guard_us()
             } else {
                 0
             };
@@ -1758,7 +1774,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     }
 
     /// Returns `Some(end_us)` if a frame of `frame_len` starting at `now_us` (including
-    /// `self.csma_guard_us` when `csma_ca_enabled` is `true`) would overlap any active
+    /// `self.effective_csma_guard_us()` when `csma_ca_enabled` is `true`) would overlap any active
     /// Thread CSL window.
     #[inline]
     fn csl_overlap_end(
@@ -1773,7 +1789,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             return None;
         }
         let guard = if csma_ca_enabled {
-            self.csma_guard_us
+            self.effective_csma_guard_us()
         } else {
             0
         };
@@ -2638,5 +2654,65 @@ mod tests {
         assert_eq!(arb.channel_load().busy_pct(), 25);
         assert_eq!(arb.recommended_pacing_us(), 10_000);
         assert_eq!(arb.recommended_csma(), WIDENED_CSMA_PARAMS);
+    }
+
+    #[test]
+    fn effective_csma_guard_scales_with_widened_csma_and_protects_csl_windows() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+
+        // When csma_guard_us == 0, effective guard stays 0 even under widened CSMA.
+        assert_eq!(arb.effective_csma_guard_us(), 0);
+        arb.record_airtime_us(0, 125_000); // 50% busy -> EWMA 25% -> WIDENED_CSMA_PARAMS
+        arb.channel_load_mut().advance(CHANNEL_LOAD_WINDOW_US);
+        assert_eq!(arb.recommended_csma(), WIDENED_CSMA_PARAMS);
+        assert_eq!(arb.effective_csma_guard_us(), 0);
+
+        // Reset to light load (min_be = 3) and enable CSMA guard.
+        arb.channel_load_mut().reset();
+        arb.set_csma_guard_us(2_240);
+        assert_eq!(arb.recommended_csma(), CsmaParams::DEFAULT_802154);
+        assert_eq!(arb.effective_csma_guard_us(), 2_500);
+
+        // 20-byte Zigbee frame without ACK request -> airtime = 832 us.
+        // Gap before CSL window = 4_000 us (> 832 + 2_500 = 3_332 us, < 832 + 5_060 = 5_892 us).
+        let zb_frame = [0x41u8; 20];
+        let now_light = 10_000u64;
+        arb.reserve_csl_window(now_light + 4_000, now_light + 6_000)
+            .unwrap();
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &zb_frame, None, 1)
+            .unwrap();
+        assert!(matches!(
+            arb.poll_next(now_light),
+            ArbiterDecision::Transmit(r) if r.iid == Iid::Zigbee && r.tid == 1
+        ));
+
+        // Trigger WIDENED_CSMA_PARAMS (min_be = 4) -> effective guard scales to 5_060 us.
+        let t_load = 100_000u64;
+        arb.record_airtime_us(t_load, 125_000);
+        arb.channel_load_mut()
+            .advance(t_load + CHANNEL_LOAD_WINDOW_US);
+        assert_eq!(arb.recommended_csma(), WIDENED_CSMA_PARAMS);
+        assert_eq!(arb.effective_csma_guard_us(), 5_060);
+
+        // Same 4_000 us gap before CSL window MUST now defer locally under the 5_060 us guard.
+        let now_busy = t_load + CHANNEL_LOAD_WINDOW_US + 1_000;
+        let csl_start = now_busy + 4_000;
+        let csl_end = csl_start + 2_000;
+        arb.reserve_csl_window(csl_start, csl_end).unwrap();
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &zb_frame, None, 2)
+            .unwrap();
+        assert_eq!(
+            arb.poll_next(now_busy),
+            ArbiterDecision::DeferredLocal {
+                iid: Iid::Zigbee,
+                retry_after_us: csl_end,
+            }
+        );
+
+        // After idle decay back to DEFAULT_802154 (min_be = 3), guard returns to 2_500 us.
+        arb.channel_load_mut()
+            .advance(t_load + 5 * CHANNEL_LOAD_WINDOW_US);
+        assert_eq!(arb.recommended_csma(), CsmaParams::DEFAULT_802154);
+        assert_eq!(arb.effective_csma_guard_us(), 2_500);
     }
 }

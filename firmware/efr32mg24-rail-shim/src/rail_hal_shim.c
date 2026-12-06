@@ -109,12 +109,13 @@ static volatile uint32_t g_diag_rx_fifo_overflow_count = 0u;
  * so `MultipanRcp::transmit_ack_with_fallback` (<= 500 us) always hits the ACK-classified
  * `g_ack_tx_in_flight = true` path instead of falling back to host `transmit_immediate`. */
 #define RAIL_HAL_ACK_LATE_FALLBACK_WINDOW_US 320ULL
-/* Found on real ZBT-2 hardware (2026-12-05): Keep host TX watchdog (65 ms)
- * strictly below MultipanRcp's ASYNC_TX_PRE_CSMA_DEADLINE_US (80 ms) while
- * leaving ample headroom above worst-case 5-try IEEE 802.15.4 CSMA (~42 ms),
+/* Found on real ZBT-2 hardware (2026-12-05), updated for Rev2-5 widened CSMA:
+ * Keep host TX watchdog (95 ms) strictly above worst-case 5-try widened
+ * IEEE 802.15.4 CSMA burst (~80.1 ms at min_be=4, max_be=6, max_backoffs=5)
+ * and strictly below MultipanRcp's ASYNC_TX_PRE_CSMA_DEADLINE_US (110 ms),
  * so RAIL always resolves/clears g_host_tx_in_flight before pending_ack_wait
  * can ever expire and orphan an in-flight TX. */
-#define RAIL_HAL_HOST_TX_WATCHDOG_US 65000ULL
+#define RAIL_HAL_HOST_TX_WATCHDOG_US 95000ULL
 
 /* 32-bit RAIL_GetTime() -> 64-bit monotonic microsecond extension state. */
 static uint32_t g_last_rail_time_32 = 0u;

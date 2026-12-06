@@ -36,11 +36,12 @@ pub const MAX_SPINEL_PACKET_LEN: usize = 192;
 
 /// Pre-TX CSMA safety deadline (us) used when [`RadioHal::ASYNC_TX`] is `true` while
 /// waiting for hardware CSMA-CA + packet transmission to complete (`TX_PACKET_SENT`).
-/// Found on real ZBT-2 hardware (2026-12-05): Keep async pre-CSMA deadline (80 ms)
-/// strictly above `RAIL_HAL_HOST_TX_WATCHDOG_US` (65 ms) and worst-case 5-try
-/// IEEE 802.15.4 CSMA (~42 ms) so RAIL always resolves/clears `g_host_tx_in_flight`
-/// before `pending_ack_wait` expires and can never orphan an in-flight TX.
-const ASYNC_TX_PRE_CSMA_DEADLINE_US: u64 = 80_000;
+/// Found on real ZBT-2 hardware (2026-12-05), updated for Rev2-5 widened CSMA:
+/// Keep async pre-CSMA deadline (110 ms) strictly above `RAIL_HAL_HOST_TX_WATCHDOG_US`
+/// (95 ms) and worst-case 5-try widened IEEE 802.15.4 CSMA (~80.1 ms) so RAIL always
+/// resolves/clears `g_host_tx_in_flight` before `pending_ack_wait` expires and can
+/// never orphan an in-flight TX (`80.1 ms < 95 ms < 110 ms`).
+const ASYNC_TX_PRE_CSMA_DEADLINE_US: u64 = 110_000;
 
 /// Maximum IEEE 802.15.4 ACK PSDU length (5-byte Imm-Ack or secured Enh-Ack with CSL IE).
 pub const MAX_ACK_LEN: usize = 64;
