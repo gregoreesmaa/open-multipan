@@ -132,6 +132,20 @@ static int32_t ncp_nv_read(void *ctx,
     if (err == ESP_ERR_NVS_NOT_FOUND) {
         return -1;
     }
+    if (err == ESP_ERR_NVS_INVALID_LENGTH) {
+        size_t full_len = 0U;
+        if ((nvs_get_blob(nvs, key, NULL, &full_len) == ESP_OK) &&
+            (full_len <= sizeof(s_ncp_scratch)) &&
+            (out_buf != NULL)) {
+            size_t rlen = sizeof(s_ncp_scratch);
+            if (nvs_get_blob(nvs, key, s_ncp_scratch, &rlen) == ESP_OK) {
+                size_t copy_len = (rlen < out_cap) ? rlen : out_cap;
+                memcpy(out_buf, s_ncp_scratch, copy_len);
+                return (int32_t)copy_len;
+            }
+        }
+        return -2;
+    }
     ESP_LOGW(TAG, "NVS read %s failed: %s", key, esp_err_to_name(err));
     return -2;
 }
