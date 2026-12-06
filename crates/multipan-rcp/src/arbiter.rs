@@ -1,6 +1,7 @@
 //! Cross-stack TX Arbiter with Thread CSL deadline protection, frame-boundary awareness,
 //! anti-starvation scheduling, and local-deferral vs CCA-failure separation.
 
+use crate::hal::CsmaParams;
 use ieee802154_core::frame::MAX_PSDU_LEN;
 use ieee802154_core::spinel::Iid;
 
@@ -8,7 +9,19 @@ use ieee802154_core::spinel::Iid;
 pub const DEFAULT_QUEUE_CAP: usize = 16;
 
 /// Maximum number of simultaneously reserved Thread CSL windows.
-pub const MAX_CSL_WINDOWS: usize = 8;
+pub const MAX_CSL_WINDOWS: usize = 64;
+
+/// Rolling measurement window duration for [`ChannelLoadEstimator`] (250 ms).
+pub const CHANNEL_LOAD_WINDOW_US: u64 = 250_000;
+
+/// Widened IEEE 802.15.4 CSMA-CA parameters recommended under elevated channel load
+/// (`busy_pct >= 18%` or `cca_fail_pct >= 5%`).
+pub const WIDENED_CSMA_PARAMS: CsmaParams = CsmaParams {
+    max_backoffs: 5,
+    min_be: 4,
+    max_be: 6,
+    cca_enabled: true,
+};
 
 /// Default anti-starvation cap: maximum consecutive Thread transmissions while
 /// Zigbee has pending traffic before yielding a slot to Zigbee.
@@ -472,10 +485,188 @@ impl<const N: usize> BoundedTxQueue<N> {
     }
 }
 
+/// Integer-only (Q8 fixed-point, zero-float) rolling channel load and CCA failure estimator
+/// over 250 ms windows (`CHANNEL_LOAD_WINDOW_US`), providing adaptive TX pacing and CSMA-CA
+/// parameter recommendations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelLoadEstimator {
+    window_start_us: u64,
+    window_airtime_us: u32,
+    window_cca_total: u16,
+    window_cca_fails: u16,
+    /// Smoothed airtime utilization in Q8 percent (`0..=25_600`, where `256 == 1.00%`).
+    busy_q8: u16,
+    /// Smoothed CCA failure rate in Q8 percent (`0..=25_600`, where `256 == 1.00%`).
+    cca_fail_q8: u16,
+    initialized: bool,
+}
+
+impl ChannelLoadEstimator {
+    /// 100.00% in Q8 fixed-point (`100 << 8`).
+    const MAX_PCT_Q8: u16 = 100 << 8;
+
+    /// Creates a new zeroed [`ChannelLoadEstimator`].
+    pub const fn new() -> Self {
+        Self {
+            window_start_us: 0,
+            window_airtime_us: 0,
+            window_cca_total: 0,
+            window_cca_fails: 0,
+            busy_q8: 0,
+            cca_fail_q8: 0,
+            initialized: false,
+        }
+    }
+
+    /// Resets all rolling statistics and window state.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Advances rolling 250 ms windows up to `now_us`, folding completed windows into the
+    /// Q8 EWMA (`alpha = 1/2`) and decaying across any elapsed idle windows.
+    pub fn advance(&mut self, now_us: u64) {
+        if !self.initialized {
+            self.window_start_us = now_us;
+            self.initialized = true;
+            return;
+        }
+        if now_us < self.window_start_us {
+            return;
+        }
+        let elapsed = now_us - self.window_start_us;
+        if elapsed < CHANNEL_LOAD_WINDOW_US {
+            return;
+        }
+        let windows_elapsed = elapsed / CHANNEL_LOAD_WINDOW_US;
+
+        // Fold the completed active window into the Q8 EWMA (alpha = 1/2).
+        let clamped_airtime = (self.window_airtime_us as u64).min(CHANNEL_LOAD_WINDOW_US);
+        let sample_busy_q8 = ((clamped_airtime * (Self::MAX_PCT_Q8 as u64))
+            / CHANNEL_LOAD_WINDOW_US)
+            .min(Self::MAX_PCT_Q8 as u64) as u16;
+        self.busy_q8 = ((self.busy_q8 as u32 + sample_busy_q8 as u32) >> 1) as u16;
+
+        if self.window_cca_total > 0 {
+            let sample_cca_q8 = (((self.window_cca_fails as u32) * (Self::MAX_PCT_Q8 as u32))
+                / (self.window_cca_total as u32))
+                .min(Self::MAX_PCT_Q8 as u32) as u16;
+            self.cca_fail_q8 = ((self.cca_fail_q8 as u32 + sample_cca_q8 as u32) >> 1) as u16;
+        } else {
+            self.cca_fail_q8 >>= 1;
+        }
+
+        // Decay across any completely idle windows skipped between the active window and `now_us`.
+        let extra_idle = windows_elapsed - 1;
+        if extra_idle >= 16 {
+            self.busy_q8 = 0;
+            self.cca_fail_q8 = 0;
+        } else if extra_idle > 0 {
+            let shift = extra_idle as u32;
+            self.busy_q8 >>= shift;
+            self.cca_fail_q8 >>= shift;
+        }
+
+        self.window_start_us = self
+            .window_start_us
+            .saturating_add(windows_elapsed.saturating_mul(CHANNEL_LOAD_WINDOW_US));
+        self.window_airtime_us = 0;
+        self.window_cca_total = 0;
+        self.window_cca_fails = 0;
+    }
+
+    /// Records `airtime_us` of radio channel airtime at timestamp `now_us`.
+    pub fn record_airtime_us(&mut self, now_us: u64, airtime_us: u32) {
+        self.advance(now_us);
+        self.window_airtime_us = self.window_airtime_us.saturating_add(airtime_us);
+    }
+
+    /// Records a single hardware CCA result (`passed == true` for channel clear,
+    /// `passed == false` for channel busy) at timestamp `now_us`.
+    pub fn record_cca_result(&mut self, now_us: u64, passed: bool) {
+        self.advance(now_us);
+        self.window_cca_total = self.window_cca_total.saturating_add(1);
+        if !passed {
+            self.window_cca_fails = self.window_cca_fails.saturating_add(1);
+        }
+    }
+
+    /// Returns the smoothed channel airtime utilization percentage (`0..=100`).
+    #[inline]
+    pub const fn busy_pct(&self) -> u8 {
+        let pct = self.busy_q8 >> 8;
+        if pct > 100 {
+            100
+        } else {
+            pct as u8
+        }
+    }
+
+    /// Returns the smoothed CCA failure rate percentage (`0..=100`).
+    #[inline]
+    pub const fn cca_fail_pct(&self) -> u8 {
+        let pct = self.cca_fail_q8 >> 8;
+        if pct > 100 {
+            100
+        } else {
+            pct as u8
+        }
+    }
+
+    /// Returns the raw Q8 fixed-point airtime utilization (`0..=25_600`).
+    #[inline]
+    pub const fn busy_q8(&self) -> u16 {
+        self.busy_q8
+    }
+
+    /// Returns the raw Q8 fixed-point CCA failure rate (`0..=25_600`).
+    #[inline]
+    pub const fn cca_fail_q8(&self) -> u16 {
+        self.cca_fail_q8
+    }
+
+    /// Returns the recommended inter-frame TX pacing interval in microseconds:
+    /// - `0` us when `busy_pct < 12` and `cca_fail_pct <= 5`
+    /// - `3_000` us when `12 <= busy_pct < 20` and `cca_fail_pct <= 5`
+    /// - `10_000` us when `busy_pct >= 20` or `cca_fail_pct > 5`
+    #[inline]
+    pub const fn recommended_pacing_us(&self) -> u32 {
+        let busy = self.busy_pct();
+        let cca_fail = self.cca_fail_pct();
+        if busy >= 20 || cca_fail > 5 {
+            10_000
+        } else if busy >= 12 {
+            3_000
+        } else {
+            0
+        }
+    }
+
+    /// Returns the recommended IEEE 802.15.4 CSMA-CA parameters:
+    /// - [`CsmaParams::DEFAULT_802154`] under light load
+    /// - [`WIDENED_CSMA_PARAMS`] (`min_be=4, max_be=6, max_backoffs=5`) when
+    ///   `busy_pct >= 18` or `cca_fail_pct >= 5`
+    #[inline]
+    pub const fn recommended_csma(&self) -> CsmaParams {
+        if self.busy_pct() >= 18 || self.cca_fail_pct() >= 5 {
+            WIDENED_CSMA_PARAMS
+        } else {
+            CsmaParams::DEFAULT_802154
+        }
+    }
+}
+
+impl Default for ChannelLoadEstimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Cross-stack IEEE 802.15.4 TX arbiter coordinating Thread (`IID 0`) and Zigbee (`IID 1`).
 pub struct TxArbiter<const QCAP: usize = DEFAULT_QUEUE_CAP> {
     thread_high: BoundedTxQueue<QCAP>,
     thread_normal: BoundedTxQueue<QCAP>,
+    zigbee_high: BoundedTxQueue<QCAP>,
     zigbee_normal: BoundedTxQueue<QCAP>,
     csl_windows: [CslWindow; MAX_CSL_WINDOWS],
     csl_window_count: u8,
@@ -487,10 +678,11 @@ pub struct TxArbiter<const QCAP: usize = DEFAULT_QUEUE_CAP> {
     rng_state: u32,
     csma_guard_us: u64,
     schedule_lead_us: u64,
+    load_estimator: ChannelLoadEstimator,
 }
 
 impl<const QCAP: usize> TxArbiter<QCAP> {
-    /// Creates a new [`TxArbiter`] with default anti-starvation cap (`4`).
+    /// Creates a new [`TxArbiter`] with default anti-starvation cap (`2`).
     pub const fn new() -> Self {
         Self::with_max_consecutive_thread_tx(DEFAULT_MAX_CONSECUTIVE_THREAD_TX)
     }
@@ -500,6 +692,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         Self {
             thread_high: BoundedTxQueue::new(),
             thread_normal: BoundedTxQueue::new(),
+            zigbee_high: BoundedTxQueue::new(),
             zigbee_normal: BoundedTxQueue::new(),
             csl_windows: [CslWindow::EMPTY; MAX_CSL_WINDOWS],
             csl_window_count: 0,
@@ -511,10 +704,11 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             rng_state: DEFAULT_RNG_SEED,
             csma_guard_us: 0,
             schedule_lead_us: 0,
+            load_estimator: ChannelLoadEstimator::new(),
         }
     }
 
-    /// Initializes a [`TxArbiter`] in place at `dst` with default anti-starvation cap (`4`)
+    /// Initializes a [`TxArbiter`] in place at `dst` with default anti-starvation cap (`2`)
     /// without constructing the multi-kilobyte TX queues on the stack.
     ///
     /// # Safety
@@ -549,8 +743,12 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         unsafe {
             BoundedTxQueue::init_in_place(core::ptr::addr_of_mut!((*dst).thread_high));
             BoundedTxQueue::init_in_place(core::ptr::addr_of_mut!((*dst).thread_normal));
+            BoundedTxQueue::init_in_place(core::ptr::addr_of_mut!((*dst).zigbee_high));
             BoundedTxQueue::init_in_place(core::ptr::addr_of_mut!((*dst).zigbee_normal));
-            core::ptr::addr_of_mut!((*dst).csl_windows).write([CslWindow::EMPTY; MAX_CSL_WINDOWS]);
+            let csl_ptr = core::ptr::addr_of_mut!((*dst).csl_windows).cast::<CslWindow>();
+            for i in 0..MAX_CSL_WINDOWS {
+                csl_ptr.add(i).write(CslWindow::EMPTY);
+            }
             core::ptr::addr_of_mut!((*dst).csl_window_count).write(0);
             core::ptr::addr_of_mut!((*dst).active_tx).write(None);
             core::ptr::addr_of_mut!((*dst).active_ack_until_us).write(0);
@@ -561,6 +759,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             core::ptr::addr_of_mut!((*dst).rng_state).write(DEFAULT_RNG_SEED);
             core::ptr::addr_of_mut!((*dst).csma_guard_us).write(0);
             core::ptr::addr_of_mut!((*dst).schedule_lead_us).write(0);
+            core::ptr::addr_of_mut!((*dst).load_estimator).write(ChannelLoadEstimator::new());
         }
     }
 
@@ -642,6 +841,42 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         self.backoff_until_us
     }
 
+    /// Returns a shared reference to the rolling [`ChannelLoadEstimator`].
+    #[inline]
+    pub const fn channel_load(&self) -> &ChannelLoadEstimator {
+        &self.load_estimator
+    }
+
+    /// Returns a mutable reference to the rolling [`ChannelLoadEstimator`].
+    #[inline]
+    pub fn channel_load_mut(&mut self) -> &mut ChannelLoadEstimator {
+        &mut self.load_estimator
+    }
+
+    /// Records `airtime_us` of radio channel airtime into the rolling [`ChannelLoadEstimator`].
+    #[inline]
+    pub fn record_airtime_us(&mut self, now_us: u64, airtime_us: u32) {
+        self.load_estimator.record_airtime_us(now_us, airtime_us);
+    }
+
+    /// Records a hardware CCA outcome into the rolling [`ChannelLoadEstimator`].
+    #[inline]
+    pub fn record_cca_result(&mut self, now_us: u64, passed: bool) {
+        self.load_estimator.record_cca_result(now_us, passed);
+    }
+
+    /// Returns the adaptive inter-frame TX pacing interval (us) from [`ChannelLoadEstimator`].
+    #[inline]
+    pub const fn recommended_pacing_us(&self) -> u32 {
+        self.load_estimator.recommended_pacing_us()
+    }
+
+    /// Returns the adaptive IEEE 802.15.4 CSMA-CA parameters from [`ChannelLoadEstimator`].
+    #[inline]
+    pub const fn recommended_csma(&self) -> CsmaParams {
+        self.load_estimator.recommended_csma()
+    }
+
     /// Deterministic `xorshift32` PRNG for IEEE 802.15.4 CSMA-CA backoff slot selection.
     #[inline]
     fn next_rand(&mut self) -> u32 {
@@ -685,7 +920,8 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         match (iid, priority) {
             (Iid::Thread, TxPriority::High) => self.thread_high.len() < cap,
             (Iid::Thread, TxPriority::Normal) => self.thread_normal.len() < cap,
-            (Iid::Zigbee, _) => self.zigbee_normal.len() < cap,
+            (Iid::Zigbee, TxPriority::High) => self.zigbee_high.len() < cap,
+            (Iid::Zigbee, TxPriority::Normal) => self.zigbee_normal.len() < cap,
             _ => false,
         }
     }
@@ -712,7 +948,13 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 }
                 self.thread_normal.push_back(req)
             }
-            (Iid::Zigbee, _) => {
+            (Iid::Zigbee, TxPriority::High) => {
+                if self.zigbee_high.len() >= cap {
+                    return Err(ArbiterError::QueueFull);
+                }
+                self.zigbee_high.push_edf(req)
+            }
+            (Iid::Zigbee, TxPriority::Normal) => {
                 if self.zigbee_normal.len() >= cap {
                     return Err(ArbiterError::QueueFull);
                 }
@@ -862,7 +1104,25 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                     tx_frame_counter,
                 )
             }
-            (Iid::Zigbee, _) => {
+            (Iid::Zigbee, TxPriority::High) => {
+                if self.zigbee_high.len() >= cap {
+                    return Err(ArbiterError::QueueFull);
+                }
+                self.zigbee_high.push_edf_raw(
+                    iid,
+                    priority,
+                    raw_frame,
+                    tx_time_us,
+                    tid,
+                    csma_ca_enabled,
+                    max_csma_retries,
+                    max_frame_retries,
+                    header_updated,
+                    tx_key_id,
+                    tx_frame_counter,
+                )
+            }
+            (Iid::Zigbee, TxPriority::Normal) => {
                 if self.zigbee_normal.len() >= cap {
                     return Err(ArbiterError::QueueFull);
                 }
@@ -896,7 +1156,8 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         match (req.iid, req.priority) {
             (Iid::Thread, TxPriority::High) => self.thread_high.push_front(req),
             (Iid::Thread, TxPriority::Normal) => self.thread_normal.push_front(req),
-            (Iid::Zigbee, _) => self.zigbee_normal.push_front(req),
+            (Iid::Zigbee, TxPriority::High) => self.zigbee_high.push_front(req),
+            (Iid::Zigbee, TxPriority::Normal) => self.zigbee_normal.push_front(req),
             _ => Err(ArbiterError::UnsupportedIid),
         }
     }
@@ -989,19 +1250,24 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     pub fn pending_count(&self, iid: Iid) -> usize {
         match iid {
             Iid::Thread => self.thread_high.len() + self.thread_normal.len(),
-            Iid::Zigbee => self.zigbee_normal.len(),
+            Iid::Zigbee => self.zigbee_high.len() + self.zigbee_normal.len(),
             _ => 0,
         }
     }
 
     /// Returns total queued TX frames across all IIDs.
     pub fn total_pending(&self) -> usize {
-        self.thread_high.len() + self.thread_normal.len() + self.zigbee_normal.len()
+        self.thread_high.len()
+            + self.thread_normal.len()
+            + self.zigbee_high.len()
+            + self.zigbee_normal.len()
     }
 
-    /// Peeks the head Zigbee request (if any) without removing it.
+    /// Peeks the head Zigbee request (preferring `zigbee_high` over `zigbee_normal`) without removing it.
     pub fn peek_zigbee(&self) -> Option<&TxRequest> {
-        self.zigbee_normal.peek()
+        self.zigbee_high
+            .peek()
+            .or_else(|| self.zigbee_normal.peek())
     }
 
     /// Clears ONLY `iid`'s TX queue(s) (and CSL windows if `iid == Iid::Thread`).
@@ -1016,6 +1282,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 self.consecutive_thread_tx = 0;
             }
             Iid::Zigbee => {
+                self.zigbee_high.clear();
                 self.zigbee_normal.clear();
             }
             _ => {}
@@ -1068,7 +1335,8 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         let push_res = match (req.iid, req.priority) {
             (Iid::Thread, TxPriority::High) => self.thread_high.push_front(req),
             (Iid::Thread, TxPriority::Normal) => self.thread_normal.push_front(req),
-            (Iid::Zigbee, _) => self.zigbee_normal.push_front(req),
+            (Iid::Zigbee, TxPriority::High) => self.zigbee_high.push_front(req),
+            (Iid::Zigbee, TxPriority::Normal) => self.zigbee_normal.push_front(req),
             _ => Err(ArbiterError::UnsupportedIid),
         };
         if push_res.is_ok() {
@@ -1116,7 +1384,12 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         } else {
             req.backoff_until_us = 0;
         }
-        if req.priority == TxPriority::High && self.thread_normal.len() < QCAP {
+        let can_demote_to_normal = match req.iid {
+            Iid::Thread => self.thread_normal.len() < QCAP,
+            Iid::Zigbee => self.zigbee_normal.len() < QCAP,
+            _ => false,
+        };
+        if req.priority == TxPriority::High && can_demote_to_normal {
             req.priority = TxPriority::Normal;
         }
         self.requeue_front(req)?;
@@ -1139,15 +1412,20 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         // 2. Expire past CSL windows in place via swap-remove (O(1) skip when count == 0).
         self.expire_csl_windows(now_us);
 
-        if (self.thread_high.len | self.thread_normal.len | self.zigbee_normal.len) == 0 {
+        if (self.thread_high.len
+            | self.thread_normal.len
+            | self.zigbee_high.len
+            | self.zigbee_normal.len)
+            == 0
+        {
             return ArbiterDecision::Idle;
         }
 
         let lead = self.schedule_lead_us;
 
-        // Fast path: no active CSL windows and no Thread High frames — skip all CSL overlap,
+        // Fast path: no active CSL windows and no High-priority frames — skip all CSL overlap,
         // airtime, and scheduled-deadline checks.
-        if self.csl_window_count == 0 && self.thread_high.len == 0 {
+        if self.csl_window_count == 0 && self.thread_high.len == 0 && self.zigbee_high.len == 0 {
             let th_norm_ready = self
                 .thread_normal
                 .peek()
@@ -1221,10 +1499,16 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             .thread_normal
             .peek()
             .is_some_and(|r| r.is_ready_at_with_lead(now_us, lead));
-        let zb_ready = self
+        let zb_high_ready = self
+            .zigbee_high
+            .peek()
+            .is_some_and(|r| r.is_ready_at_with_lead(now_us, lead));
+        let zb_norm_ready = self
             .zigbee_normal
             .peek()
             .is_some_and(|r| r.is_ready_at_with_lead(now_us, lead));
+        let zb_any_ready = zb_high_ready || zb_norm_ready;
+        let zb_any_pending = (self.zigbee_high.len | self.zigbee_normal.len) != 0;
 
         let th_high_sched: Option<u64> = self
             .thread_high
@@ -1233,40 +1517,67 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             .map(|ts| ts.saturating_sub(lead));
 
         let yield_to_zigbee =
-            zb_ready && self.consecutive_thread_tx >= self.max_consecutive_thread_tx;
+            zb_any_ready && self.consecutive_thread_tx >= self.max_consecutive_thread_tx;
 
-        // 3. Anti-starvation yield to Zigbee (only when Zigbee is ready now, does not violate
-        //    a CSL window, and fits before any pending scheduled Thread High deadline).
-        //    Cache `csl_overlap_end` so step 6 does not rescan CSL windows.
-        let mut zb_csl_overlap_cached: Option<Option<u64>> = None;
+        // 3. Anti-starvation yield to Zigbee (preferring `zigbee_high` over `zigbee_normal`,
+        //    only when Zigbee is ready now, does not violate a CSL window, and fits before any
+        //    pending scheduled Thread High deadline).
+        //    Cache `csl_overlap_end` so later steps do not rescan CSL windows.
+        let mut zb_high_csl_overlap_cached: Option<Option<u64>> = None;
+        let mut zb_norm_csl_overlap_cached: Option<Option<u64>> = None;
         if yield_to_zigbee {
-            let zb_head = self.zigbee_normal.peek().unwrap();
-            let csl_end = self.csl_overlap_end(
-                now_us,
-                zb_head.len as usize,
-                zb_head.ack_requested(),
-                zb_head.is_2015_frame(),
-                zb_head.csma_ca_enabled,
-            );
-            zb_csl_overlap_cached = Some(csl_end);
-            let zb_guard = if zb_head.csma_ca_enabled {
-                self.csma_guard_us
-            } else {
-                0
-            };
-            if csl_end.is_none()
-                && Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard)
-            {
-                let req = self.zigbee_normal.pop_front().unwrap();
-                self.consecutive_thread_tx = 0;
-                return ArbiterDecision::Transmit(req);
+            if zb_high_ready {
+                let zb_head = self.zigbee_high.peek().unwrap();
+                let csl_end = self.csl_overlap_end(
+                    now_us,
+                    zb_head.len as usize,
+                    zb_head.ack_requested(),
+                    zb_head.is_2015_frame(),
+                    zb_head.csma_ca_enabled,
+                );
+                zb_high_csl_overlap_cached = Some(csl_end);
+                let zb_guard = if zb_head.csma_ca_enabled {
+                    self.csma_guard_us
+                } else {
+                    0
+                };
+                if csl_end.is_none()
+                    && Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard)
+                {
+                    let req = self.zigbee_high.pop_front().unwrap();
+                    self.consecutive_thread_tx = 0;
+                    return ArbiterDecision::Transmit(req);
+                }
+            }
+            if zb_norm_ready {
+                let zb_head = self.zigbee_normal.peek().unwrap();
+                let csl_end = self.csl_overlap_end(
+                    now_us,
+                    zb_head.len as usize,
+                    zb_head.ack_requested(),
+                    zb_head.is_2015_frame(),
+                    zb_head.csma_ca_enabled,
+                );
+                zb_norm_csl_overlap_cached = Some(csl_end);
+                let zb_guard = if zb_head.csma_ca_enabled {
+                    self.csma_guard_us
+                } else {
+                    0
+                };
+                if csl_end.is_none()
+                    && Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard)
+                {
+                    let req = self.zigbee_normal.pop_front().unwrap();
+                    self.consecutive_thread_tx = 0;
+                    return ArbiterDecision::Transmit(req);
+                }
             }
         }
 
         // 4. Thread high-priority / CSL frames ready now.
         if th_high_ready {
             let req = self.thread_high.pop_front().unwrap();
-            if self.zigbee_normal.len() > 0 {
+            if zb_any_pending {
                 self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
             } else {
                 self.consecutive_thread_tx = 0;
@@ -1274,7 +1585,37 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             return ArbiterDecision::Transmit(req);
         }
 
-        // 5. Thread normal frames ready now (must not overlap reserved Thread CSL windows
+        // 5. Zigbee high-priority frames ready now (drained before `thread_normal` and
+        //    `zigbee_normal`, while still respecting CSL windows and scheduled Thread High
+        //    deadlines).
+        let mut zb_deferred_retry_after: Option<u64> = None;
+        if zb_high_ready {
+            let zb_head = self.zigbee_high.peek().unwrap();
+            let csl_end = match zb_high_csl_overlap_cached {
+                Some(cached) => cached,
+                None => self.csl_overlap_end(
+                    now_us,
+                    zb_head.len as usize,
+                    zb_head.ack_requested(),
+                    zb_head.is_2015_frame(),
+                    zb_head.csma_ca_enabled,
+                ),
+            };
+            let zb_guard = if zb_head.csma_ca_enabled {
+                self.csma_guard_us
+            } else {
+                0
+            };
+            if let Some(end_us) = csl_end {
+                zb_deferred_retry_after = Some(end_us);
+            } else if Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard) {
+                let req = self.zigbee_high.pop_front().unwrap();
+                self.consecutive_thread_tx = 0;
+                return ArbiterDecision::Transmit(req);
+            }
+        }
+
+        // 6. Thread normal frames ready now (must not overlap reserved Thread CSL windows
         //    and must fit before any scheduled Thread High deadline).
         let mut th_norm_deferred_retry_after: Option<u64> = None;
         if th_norm_ready {
@@ -1299,7 +1640,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 },
             ) {
                 let req = self.thread_normal.pop_front().unwrap();
-                if self.zigbee_normal.len() > 0 {
+                if zb_any_pending {
                     self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
                 } else {
                     self.consecutive_thread_tx = 0;
@@ -1308,12 +1649,11 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             }
         }
 
-        // 6. Zigbee normal/bulk frames ready now (protected against CSL windows and
+        // 7. Zigbee normal/bulk frames ready now (protected against CSL windows and
         //    scheduled Thread High deadlines).
-        let mut zb_deferred_retry_after: Option<u64> = None;
-        if zb_ready {
+        if zb_norm_ready {
             let zb_head = self.zigbee_normal.peek().unwrap();
-            let csl_end = match zb_csl_overlap_cached {
+            let csl_end = match zb_norm_csl_overlap_cached {
                 Some(cached) => cached,
                 None => self.csl_overlap_end(
                     now_us,
@@ -1329,7 +1669,10 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 0
             };
             if let Some(end_us) = csl_end {
-                zb_deferred_retry_after = Some(end_us);
+                zb_deferred_retry_after = Some(match zb_deferred_retry_after {
+                    Some(prev) if prev < end_us => prev,
+                    _ => end_us,
+                });
             } else if Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard) {
                 let req = self.zigbee_normal.pop_front().unwrap();
                 self.consecutive_thread_tx = 0;
@@ -1337,12 +1680,13 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             }
         }
 
-        // 7. Fallback when no queue could transmit now: pick earliest upcoming ScheduledWait
-        //    across all 3 queues (scheduled TX or CSMA-CA backoff), preferring it over
+        // 8. Fallback when no queue could transmit now: pick earliest upcoming ScheduledWait
+        //    across all 4 queues (scheduled TX or CSMA-CA backoff), preferring it over
         //    DeferredLocal if it occurs sooner.
         let earliest_sched = [
             self.thread_high.peek(),
             self.thread_normal.peek(),
+            self.zigbee_high.peek(),
             self.zigbee_normal.peek(),
         ]
         .into_iter()
@@ -1655,25 +1999,19 @@ mod tests {
             Err(ArbiterError::InvalidOrFullCslWindow)
         );
 
-        // Fill all MAX_CSL_WINDOWS (8) slots, including overlapping windows around [10_000, 20_000).
-        let windows = [
-            (10_000u64, 15_000u64),
-            (12_000, 18_000),
-            (14_000, 20_000), // latest overlapping end for a frame overlapping [10_000..15_000]
-            (30_000, 32_000),
-            (40_000, 42_000),
-            (50_000, 52_000),
-            (60_000, 62_000),
-            (70_000, 72_000),
-        ];
-        assert_eq!(windows.len(), MAX_CSL_WINDOWS);
-        for &(s, e) in &windows {
-            assert_eq!(arb.reserve_csl_window(s, e), Ok(()));
+        // Fill all MAX_CSL_WINDOWS (64) slots, including 3 overlapping windows around [10_000, 20_000).
+        assert_eq!(MAX_CSL_WINDOWS, 64);
+        assert_eq!(arb.reserve_csl_window(10_000, 15_000), Ok(()));
+        assert_eq!(arb.reserve_csl_window(12_000, 18_000), Ok(()));
+        assert_eq!(arb.reserve_csl_window(14_000, 20_000), Ok(()));
+        for i in 3..MAX_CSL_WINDOWS {
+            let s = (i as u64) * 10_000;
+            assert_eq!(arb.reserve_csl_window(s, s + 2_000), Ok(()));
         }
 
-        // 9th reservation overflows MAX_CSL_WINDOWS.
+        // 65th reservation overflows MAX_CSL_WINDOWS.
         assert_eq!(
-            arb.reserve_csl_window(80_000, 82_000),
+            arb.reserve_csl_window(900_000, 902_000),
             Err(ArbiterError::InvalidOrFullCslWindow)
         );
 
@@ -1691,16 +2029,16 @@ mod tests {
         );
 
         // At t = 20_000, the first 3 windows have expired and are reclaimed -> Zigbee transmits,
-        // and new CSL reservations succeed!
+        // and 3 new CSL reservations succeed (while a 4th overflows again)!
         assert!(matches!(
             arb.poll_next(20_000),
             ArbiterDecision::Transmit(r) if r.iid == Iid::Zigbee && r.tid == 5
         ));
-        assert_eq!(arb.reserve_csl_window(80_000, 82_000), Ok(()));
-        assert_eq!(arb.reserve_csl_window(90_000, 92_000), Ok(()));
-        assert_eq!(arb.reserve_csl_window(100_000, 102_000), Ok(()));
+        assert_eq!(arb.reserve_csl_window(900_000, 902_000), Ok(()));
+        assert_eq!(arb.reserve_csl_window(910_000, 912_000), Ok(()));
+        assert_eq!(arb.reserve_csl_window(920_000, 922_000), Ok(()));
         assert_eq!(
-            arb.reserve_csl_window(110_000, 112_000),
+            arb.reserve_csl_window(930_000, 932_000),
             Err(ArbiterError::InvalidOrFullCslWindow)
         );
     }
@@ -2147,5 +2485,158 @@ mod tests {
             ArbiterDecision::Transmit(r) => assert_eq!((r.iid, r.tid), (Iid::Zigbee, 10)),
             other => panic!("expected Zigbee yield immediately after backoff, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn zigbee_high_preempts_zigbee_normal_and_yields_fairly_against_thread_high() {
+        let mut arb: TxArbiter<8> = TxArbiter::new();
+        let frame = [0x41u8; 20];
+
+        // Enqueue Zigbee Normal first, then Zigbee High -> Zigbee High MUST drain first.
+        arb.enqueue(TxRequest::new(Iid::Zigbee, TxPriority::Normal, &frame, None, 1).unwrap())
+            .unwrap();
+        arb.enqueue(TxRequest::new(Iid::Zigbee, TxPriority::Normal, &frame, None, 2).unwrap())
+            .unwrap();
+        arb.enqueue(TxRequest::new(Iid::Zigbee, TxPriority::High, &frame, None, 10).unwrap())
+            .unwrap();
+        arb.enqueue(TxRequest::new(Iid::Zigbee, TxPriority::High, &frame, None, 11).unwrap())
+            .unwrap();
+
+        assert_eq!(arb.pending_count(Iid::Zigbee), 4);
+        assert_eq!(arb.peek_zigbee().unwrap().tid, 10);
+
+        let mut tids = [0u8; 4];
+        for (idx, slot) in tids.iter_mut().enumerate() {
+            match arb.poll_next(1_000 + (idx as u64) * 5_000) {
+                ArbiterDecision::Transmit(r) => {
+                    assert_eq!(r.iid, Iid::Zigbee);
+                    *slot = r.tid;
+                }
+                other => panic!("step {idx}: expected Zigbee Transmit, got {other:?}"),
+            }
+        }
+        assert_eq!(tids, [10, 11, 1, 2]);
+
+        // Fair anti-starvation against Thread High: with 4 immediate Thread High frames +
+        // 2 Zigbee High frames + 1 Zigbee Normal frame, default cap = 2 yields to Zigbee High
+        // after every 2 Thread High frames.
+        for tid in 1..=4u8 {
+            arb.enqueue_raw(Iid::Thread, TxPriority::High, &frame, None, tid)
+                .unwrap();
+        }
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &frame, None, 30)
+            .unwrap();
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::High, &frame, None, 20)
+            .unwrap();
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::High, &frame, None, 21)
+            .unwrap();
+
+        let mut seq = [(Iid::Thread, 0u8); 7];
+        for (idx, slot) in seq.iter_mut().enumerate() {
+            match arb.poll_next(50_000 + (idx as u64) * 5_000) {
+                ArbiterDecision::Transmit(r) => *slot = (r.iid, r.tid),
+                other => panic!("anti-starvation step {idx}: expected Transmit, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            seq,
+            [
+                (Iid::Thread, 1),
+                (Iid::Thread, 2),
+                (Iid::Zigbee, 20),
+                (Iid::Thread, 3),
+                (Iid::Thread, 4),
+                (Iid::Zigbee, 21),
+                (Iid::Zigbee, 30),
+            ]
+        );
+    }
+
+    #[test]
+    fn sixty_four_concurrent_csl_windows_accepted_without_overflow() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        assert_eq!(MAX_CSL_WINDOWS, 64);
+
+        for i in 0..64u64 {
+            let start = 100_000 + i * 10_000;
+            let end = start + 2_000;
+            assert_eq!(arb.reserve_csl_window(start, end), Ok(()));
+        }
+
+        // 65th concurrent window overflows cleanly.
+        assert_eq!(
+            arb.reserve_csl_window(900_000, 902_000),
+            Err(ArbiterError::InvalidOrFullCslWindow)
+        );
+
+        // Verify window #64 (at [730_000, 732_000)) actively defers an overlapping Zigbee frame.
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::High, &[0x41; 40], None, 9)
+            .unwrap();
+        assert_eq!(
+            arb.poll_next(729_500),
+            ArbiterDecision::DeferredLocal {
+                iid: Iid::Zigbee,
+                retry_after_us: 732_000,
+            }
+        );
+        // Once past window #64, all 64 windows have expired and Zigbee High transmits.
+        assert!(matches!(
+            arb.poll_next(732_000),
+            ArbiterDecision::Transmit(r) if r.iid == Iid::Zigbee && r.priority == TxPriority::High && r.tid == 9
+        ));
+    }
+
+    #[test]
+    fn channel_load_estimator_transitions_pacing_and_csma_on_airtime_and_cca_failures() {
+        let mut est = ChannelLoadEstimator::new();
+        assert_eq!(est.busy_pct(), 0);
+        assert_eq!(est.cca_fail_pct(), 0);
+        assert_eq!(est.recommended_pacing_us(), 0);
+        assert_eq!(est.recommended_csma(), CsmaParams::DEFAULT_802154);
+
+        // Phase 1: Heavy airtime (>20%, specifically 28% = 70_000 us per 250_000 us window).
+        // Window 0 (0..250ms) -> EWMA = 14% -> pacing = 3_000 us, CSMA = DEFAULT_802154.
+        est.record_airtime_us(10_000, 70_000);
+        est.advance(10_000 + CHANNEL_LOAD_WINDOW_US);
+        assert_eq!(est.busy_pct(), 14);
+        assert_eq!(est.recommended_pacing_us(), 3_000);
+        assert_eq!(est.recommended_csma(), CsmaParams::DEFAULT_802154);
+
+        // Window 1 (250..500ms) -> EWMA = (14 + 28) / 2 = 21% -> pacing = 10_000 us, CSMA = WIDENED.
+        est.record_airtime_us(10_000 + CHANNEL_LOAD_WINDOW_US + 1_000, 70_000);
+        est.advance(10_000 + 2 * CHANNEL_LOAD_WINDOW_US);
+        assert_eq!(est.busy_pct(), 21);
+        assert_eq!(est.recommended_pacing_us(), 10_000);
+        assert_eq!(est.recommended_csma(), WIDENED_CSMA_PARAMS);
+        assert_eq!(est.recommended_csma().min_be, 4);
+        assert_eq!(est.recommended_csma().max_be, 6);
+        assert_eq!(est.recommended_csma().max_backoffs, 5);
+
+        // Phase 2: Idle recovery across 3 quiet windows -> EWMA decays below 12%, back to unpaced/default.
+        est.advance(10_000 + 5 * CHANNEL_LOAD_WINDOW_US);
+        assert!(est.busy_pct() < 12);
+        assert_eq!(est.recommended_pacing_us(), 0);
+        assert_eq!(est.recommended_csma(), CsmaParams::DEFAULT_802154);
+
+        // Phase 3: Low airtime (0%), high CCA failure rate (20% = 2 fails out of 10 attempts).
+        let t_base = 10_000 + 5 * CHANNEL_LOAD_WINDOW_US;
+        for i in 0..10u64 {
+            est.record_cca_result(t_base + i * 1_000, i >= 2);
+        }
+        est.advance(t_base + CHANNEL_LOAD_WINDOW_US);
+        // EWMA CCA fail = (0 + 20) / 2 = 10% (> 5%) -> pacing = 10_000 us, CSMA = WIDENED.
+        assert_eq!(est.cca_fail_pct(), 10);
+        assert_eq!(est.recommended_pacing_us(), 10_000);
+        assert_eq!(est.recommended_csma(), WIDENED_CSMA_PARAMS);
+
+        // Verify TxArbiter delegates load estimator cleanly without altering default poll_next behavior.
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        assert_eq!(arb.recommended_pacing_us(), 0);
+        assert_eq!(arb.recommended_csma(), CsmaParams::DEFAULT_802154);
+        arb.record_airtime_us(0, 125_000); // 50% busy in window 0
+        arb.channel_load_mut().advance(CHANNEL_LOAD_WINDOW_US);
+        assert_eq!(arb.channel_load().busy_pct(), 25);
+        assert_eq!(arb.recommended_pacing_us(), 10_000);
+        assert_eq!(arb.recommended_csma(), WIDENED_CSMA_PARAMS);
     }
 }

@@ -936,7 +936,7 @@ pub struct MultipanRcp<H: RadioHal, C: KeyedAes128Cipher = Aes128> {
     hw_addrs: [u64; 2],
     pans: [PanConfig; 2],
     cached_aes: [Option<CachedCipher<C>>; 2],
-    src_match: SourceMatchTable<256>,
+    src_match: SourceMatchTable<1024>,
     arbiter: TxArbiter,
     pending_ack: PendingAckPlan,
     pending_ack_valid: bool,
@@ -1436,7 +1436,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
 
     /// Returns a shared reference to the O(1) source-match table.
     #[inline]
-    pub const fn src_match(&self) -> &SourceMatchTable<256> {
+    pub const fn src_match(&self) -> &SourceMatchTable<1024> {
         &self.src_match
     }
 
@@ -1444,7 +1444,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     ///
     /// Invalidates any pending `BCMATCH` ACK plan so FPB changes take effect immediately.
     #[inline]
-    pub fn src_match_mut(&mut self) -> &mut SourceMatchTable<256> {
+    pub fn src_match_mut(&mut self) -> &mut SourceMatchTable<1024> {
         self.clear_pending_ack();
         &mut self.src_match
     }

@@ -905,15 +905,16 @@ fn cr28_cr29_cr30_tx_arbiter_zero_backoff_csl_deferrals_8_windows_and_u64_max() 
         other => panic!("expected Transmit after 5th CSL window, got {:?}", other),
     }
 
-    // CR29: 8 simultaneous overlapping CSL windows prune cleanly.
+    // CR29: MAX_CSL_WINDOWS simultaneous overlapping CSL windows prune cleanly.
     let mut arb8: TxArbiter = TxArbiter::new();
-    for i in 0..8u64 {
+    let max_csl = multipan_rcp::arbiter::MAX_CSL_WINDOWS as u64;
+    for i in 0..max_csl {
         let start = 50_000 + i * 200;
         let end = 52_000 + i * 200;
         arb8.reserve_csl_window(start, end)
-            .expect("up to 8 overlapping CSL windows must fit");
+            .expect("up to MAX_CSL_WINDOWS overlapping CSL windows must fit");
     }
-    // 9th window must fail with InvalidOrFullCslWindow while all 8 are active.
+    // (MAX_CSL_WINDOWS + 1)th window must fail with InvalidOrFullCslWindow while all are active.
     assert_eq!(
         arb8.reserve_csl_window(55_000, 56_000),
         Err(ArbiterError::InvalidOrFullCslWindow)
@@ -925,11 +926,11 @@ fn cr28_cr29_cr30_tx_arbiter_zero_backoff_csl_deferrals_8_windows_and_u64_max() 
         arb8.reserve_csl_window(60_000 + i * 200, 61_000 + i * 200)
             .expect("pruned slots must be reusable");
     }
-    // Advance past all remaining windows -> all 8 slots free again.
-    assert_eq!(arb8.poll_next(70_000), ArbiterDecision::Idle);
-    for i in 0..8u64 {
-        arb8.reserve_csl_window(80_000 + i * 100, 81_000 + i * 100)
-            .expect("all 8 slots must be free after full prune");
+    // Advance past all remaining windows -> all MAX_CSL_WINDOWS slots free again.
+    assert_eq!(arb8.poll_next(90_000), ArbiterDecision::Idle);
+    for i in 0..max_csl {
+        arb8.reserve_csl_window(100_000 + i * 100, 101_000 + i * 100)
+            .expect("all CSL window slots must be free after full prune");
     }
 
     // CR30: timestamps near u64::MAX - 10_000 must not overflow or panic.

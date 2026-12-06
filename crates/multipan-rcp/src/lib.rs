@@ -6110,9 +6110,9 @@ mod tests {
         );
         assert_eq!(rcp.pan_config(Iid::Thread).unwrap().csl_peer_ext_addr, 0);
 
-        // 4. All 8 CSL window slots must be free after csl_period == 0 cleared them;
-        //    filling all 8 future CSL windows causes RcpEnableCsl to return SPINEL_STATUS_NOMEM.
-        for i in 0..8u64 {
+        // 4. All CSL window slots must be free after csl_period == 0 cleared them;
+        //    filling all future CSL windows causes RcpEnableCsl to return SPINEL_STATUS_NOMEM.
+        for i in 0..arbiter::MAX_CSL_WINDOWS as u64 {
             rcp.arbiter_mut()
                 .reserve_csl_window(50_000 + i * 5_000, 52_000 + i * 5_000)
                 .unwrap();

@@ -1,7 +1,7 @@
 //! Empirical capacity, saturation, and breaking-point scaling tests for Open-MultiPAN.
 //!
 //! Measures:
-//! 1. Hard firmware table limit: `SourceMatchTable<256>` (256 direct sleepy-child slots,
+//! 1. Hard firmware table limit: `SourceMatchTable<1024>` (1024 direct sleepy-child slots,
 //!    with `MAX_END_DEVICE_CHILDREN = 0` keeping Zigbee coordinator slot usage at 0).
 //! 2. Realistic autonomous Thread + Zigbee coexistence scaling on shared Channel 15 (250 kbps)
 //!    under both a clean 2.4 GHz channel (0% external occupancy) and a congested 2.4 GHz channel
@@ -136,7 +136,7 @@ impl ScalingResult {
     /// - RF collision rate < 5%
     /// - Concurrent Siri 20-bulb Zigbee burst 100% delivered (via StormShaper Groupcast)
     /// - Concurrent 10-device Thread burst 100% delivered
-    /// - Zero `SourceMatchTable<256>` overflows
+    /// - Zero `SourceMatchTable<1024>` overflows
     /// - Zero RCP 192 us ACK drops (`acks_dropped == 0`)
     fn meets_slo(&self) -> bool {
         let bg_drop_pct = (self.bg_cca_drops as f64 * 100.0) / (self.bg_tx_attempted.max(1) as f64);
@@ -231,7 +231,7 @@ fn run_scaling_point(cfg: ScalingConfig) -> ScalingResult {
     let th_routers = th_total / 2;
     let th_seds = th_total - th_routers;
 
-    // Register Thread SEDs directly in RCP SourceMatchTable<256> (Zigbee SEDs use mains routers
+    // Register Thread SEDs directly in RCP SourceMatchTable<1024> (Zigbee SEDs use mains routers
     // because MAX_END_DEVICE_CHILDREN = 0, so Zigbee consumes 0 coordinator source-match slots).
     let mut src_match_overflows = 0usize;
     h.sleepy_devices.clear();
@@ -696,28 +696,28 @@ fn run_scaling_point(cfg: ScalingConfig) -> ScalingResult {
 }
 
 #[test]
-fn test_hard_firmware_source_match_table_256_limit() {
+fn test_hard_firmware_source_match_table_1024_limit() {
     let mut h = SimHarness::new();
     h.rcp.src_match_mut().clear_iid(Iid::Thread);
     h.rcp.src_match_mut().clear_iid(Iid::Zigbee);
 
-    assert_eq!(h.rcp.src_match().capacity(), 256);
+    assert_eq!(h.rcp.src_match().capacity(), 1024);
 
-    // Fill all 256 slots (e.g., 256 Thread direct SEDs; Zigbee uses 0 due to MAX_END_DEVICE_CHILDREN=0).
-    for i in 0u64..256 {
+    // Fill all 1024 slots (e.g., 1024 Thread direct SEDs; Zigbee uses 0 due to MAX_END_DEVICE_CHILDREN=0).
+    for i in 0u64..1024 {
         let ext = 0xAA00_0000_0000_0001 + i;
         assert!(
             h.rcp
                 .src_match_mut()
                 .insert(Iid::Thread, THREAD_PAN_ID, MatchAddr::Ext(ext))
                 .is_ok(),
-            "slot {i} must fit in SourceMatchTable<256>"
+            "slot {i} must fit in SourceMatchTable<1024>"
         );
     }
-    assert_eq!(h.rcp.src_match().len(), 256);
+    assert_eq!(h.rcp.src_match().len(), 1024);
     assert_eq!(h.rcp.src_match().count_iid(Iid::Zigbee), 0);
 
-    // The 257th direct sleepy child MUST fail with TableFull.
+    // The 1025th direct sleepy child MUST fail with TableFull.
     let err = h
         .rcp
         .src_match_mut()
@@ -744,7 +744,7 @@ fn test_clean_channel_scaling_ceiling_and_saturation_knee() {
         assert_eq!(r.total_devices, n);
         assert_eq!(r.wifi_duty_pct, 0);
         assert!(r.total_802154_frames > 0 && r.rcp_enh_acks > 0);
-        assert!(r.src_match_entries <= 256);
+        assert!(r.src_match_entries <= 1024);
         assert!(
             r.meets_slo(),
             "clean Channel 15 normal chatter must pass at {n} devices: {r:?}"
