@@ -152,9 +152,9 @@ advanced:
   enable_external_js: true    # Optional: required only if installing storm_shaper.mjs
 ```
 
-### 4.2 `/config/zigbee2mqtt/stack_config.json`
+### 4.2 `/config/zigbee2mqtt/zoh_config.json`
 
-Create `/config/zigbee2mqtt/stack_config.json` (used by `zigbee-on-host`) to give Zigbee CSMA-CA sufficient CCA backoff retries on a shared Thread/Zigbee channel:
+Create `/config/zigbee2mqtt/zoh_config.json` (the filename read by `zigbee-herdsman`'s `ZoHAdapter` — note: `stack_config.json` is for the Ember adapter and is ignored by `zoh`) to give Zigbee CSMA-CA sufficient CCA backoff retries on a shared Thread/Zigbee channel:
 
 ```json
 {
