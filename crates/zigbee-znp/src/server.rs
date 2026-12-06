@@ -125,6 +125,7 @@ pub struct ZnpServer<N: NvStore> {
     addr_mgr: BTreeMap<u64, u16>,
     assoc_devices: Vec<u16>,
     groups: Vec<(u8, u16, Vec<u8>)>,
+    deleted_virtual_nv: BTreeSet<(u8, u16, u16)>,
 }
 
 impl<N: NvStore> ZnpServer<N> {
@@ -196,6 +197,7 @@ impl<N: NvStore> ZnpServer<N> {
             addr_mgr: BTreeMap::new(),
             assoc_devices: Vec::new(),
             groups: Vec::new(),
+            deleted_virtual_nv: BTreeSet::new(),
         }
     }
 
@@ -643,7 +645,9 @@ impl<N: NvStore> ZnpServer<N> {
             },
             sys_cmd::OSAL_NV_LENGTH => match SysOsalNvLengthReq::decode(&frame.payload) {
                 Ok(req) => {
-                    let len = self.nv.len_osal(req.id).unwrap_or(0).min(u16::MAX as usize) as u16;
+                    let len = self
+                        .nv_effective_len(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID)
+                        .min(u16::MAX as usize) as u16;
                     out.responses.push(MtFrame::srsp(
                         MtSubsys::Sys,
                         sys_cmd::OSAL_NV_LENGTH,
@@ -748,6 +752,8 @@ impl<N: NvStore> ZnpServer<N> {
                     } else {
                         let len = (req.length as usize).min(4096);
                         let zeros = vec![0u8; len];
+                        self.deleted_virtual_nv
+                            .remove(&(req.sys_id, req.item_id, req.sub_id));
                         self.nv.set(req.sys_id, req.item_id, req.sub_id, &zeros);
                         ZnpStatus::Success.as_u8()
                     };
@@ -765,6 +771,8 @@ impl<N: NvStore> ZnpServer<N> {
             sys_cmd::NV_DELETE => match SysNvKeyReq::decode(&frame.payload) {
                 Ok(req) => {
                     let status = if self.nv.delete(req.sys_id, req.item_id, req.sub_id) {
+                        self.deleted_virtual_nv
+                            .insert((req.sys_id, req.item_id, req.sub_id));
                         ZnpStatus::Success.as_u8()
                     } else {
                         ZnpStatus::NvOperFailed.as_u8()
@@ -782,10 +790,7 @@ impl<N: NvStore> ZnpServer<N> {
             },
             sys_cmd::NV_LENGTH => match SysNvKeyReq::decode(&frame.payload) {
                 Ok(req) => {
-                    let len = self
-                        .nv
-                        .len(req.sys_id, req.item_id, req.sub_id)
-                        .unwrap_or(0) as u32;
+                    let len = self.nv_effective_len(req.sys_id, req.item_id, req.sub_id) as u32;
                     out.responses.push(MtFrame::srsp(
                         MtSubsys::Sys,
                         sys_cmd::NV_LENGTH,
@@ -843,6 +848,8 @@ impl<N: NvStore> ZnpServer<N> {
             },
             sys_cmd::NV_UPDATE => match SysNvUpdateReq::decode(&frame.payload) {
                 Ok(req) => {
+                    self.deleted_virtual_nv
+                        .remove(&(req.sys_id, req.item_id, req.sub_id));
                     self.set_nv_if_changed(req.sys_id, req.item_id, req.sub_id, &req.value);
                     if req.sys_id == NV_SYS_ID_OSAL && req.sub_id == NV_OSAL_SUB_ID {
                         self.sync_from_osal_nv(req.item_id, &req.value);
@@ -1700,6 +1707,47 @@ impl<N: NvStore> ZnpServer<N> {
     // Internal NV helpers
     // -----------------------------------------------------------------------
 
+    /// Virtual empty Z-Stack 3.x0 security/address table entries returned on
+    /// fresh NV reads so Zigbee2MQTT (`zigbee-herdsman`) and `zigpy-znp`
+    /// `AdapterBackup.restoreBackup()` / `createBackup()` can probe table
+    /// capacities without pre-allocating dozens of empty NVS flash keys.
+    fn virtual_nv_default(sys_id: u8, item_id: u16, sub_id: u16) -> Option<Vec<u8>> {
+        match (sys_id, item_id, sub_id) {
+            // Address Manager table: 11 B per entry (user[1] + nwkAddr[2] + extAddr[8]).
+            (NV_SYS_ID_ZSTACK, EX_ADDRMGR, 0..16) => Some(vec![0u8; 11]),
+            // Trust Center Link Key table: 19 B per entry (txFc[4] + rxFc[4] + extAddr[8] + attr[1] + type[1] + shift[1]).
+            (NV_SYS_ID_ZSTACK, EX_TCLK_TABLE, 0..16) => Some(vec![0u8; 19]),
+            // APS Link Key Data table: 24 B per entry (key[16] + txFc[4] + rxFc[4]).
+            (NV_SYS_ID_ZSTACK, EX_APS_KEY_DATA_TABLE, 0..16) => Some(vec![0u8; 24]),
+            // NWK Security Material table: 12 B per entry (FrameCounter[4] + extendedPanID[8]), >= 2 slots (primary + generic).
+            (NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0..2) => Some(vec![0u8; 12]),
+            // Security Manager table (legacy OSAL item 0x004C): 16 * 5 B (`feff000000` empty sentinel).
+            (NV_SYS_ID_OSAL, NV_APS_LINK_KEY_TABLE, NV_OSAL_SUB_ID) => {
+                let mut buf = Vec::with_capacity(16 * 5);
+                for _ in 0..16 {
+                    buf.extend_from_slice(&[0xFE, 0xFF, 0x00, 0x00, 0x00]);
+                }
+                Some(buf)
+            }
+            _ => None,
+        }
+    }
+
+    fn virtual_nv_default_for(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<Vec<u8>> {
+        if self.deleted_virtual_nv.contains(&(sys_id, item_id, sub_id)) {
+            return None;
+        }
+        Self::virtual_nv_default(sys_id, item_id, sub_id)
+    }
+
+    fn nv_effective_len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> usize {
+        if let Some(n) = self.nv.len(sys_id, item_id, sub_id) {
+            return n;
+        }
+        self.virtual_nv_default_for(sys_id, item_id, sub_id)
+            .map_or(0, |v| v.len())
+    }
+
     fn read_nv_slice(
         &self,
         sys_id: u8,
@@ -1708,7 +1756,11 @@ impl<N: NvStore> ZnpServer<N> {
         offset: usize,
         max_len: Option<usize>,
     ) -> SysNvReadRsp {
-        match self.nv.get(sys_id, item_id, sub_id) {
+        let resolved = self
+            .nv
+            .get(sys_id, item_id, sub_id)
+            .or_else(|| self.virtual_nv_default_for(sys_id, item_id, sub_id));
+        match resolved {
             Some(data) => {
                 if offset > data.len() {
                     return SysNvReadRsp {
@@ -1771,12 +1823,22 @@ impl<N: NvStore> ZnpServer<N> {
                 }
                 d
             }
-            None => Vec::new(),
+            None => {
+                if let Some(vdef) = self.virtual_nv_default_for(sys_id, item_id, sub_id) {
+                    if end <= vdef.len() && &vdef[offset..end] == chunk {
+                        return ZnpStatus::Success.as_u8();
+                    }
+                    vdef
+                } else {
+                    Vec::new()
+                }
+            }
         };
         if end > data.len() {
             data.resize(end, 0);
         }
         data[offset..end].copy_from_slice(chunk);
+        self.deleted_virtual_nv.remove(&(sys_id, item_id, sub_id));
         self.nv.set(sys_id, item_id, sub_id, &data);
         if sys_id == NV_SYS_ID_OSAL && sub_id == NV_OSAL_SUB_ID {
             self.sync_from_osal_nv(item_id, &data);
