@@ -118,7 +118,8 @@ pub const PHY_CHANNELS_24GHZ: [u8; 16] = [
 ];
 // Found on real ZBT-2 hardware (2026-12-05): aiospinel.protocol.probe() / universal-silabs-flasher splits on ';'
 /// NUL-terminated UTF-8 NCP/RCP version string (`SPINEL_PROP_NCP_VERSION`).
-pub const NCP_VERSION_STRING: &[u8] = b"OPENTHREAD/0.1.0-open-multipan; EFR32MG24; 2026-12-05\0";
+pub const NCP_VERSION_STRING: &[u8] =
+    b"OPENTHREAD/0.1.0-open-multipan; EFR32MG24; 2026-12-07-ca80279\0";
 
 /// Spinel capability: IEEE 802.15.4 2.4 GHz O-QPSK (`SPINEL_CAP_802_15_4_2450MHZ_OQPSK`).
 pub const SPINEL_CAP_802_15_4_2450MHZ_OQPSK: u32 = 24;
