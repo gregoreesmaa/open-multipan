@@ -672,8 +672,40 @@ fn rw17_high_gain_gravity_well_beacon_end_device_capacity_false() {
         let n = build_frame(&fb, &mut psdu).expect("valid RFD Association Request");
         h.schedule_device_tx(t, NodeId::Custom(200 + i as u32), psdu[..n].to_vec(), None);
         h.step_to(t + 3_000);
-        tick_zigbee_and_step(&mut h, t + 3_000, t + 10_000);
-        t += 12_000;
+        tick_zigbee_and_step(&mut h, t + 3_000, t + 6_000);
+        // IEEE 802.15.4-2015 §6.4.1: joining device polls via Data Request to retrieve Association Response.
+        let poll_fb = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::MacCommand,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(0x80 + i as u8),
+            dst_pan_id: Some(ZIGBEE_PAN_ID),
+            dst_addr: Addr::Short(0x0000),
+            src_pan_id: None,
+            src_addr: Addr::Extended(sensor_ieee),
+            aux_security: None,
+            header_ies: &[],
+            payload: &[0x04], // MAC_CMD_DATA_REQUEST
+        };
+        let pn = build_frame(&poll_fb, &mut psdu).expect("valid RFD Data Request");
+        h.schedule_device_tx(
+            t + 6_500,
+            NodeId::Custom(200 + i as u32),
+            psdu[..pn].to_vec(),
+            None,
+        );
+        h.step_to(t + 9_500);
+        tick_zigbee_and_step(&mut h, t + 9_500, t + 14_000);
+        t += 16_000;
     }
 
     // Control check: a mains-powered FFD router (`capability = 0x8E`, `is_ffd = 1`) IS accepted!
@@ -709,7 +741,39 @@ fn rw17_high_gain_gravity_well_beacon_end_device_capacity_false() {
         None,
     );
     h.step_to(t + 3_000);
-    tick_zigbee_and_step(&mut h, t + 3_000, t + 10_000);
+    tick_zigbee_and_step(&mut h, t + 3_000, t + 6_000);
+    let router_poll_fb = FrameBuilder {
+        fcf: FrameControl {
+            frame_type: FrameType::MacCommand,
+            security_enabled: false,
+            frame_pending: false,
+            ack_request: true,
+            pan_id_compression: true,
+            seq_num_suppression: false,
+            ie_present: false,
+            dst_addr_mode: AddrMode::Short,
+            frame_version: FrameVersion::Ieee2003,
+            src_addr_mode: AddrMode::Extended,
+        },
+        seq_num: Some(0xF1),
+        dst_pan_id: Some(ZIGBEE_PAN_ID),
+        dst_addr: Addr::Short(0x0000),
+        src_pan_id: None,
+        src_addr: Addr::Extended(router_ieee),
+        aux_security: None,
+        header_ies: &[],
+        payload: &[0x04], // MAC_CMD_DATA_REQUEST
+    };
+    let router_poll_len =
+        build_frame(&router_poll_fb, &mut router_psdu).expect("valid FFD Data Request");
+    h.schedule_device_tx(
+        t + 6_500,
+        NodeId::Custom(999),
+        router_psdu[..router_poll_len].to_vec(),
+        None,
+    );
+    h.step_to(t + 9_500);
+    tick_zigbee_and_step(&mut h, t + 9_500, t + 14_000);
 
     // Inspect all on-air Beacon and Association Response frames transmitted by `NodeId::Rcp`.
     let mut beacons_checked = 0usize;

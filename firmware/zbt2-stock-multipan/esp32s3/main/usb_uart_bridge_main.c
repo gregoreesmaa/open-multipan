@@ -497,8 +497,6 @@ static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
                 if ((act & BRIDGE_ACT_RESET_CMD_PARSER) != 0U) {
                     cmd_mode_parser_init(&s_cmd_parser);
                 }
-                atomic_store_explicit(&s_reset_uart_decoder, true, memory_order_release);
-                set_mg24_in_boot(false);
                 atomic_store_explicit(&s_cmd_mode_enabled, false, memory_order_release);
                 post_ctrl_action(CTRL_ACTION_MG24_REBOOT);
                 ESP_LOGW(TAG, "Exited command mode");
@@ -541,15 +539,21 @@ static void on_cdc_rx_frame(uint8_t *frame, size_t len, void *ctx)
             frame, stamped_len, c->encoded_frame, c->encoded_cap
         );
         if (enc_len > 0U) {
-            /* On host CMD_RESET (0x01), flush stale queued frames in this port's
-             * UART TX ringbuf via the express mailbox so pre-reset frames cannot
-             * race ahead of CMD_RESET and CMD_RESET itself is never flushed. */
+            /* Enqueue host CMD_RESET (0x01) in-band when space is available so
+             * an async flush never drops valid post-reset frames pipelined right
+             * after; fall back to the express mailbox only when the ringbuf is full. */
             if ((stamped_len >= 2U) && (stamped_len <= 3U) && (frame[1] == SPINEL_CMD_RESET)) {
-                uint16_t packed = (uint16_t)(((uint16_t)frame[0] << 8) |
-                    ((stamped_len >= 3U) ? (uint16_t)frame[2] : 0xFFU));
-                atomic_store_explicit(&s_pending_host_reset[c->port_iid], packed, memory_order_release);
-                if (s_uart_tx_handle != NULL) {
-                    xTaskNotifyGive(s_uart_tx_handle);
+                if (xRingbufferSend(s_uart_tx_ringbuf[c->port_iid], c->encoded_frame, enc_len, 0) == pdTRUE) {
+                    if (s_uart_tx_handle != NULL) {
+                        xTaskNotifyGive(s_uart_tx_handle);
+                    }
+                } else {
+                    uint16_t packed = (uint16_t)(((uint16_t)frame[0] << 8) |
+                        ((stamped_len >= 3U) ? (uint16_t)frame[2] : 0xFFU));
+                    atomic_store_explicit(&s_pending_host_reset[c->port_iid], packed, memory_order_release);
+                    if (s_uart_tx_handle != NULL) {
+                        xTaskNotifyGive(s_uart_tx_handle);
+                    }
                 }
                 return;
             }
@@ -1290,6 +1294,30 @@ void app_main(void)
         assert(s_uart_tx_ringbuf[i] != NULL);
     }
 
+    size_t stack_size = 4096;
+    if (esp_log_level_get(TAG) >= ESP_LOG_DEBUG) {
+        stack_size = 8192;
+    }
+
+    /* Core 1: USB TX tasks (co-located with TinyUSB); Core 0: UART RX/TX & control.
+     * Create worker tasks BEFORE tinyusb_driver_install(), zigbee_ncp_task_start(),
+     * and tusb_cdc_acm_init() so s_usb_tx_handle[] and s_uart_tx_handle are published
+     * before any producer or CDC callback can notify them. */
+    xTaskCreatePinnedToCore(
+        usb_tx_task, "usb_tx0", stack_size, (void *)(intptr_t)TINYUSB_CDC_ACM_0,
+        5, &s_usb_tx_handle[0], 1
+    );
+    xTaskCreatePinnedToCore(
+        usb_tx_task, "usb_tx1", stack_size, (void *)(intptr_t)TINYUSB_CDC_ACM_1,
+        5, &s_usb_tx_handle[1], 1
+    );
+    xTaskCreatePinnedToCore(
+        uart_tx_task, "uart_tx", stack_size, NULL, 5, &s_uart_tx_handle, 0
+    );
+    xTaskCreatePinnedToCore(
+        bootloader_reset_task, "bootloader_reset", 4096, NULL, 2, NULL, 0
+    );
+
     /* Determine MAC address and use it as USB serial number (static so pointers stay valid after app_main returns) */
     uint8_t mac[8];
     esp_efuse_mac_get_default(mac);
@@ -1358,27 +1386,6 @@ void app_main(void)
         };
         ESP_ERROR_CHECK(tusb_cdc_acm_init(&acm_cfg));
     }
-
-    size_t stack_size = 4096;
-    if (esp_log_level_get(TAG) >= ESP_LOG_DEBUG) {
-        stack_size = 8192;
-    }
-
-    /* Core 1: USB TX tasks (co-located with TinyUSB); Core 0: UART RX/TX & control */
-    xTaskCreatePinnedToCore(
-        usb_tx_task, "usb_tx0", stack_size, (void *)(intptr_t)TINYUSB_CDC_ACM_0,
-        5, &s_usb_tx_handle[0], 1
-    );
-    xTaskCreatePinnedToCore(
-        usb_tx_task, "usb_tx1", stack_size, (void *)(intptr_t)TINYUSB_CDC_ACM_1,
-        5, &s_usb_tx_handle[1], 1
-    );
-    xTaskCreatePinnedToCore(
-        uart_tx_task, "uart_tx", stack_size, NULL, 5, &s_uart_tx_handle, 0
-    );
-    xTaskCreatePinnedToCore(
-        bootloader_reset_task, "bootloader_reset", 4096, NULL, 2, NULL, 0
-    );
 
     uart_flush_input(BOARD_UART_PORT);
     xTaskCreatePinnedToCore(

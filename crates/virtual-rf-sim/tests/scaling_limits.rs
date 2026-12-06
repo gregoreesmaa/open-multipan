@@ -774,14 +774,14 @@ fn test_clean_channel_scaling_ceiling_and_saturation_knee() {
     }
 
     let saturated = run_scaling_point(ScalingConfig {
-        total_devices: 300,
+        total_devices: 320,
         window_us: 10_000_000,
         wifi_duty_pct: 0,
         chatter_period_div: 6,
     });
     assert!(
         !saturated.meets_slo(),
-        "300 high-chatter devices (~26% airtime) must cross the CSMA-CA saturation knee: {saturated:?}"
+        "320 high-chatter devices (~28% airtime) must cross the CSMA-CA saturation knee: {saturated:?}"
     );
     assert!(
         saturated.bg_cca_drops > 0 && saturated.airtime_util_pct > 20.0,

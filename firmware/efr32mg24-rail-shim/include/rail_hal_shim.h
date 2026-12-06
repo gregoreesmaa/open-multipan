@@ -165,6 +165,12 @@ void rail_hal_abort_tx(void);
 /** Returns true while a host TX is in flight in RAIL (CSMA backoff or on-air). */
 bool rail_hal_is_host_tx_in_flight(void);
 
+/**
+ * Returns true if a non-OK TX completion error (ChannelBusy, Fault, or Preempted)
+ * is latched in `g_tx_poll_state` and has not yet been consumed by polling.
+ */
+bool rail_hal_has_unconsumed_tx_error(void);
+
 /** Performs a single-shot Clear Channel Assessment (`RAIL_GetRssi` vs threshold). */
 bool rail_hal_cca_clear(void);
 
@@ -203,6 +209,13 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete(void);
  * gate (`allow_cal = false` while awaiting an over-the-air ACK).
  */
 rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal);
+
+/**
+ * Service any deferred stuck-RX watchdog abort outside any live Rust
+ * `&mut MultipanRcp` borrow. Invokes `on_rx_abort` inside `CORE_ENTER_ATOMIC()`
+ * gated on `!g_rx_in_progress` so a newly arriving RX ISR cannot be clobbered.
+ */
+void rail_hal_service_rx_watchdog(void);
 
 /**
  * Lightweight monotonic RAIL diagnostic counters for field observability

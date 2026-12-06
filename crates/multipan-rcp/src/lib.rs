@@ -35,9 +35,10 @@ pub use rcp::{
     SPINEL_CAP_802_15_4_2450MHZ_OQPSK, SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW,
     SPINEL_CAP_RCP_API_VERSION, SPINEL_CAP_RCP_MIN_HOST_API_VERSION,
     SPINEL_INTERFACE_TYPE_802_15_4, SPINEL_RCP_API_VERSION, SPINEL_RESET_STACK,
-    SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_FAILURE, SPINEL_STATUS_INVALID_ARGUMENT,
-    SPINEL_STATUS_INVALID_STATE, SPINEL_STATUS_NOMEM, SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK,
-    SPINEL_STATUS_RESET_SOFTWARE, SPINEL_STATUS_UNIMPLEMENTED,
+    SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_DROPPED, SPINEL_STATUS_FAILURE,
+    SPINEL_STATUS_INVALID_ARGUMENT, SPINEL_STATUS_INVALID_STATE, SPINEL_STATUS_NOMEM,
+    SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK, SPINEL_STATUS_RESET_SOFTWARE,
+    SPINEL_STATUS_UNIMPLEMENTED,
 };
 pub use src_match::{MatchAddr, MatchKey, SourceMatchTable, SrcMatchError};
 
@@ -4507,7 +4508,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_spinel_frame(bad_resp.as_bytes()).unwrap().payload,
-            &[SPINEL_STATUS_INVALID_STATE]
+            &[SPINEL_STATUS_DROPPED, 0, 0]
         );
         assert_eq!(
             rcp.pan_config(Iid::Thread).unwrap().frame_counter,
@@ -7041,8 +7042,8 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 decode_spinel_frame(resp.as_bytes()).unwrap().payload,
-                &[SPINEL_STATUS_INVALID_ARGUMENT],
-                "expected SPINEL_STATUS_INVALID_ARGUMENT for sec_ctrl={expected_sec_ctrl:#04x}"
+                &[SPINEL_STATUS_DROPPED, 0, 0],
+                "expected 3-byte SPINEL_STATUS_DROPPED for sec_ctrl={expected_sec_ctrl:#04x}"
             );
             assert_eq!(
                 rcp.pan_config(Iid::Thread).unwrap().frame_counter,
@@ -7663,7 +7664,7 @@ mod tests {
             .expect("full queue must return synchronous LastStatus(NOMEM)");
         let dec = decode_spinel_frame(resp.as_bytes()).unwrap();
         assert_eq!(dec.prop, Some(SpinelProp::LastStatus));
-        assert_eq!(dec.payload, &[SPINEL_STATUS_NOMEM]);
+        assert_eq!(dec.payload, &[SPINEL_STATUS_CCA_FAILURE, 0, 0]);
         assert_eq!(
             rcp.pan_config(Iid::Thread).unwrap().frame_counter,
             500,
@@ -7718,21 +7719,22 @@ mod tests {
             .unwrap()
         };
 
-        // 1. Invalid channel (10, 27) rejected with INVALID_ARGUMENT.
+        // 1. Invalid channel (10, 27) rejected with 3-byte TX-done SPINEL_STATUS_DROPPED.
         for bad_ch in [10u8, 27u8] {
             let resp = send_tx(&mut rcp, 1, bad_ch).expect("invalid channel must reply");
             let dec = decode_spinel_frame(resp.as_bytes()).unwrap();
             assert_eq!(dec.prop, Some(SpinelProp::LastStatus));
-            assert_eq!(dec.payload, &[SPINEL_STATUS_INVALID_ARGUMENT]);
+            assert_eq!(dec.payload, &[SPINEL_STATUS_DROPPED, 0, 0]);
             assert_eq!(rcp.channel(), 15);
             assert_eq!(rcp.hal().channel, 15);
         }
 
-        // 2. Sibling-active channel mismatch (ch 20 != 15 while Zigbee enabled+phy_enabled) rejected.
+        // 2. Sibling-active channel mismatch (ch 20 != 15 while Zigbee enabled+phy_enabled)
+        // rejected with 3-byte TX-done SPINEL_STATUS_CCA_FAILURE.
         let resp = send_tx(&mut rcp, 2, 20).expect("sibling-active mismatch must reply");
         let dec = decode_spinel_frame(resp.as_bytes()).unwrap();
         assert_eq!(dec.prop, Some(SpinelProp::LastStatus));
-        assert_eq!(dec.payload, &[SPINEL_STATUS_INVALID_ARGUMENT]);
+        assert_eq!(dec.payload, &[SPINEL_STATUS_CCA_FAILURE, 0, 0]);
         assert_eq!(rcp.channel(), 15);
         assert_eq!(rcp.hal().channel, 15);
 

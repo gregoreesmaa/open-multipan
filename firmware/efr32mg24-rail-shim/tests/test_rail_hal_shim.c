@@ -70,6 +70,10 @@ static RAIL_IEEE802154_CcaMode_t mock_last_cca_mode = RAIL_IEEE802154_CCA_MODE_R
 static int mock_idle_calls = 0;
 static RAIL_IdleMode_t mock_last_idle_mode = RAIL_IDLE;
 static bool mock_last_idle_wait = false;
+static int mock_idle_atomic_depth = -1;
+static bool mock_idle_stuck_non_idle = false;
+static uint32_t mock_get_time_auto_increment_us = 0u;
+static int mock_get_radio_state_calls = 0;
 static int mock_stop_tx_calls = 0;
 static RAIL_StopMode_t mock_last_stop_tx_mode = 0u;
 static int16_t mock_rssi_qdbm = -360; /* -90 dBm in quarter-dBm */
@@ -246,6 +250,10 @@ static void reset_mocks(void)
     mock_idle_calls = 0;
     mock_last_idle_mode = RAIL_IDLE;
     mock_last_idle_wait = false;
+    mock_idle_atomic_depth = -1;
+    mock_idle_stuck_non_idle = false;
+    mock_get_time_auto_increment_us = 0u;
+    mock_get_radio_state_calls = 0;
     mock_stop_tx_calls = 0;
     mock_last_stop_tx_mode = 0u;
     mock_rssi_qdbm = -360;
@@ -385,6 +393,10 @@ void RAIL_Idle(RAIL_Handle_t handle, RAIL_IdleMode_t mode, bool wait)
     mock_idle_calls++;
     mock_last_idle_mode = mode;
     mock_last_idle_wait = wait;
+    mock_idle_atomic_depth = mock_atomic_depth;
+    if (!mock_idle_stuck_non_idle || mode == RAIL_IDLE_ABORT) {
+        mock_radio_state = RAIL_RF_STATE_IDLE;
+    }
 }
 
 RAIL_Status_t RAIL_StopTx(RAIL_Handle_t handle, RAIL_StopMode_t mode)
@@ -453,12 +465,17 @@ RAIL_Status_t RAIL_StartRx(RAIL_Handle_t handle, uint16_t channel, const void *s
     (void)channel;
     (void)schedulerInfo;
     mock_start_rx_calls++;
+    mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
     return RAIL_STATUS_NO_ERROR;
 }
 
 RAIL_Time_t RAIL_GetTime(void)
 {
-    return mock_time_us;
+    RAIL_Time_t t = mock_time_us;
+    if (mock_get_time_auto_increment_us > 0u) {
+        mock_time_us += mock_get_time_auto_increment_us;
+    }
+    return t;
 }
 
 int16_t RAIL_GetRssi(RAIL_Handle_t handle, bool wait)
@@ -471,6 +488,7 @@ int16_t RAIL_GetRssi(RAIL_Handle_t handle, bool wait)
 RAIL_RadioState_t RAIL_GetRadioState(RAIL_Handle_t handle)
 {
     (void)handle;
+    mock_get_radio_state_calls++;
     return mock_radio_state;
 }
 
@@ -1663,11 +1681,11 @@ static void test_s_ack_abort_tx_and_csma_preemption(void)
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
     assert(g_ack_tx_in_flight == false);
 
-    /* 2e. Anti-wedge 65 ms host TX watchdog recovers cleanly before 80 ms RCP deadline. */
+    /* 2e. Anti-wedge 95 ms host TX watchdog recovers cleanly before 110 ms RCP deadline. */
     mock_radio_state = RAIL_RF_STATE_RX;
     assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
     assert(g_host_tx_in_flight == true);
-    mock_time_us += 66000u;
+    mock_time_us += 96000u;
     assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_FAULT);
     assert(g_host_tx_in_flight == false);
 
@@ -1791,20 +1809,20 @@ static void test_v_nvic_flattening_starves_csma_until_65ms_watchdog_fault(void)
     assert(g_host_tx_in_flight == true);
     assert(mock_csma_pending == true);
 
-    /* Simulate 65 ms of continuous RX bursts starving CSMA/PROTIMER. */
-    for (int ms = 0; ms < 65; ms++) {
+    /* Simulate 95 ms of continuous RX bursts starving CSMA/PROTIMER. */
+    for (int ms = 0; ms < 95; ms++) {
         mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
         mock_sim_advance_and_deliver(500u, true);
         mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
         mock_sim_advance_and_deliver(500u, true);
-        /* Even at exact 65000 us boundary (ms == 64), now == deadline (not >), still IN_FLIGHT. */
+        /* Even at exact 95000 us boundary (ms == 94), now == deadline (not >), still IN_FLIGHT. */
         assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
     }
     assert(mock_csma_starved_by_nvic == true);
     assert(mock_csma_completed_ok == 0);
     assert(g_host_tx_in_flight == true);
 
-    /* Advancing 1 us past 65000 us triggers the 65 ms host TX watchdog -> COMPLETE_FAULT. */
+    /* Advancing 1 us past 95000 us triggers the 95 ms host TX watchdog -> COMPLETE_FAULT. */
     mock_sim_advance_and_deliver(1u, true);
     assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_FAULT);
     assert(g_host_tx_in_flight == false);
@@ -1987,16 +2005,16 @@ static void test_x_cca_rssi_rx_deferral_5ms_and_256_cycles(void)
         assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_OK);
     }
 
-    /* 4. Exact 65 ms host TX watchdog boundary (< 80 ms ASYNC_TX_PRE_CSMA_DEADLINE_US). */
-    assert(RAIL_HAL_HOST_TX_WATCHDOG_US == 65000ULL);
-    assert(RAIL_HAL_HOST_TX_WATCHDOG_US < 80000ULL);
+    /* 4. Exact 95 ms host TX watchdog boundary (< 110 ms ASYNC_TX_PRE_CSMA_DEADLINE_US). */
+    assert(RAIL_HAL_HOST_TX_WATCHDOG_US == 95000ULL);
+    assert(RAIL_HAL_HOST_TX_WATCHDOG_US < 110000ULL);
     mock_time_us = 100000u;
     assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
     assert(g_host_tx_in_flight == true);
-    mock_time_us = 100000u + 65000u;
+    mock_time_us = 100000u + 95000u;
     assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
     assert(g_host_tx_in_flight == true);
-    mock_time_us = 100000u + 65001u;
+    mock_time_us = 100000u + 95001u;
     assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_FAULT);
     assert(g_host_tx_in_flight == false);
 
@@ -2206,12 +2224,22 @@ static void test_z_ack_fallback_320us_ignore_abort_clear_and_rx_watchdog_callbac
     assert(g_rx_in_progress == true);
     assert(cb_rx_abort_calls == aborts_before);
 
-    /* At 5001 us: watchdog resets g_rx_in_progress and invokes on_rx_abort outside atomic. */
+    /* At 5001 us: watchdog resets g_rx_in_progress/BCMATCH and arms deferred abort (no sync callback). */
     mock_time_us = (RAIL_Time_t)(g_rx_start_us + 5001ULL);
     assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_IN_FLIGHT);
     assert(g_rx_in_progress == false);
+    assert(g_bcmatch_fired == false);
+    assert(g_bcmatch_stage == 0u);
+    assert(g_rx_watchdog_abort_pending == true);
+    assert(cb_rx_abort_calls == aborts_before);
+    assert(mock_atomic_depth == 0);
+
+    /* Servicing the deferred watchdog invokes on_rx_abort INSIDE atomic (depth == 1)
+     * so a newly arriving RX ISR cannot be clobbered between flag clear and callback. */
+    rail_hal_service_rx_watchdog();
+    assert(g_rx_watchdog_abort_pending == false);
     assert(cb_rx_abort_calls == aborts_before + 1);
-    assert(cb_rx_abort_atomic_depth == 0);
+    assert(cb_rx_abort_atomic_depth == 1);
     assert(mock_atomic_depth == 0);
 
     printf("[PASS] test_z_ack_fallback_320us_ignore_abort_clear_and_rx_watchdog_callback\n");
@@ -2321,6 +2349,358 @@ static void test_aa_abort_tx_ack_guard_in_flight_tx_power_cache_and_hardening(vo
     printf("[PASS] test_aa_abort_tx_ack_guard_in_flight_tx_power_cache_and_hardening\n");
 }
 
+static void test_ab_blind_e_atomic_rx_watchdog_cal_idle_and_init_power_clamp(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+
+    /* 1. Blind-E #3: rail_hal_init() clamps regulatory TX power and stores g_requested_tx_power_dbm. */
+    assert(rail_hal_init(&cbs, 15u, 20) == RAIL_HAL_OK);
+    assert(mock_set_tx_power_dbm_last == 100); /* clamped to +10 dBm */
+    assert(g_active_tx_power_dbm == 10);
+    assert(g_requested_tx_power_dbm == 20);
+    /* Switching to Ch 26 immediately rolls off to 0 dBm even without prior rail_hal_set_tx_power(). */
+    rail_hal_set_channel(26u);
+    assert(mock_set_tx_power_dbm_last == 0);
+    assert(g_active_tx_power_dbm == 0);
+    /* Initializing directly on Ch 26 clamps immediately to 0 dBm. */
+    reset_mocks();
+    assert(rail_hal_init(&cbs, 26u, 10) == RAIL_HAL_OK);
+    assert(mock_set_tx_power_dbm_last == 0);
+    assert(g_active_tx_power_dbm == 0);
+    assert(g_requested_tx_power_dbm == 10);
+
+    /* 2. Unified atomic RX watchdog clears BCMATCH + arms deferred abort (no re-entrant callback)
+     *    from both rail_hal_transmit_immediate() and rail_hal_transmit_with_cca(). */
+    const uint8_t frame[12] = { 0x61, 0x88, 0x01, 0x34, 0x12, 0xFF, 0xFF, 0x01, 0x02, 0x00, 0x00, 0x00 };
+    const rail_hal_csma_t csma = { .max_backoffs = 4u, .min_be = 3u, .max_be = 5u, .cca_enabled = true };
+
+    mock_time_us = 20000u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    g_bcmatch_fired = true;
+    g_bcmatch_stage = 2u;
+    int aborts_before = cb_rx_abort_calls;
+    mock_time_us = 25001u;
+    assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_OK);
+    assert(g_rx_in_progress == false);
+    assert(g_bcmatch_fired == false);
+    assert(g_bcmatch_stage == 0u);
+    assert(g_rx_watchdog_abort_pending == true);
+    assert(cb_rx_abort_calls == aborts_before);
+    rail_hal_service_rx_watchdog();
+    assert(g_rx_watchdog_abort_pending == false);
+    assert(cb_rx_abort_calls == aborts_before + 1);
+    assert(cb_rx_abort_atomic_depth == 1);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_OK);
+
+    mock_time_us = 40000u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    g_bcmatch_fired = true;
+    g_bcmatch_stage = 1u;
+    aborts_before = cb_rx_abort_calls;
+    mock_time_us = 45001u;
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    assert(g_rx_in_progress == false);
+    assert(g_bcmatch_fired == false);
+    assert(g_bcmatch_stage == 0u);
+    assert(g_rx_watchdog_abort_pending == true);
+    assert(cb_rx_abort_calls == aborts_before);
+    rail_hal_service_rx_watchdog();
+    assert(g_rx_watchdog_abort_pending == false);
+    assert(cb_rx_abort_calls == aborts_before + 1);
+    assert(cb_rx_abort_atomic_depth == 1);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_OK);
+
+    /* 3. Blind-E #2: run_cal invokes RAIL_Idle(handle, RAIL_IDLE, false) INSIDE CORE_ENTER_ATOMIC(),
+     *    then waits for IDLE, calibrates, and restores RX. */
+    int idle_before = mock_idle_calls;
+    int cal_before = mock_calibrate_calls;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_CAL_NEEDED);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_idle_calls == idle_before + 1);
+    assert(mock_last_idle_mode == RAIL_IDLE);
+    assert(mock_last_idle_wait == false);
+    assert(mock_idle_atomic_depth == 1);
+    assert(mock_calibrate_calls == cal_before + 1);
+    assert(mock_radio_state == RAIL_RF_STATE_RX_ACTIVE);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_ab_blind_e_atomic_rx_watchdog_cal_idle_and_init_power_clamp\n");
+}
+
+static void test_ac_round4_deferred_rx_watchdog_bounded_cal_idle_and_tx_abort_filter(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
+
+    const uint8_t frame[12] = { 0x61, 0x88, 0x01, 0x34, 0x12, 0xFF, 0xFF, 0x01, 0x02, 0x00, 0x00, 0x00 };
+    const uint8_t ack[5] = { 0x02, 0x00, 0x01, 0x00, 0x00 };
+    const rail_hal_csma_t csma = { .max_backoffs = 4u, .min_be = 3u, .max_be = 5u, .cca_enabled = true };
+
+    /* 1. Deferred RX watchdog: stale pending flag is cleared if a new RX_SYNC1_DETECT arrives
+     *    before rail_hal_service_rx_watchdog(), preventing false abort of the new frame. */
+    mock_time_us = 10000u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    mock_time_us = 15001u;
+    int aborts_before = cb_rx_abort_calls;
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_IN_FLIGHT);
+    assert(g_rx_watchdog_abort_pending == true);
+    assert(cb_rx_abort_calls == aborts_before);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    assert(g_rx_watchdog_abort_pending == false);
+    rail_hal_service_rx_watchdog();
+    assert(cb_rx_abort_calls == aborts_before);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_ABORTED);
+    assert(cb_rx_abort_calls == aborts_before + 1);
+    assert(g_rx_in_progress == false);
+
+    /* 2. Bounded 2000 us RAIL_RF_STATE_IDLE wait before RAIL_Calibrate (including 32-bit wrap):
+     *    when radio stays non-IDLE past 2000 us, shim issues RAIL_Idle(RAIL_IDLE_ABORT, true),
+     *    backs off g_cal_retry_after_us, skips RAIL_Calibrate, and resumes RAIL_StartRx. */
+    mock_time_us = 0xFFFFFC00u; /* 1024 us before 32-bit wrap */
+    mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
+    mock_idle_stuck_non_idle = true;
+    mock_get_time_auto_increment_us = 500u;
+    int idle_before = mock_idle_calls;
+    int cal_before = mock_calibrate_calls;
+    int rx_before = mock_start_rx_calls;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_CAL_NEEDED);
+    assert(rail_hal_poll_tx_complete_ex(true) == RAIL_HAL_TX_IN_FLIGHT);
+    mock_idle_stuck_non_idle = false;
+    mock_get_time_auto_increment_us = 0u;
+    assert(mock_idle_calls == idle_before + 2);
+    assert(mock_last_idle_mode == RAIL_IDLE_ABORT);
+    assert(mock_last_idle_wait == true);
+    assert(mock_calibrate_calls == cal_before); /* skipped! */
+    assert(mock_start_rx_calls == rx_before + 1);
+    assert(mock_radio_state == RAIL_RF_STATE_RX_ACTIVE);
+    assert(g_cal_needed == true);
+    assert(g_cal_retry_after_us > 0ULL);
+    assert(mock_atomic_depth == 0);
+
+    /* Clear calibration backoff for subsequent subtests. */
+    g_cal_needed = false;
+    g_cal_retry_after_us = 0ULL;
+
+    /* 3. g_ignore_next_tx_abort swallows ONLY pure RAIL_EVENT_TX_ABORTED; compound events
+     *    (e.g. TX_ABORTED | TX_UNDERFLOW or TX_BLOCKED or TX_SCHEDULED_TX_MISSED) are NOT swallowed. */
+    mock_time_us = 200000u;
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    uint64_t now = rail_hal_now_us();
+    assert(rail_hal_transmit_at(now + 192u, ack, sizeof(ack)) == RAIL_HAL_OK);
+    assert(g_ack_tx_in_flight == true);
+    assert(g_ignore_next_tx_abort == true);
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_COMPLETE_PREEMPTED);
+
+    /* Compound TX_ABORTED | TX_UNDERFLOW must NOT be swallowed: clears g_ack_tx_in_flight. */
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_ABORTED | RAIL_EVENT_TX_UNDERFLOW);
+    assert(g_ignore_next_tx_abort == false);
+    assert(g_ack_tx_in_flight == false);
+
+    /* Same check for host TX with TX_ABORTED | TX_BLOCKED. */
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    g_ignore_next_tx_abort = true;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_ABORTED | RAIL_EVENT_TX_BLOCKED);
+    assert(g_ignore_next_tx_abort == false);
+    assert(g_host_tx_in_flight == false);
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_COMPLETE_FAULT);
+
+    /* Same check for host TX with TX_ABORTED | TX_SCHEDULED_TX_MISSED. */
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    g_ignore_next_tx_abort = true;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_ABORTED | RAIL_EVENT_TX_SCHEDULED_TX_MISSED);
+    assert(g_ignore_next_tx_abort == false);
+    assert(g_host_tx_in_flight == false);
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_COMPLETE_FAULT);
+
+    /* 4. cal_due fast-path gated on allow_cal && !g_rx_in_progress && !g_bcmatch_fired:
+     *    when any gate is false, poll_tx_complete_ex returns on the lock-free fast path
+     *    without calling RAIL_GetRadioState() or entering atomic. */
+    g_cal_needed = true;
+    g_cal_retry_after_us = 0ULL;
+
+    int rstate_before = mock_get_radio_state_calls;
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_get_radio_state_calls == rstate_before);
+
+    mock_time_us = 300000u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    assert(g_rx_in_progress == true);
+    mock_time_us = 300100u;
+    rstate_before = mock_get_radio_state_calls;
+    assert(rail_hal_poll_tx_complete_ex(true) == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_get_radio_state_calls == rstate_before);
+
+    g_rx_in_progress = false;
+    g_bcmatch_fired = true;
+    rstate_before = mock_get_radio_state_calls;
+    assert(rail_hal_poll_tx_complete_ex(true) == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_get_radio_state_calls == rstate_before);
+
+    g_bcmatch_fired = false;
+    cal_before = mock_calibrate_calls;
+    assert(rail_hal_poll_tx_complete_ex(true) == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_calibrate_calls == cal_before + 1);
+    assert(g_cal_needed == false);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_ac_round4_deferred_rx_watchdog_bounded_cal_idle_and_tx_abort_filter\n");
+}
+
+static void test_ad_round5_rx_abort_unconsumed_tx_err_and_stale_ignore_clear(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
+
+    const uint8_t frame[12] = { 0x61, 0x88, 0x01, 0x34, 0x12, 0xFF, 0xFF, 0x01, 0x02, 0x00, 0x00, 0x00 };
+    const uint8_t ack[5] = { 0x02, 0x00, 0x01, 0x00, 0x00 };
+    const rail_hal_csma_t csma = { .max_backoffs = 4u, .min_be = 3u, .max_be = 5u, .cca_enabled = true };
+    const rail_hal_csma_t no_cca = { .max_backoffs = 0u, .min_be = 0u, .max_be = 0u, .cca_enabled = false };
+
+    /* 1. [Blind5-5 #1] Outer non-success RAIL_EVENT_RX_PACKET_RECEIVED invokes on_rx_abort:
+     *    (a) RAIL_RX_PACKET_HANDLE_INVALID (mock_rx_pkt_len == 0) */
+    mock_rx_pkt_len = 0u;
+    int rx_before = cb_rx_received_calls;
+    int abort_before = cb_rx_abort_calls;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    assert(g_rx_in_progress == true);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+    assert(g_rx_in_progress == false);
+    assert(cb_rx_received_calls == rx_before);
+    assert(cb_rx_abort_calls == abort_before + 1);
+
+    /*    (b) Valid handle with non-success packetStatus (RAIL_RX_PACKET_ABORT_FORMAT) */
+    mock_rx_pkt_buf[0] = 5u;
+    mock_rx_pkt_buf[1] = 0x02u;
+    mock_rx_pkt_buf[2] = 0x00u;
+    mock_rx_pkt_buf[3] = 0x01u;
+    mock_rx_pkt_buf[4] = 0xAAu;
+    mock_rx_pkt_buf[5] = 0xBBu;
+    mock_rx_pkt_len = 6u;
+    mock_rx_pkt_status = RAIL_RX_PACKET_ABORT_FORMAT;
+    abort_before = cb_rx_abort_calls;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+    assert(g_rx_in_progress == false);
+    assert(cb_rx_received_calls == rx_before);
+    assert(cb_rx_abort_calls == abort_before + 1);
+    mock_rx_pkt_status = RAIL_RX_PACKET_READY_SUCCESS;
+
+    /* 2. [Blind5-5 #2] rail_hal_has_unconsumed_tx_error() returns false for IN_FLIGHT/COMPLETE_OK
+     *    and true for CHANNEL_BUSY, FAULT, and PREEMPTED until consumed by poll. */
+    assert(rail_hal_has_unconsumed_tx_error() == false);
+
+    assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_OK);
+    assert(rail_hal_has_unconsumed_tx_error() == false);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(rail_hal_has_unconsumed_tx_error() == false);
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_COMPLETE_OK);
+    assert(rail_hal_has_unconsumed_tx_error() == false);
+
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_CHANNEL_BUSY);
+    assert(rail_hal_has_unconsumed_tx_error() == true);
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_COMPLETE_CHANNEL_BUSY);
+    assert(rail_hal_has_unconsumed_tx_error() == false);
+
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_ABORTED);
+    assert(rail_hal_has_unconsumed_tx_error() == true);
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_COMPLETE_FAULT);
+    assert(rail_hal_has_unconsumed_tx_error() == false);
+
+    mock_time_us = 100000u;
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    uint64_t now = rail_hal_now_us();
+    assert(rail_hal_transmit_at(now + 192u, ack, sizeof(ack)) == RAIL_HAL_OK);
+    assert(rail_hal_has_unconsumed_tx_error() == true);
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_COMPLETE_PREEMPTED);
+    assert(rail_hal_has_unconsumed_tx_error() == false);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(g_ack_tx_in_flight == false);
+    assert(mock_atomic_depth == 0);
+
+    /* 3. [Blind5-5 #3] Stale g_ignore_next_tx_abort cleared on new host TX launch:
+     *    (a) rail_hal_transmit_immediate */
+    g_ignore_next_tx_abort = true;
+    assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_OK);
+    assert(g_ignore_next_tx_abort == false);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_ABORTED);
+    assert(g_host_tx_in_flight == false);
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_COMPLETE_FAULT);
+
+    /*    (b) rail_hal_transmit_with_cca (unscheduled) */
+    g_ignore_next_tx_abort = true;
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    assert(g_ignore_next_tx_abort == false);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_ABORTED);
+    assert(g_host_tx_in_flight == false);
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_COMPLETE_FAULT);
+
+    /*    (c) start_scheduled_tx(..., is_ack_tx=false) via transmit_with_cca(has_tx_time=true, cca=false) */
+    mock_time_us = 150000u;
+    now = rail_hal_now_us();
+    g_ignore_next_tx_abort = true;
+    assert(rail_hal_transmit_with_cca(true, now + 500u, frame, sizeof(frame), &no_cca) == RAIL_HAL_OK);
+    assert(g_ignore_next_tx_abort == false);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_ABORTED);
+    assert(g_host_tx_in_flight == false);
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_COMPLETE_FAULT);
+
+    /*    (d) start_scheduled_tx(..., is_ack_tx=true) via rail_hal_transmit_at still preserves
+     *        g_ignore_next_tx_abort when preempting a paused host CSMA TX. */
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &csma) == RAIL_HAL_OK);
+    assert(rail_hal_transmit_at(now + 192u, ack, sizeof(ack)) == RAIL_HAL_OK);
+    assert(g_ack_tx_in_flight == true);
+    assert(g_ignore_next_tx_abort == true);
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_COMPLETE_PREEMPTED);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_ABORTED); /* swallowed */
+    assert(g_ignore_next_tx_abort == false);
+    assert(g_ack_tx_in_flight == true);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(g_ack_tx_in_flight == false);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_ad_round5_rx_abort_unconsumed_tx_err_and_stale_ignore_clear\n");
+}
+
+static void test_ae_round7_rx_watchdog_atomic_and_in_progress_guard(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
+
+    /* 1. [Blind7-5 #1] If g_rx_in_progress is true when rail_hal_service_rx_watchdog()
+     *    runs, on_rx_abort must NOT be called (protects an active RX frame), while
+     *    g_rx_watchdog_abort_pending is cleared and atomic depth returns to 0. */
+    int aborts_before = cb_rx_abort_calls;
+    g_rx_watchdog_abort_pending = true;
+    g_rx_in_progress = true;
+    rail_hal_service_rx_watchdog();
+    assert(g_rx_watchdog_abort_pending == false);
+    assert(g_rx_in_progress == true);
+    assert(cb_rx_abort_calls == aborts_before);
+    assert(mock_atomic_depth == 0);
+
+    /* 2. When g_rx_in_progress is false, rail_hal_service_rx_watchdog() invokes
+     *    on_rx_abort INSIDE CORE_ENTER_ATOMIC() (mock_atomic_depth == 1) and
+     *    exits cleanly to depth 0. */
+    g_rx_in_progress = false;
+    g_rx_watchdog_abort_pending = true;
+    cb_rx_abort_atomic_depth = -1;
+    rail_hal_service_rx_watchdog();
+    assert(g_rx_watchdog_abort_pending == false);
+    assert(cb_rx_abort_calls == aborts_before + 1);
+    assert(cb_rx_abort_atomic_depth == 1);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_ae_round7_rx_watchdog_atomic_and_in_progress_guard\n");
+}
+
 int main(void)
 {
     test_a_init_configures_pa_and_tx_power();
@@ -2350,6 +2730,10 @@ int main(void)
     test_y_diag_counters_preempt_late_fallback_and_rx_watchdog();
     test_z_ack_fallback_320us_ignore_abort_clear_and_rx_watchdog_callback();
     test_aa_abort_tx_ack_guard_in_flight_tx_power_cache_and_hardening();
-    printf("ALL 27 C99 REGRESSION TESTS PASSED\n");
+    test_ab_blind_e_atomic_rx_watchdog_cal_idle_and_init_power_clamp();
+    test_ac_round4_deferred_rx_watchdog_bounded_cal_idle_and_tx_abort_filter();
+    test_ad_round5_rx_abort_unconsumed_tx_err_and_stale_ignore_clear();
+    test_ae_round7_rx_watchdog_atomic_and_in_progress_guard();
+    printf("ALL 31 C99 REGRESSION TESTS PASSED\n");
     return 0;
 }

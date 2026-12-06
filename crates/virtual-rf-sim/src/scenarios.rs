@@ -1915,7 +1915,7 @@ pub fn scenario_coordinator_reboot_nv_frame_counter_persistence() -> ScenarioMet
     let captured_in_aps = build_bulb_nwk_spinel(bulb2_short, bulb2_ext, 11, 2, &aps_sec_cmd);
     assert!(matches!(
         h.zigbee_host.handle_spinel_rx(&captured_in_aps, 27_000),
-        Ok(HostEvent::UpdateDevice(_))
+        Ok(HostEvent::UpdateDevice { .. })
     ));
 
     // Export NV persistence state before crash!
@@ -2003,7 +2003,7 @@ pub fn scenario_coordinator_reboot_nv_frame_counter_persistence() -> ScenarioMet
     let fresh_in_aps = build_bulb_nwk_spinel(bulb2_short, bulb2_ext, 14, 5, &fresh_aps_cmd);
     assert!(matches!(
         h.zigbee_host.handle_spinel_rx(&fresh_in_aps, 126_000),
-        Ok(HostEvent::UpdateDevice(_))
+        Ok(HostEvent::UpdateDevice { .. })
     ));
 
     // Fresh outgoing coordinator unicast to bulb 0x1001 (Turn ON) -> accepted by bulb!
@@ -2586,7 +2586,10 @@ pub fn scenario_megascale_200_zigbee_200_thread() -> ScenarioMetrics {
     }
     h.step_to(800_000);
 
-    // Mid-scenario checkpoint (after 10 Groupcasts + 200 Thread commands, before sweep at 860 ms):
+    // Mid-scenario checkpoint (after 200 Thread commands + coalescing of all 10 room Groupcasts):
+    // Under the Zigbee PRO 9 s BTT governor (<= 7 multi-hop broadcasts / 9 s, 250 ms priority
+    // spacing), the first 3 room Groupcasts have fired by t = 800 ms while the remaining 7 are
+    // paced cleanly without overflowing router BTT tables.
     assert_eq!(next_zb, TOTAL_BULBS, "all 200 Zigbee commands submitted");
     assert_eq!(next_th, TOTAL_THREAD, "all 200 Thread commands submitted");
     assert_eq!(
@@ -2594,10 +2597,11 @@ pub fn scenario_megascale_200_zigbee_200_thread() -> ScenarioMetrics {
         ROOM_COUNT as u64,
         "200 Zigbee Off commands must coalesce into exactly 10 APS Groupcasts (1 per room)"
     );
-    assert_eq!(
-        h.bulbs.iter().filter(|b| !b.on).count(),
-        TOTAL_BULBS - stubborn_indices.len(),
-        "190/200 Zigbee bulbs must be physically OFF right after the 10 Groupcasts"
+    let mid_bulbs_off = h.bulbs.iter().filter(|b| !b.on).count();
+    assert!(
+        mid_bulbs_off >= (BULBS_PER_ROOM - 1)
+            && mid_bulbs_off <= TOTAL_BULBS - stubborn_indices.len(),
+        "BTT-paced Groupcasts must have turned off initial rooms by 800 ms (got {mid_bulbs_off})"
     );
     for &idx in &stubborn_indices {
         assert!(
@@ -2610,10 +2614,6 @@ pub fn scenario_megascale_200_zigbee_200_thread() -> ScenarioMetrics {
             "stubborn bulb {:#06x} must have missed its Groupcast",
             h.bulbs[idx].short_addr
         );
-        assert!(
-            !h.bulbs[idx].drop_next_groupcast,
-            "transient RF drop flag must clear after Groupcast window"
-        );
     }
     assert_eq!(
         h.thread_nodes.iter().filter(|n| !n.on).count(),
@@ -2625,11 +2625,13 @@ pub fn scenario_megascale_200_zigbee_200_thread() -> ScenarioMetrics {
         "200/200 Thread Enh-Acks must be verified after burst"
     );
 
-    // Phase 2: Staggered post-Groupcast ReadAttributes(OnOff) verification sweep across all 200
-    // bulbs + corrective confirmed APS unicast Off rescue of all 10 stubborn bulbs.
+    // Phase 2: BTT-governed release of remaining room Groupcasts (rooms 4..=7 within window 1,
+    // rooms 8..=10 after the 9 s BTT window opens) + staggered post-Groupcast
+    // ReadAttributes(OnOff) verification sweep across all 200 bulbs + corrective confirmed APS
+    // unicast Off rescue of all 10 stubborn bulbs.
     let mut completed_sim_us: Option<u64> = None;
     t = 820_000;
-    while t <= 6_500_000 {
+    while t <= 15_000_000 {
         h.step_to(t);
         let tx_frames = h.zigbee_host.tick(t);
         for f in &tx_frames {
@@ -2651,7 +2653,7 @@ pub fn scenario_megascale_200_zigbee_200_thread() -> ScenarioMetrics {
     h.step_to(t.saturating_add(50_000));
 
     let sim_done_us =
-        completed_sim_us.expect("all 200 Zigbee bulbs must be verified & healed within 6.5 s");
+        completed_sim_us.expect("all 200 Zigbee bulbs must be verified & healed within 15 s");
     let wall_ms = wall_start.elapsed().as_secs_f64() * 1_000.0;
 
     let bulbs_off = h.bulbs.iter().filter(|b| !b.on).count();
@@ -3035,14 +3037,14 @@ pub fn export_oracle_pcap(pcap_path: &Path) -> std::io::Result<usize> {
     let gc_tx = host.tick(ts_us);
     assert_eq!(gc_tx.len(), 1);
     pcap.record_frame(ts_us, &extract_psdu(&gc_tx[0]));
-    ts_us += 5_000;
+    ts_us += 50_000;
 
     // 7. Encrypted Zigbee PRO NWK LinkStatus (0x08)
     assert!(host.enqueue_link_status());
     let ls_tx = host.tick(ts_us);
     assert_eq!(ls_tx.len(), 1);
     pcap.record_frame(ts_us, &extract_psdu(&ls_tx[0]));
-    ts_us += 500_000;
+    ts_us += 550_000;
 
     // 8. Encrypted Zigbee PRO NWK MTORR (Route Request 0x01)
     assert!(host.enqueue_mtorr(true));

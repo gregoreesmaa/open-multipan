@@ -24,10 +24,7 @@ use core::slice;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU8, Ordering};
 
 use ieee802154_core::aes_ccm::{Aes128, Aes128BlockCipher, KeyedAes128Cipher, SecurityLevel};
-use ieee802154_core::crc::{hdlc_fcs_update, HDLC_FCS_INIT};
-use ieee802154_core::spinel::{
-    encode_hdlc, needs_escape, HdlcDecoder, Iid, HDLC_ESCAPE, HDLC_ESCAPE_XOR, HDLC_FLAG,
-};
+use ieee802154_core::spinel::{encode_hdlc, HdlcDecoder, Iid};
 use multipan_rcp::{
     CsmaParams, HalError, MultipanRcp, RadioHal, RxOutcome, SpinelDispatchOutcome, TxPollOutcome,
     MAX_SPINEL_PACKET_LEN, SPINEL_STATUS_CCA_FAILURE,
@@ -159,6 +156,7 @@ extern "C" {
     fn rail_hal_get_rssi_dbm() -> i8;
     fn rail_hal_abort_tx();
     fn rail_hal_is_host_tx_in_flight() -> bool;
+    fn rail_hal_has_unconsumed_tx_error() -> bool;
     fn rail_hal_cca_clear() -> bool;
     fn rail_hal_transmit_immediate(frame: *const u8, len: usize) -> RailHalStatus;
     fn rail_hal_transmit_at(tx_time_us: u64, frame: *const u8, len: usize) -> RailHalStatus;
@@ -172,6 +170,7 @@ extern "C" {
     fn rail_hal_on_rx_frame_start();
     fn rail_hal_on_rx_frame_end();
     fn rail_hal_poll_tx_complete_ex(allow_cal: bool) -> RailHalTxPoll;
+    fn rail_hal_service_rx_watchdog();
 
     fn efr32_cryptoacc_aes128_ecb_encrypt_blocks(
         key: *const u8,
@@ -350,8 +349,12 @@ impl RadioHal for Efr32RailHal {
 
     #[inline]
     fn is_tx_in_flight(&self) -> bool {
-        // SAFETY: `rail_hal_is_host_tx_in_flight` reads `g_host_tx_in_flight` atomically.
-        unsafe { rail_hal_is_host_tx_in_flight() }
+        let latched = LAST_TX_POLL.load(Ordering::Acquire);
+        let has_latched_err = latched != RailHalTxPoll::InFlight as u8
+            && latched != RailHalTxPoll::CompleteOk as u8;
+        // SAFETY: Both C shim helpers read volatile TX state atomically.
+        has_latched_err
+            || unsafe { rail_hal_is_host_tx_in_flight() || rail_hal_has_unconsumed_tx_error() }
     }
 }
 
@@ -502,8 +505,8 @@ unsafe extern "C" fn trampoline_frame_received(
     psdu: *const u8,
     psdu_len: usize,
     rx_end_us: u64,
-    _rssi_dbm: i8,
-    _lqi: u8,
+    rssi_dbm: i8,
+    lqi: u8,
 ) {
     if ctx.is_null() || psdu.is_null() || psdu_len == 0 {
         return;
@@ -511,7 +514,9 @@ unsafe extern "C" fn trampoline_frame_received(
     // SAFETY: RAIL shim passes a valid PSDU slice (including 2-byte FCS) for this ISR.
     let isr = unsafe { &mut *ctx.cast::<RailIsrContext<'_>>() };
     let bytes = unsafe { slice::from_raw_parts(psdu, psdu_len) };
-    let outcome = isr.rcp.on_frame_received(bytes, rx_end_us);
+    let outcome = isr
+        .rcp
+        .on_frame_received_with_rssi(bytes, rx_end_us, rssi_dbm, lqi);
     isr.rcp.hal_mut().on_rx_frame_end();
     (isr.on_rx_outcome)(&outcome);
 }
@@ -621,79 +626,6 @@ impl<const N: usize> ByteRing<N> {
         true
     }
 
-    /// Streams an HDLC-Lite encoded `spinel_frame` (`0x7E`, escaped payload +
-    /// running PPP FCS-16, escaped FCS, `0x7E`) directly into `self.buf`,
-    /// rolling back atomically if insufficient space remains.
-    fn push_hdlc_frame(&mut self, spinel_frame: &[u8]) -> bool {
-        let mut tail = self.tail;
-        let mut len = self.len;
-
-        #[inline(always)]
-        fn push_raw<const M: usize>(
-            buf: &mut [u8; M],
-            tail: &mut usize,
-            len: &mut usize,
-            b: u8,
-        ) -> bool {
-            if *len >= M {
-                return false;
-            }
-            buf[*tail] = b;
-            *tail = (*tail + 1) % M;
-            *len += 1;
-            true
-        }
-
-        #[inline(always)]
-        fn push_escaped<const M: usize>(
-            buf: &mut [u8; M],
-            tail: &mut usize,
-            len: &mut usize,
-            b: u8,
-        ) -> bool {
-            if needs_escape(b) {
-                if *len + 2 > M {
-                    return false;
-                }
-                buf[*tail] = HDLC_ESCAPE;
-                *tail = (*tail + 1) % M;
-                buf[*tail] = b ^ HDLC_ESCAPE_XOR;
-                *tail = (*tail + 1) % M;
-                *len += 2;
-                true
-            } else {
-                push_raw(buf, tail, len, b)
-            }
-        }
-
-        if len + 4 > N {
-            return false;
-        }
-        if !push_raw(&mut self.buf, &mut tail, &mut len, HDLC_FLAG) {
-            return false;
-        }
-
-        let mut fcs = HDLC_FCS_INIT;
-        for &b in spinel_frame {
-            fcs = hdlc_fcs_update(fcs, b);
-            if !push_escaped(&mut self.buf, &mut tail, &mut len, b) {
-                return false;
-            }
-        }
-
-        let fcs_bytes = (fcs ^ 0xFFFF).to_le_bytes();
-        if !push_escaped(&mut self.buf, &mut tail, &mut len, fcs_bytes[0])
-            || !push_escaped(&mut self.buf, &mut tail, &mut len, fcs_bytes[1])
-            || !push_raw(&mut self.buf, &mut tail, &mut len, HDLC_FLAG)
-        {
-            return false;
-        }
-
-        self.tail = tail;
-        self.len = len;
-        true
-    }
-
     /// Drains up to `out.len()` bytes into `out`, returning the number of bytes copied.
     fn pop_slice(&mut self, out: &mut [u8]) -> usize {
         let count = self.len.min(out.len());
@@ -760,23 +692,6 @@ fn with_critical_section<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-/// HDLC-Lite encodes `spinel_frame` directly into `tx_ring` without a stack scratch buffer.
-/// When `is_rx_stream` is true, enforces `UART_RX_TX_WATERMARK` so unsolicited RX frames
-/// never exhaust the 2048 B control/TX-done reserve.
-#[inline]
-fn enqueue_spinel_hdlc<const N: usize>(
-    tx_ring: &mut ByteRing<N>,
-    spinel_frame: &[u8],
-    is_rx_stream: bool,
-) {
-    if is_rx_stream && tx_ring.len >= UART_RX_TX_WATERMARK {
-        return;
-    }
-    if tx_ring.push_hdlc_frame(spinel_frame) {
-        UART_TX_NON_EMPTY.store(true, Ordering::Release);
-    }
-}
-
 /// Thread-mode HDLC-Lite encoder: computes FCS-16 and HDLC byte-stuffing
 /// **outside** `PRIMASK` into a scratch buffer, then pushes the pre-encoded
 /// slice into `UART_TX_RING` inside a brief critical section (`push_raw_slice`).
@@ -832,23 +747,21 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
             // observe hardware reset cause on cold boot or watchdog recovery.
             let tx_ring = &mut *UART_TX_RING.get();
             let mut reset_buf = [0u8; 16];
-            if let Some(n) =
-                MultipanRcp::<Efr32RailHal, Efr32CryptoAccAes>::encode_reset_status_frame(
-                    Iid::Thread,
-                    reset_status,
-                    &mut reset_buf,
-                )
-            {
-                enqueue_spinel_hdlc(tx_ring, &reset_buf[..n], false);
-            }
-            if let Some(n) =
-                MultipanRcp::<Efr32RailHal, Efr32CryptoAccAes>::encode_reset_status_frame(
-                    Iid::Zigbee,
-                    reset_status,
-                    &mut reset_buf,
-                )
-            {
-                enqueue_spinel_hdlc(tx_ring, &reset_buf[..n], false);
+            let mut hdlc_buf = [0u8; 24];
+            for iid in [Iid::Thread, Iid::Zigbee] {
+                if let Some(n) =
+                    MultipanRcp::<Efr32RailHal, Efr32CryptoAccAes>::encode_reset_status_frame(
+                        iid,
+                        reset_status,
+                        &mut reset_buf,
+                    )
+                {
+                    if let Ok(encoded_len) = encode_hdlc(&reset_buf[..n], &mut hdlc_buf) {
+                        if tx_ring.push_raw_slice(&hdlc_buf[..encoded_len]) {
+                            UART_TX_NON_EMPTY.store(true, Ordering::Release);
+                        }
+                    }
+                }
             }
 
             RCP_INITIALIZED.store(true, Ordering::Release);
@@ -936,7 +849,7 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
                             rcp.commit_prepared_stream_raw_tx(prepared).ok().flatten()
                         } else {
                             let (iid, tid) = prepared.iid_tid();
-                            rcp.build_status_reply(iid, tid, SPINEL_STATUS_CCA_FAILURE)
+                            rcp.reply_stream_raw_tx_error(iid, tid, SPINEL_STATUS_CCA_FAILURE)
                                 .ok()
                         };
                         let ack_wait = rcp.has_pending_ack_wait();
@@ -949,6 +862,10 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
                 }
                 None => None,
             };
+            // Service any deferred RX watchdog abort outside `with_critical_section`
+            // (after `&mut MultipanRcp` has been released) to guarantee zero aliasing UB.
+            // SAFETY: Thread-mode context with no live `&mut MultipanRcp` borrow.
+            unsafe { rail_hal_service_rx_watchdog() };
             if let Some(resp) = resp {
                 enqueue_spinel_hdlc_thread_mode(resp.as_bytes());
             }
@@ -1017,6 +934,10 @@ pub extern "C" fn open_multipan_rcp_tick() {
         }
     }
 
+    // Service any deferred RX watchdog abort outside any `&mut MultipanRcp` borrow.
+    // SAFETY: Thread-mode context with no live `&mut MultipanRcp` borrow.
+    unsafe { rail_hal_service_rx_watchdog() };
+
     // Lock-free idle fast path: skip `with_critical_section` when no TX, ACK wait,
     // or pending TX-done completion exists.
     if !TX_POLL_NEEDED.load(Ordering::Acquire)
@@ -1064,6 +985,10 @@ pub extern "C" fn open_multipan_rcp_tick() {
             }
             maybe_len
         });
+        // Service any RX watchdog abort armed by `transmit_*` inside `poll_tx_with_spinel`
+        // right after releasing the `&mut MultipanRcp` borrow.
+        // SAFETY: Thread-mode context with no live `&mut MultipanRcp` borrow.
+        unsafe { rail_hal_service_rx_watchdog() };
         if let Some(n) = maybe_len {
             enqueue_spinel_hdlc_thread_mode(&spinel_buf[..n]);
         } else {
@@ -1232,7 +1157,7 @@ mod preemption_watermark_tests {
     };
     use ieee802154_core::spinel::{
         decode_spinel_frame, encode_spinel_frame, encode_stream_raw_tx, SpinelCmd, SpinelFrame,
-        SpinelHeader, SpinelProp, StreamRawTxMeta,
+        SpinelHeader, SpinelProp, StreamRawTxMeta, HDLC_FLAG,
     };
     use multipan_rcp::SPINEL_STATUS_OK;
 
@@ -1443,6 +1368,12 @@ mod preemption_watermark_tests {
     }
 
     #[no_mangle]
+    extern "C" fn rail_hal_has_unconsumed_tx_error() -> bool {
+        let v = MOCK_TX_PENDING.load(Ordering::Acquire);
+        v != RailHalTxPoll::InFlight as u8 && v != RailHalTxPoll::CompleteOk as u8
+    }
+
+    #[no_mangle]
     extern "C" fn rail_hal_cca_clear() -> bool {
         true
     }
@@ -1508,6 +1439,9 @@ mod preemption_watermark_tests {
             _ => RailHalTxPoll::InFlight,
         }
     }
+
+    #[no_mangle]
+    extern "C" fn rail_hal_service_rx_watchdog() {}
 
     #[no_mangle]
     unsafe extern "C" fn efr32_cryptoacc_aes128_ecb_encrypt_blocks(
@@ -2585,5 +2519,52 @@ mod preemption_watermark_tests {
             cap.last_status_frames,
             std::vec![(Iid::Thread, 13, SPINEL_STATUS_OK)]
         );
+    }
+
+    #[test]
+    fn round5_is_tx_in_flight_guards_unconsumed_tx_errors() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_mock_state();
+        LAST_TX_POLL.store(RailHalTxPoll::InFlight as u8, Ordering::Release);
+
+        let hal = Efr32RailHal { _private: () };
+        assert!(!hal.is_tx_in_flight());
+
+        // CompleteOk in LAST_TX_POLL or C shim is NOT an unconsumed error.
+        LAST_TX_POLL.store(RailHalTxPoll::CompleteOk as u8, Ordering::Release);
+        assert!(!hal.is_tx_in_flight());
+        LAST_TX_POLL.store(RailHalTxPoll::InFlight as u8, Ordering::Release);
+        MOCK_TX_PENDING.store(RailHalTxPoll::CompleteOk as u8, Ordering::Release);
+        assert!(!hal.is_tx_in_flight());
+        MOCK_TX_PENDING.store(RailHalTxPoll::InFlight as u8, Ordering::Release);
+
+        // Non-OK error states in LAST_TX_POLL must report is_tx_in_flight() == true.
+        for err_state in [
+            RailHalTxPoll::CompleteChannelBusy,
+            RailHalTxPoll::CompleteFault,
+            RailHalTxPoll::CompletePreempted,
+        ] {
+            LAST_TX_POLL.store(err_state as u8, Ordering::Release);
+            assert!(
+                hal.is_tx_in_flight(),
+                "LAST_TX_POLL={err_state:?} must keep is_tx_in_flight() == true"
+            );
+        }
+        LAST_TX_POLL.store(RailHalTxPoll::InFlight as u8, Ordering::Release);
+
+        // Non-OK error states in C shim (MOCK_TX_PENDING) must also report is_tx_in_flight() == true.
+        for err_state in [
+            RailHalTxPoll::CompleteChannelBusy,
+            RailHalTxPoll::CompleteFault,
+            RailHalTxPoll::CompletePreempted,
+        ] {
+            MOCK_TX_PENDING.store(err_state as u8, Ordering::Release);
+            assert!(
+                hal.is_tx_in_flight(),
+                "C shim state {err_state:?} must keep is_tx_in_flight() == true"
+            );
+        }
+        MOCK_TX_PENDING.store(RailHalTxPoll::InFlight as u8, Ordering::Release);
+        assert!(!hal.is_tx_in_flight());
     }
 }

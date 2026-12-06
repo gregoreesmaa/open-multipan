@@ -15,8 +15,7 @@ use ieee802154_core::spinel::{
 
 use crate::hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US};
 use crate::rcp::{
-    MultipanRcp, RxOutcome, TxPollOutcome, PHY_CHANNELS_24GHZ, SPINEL_STATUS_INVALID_ARGUMENT,
-    SPINEL_STATUS_OK,
+    MultipanRcp, RxOutcome, TxPollOutcome, PHY_CHANNELS_24GHZ, SPINEL_STATUS_OK,
 };
 
 /// Verifies that [`RadioHal::now_us`] is monotonically non-decreasing across `samples` reads.
@@ -189,7 +188,8 @@ pub fn run_multipan_rcp_smoke<H: RadioHal>(hal: H) -> MultipanRcp<H> {
     );
     rcp.handle_spinel_frame(&buf[..n]).unwrap();
 
-    // Sibling Zigbee attempting to retune away from active Thread Ch 15 must be rejected.
+    // Sibling Zigbee attempting to retune away from active Thread Ch 15 must NOT switch
+    // the radio, and replies with `PropValueIs(PhyChan, &[15])` so stock OTBR never dies.
     let n = encode_cmd(
         Iid::Zigbee,
         3,
@@ -200,8 +200,8 @@ pub fn run_multipan_rcp_smoke<H: RadioHal>(hal: H) -> MultipanRcp<H> {
     );
     let resp = rcp.handle_spinel_frame(&buf[..n]).unwrap().unwrap();
     let decoded = decode_spinel_frame(resp.as_bytes()).unwrap();
-    assert_eq!(decoded.prop, Some(SpinelProp::LastStatus));
-    assert_eq!(decoded.payload, &[SPINEL_STATUS_INVALID_ARGUMENT]);
+    assert_eq!(decoded.prop, Some(SpinelProp::PhyChan));
+    assert_eq!(decoded.payload, &[15]);
     assert_eq!(rcp.channel(), 15);
 
     // Configure Zigbee (IID 1) PAN 0x1234 on shared Ch 15 with source-match enabled.

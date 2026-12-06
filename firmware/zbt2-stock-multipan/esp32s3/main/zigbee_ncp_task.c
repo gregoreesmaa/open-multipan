@@ -58,7 +58,7 @@ static ncp_log_rate_limit_t s_rl_spinel_rx_drop = {-ZIGBEE_NCP_LOG_RATE_LIMIT_US
 
 static RingbufHandle_t s_znp_rx_ringbuf = NULL;
 static RingbufHandle_t s_ncp_spinel_rx_ringbuf = NULL;
-static TaskHandle_t s_ncp_task_handle = NULL;
+static _Atomic TaskHandle_t s_ncp_task_handle = NULL;
 static _Atomic bool s_host_disconnect_pending = false;
 static _Atomic bool s_mg24_in_boot = false;
 
@@ -110,6 +110,14 @@ static void format_nv_key(char key[ZIGBEE_NCP_NVS_KEY_CAP],
     key[12] = '\0';
 }
 
+static void secure_zero(void *ptr, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len-- > 0U) {
+        *p++ = 0U;
+    }
+}
+
 static int32_t ncp_nv_read(void *ctx,
                            uint8_t sys_id,
                            uint16_t item_id,
@@ -133,14 +141,21 @@ static int32_t ncp_nv_read(void *ctx,
         return -1;
     }
     if (err == ESP_ERR_NVS_INVALID_LENGTH) {
+        if ((out_buf == NULL) || (out_cap == 0U)) {
+            return -2;
+        }
         size_t full_len = 0U;
         if ((nvs_get_blob(nvs, key, NULL, &full_len) == ESP_OK) &&
-            (full_len <= sizeof(s_ncp_scratch)) &&
-            (out_buf != NULL)) {
+            (full_len <= sizeof(s_ncp_scratch))) {
             size_t rlen = sizeof(s_ncp_scratch);
-            if (nvs_get_blob(nvs, key, s_ncp_scratch, &rlen) == ESP_OK) {
+            esp_err_t read_err = nvs_get_blob(nvs, key, s_ncp_scratch, &rlen);
+            if (read_err == ESP_OK) {
                 size_t copy_len = (rlen < out_cap) ? rlen : out_cap;
                 memcpy(out_buf, s_ncp_scratch, copy_len);
+                if (rlen > 0U) {
+                    size_t zero_len = (rlen < sizeof(s_ncp_scratch)) ? rlen : sizeof(s_ncp_scratch);
+                    secure_zero(s_ncp_scratch, zero_len);
+                }
                 return (int32_t)copy_len;
             }
         }
@@ -171,8 +186,13 @@ static int32_t ncp_nv_write(void *ctx,
     if (len <= sizeof(s_ncp_scratch)) {
         size_t read_len = sizeof(s_ncp_scratch);
         esp_err_t read_err = nvs_get_blob(nvs, key, s_ncp_scratch, &read_len);
-        if ((read_err == ESP_OK) && (read_len == len) &&
-            ((len == 0U) || (memcmp(s_ncp_scratch, data, len) == 0))) {
+        bool same = (read_err == ESP_OK) && (read_len == len) &&
+            ((len == 0U) || (memcmp(s_ncp_scratch, data, len) == 0));
+        if ((read_err == ESP_OK) && (read_len > 0U)) {
+            size_t zero_len = (read_len < sizeof(s_ncp_scratch)) ? read_len : sizeof(s_ncp_scratch);
+            secure_zero(s_ncp_scratch, zero_len);
+        }
+        if (same) {
             return 0;
         }
     }
@@ -326,13 +346,15 @@ static void zigbee_ncp_task(void *arg)
         ncp_spinel_tx_cb,
         NULL
     );
+    secure_zero(tclk_seed, sizeof(tclk_seed));
     if (handle == NULL) {
-        ESP_LOGE(TAG, "zigbee_ncp_create() returned NULL; stopping zigbee_ncp task");
-        s_ncp_task_handle = NULL;
-        atomic_thread_fence(memory_order_release);
-        vTaskDelete(NULL);
-        return;
+        ESP_LOGE(TAG, "zigbee_ncp_create() returned NULL; parking zigbee_ncp task");
+        atomic_store_explicit(&s_ncp_task_handle, NULL, memory_order_release);
+        for (;;) {
+            vTaskSuspend(NULL);
+        }
     }
+    atomic_store_explicit(&s_ncp_task_handle, xTaskGetCurrentTaskHandle(), memory_order_release);
 
     zigbee_ncp_set_ot_stream_raw_meta(handle, true);
 
@@ -473,11 +495,11 @@ esp_err_t zigbee_ncp_task_start(zigbee_ncp_usb_tx_fn usb_tx_fn,
         ZIGBEE_NCP_TASK_STACK_SIZE,
         NULL,
         ZIGBEE_NCP_TASK_PRIORITY,
-        &s_ncp_task_handle,
+        NULL,
         ZIGBEE_NCP_TASK_CORE
     );
     if (ok != pdPASS) {
-        s_ncp_task_handle = NULL;
+        atomic_store_explicit(&s_ncp_task_handle, NULL, memory_order_release);
         return ESP_ERR_NO_MEM;
     }
 
@@ -486,7 +508,7 @@ esp_err_t zigbee_ncp_task_start(zigbee_ncp_usb_tx_fn usb_tx_fn,
 
 void zigbee_ncp_notify_rx(void)
 {
-    TaskHandle_t task = s_ncp_task_handle;
+    TaskHandle_t task = atomic_load_explicit(&s_ncp_task_handle, memory_order_acquire);
     if (task != NULL) {
         xTaskNotifyGive(task);
     }
@@ -541,7 +563,7 @@ void zigbee_ncp_enqueue_spinel_rx(const uint8_t *frame, size_t len)
 void zigbee_ncp_notify_host_disconnect(void)
 {
     atomic_store_explicit(&s_host_disconnect_pending, true, memory_order_release);
-    TaskHandle_t task = s_ncp_task_handle;
+    TaskHandle_t task = atomic_load_explicit(&s_ncp_task_handle, memory_order_acquire);
     if (task != NULL) {
         xTaskNotifyGive(task);
     }
