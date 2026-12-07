@@ -61,9 +61,10 @@
 #endif
 
 static rail_hal_rx_callbacks_t g_callbacks;
-static uint8_t g_active_channel = 15u;
-static int8_t g_active_tx_power_dbm = INT8_MIN;
-static int8_t g_requested_tx_power_dbm = INT8_MIN;
+static volatile uint8_t g_active_channel = 15u;
+static volatile int8_t g_active_tx_power_dbm = INT8_MIN;
+static volatile int8_t g_requested_tx_power_dbm = 0;
+static volatile bool g_has_requested_tx_power = false;
 static int8_t g_cca_threshold_dbm = RAIL_HAL_CCA_THRESHOLD_DBM;
 
 /* Regulatory conducted TX power ceilings for Home Assistant Connect ZBT-2
@@ -75,6 +76,17 @@ static int8_t g_cca_threshold_dbm = RAIL_HAL_CCA_THRESHOLD_DBM;
 #define RAIL_HAL_MAX_TX_POWER_DBM      10
 #define RAIL_HAL_CH26_MAX_TX_POWER_DBM 0
 #define RAIL_HAL_MIN_TX_POWER_DBM      (-30)
+
+static RAIL_HAL_RAMFUNC int8_t rail_hal_clamp_requested_tx_power_dbm(int8_t dbm)
+{
+    if (dbm > (int8_t)RAIL_HAL_MAX_TX_POWER_DBM) {
+        return (int8_t)RAIL_HAL_MAX_TX_POWER_DBM;
+    }
+    if (dbm < (int8_t)RAIL_HAL_MIN_TX_POWER_DBM) {
+        return (int8_t)RAIL_HAL_MIN_TX_POWER_DBM;
+    }
+    return dbm;
+}
 
 static RAIL_HAL_RAMFUNC int8_t rail_hal_clamp_tx_power_dbm(uint8_t channel, int8_t dbm)
 {
@@ -93,7 +105,7 @@ static int8_t g_last_valid_rssi_dbm = -95;
 static volatile rail_hal_tx_poll_t g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
 static volatile bool g_ack_tx_in_flight = false;
 static volatile bool g_host_tx_in_flight = false;
-static volatile bool g_ignore_next_tx_abort = false;
+static volatile uint8_t g_pending_tx_aborts_to_ignore = 0u;
 static volatile uint64_t g_ack_tx_started_us = 0ULL;
 static volatile uint64_t g_host_tx_deadline_us = 0ULL;
 static volatile bool g_initialized = false;
@@ -133,6 +145,9 @@ static volatile bool g_rx_in_progress = false;
 static volatile uint64_t g_rx_start_us = 0u;
 static volatile bool g_cal_needed = false;
 static volatile uint64_t g_cal_retry_after_us = 0ULL;
+static volatile bool g_pending_rx_channel_sync = false;
+static volatile bool g_pending_tx_power_sync = false;
+static volatile bool g_pending_rx_fifo_reset = false;
 
 #define RAIL_HAL_RX_IN_PROGRESS_WATCHDOG_US 5000ULL
 #define RAIL_HAL_CAL_RETRY_BACKOFF_US       1000000ULL
@@ -197,6 +212,60 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t map_rail_status(RAIL_Status_t st)
 }
 
 /**
+ * Stop any active TX separately from any pending scheduled TX so cancelling a
+ * pending scheduled TX (which emits no `RAIL_EVENT_TX_ABORTED`) never increments
+ * `g_pending_tx_aborts_to_ignore`. Returns true iff an active TX was stopped.
+ * Caller must hold `CORE_ENTER_ATOMIC()`.
+ */
+static inline RAIL_HAL_RAMFUNC bool rail_hal_stop_tx_split_locked(void)
+{
+    RAIL_Status_t active_stop = RAIL_StopTx(g_rail_handle, RAIL_STOP_MODE_ACTIVE);
+    (void)RAIL_StopTx(g_rail_handle, RAIL_STOP_MODE_PENDING);
+    return active_stop == RAIL_STATUS_NO_ERROR;
+}
+
+static inline RAIL_HAL_RAMFUNC void rail_hal_note_stopped_active_tx_locked(void)
+{
+    if (g_pending_tx_aborts_to_ignore < UINT8_MAX) {
+        g_pending_tx_aborts_to_ignore++;
+    }
+}
+
+/**
+ * Ensure PA output power matches the channel-clamped requested power before
+ * launching any TX. Caller must hold `CORE_ENTER_ATOMIC()` with no TX active.
+ * Refuses TX (`false`) if clamping on Channel 26 fails so band-edge limits
+ * are never violated.
+ */
+static RAIL_HAL_RAMFUNC bool rail_hal_ensure_tx_power_clamped_locked(void)
+{
+    if (!g_has_requested_tx_power) {
+        g_pending_tx_power_sync = false;
+        return true;
+    }
+    int8_t clamped = rail_hal_clamp_tx_power_dbm(
+        g_active_channel, g_requested_tx_power_dbm);
+    if (g_active_tx_power_dbm == clamped) {
+        g_pending_tx_power_sync = false;
+        return true;
+    }
+    if (g_rail_handle != NULL
+        && RAIL_SetTxPowerDbm(
+               g_rail_handle, (RAIL_TxPower_t)((int16_t)clamped * 10))
+           == RAIL_STATUS_NO_ERROR) {
+        g_active_tx_power_dbm = clamped;
+        g_pending_tx_power_sync = false;
+        return true;
+    }
+    g_pending_tx_power_sync = true;
+    if (g_active_channel == 26u
+        && g_active_tx_power_dbm > (int8_t)RAIL_HAL_CH26_MAX_TX_POWER_DBM) {
+        return false;
+    }
+    return true;
+}
+
+/**
  * Write IEEE 802.15.4 PHR + PSDU into RAIL's TX FIFO in a single `RAIL_WriteTxFifo` call.
  *
  * `RadioHal` frames include the trailing 2-byte IEEE 802.15.4 FCS-16.
@@ -236,7 +305,7 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
      *    and ISR-scheduled ACK TX completions clear `g_ack_tx_in_flight` without
      *    clobbering host `g_tx_poll_state`). */
     if ((events & RAIL_EVENT_TX_PACKET_SENT) != 0u) {
-        g_ignore_next_tx_abort = false;
+        g_pending_tx_aborts_to_ignore = 0u;
         if (g_ack_tx_in_flight) {
             g_ack_tx_in_flight = false;
         } else if (g_host_tx_in_flight) {
@@ -244,7 +313,7 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
             g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
         }
     } else if ((events & RAIL_EVENT_TX_CHANNEL_BUSY) != 0u) {
-        g_ignore_next_tx_abort = false;
+        g_pending_tx_aborts_to_ignore = 0u;
         if (g_ack_tx_in_flight) {
             g_ack_tx_in_flight = false;
         } else if (g_host_tx_in_flight) {
@@ -259,19 +328,48 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
             && (events & (RAIL_EVENT_TX_BLOCKED
                           | RAIL_EVENT_TX_UNDERFLOW
                           | RAIL_EVENT_TX_SCHEDULED_TX_MISSED)) == 0u
-            && g_ignore_next_tx_abort) {
+            && g_pending_tx_aborts_to_ignore > 0u) {
             /* Found on real ZBT-2 hardware (2026-12-05): Swallow the deferred
-             * TX_ABORTED from a CSMA-backoff host TX preempted by a 192 us
-             * Enh-Ack via RAIL_StopTx(ACTIVE | PENDING) so it cannot clear
-             * g_ack_tx_in_flight for the newly scheduled ACK. */
-            g_ignore_next_tx_abort = false;
+             * TX_ABORTED from a stopped active TX (abort_tx or CSMA-backoff host TX
+             * preempted by a 192 us Enh-Ack) so it cannot clobber a subsequent TX. */
+            g_pending_tx_aborts_to_ignore--;
         } else if (g_ack_tx_in_flight) {
-            g_ignore_next_tx_abort = false;
+            g_pending_tx_aborts_to_ignore = 0u;
             g_ack_tx_in_flight = false;
         } else if (g_host_tx_in_flight) {
-            g_ignore_next_tx_abort = false;
+            g_pending_tx_aborts_to_ignore = 0u;
             g_host_tx_in_flight = false;
             g_tx_poll_state = RAIL_HAL_TX_COMPLETE_FAULT;
+        }
+    }
+    if ((g_pending_rx_channel_sync || g_pending_tx_power_sync)
+        && !g_ack_tx_in_flight
+        && !g_host_tx_in_flight
+        && (events & (RAIL_EVENT_TX_PACKET_SENT
+                      | RAIL_EVENT_TX_CHANNEL_BUSY
+                      | RAIL_EVENT_TX_ABORTED
+                      | RAIL_EVENT_TX_BLOCKED
+                      | RAIL_EVENT_TX_UNDERFLOW
+                      | RAIL_EVENT_TX_SCHEDULED_TX_MISSED)) != 0u) {
+        if (!g_has_requested_tx_power) {
+            g_pending_tx_power_sync = false;
+        } else {
+            int8_t clamped = rail_hal_clamp_tx_power_dbm(
+                g_active_channel, g_requested_tx_power_dbm);
+            if (clamped == g_active_tx_power_dbm) {
+                g_pending_tx_power_sync = false;
+            } else if (RAIL_SetTxPowerDbm(
+                           handle, (RAIL_TxPower_t)((int16_t)clamped * 10))
+                       == RAIL_STATUS_NO_ERROR) {
+                g_active_tx_power_dbm = clamped;
+                g_pending_tx_power_sync = false;
+            } else {
+                g_pending_tx_power_sync = true;
+            }
+        }
+        if (g_pending_rx_channel_sync
+            && RAIL_StartRx(handle, g_active_channel, NULL) == RAIL_STATUS_NO_ERROR) {
+            g_pending_rx_channel_sync = false;
         }
     }
 
@@ -406,37 +504,45 @@ after_bcmatch:
                 },
             };
             RAIL_Status_t det_st = RAIL_GetRxPacketDetailsAlt(handle, pkt_handle, &details);
-            if (det_st == RAIL_STATUS_NO_ERROR) {
-                details.timeReceived.totalPacketBytes = pkt_info.packetBytes;
-                det_st = RAIL_GetRxTimeFrameEndAlt(handle, &details);
-            }
-            uint64_t rx_end_us = (det_st == RAIL_STATUS_NO_ERROR)
-                ? extend_historical_rail_time_us(details.timeReceived.packetTime)
-                : rail_hal_now_us();
+            if (det_st == RAIL_STATUS_NO_ERROR
+                && details.channel != (uint16_t)g_active_channel) {
+                /* Stale pre-switch RX packet completed on a previous channel: drop it. */
+                if (g_callbacks.on_rx_abort != NULL) {
+                    g_callbacks.on_rx_abort(g_callbacks.ctx);
+                }
+            } else {
+                if (det_st == RAIL_STATUS_NO_ERROR) {
+                    details.timeReceived.totalPacketBytes = pkt_info.packetBytes;
+                    det_st = RAIL_GetRxTimeFrameEndAlt(handle, &details);
+                }
+                uint64_t rx_end_us = (det_st == RAIL_STATUS_NO_ERROR)
+                    ? extend_historical_rail_time_us(details.timeReceived.packetTime)
+                    : rail_hal_now_us();
 
-            /* Extract PHR + PSDU (packetBytes includes 1-byte PHR).
-             * Use zero-copy fast path when the packet is contiguous in RX FIFO. */
-            uint16_t total = pkt_info.packetBytes;
-            if (total >= 2u && total <= (RAIL_HAL_MAX_PSDU_LEN + 1u)) {
-                const uint8_t *psdu_ptr;
-                if (pkt_info.firstPortionBytes == total && pkt_info.firstPortionData != NULL) {
-                    psdu_ptr = pkt_info.firstPortionData + 1u;
-                } else {
-                    RAIL_CopyRxPacket(g_rx_scratch, &pkt_info);
-                    psdu_ptr = &g_rx_scratch[1];
+                /* Extract PHR + PSDU (packetBytes includes 1-byte PHR).
+                 * Use zero-copy fast path when the packet is contiguous in RX FIFO. */
+                uint16_t total = pkt_info.packetBytes;
+                if (total >= 2u && total <= (RAIL_HAL_MAX_PSDU_LEN + 1u)) {
+                    const uint8_t *psdu_ptr;
+                    if (pkt_info.firstPortionBytes == total && pkt_info.firstPortionData != NULL) {
+                        psdu_ptr = pkt_info.firstPortionData + 1u;
+                    } else {
+                        RAIL_CopyRxPacket(g_rx_scratch, &pkt_info);
+                        psdu_ptr = &g_rx_scratch[1];
+                    }
+                    size_t psdu_len = (size_t)(total - 1u);
+                    if (g_callbacks.on_frame_received != NULL) {
+                        g_callbacks.on_frame_received(
+                            g_callbacks.ctx,
+                            psdu_ptr,
+                            psdu_len,
+                            rx_end_us,
+                            details.rssi,
+                            details.lqi);
+                    }
+                } else if (g_callbacks.on_rx_abort != NULL) {
+                    g_callbacks.on_rx_abort(g_callbacks.ctx);
                 }
-                size_t psdu_len = (size_t)(total - 1u);
-                if (g_callbacks.on_frame_received != NULL) {
-                    g_callbacks.on_frame_received(
-                        g_callbacks.ctx,
-                        psdu_ptr,
-                        psdu_len,
-                        rx_end_us,
-                        details.rssi,
-                        details.lqi);
-                }
-            } else if (g_callbacks.on_rx_abort != NULL) {
-                g_callbacks.on_rx_abort(g_callbacks.ctx);
             }
         } else if (g_callbacks.on_rx_abort != NULL) {
             g_callbacks.on_rx_abort(g_callbacks.ctx);
@@ -448,7 +554,9 @@ after_bcmatch:
                    | RAIL_EVENT_RX_FRAME_ERROR
                    | RAIL_EVENT_RX_FIFO_OVERFLOW)) != 0u) {
         if ((events & RAIL_EVENT_RX_FIFO_OVERFLOW) != 0u) {
-            RAIL_ResetFifo(handle, false, true);
+            /* Defer RAIL_Idle(ABORT) + RAIL_ResetFifo to thread-mode poll so we never
+             * reset RX FIFO from inside the RAIL ISR while the radio is active. */
+            g_pending_rx_fifo_reset = true;
             g_diag_rx_fifo_overflow_count++;
         }
         g_rx_in_progress = false;
@@ -480,17 +588,19 @@ rail_hal_status_t rail_hal_init(
     }
     g_active_channel = (initial_channel >= 11u && initial_channel <= 26u) ? initial_channel : 15u;
     g_active_tx_power_dbm = INT8_MIN;
-    g_requested_tx_power_dbm = initial_tx_power_dbm;
-    int8_t clamped_tx_power_dbm = rail_hal_clamp_tx_power_dbm(g_active_channel, initial_tx_power_dbm);
+    g_requested_tx_power_dbm = rail_hal_clamp_requested_tx_power_dbm(initial_tx_power_dbm);
+    g_has_requested_tx_power = true;
+    int8_t clamped_tx_power_dbm = rail_hal_clamp_tx_power_dbm(g_active_channel, g_requested_tx_power_dbm);
     g_cca_threshold_dbm = RAIL_HAL_CCA_THRESHOLD_DBM;
     g_last_valid_rssi_dbm = -95;
     g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     g_ack_tx_in_flight = false;
     g_host_tx_in_flight = false;
-    g_ignore_next_tx_abort = false;
+    g_pending_tx_aborts_to_ignore = 0u;
     g_rx_watchdog_abort_pending = false;
     g_last_rail_time_32 = 0u;
     g_time_high_32 = 0u;
+    g_initialized = false;
     g_diag_enh_ack_preempt_count = 0u;
     g_diag_enh_ack_late_fallback_count = 0u;
     g_diag_rx_watchdog_reset_count = 0u;
@@ -499,6 +609,9 @@ rail_hal_status_t rail_hal_init(
 #ifdef EFR32MG24_GSDK_PRESENT
     g_cal_needed = false;
     g_cal_retry_after_us = 0ULL;
+    g_pending_rx_channel_sync = false;
+    g_pending_tx_power_sync = false;
+    g_pending_rx_fifo_reset = false;
     g_rx_in_progress = false;
     g_bcmatch_fired = false;
     g_bcmatch_stage = 0u;
@@ -625,14 +738,16 @@ rail_hal_status_t rail_hal_init(
         (void)sli_aes_crypt_ecb_radio(true, k_warmup_key, 128u, warmup_blk, warmup_blk);
     }
 
+    g_initialized = true;
     if (RAIL_StartRx(g_rail_handle, g_active_channel, NULL) != RAIL_STATUS_NO_ERROR) {
+        g_initialized = false;
         return RAIL_HAL_ERR_HARDWARE_FAULT;
     }
 #else
     g_active_tx_power_dbm = clamped_tx_power_dbm;
+    g_initialized = true;
 #endif
 
-    g_initialized = true;
     return RAIL_HAL_OK;
 }
 
@@ -661,41 +776,116 @@ RAIL_HAL_RAMFUNC uint64_t rail_hal_now_us(void)
 #endif
 }
 
-void rail_hal_set_channel(uint8_t channel)
+bool rail_hal_set_channel(uint8_t channel)
 {
     if (channel < 11u || channel > 26u) {
-        return;
-    }
-    g_active_channel = channel;
-    /* Re-apply channel-dependent regulatory TX power ceiling (e.g. Ch 26 band-edge). */
-    if (g_requested_tx_power_dbm != INT8_MIN) {
-        rail_hal_set_tx_power(g_requested_tx_power_dbm);
+        return false;
     }
 #ifdef EFR32MG24_GSDK_PRESENT
-    if (g_rail_handle != NULL) {
-        (void)RAIL_StartRx(g_rail_handle, g_active_channel, NULL);
+    CORE_DECLARE_IRQ_STATE;
+    CORE_ENTER_ATOMIC();
+    bool changed = (g_active_channel != channel);
+    g_active_channel = channel;
+    if (changed) {
+        g_rx_in_progress = false;
+        g_bcmatch_fired = false;
+        g_bcmatch_stage = 0u;
+        g_rx_watchdog_abort_pending = false;
     }
+    bool tx_busy = g_ack_tx_in_flight
+        || g_host_tx_in_flight
+        || (g_rail_handle != NULL
+            && (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX) != 0u);
+    if (tx_busy) {
+        /* Never mutate PA TX power or restart RX while a TX is active/scheduled;
+         * defer both to post-TX ISR / poll_tx_complete_ex. */
+        g_pending_rx_channel_sync = true;
+        g_pending_tx_power_sync = true;
+    } else {
+        /* Re-apply channel-dependent regulatory TX power ceiling (e.g. Ch 26 band-edge). */
+        if (g_has_requested_tx_power) {
+            int8_t clamped = rail_hal_clamp_tx_power_dbm(
+                g_active_channel, g_requested_tx_power_dbm);
+            if (g_active_tx_power_dbm == clamped) {
+                g_pending_tx_power_sync = false;
+            } else if (g_rail_handle != NULL) {
+                if (RAIL_SetTxPowerDbm(
+                        g_rail_handle, (RAIL_TxPower_t)((int16_t)clamped * 10))
+                    == RAIL_STATUS_NO_ERROR) {
+                    g_active_tx_power_dbm = clamped;
+                    g_pending_tx_power_sync = false;
+                } else {
+                    g_pending_tx_power_sync = true;
+                }
+            } else {
+                g_active_tx_power_dbm = clamped;
+                g_pending_tx_power_sync = false;
+            }
+        }
+        if (g_rail_handle != NULL) {
+            if (changed) {
+                (void)RAIL_SetRxFifoThreshold(
+                    g_rail_handle, RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u);
+            }
+            if (RAIL_StartRx(g_rail_handle, g_active_channel, NULL)
+                != RAIL_STATUS_NO_ERROR) {
+                g_pending_rx_channel_sync = true;
+            } else {
+                g_pending_rx_channel_sync = false;
+            }
+        }
+    }
+    CORE_EXIT_ATOMIC();
+    return changed;
+#else
+    bool changed = (g_active_channel != channel);
+    g_active_channel = channel;
+    if (g_has_requested_tx_power) {
+        rail_hal_set_tx_power(g_requested_tx_power_dbm);
+    }
+    return changed;
 #endif
 }
 
-RAIL_HAL_RAMFUNC void rail_hal_set_tx_power(int8_t dbm)
+void rail_hal_set_tx_power(int8_t dbm)
 {
-    g_requested_tx_power_dbm = dbm;
-    int8_t clamped = rail_hal_clamp_tx_power_dbm(g_active_channel, dbm);
-    if (g_active_tx_power_dbm == clamped) {
-        return;
-    }
 #ifdef EFR32MG24_GSDK_PRESENT
-    if (g_rail_handle != NULL) {
-        /* RAIL uses deci-dBm (tenths of a dBm). */
-        if (RAIL_SetTxPowerDbm(g_rail_handle, (RAIL_TxPower_t)((int16_t)clamped * 10))
-            == RAIL_STATUS_NO_ERROR) {
-            g_active_tx_power_dbm = clamped;
-        }
+    CORE_DECLARE_IRQ_STATE;
+    CORE_ENTER_ATOMIC();
+    int8_t req = rail_hal_clamp_requested_tx_power_dbm(dbm);
+    g_requested_tx_power_dbm = req;
+    g_has_requested_tx_power = true;
+    int8_t clamped = rail_hal_clamp_tx_power_dbm(g_active_channel, req);
+    if (g_active_tx_power_dbm == clamped) {
+        g_pending_tx_power_sync = false;
+        CORE_EXIT_ATOMIC();
         return;
     }
+    if (g_rail_handle != NULL) {
+        bool tx_busy = g_ack_tx_in_flight
+            || g_host_tx_in_flight
+            || (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX) != 0u;
+        if (tx_busy) {
+            g_pending_tx_power_sync = true;
+        } else if (RAIL_SetTxPowerDbm(
+                       g_rail_handle, (RAIL_TxPower_t)((int16_t)clamped * 10))
+                   == RAIL_STATUS_NO_ERROR) {
+            g_active_tx_power_dbm = clamped;
+            g_pending_tx_power_sync = false;
+        } else {
+            g_pending_tx_power_sync = true;
+        }
+    } else {
+        g_active_tx_power_dbm = clamped;
+        g_pending_tx_power_sync = false;
+    }
+    CORE_EXIT_ATOMIC();
+#else
+    int8_t req = rail_hal_clamp_requested_tx_power_dbm(dbm);
+    g_requested_tx_power_dbm = req;
+    g_has_requested_tx_power = true;
+    g_active_tx_power_dbm = rail_hal_clamp_tx_power_dbm(g_active_channel, req);
 #endif
-    g_active_tx_power_dbm = clamped;
 }
 
 void rail_hal_set_cca_threshold(int8_t dbm)
@@ -738,10 +928,9 @@ void rail_hal_abort_tx(void)
     CORE_DECLARE_IRQ_STATE;
     CORE_ENTER_ATOMIC();
     if (g_host_tx_in_flight && !g_ack_tx_in_flight) {
-        RAIL_Status_t stop_st = RAIL_StopTx(
-            g_rail_handle,
-            RAIL_STOP_MODE_ACTIVE | RAIL_STOP_MODE_PENDING);
-        g_ignore_next_tx_abort = (stop_st == RAIL_STATUS_NO_ERROR);
+        if (rail_hal_stop_tx_split_locked()) {
+            rail_hal_note_stopped_active_tx_locked();
+        }
     }
     g_host_tx_in_flight = false;
     g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
@@ -762,6 +951,22 @@ bool rail_hal_is_host_tx_in_flight(void)
     return in_flight;
 #else
     return g_host_tx_in_flight;
+#endif
+}
+
+bool rail_hal_is_radio_tx_busy(void)
+{
+#ifdef EFR32MG24_GSDK_PRESENT
+    CORE_DECLARE_IRQ_STATE;
+    CORE_ENTER_ATOMIC();
+    bool busy = g_host_tx_in_flight
+        || g_ack_tx_in_flight
+        || (g_rail_handle != NULL
+            && (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX) != 0u);
+    CORE_EXIT_ATOMIC();
+    return busy;
+#else
+    return g_host_tx_in_flight || g_ack_tx_in_flight;
 #endif
 }
 
@@ -826,6 +1031,10 @@ rail_hal_status_t rail_hal_transmit_immediate(const uint8_t *frame, size_t len)
         CORE_EXIT_ATOMIC();
         return RAIL_HAL_ERR_RADIO_BUSY;
     }
+    if (!rail_hal_ensure_tx_power_clamped_locked()) {
+        CORE_EXIT_ATOMIC();
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
     rail_hal_status_t st = load_tx_fifo(frame, len);
     if (st != RAIL_HAL_OK) {
         CORE_EXIT_ATOMIC();
@@ -836,7 +1045,6 @@ rail_hal_status_t rail_hal_transmit_immediate(const uint8_t *frame, size_t len)
     if (rst == RAIL_STATUS_NO_ERROR) {
         g_ack_tx_in_flight = false;
         g_host_tx_in_flight = true;
-        g_ignore_next_tx_abort = false;
         g_host_tx_deadline_us = rail_hal_now_us_locked() + RAIL_HAL_HOST_TX_WATCHDOG_US;
         g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     }
@@ -846,7 +1054,6 @@ rail_hal_status_t rail_hal_transmit_immediate(const uint8_t *frame, size_t len)
     (void)frame;
     g_ack_tx_in_flight = false;
     g_host_tx_in_flight = false;
-    g_ignore_next_tx_abort = false;
     g_rx_watchdog_abort_pending = false;
     g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
     return RAIL_HAL_OK;
@@ -889,8 +1096,11 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
     CORE_ENTER_ATOMIC();
     uint64_t now = rail_hal_now_us_locked();
     if (g_ack_tx_in_flight && (now - g_ack_tx_started_us) > RAIL_HAL_ACK_TX_WATCHDOG_US) {
+        g_pending_tx_aborts_to_ignore = 0u;
+        if (rail_hal_stop_tx_split_locked()) {
+            rail_hal_note_stopped_active_tx_locked();
+        }
         g_ack_tx_in_flight = false;
-        g_ignore_next_tx_abort = false;
     }
     bool ack_immediate_fallback = false;
     if (tx_time_us > now && (tx_time_us - now) >= 0x80000000ULL) {
@@ -909,16 +1119,14 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
     if (is_ack_tx && g_host_tx_in_flight && !g_ack_tx_in_flight) {
         bool tx_active = (rstate & RAIL_RF_STATE_TX_ACTIVE) == RAIL_RF_STATE_TX_ACTIVE;
         if (!tx_active) {
-            RAIL_Status_t stop_st = RAIL_StopTx(
-                g_rail_handle,
-                RAIL_STOP_MODE_ACTIVE | RAIL_STOP_MODE_PENDING);
+            if (rail_hal_stop_tx_split_locked()) {
+                rail_hal_note_stopped_active_tx_locked();
+            }
             g_host_tx_in_flight = false;
             g_tx_poll_state = RAIL_HAL_TX_COMPLETE_PREEMPTED;
-            g_ignore_next_tx_abort = (stop_st == RAIL_STATUS_NO_ERROR);
             g_diag_enh_ack_preempt_count++;
             rstate = RAIL_GetRadioState(g_rail_handle);
             if ((rstate & RAIL_RF_STATE_TX) != 0u) {
-                g_ignore_next_tx_abort = false;
                 CORE_EXIT_ATOMIC();
                 return RAIL_HAL_ERR_RADIO_BUSY;
             }
@@ -930,9 +1138,12 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
         CORE_EXIT_ATOMIC();
         return RAIL_HAL_ERR_RADIO_BUSY;
     }
+    if (!rail_hal_ensure_tx_power_clamped_locked()) {
+        CORE_EXIT_ATOMIC();
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
     rail_hal_status_t st = load_tx_fifo(frame, len);
     if (st != RAIL_HAL_OK) {
-        g_ignore_next_tx_abort = false;
         CORE_EXIT_ATOMIC();
         return st;
     }
@@ -969,12 +1180,9 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
         } else {
             g_ack_tx_in_flight = false;
             g_host_tx_in_flight = true;
-            g_ignore_next_tx_abort = false;
             g_host_tx_deadline_us = tx_time_us + RAIL_HAL_HOST_TX_WATCHDOG_US;
             g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
         }
-    } else {
-        g_ignore_next_tx_abort = false;
     }
     CORE_EXIT_ATOMIC();
     if (rst == RAIL_STATUS_SCHED_ERROR) {
@@ -1088,6 +1296,10 @@ rail_hal_status_t rail_hal_transmit_with_cca(
         CORE_EXIT_ATOMIC();
         return RAIL_HAL_ERR_RADIO_BUSY;
     }
+    if (!rail_hal_ensure_tx_power_clamped_locked()) {
+        CORE_EXIT_ATOMIC();
+        return RAIL_HAL_ERR_HARDWARE_FAULT;
+    }
     rail_hal_status_t st = load_tx_fifo(frame, len);
     if (st != RAIL_HAL_OK) {
         CORE_EXIT_ATOMIC();
@@ -1118,7 +1330,6 @@ rail_hal_status_t rail_hal_transmit_with_cca(
         uint64_t base_us = has_tx_time ? tx_time_us : rail_hal_now_us_locked();
         g_ack_tx_in_flight = false;
         g_host_tx_in_flight = true;
-        g_ignore_next_tx_abort = false;
         g_host_tx_deadline_us = base_us + RAIL_HAL_HOST_TX_WATCHDOG_US;
         g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
     }
@@ -1132,19 +1343,18 @@ rail_hal_status_t rail_hal_transmit_with_cca(
     (void)frame;
     g_ack_tx_in_flight = false;
     g_host_tx_in_flight = false;
-    g_ignore_next_tx_abort = false;
     g_rx_watchdog_abort_pending = false;
     g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
     return RAIL_HAL_OK;
 #endif
 }
 
-void rail_hal_on_rx_frame_start(void)
+RAIL_HAL_RAMFUNC void rail_hal_on_rx_frame_start(void)
 {
     /* Hook for PTA/coexistence RHO assertion or RX LED toggle if wired. */
 }
 
-void rail_hal_on_rx_frame_end(void)
+RAIL_HAL_RAMFUNC void rail_hal_on_rx_frame_end(void)
 {
     /* RAIL auto-transitions back to RX per `rxTransitions.success = RAIL_RF_STATE_RX`. */
 }
@@ -1153,7 +1363,7 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
 {
 #ifdef EFR32MG24_GSDK_PRESENT
     /* Lock-free fast-path: skip PRIMASK critical section when completely idle
-     * (or during normal <5 ms active RX when no TX/cal work is pending). */
+     * (or during normal <5 ms active RX when no TX/cal/deferred-sync work is pending). */
     bool rx_watchdog_due = g_rx_in_progress
         && g_rail_handle != NULL
         && ((uint32_t)(RAIL_GetTime() - (uint32_t)g_rx_start_us)
@@ -1168,7 +1378,10 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
         && !cal_due
         && !g_ack_tx_in_flight
         && !g_host_tx_in_flight
-        && !rx_watchdog_due) {
+        && !rx_watchdog_due
+        && !g_pending_rx_channel_sync
+        && !g_pending_tx_power_sync
+        && !g_pending_rx_fifo_reset) {
         return RAIL_HAL_TX_IN_FLIGHT;
     }
 
@@ -1179,16 +1392,19 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
      * Never let a missed/swallowed RAIL TX event stall OTBR into a 2 s radio tx timeout. */
     rail_hal_check_rx_watchdog_locked(now);
     if (g_ack_tx_in_flight && (now - g_ack_tx_started_us) > RAIL_HAL_ACK_TX_WATCHDOG_US) {
+        g_pending_tx_aborts_to_ignore = 0u;
+        if (rail_hal_stop_tx_split_locked()) {
+            rail_hal_note_stopped_active_tx_locked();
+        }
         g_ack_tx_in_flight = false;
-        g_ignore_next_tx_abort = false;
     }
     if (g_host_tx_in_flight
         && g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT
         && now > g_host_tx_deadline_us) {
-        RAIL_Status_t stop_st = RAIL_StopTx(
-            g_rail_handle, RAIL_STOP_MODE_ACTIVE | RAIL_STOP_MODE_PENDING
-        );
-        g_ignore_next_tx_abort = (stop_st == RAIL_STATUS_NO_ERROR);
+        g_pending_tx_aborts_to_ignore = 0u;
+        if (rail_hal_stop_tx_split_locked()) {
+            rail_hal_note_stopped_active_tx_locked();
+        }
         g_host_tx_in_flight = false;
         g_tx_poll_state = RAIL_HAL_TX_COMPLETE_FAULT;
     }
@@ -1199,6 +1415,58 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
     RAIL_RadioState_t rstate = (g_rail_handle != NULL)
         ? RAIL_GetRadioState(g_rail_handle)
         : RAIL_RF_STATE_INACTIVE;
+    if (g_rail_handle != NULL
+        && g_pending_rx_fifo_reset
+        && !g_ack_tx_in_flight
+        && !g_host_tx_in_flight
+        && (rstate & RAIL_RF_STATE_TX) == 0u) {
+        RAIL_Idle(g_rail_handle, RAIL_IDLE_ABORT, true);
+        RAIL_ResetFifo(g_rail_handle, false, true);
+        g_pending_rx_fifo_reset = false;
+        bool was_rx = g_rx_in_progress;
+        g_rx_in_progress = false;
+        g_bcmatch_fired = false;
+        g_bcmatch_stage = 0u;
+        if (was_rx) {
+            g_rx_watchdog_abort_pending = true;
+        }
+        if (RAIL_StartRx(g_rail_handle, g_active_channel, NULL)
+            == RAIL_STATUS_NO_ERROR) {
+            g_pending_rx_channel_sync = false;
+        } else {
+            g_pending_rx_channel_sync = true;
+        }
+        rstate = RAIL_GetRadioState(g_rail_handle);
+    }
+    if (g_rail_handle != NULL
+        && !g_ack_tx_in_flight
+        && !g_host_tx_in_flight
+        && !g_rx_in_progress
+        && (rstate & RAIL_RF_STATE_TX) == 0u) {
+        if (g_pending_tx_power_sync) {
+            if (!g_has_requested_tx_power) {
+                g_pending_tx_power_sync = false;
+            } else {
+                int8_t clamped = rail_hal_clamp_tx_power_dbm(
+                    g_active_channel, g_requested_tx_power_dbm);
+                if (clamped == g_active_tx_power_dbm) {
+                    g_pending_tx_power_sync = false;
+                } else if (RAIL_SetTxPowerDbm(
+                               g_rail_handle,
+                               (RAIL_TxPower_t)((int16_t)clamped * 10))
+                           == RAIL_STATUS_NO_ERROR) {
+                    g_active_tx_power_dbm = clamped;
+                    g_pending_tx_power_sync = false;
+                }
+            }
+        }
+        if (g_pending_rx_channel_sync) {
+            if (RAIL_StartRx(g_rail_handle, g_active_channel, NULL)
+                == RAIL_STATUS_NO_ERROR) {
+                g_pending_rx_channel_sync = false;
+            }
+        }
+    }
     /* Found on real ZBT-2 hardware (2026-12-05): Never run RAIL_Calibrate mid-RX or
      * while awaiting an ACK (allow_cal == false), and explicitly idle the radio
      * before calibrating so RAIL_Calibrate succeeds cleanly. */
@@ -1220,11 +1488,32 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
 
     if (run_cal) {
         uint32_t start_us = RAIL_GetTime();
-        bool reached_idle = (RAIL_GetRadioState(g_rail_handle) == RAIL_RF_STATE_IDLE);
-        while (!reached_idle && (uint32_t)(RAIL_GetTime() - start_us) < RAIL_HAL_CAL_IDLE_TIMEOUT_US) {
+        bool cal_preempted = g_rx_in_progress || g_ack_tx_in_flight || g_host_tx_in_flight;
+        bool reached_idle = !cal_preempted
+            && (RAIL_GetRadioState(g_rail_handle) == RAIL_RF_STATE_IDLE);
+        while (!reached_idle
+               && !cal_preempted
+               && (uint32_t)(RAIL_GetTime() - start_us) < RAIL_HAL_CAL_IDLE_TIMEOUT_US) {
+            if (g_rx_in_progress || g_ack_tx_in_flight || g_host_tx_in_flight) {
+                cal_preempted = true;
+                break;
+            }
             reached_idle = (RAIL_GetRadioState(g_rail_handle) == RAIL_RF_STATE_IDLE);
         }
-        if (reached_idle) {
+        if (cal_preempted) {
+            CORE_ENTER_ATOMIC();
+            g_cal_retry_after_us = rail_hal_now_us_locked() + RAIL_HAL_CAL_RETRY_BACKOFF_US;
+            g_pending_rx_channel_sync = true;
+            if (!g_rx_in_progress
+                && !g_ack_tx_in_flight
+                && !g_host_tx_in_flight
+                && (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX) == 0u) {
+                if (RAIL_StartRx(g_rail_handle, g_active_channel, NULL) == RAIL_STATUS_NO_ERROR) {
+                    g_pending_rx_channel_sync = false;
+                }
+            }
+            CORE_EXIT_ATOMIC();
+        } else if (reached_idle) {
             RAIL_Status_t cal_st = RAIL_Calibrate(g_rail_handle, NULL, RAIL_CAL_ALL_PENDING);
             CORE_ENTER_ATOMIC();
             if (cal_st == RAIL_STATUS_NO_ERROR) {
@@ -1233,14 +1522,31 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
             } else {
                 g_cal_retry_after_us = rail_hal_now_us_locked() + RAIL_HAL_CAL_RETRY_BACKOFF_US;
             }
+            if (!g_rx_in_progress && !g_ack_tx_in_flight && !g_host_tx_in_flight) {
+                if (RAIL_StartRx(g_rail_handle, g_active_channel, NULL) != RAIL_STATUS_NO_ERROR) {
+                    g_pending_rx_channel_sync = true;
+                } else {
+                    g_pending_rx_channel_sync = false;
+                }
+            } else {
+                g_pending_rx_channel_sync = true;
+            }
             CORE_EXIT_ATOMIC();
         } else {
-            RAIL_Idle(g_rail_handle, RAIL_IDLE_ABORT, true);
             CORE_ENTER_ATOMIC();
             g_cal_retry_after_us = rail_hal_now_us_locked() + RAIL_HAL_CAL_RETRY_BACKOFF_US;
+            if (!g_rx_in_progress && !g_ack_tx_in_flight && !g_host_tx_in_flight) {
+                RAIL_Idle(g_rail_handle, RAIL_IDLE_ABORT, true);
+                if (RAIL_StartRx(g_rail_handle, g_active_channel, NULL) != RAIL_STATUS_NO_ERROR) {
+                    g_pending_rx_channel_sync = true;
+                } else {
+                    g_pending_rx_channel_sync = false;
+                }
+            } else {
+                g_pending_rx_channel_sync = true;
+            }
             CORE_EXIT_ATOMIC();
         }
-        (void)RAIL_StartRx(g_rail_handle, g_active_channel, NULL);
     }
     return st;
 #else

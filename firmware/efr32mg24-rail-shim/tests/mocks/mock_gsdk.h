@@ -225,6 +225,7 @@ typedef struct {
     RAIL_PacketTimeStamp_t timeReceived;
     int8_t rssi;
     uint8_t lqi;
+    uint16_t channel;
 } RAIL_RxPacketDetails_t;
 
 /* ---- sli_protocol_crypto.h / sl_status.h ---- */

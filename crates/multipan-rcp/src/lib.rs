@@ -28,9 +28,10 @@ pub use arbiter::{
 pub use hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US, MAX_ACK_GEN_BUDGET_US};
 pub use rcp::{
     encode_reset_status_frame, next_mac_key_id, prev_mac_key_id, resolve_tx_delay_time_us,
-    MultipanRcp, PanConfig, PendingAckPlan, PreparedStreamRawTx, RcpTelemetry, RxOutcome,
-    SpinelDispatchOutcome, SpinelPacket, TxPollOutcome, CSL_DEFAULT_SAMPLE_WINDOW_US,
-    DEFAULT_ACK_TIMEOUT_US, MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN, NCP_VERSION_STRING,
+    MicroHopState, MultipanRcp, PanConfig, PendingAckPlan, PreparedStreamRawTx, RcpTelemetry,
+    RxOutcome, SpinelDispatchOutcome, SpinelPacket, TxPollOutcome, CSL_DEFAULT_SAMPLE_WINDOW_US,
+    DEFAULT_ACK_TIMEOUT_US, MAX_ACK_LEN, MAX_SPINEL_PACKET_LEN, MICRO_HOP_COOLDOWN_US,
+    MICRO_HOP_DWELL_US, MICRO_HOP_LISTEN_US, MICRO_HOP_MAX_TOTAL_US, NCP_VERSION_STRING,
     PHY_CHANNELS_24GHZ, RCP_API_VERSION, RCP_MIN_HOST_API_VERSION, RCP_RADIO_CAPS,
     SPINEL_CAP_802_15_4_2450MHZ_OQPSK, SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW,
     SPINEL_CAP_RCP_API_VERSION, SPINEL_CAP_RCP_MIN_HOST_API_VERSION,
@@ -6567,8 +6568,26 @@ mod tests {
             z.enabled = true;
         }
 
-        // Thread starts a TX expecting an ACK; active_tx_iid is Thread until t = 50_000.
-        rcp.arbiter_mut().mark_tx_started(Iid::Thread, 50_000);
+        // Thread dispatches a 2015 AckReq=1 TX (seq=0x13); active_tx_iid is Thread during ACK wait.
+        rcp.hal_mut().now_us = 9_900;
+        let tx_2015_frame = [
+            0x61u8, 0xA8, 0x13, 0x8F, 0xB1, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00,
+        ];
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            8,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &tx_2015_frame,
+        ))
+        .unwrap();
+        assert_eq!(
+            rcp.poll_tx(),
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 8,
+            }
+        );
         assert_eq!(rcp.arbiter().active_tx_iid_at(10_000), Some(Iid::Thread));
 
         // A third-party / sibling-PAN Enh-Ack addressed to Zigbee (0xCAFE, 0x0000) arrives.
@@ -7729,10 +7748,39 @@ mod tests {
             assert_eq!(rcp.hal().channel, 15);
         }
 
-        // 2. Sibling-active channel mismatch (ch 20 != 15 while Zigbee enabled+phy_enabled)
-        // rejected with 3-byte TX-done SPINEL_STATUS_CCA_FAILURE.
-        let resp = send_tx(&mut rcp, 2, 20).expect("sibling-active mismatch must reply");
-        let dec = decode_spinel_frame(resp.as_bytes()).unwrap();
+        // 2. Sibling-active channel mismatch (ch 20 != 15 while Zigbee enabled+phy_enabled):
+        // 1st off-channel StreamRaw triggers an opportunistic micro-hop onto ch 20 while
+        // preserving home channel 15; a 2nd off-channel StreamRaw inside the active hop /
+        // cooldown window returns 3-byte TX-done SPINEL_STATUS_CCA_FAILURE.
+        let resp1 = send_tx(&mut rcp, 2, 20);
+        assert!(
+            resp1.is_none(),
+            "first eligible off-channel StreamRaw must trigger micro-hop"
+        );
+        assert_eq!(rcp.channel(), 15);
+        assert_eq!(rcp.hal().channel, 20);
+        assert!(rcp.micro_hop_state().active);
+        let mut tx_done_buf = [0u8; MAX_SPINEL_PACKET_LEN];
+        let (out1, len1) = rcp.poll_tx_with_spinel(&mut tx_done_buf);
+        assert!(matches!(
+            out1,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Thread,
+                tid: 2
+            }
+        ));
+        assert!(len1.is_some());
+
+        // Snap back after MICRO_HOP_DWELL_US, then verify 2nd off-channel TX inside cooldown
+        // returns 3-byte [SPINEL_STATUS_CCA_FAILURE, 0, 0] without retuning HAL.
+        rcp.hal_mut().now_us += MICRO_HOP_DWELL_US;
+        let _ = rcp.poll_tx_with_spinel(&mut tx_done_buf);
+        assert!(!rcp.micro_hop_state().active);
+        assert_eq!(rcp.channel(), 15);
+        assert_eq!(rcp.hal().channel, 15);
+
+        let resp2 = send_tx(&mut rcp, 4, 20).expect("cooldown off-channel mismatch must reply");
+        let dec = decode_spinel_frame(resp2.as_bytes()).unwrap();
         assert_eq!(dec.prop, Some(SpinelProp::LastStatus));
         assert_eq!(dec.payload, &[SPINEL_STATUS_CCA_FAILURE, 0, 0]);
         assert_eq!(rcp.channel(), 15);

@@ -105,6 +105,8 @@ pub struct TxRequest {
     pub tx_key_id: u8,
     /// Spinel Transaction ID (TID) for reporting TX status back to the host.
     pub tid: u8,
+    /// Target IEEE 802.15.4 channel for opportunistic micro-hops (`0` = dynamic home channel).
+    pub channel: u8,
     pub frame: [u8; MAX_PSDU_LEN],
 }
 
@@ -125,6 +127,7 @@ impl TxRequest {
         header_updated: false,
         tx_key_id: 0,
         tid: 0,
+        channel: 0,
         frame: [0u8; MAX_PSDU_LEN],
     };
 
@@ -160,6 +163,7 @@ impl TxRequest {
             header_updated: false,
             tx_key_id: 0,
             tid,
+            channel: 0,
             frame,
         })
     }
@@ -235,6 +239,7 @@ impl PartialEq for TxRequest {
             && self.tx_key_id == other.tx_key_id
             && self.tx_frame_counter == other.tx_frame_counter
             && self.tid == other.tid
+            && self.channel == other.channel
             && self.frame_bytes() == other.frame_bytes()
     }
 }
@@ -361,6 +366,7 @@ impl<const N: usize> BoundedTxQueue<N> {
         header_updated: bool,
         tx_key_id: u8,
         tx_frame_counter: u32,
+        channel: u8,
     ) -> Result<(), ArbiterError> {
         if self.len >= N {
             return Err(ArbiterError::QueueFull);
@@ -383,6 +389,7 @@ impl<const N: usize> BoundedTxQueue<N> {
         slot.header_updated = header_updated;
         slot.tx_key_id = tx_key_id;
         slot.tid = tid;
+        slot.channel = channel;
         slot.frame[..raw_frame.len()].copy_from_slice(raw_frame);
         if prev_len > raw_frame.len() {
             slot.frame[raw_frame.len()..prev_len].fill(0);
@@ -418,6 +425,7 @@ impl<const N: usize> BoundedTxQueue<N> {
         header_updated: bool,
         tx_key_id: u8,
         tx_frame_counter: u32,
+        channel: u8,
     ) -> Result<(), ArbiterError> {
         self.push_back_raw(
             iid,
@@ -431,6 +439,7 @@ impl<const N: usize> BoundedTxQueue<N> {
             header_updated,
             tx_key_id,
             tx_frame_counter,
+            channel,
         )?;
         self.bubble_tail_edf();
         Ok(())
@@ -1060,7 +1069,8 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     }
 
     /// Enqueues a raw IEEE 802.15.4 frame directly into the target bounded queue slot
-    /// with explicit per-frame CSMA-CA settings, `max_frame_retries`, and security metadata.
+    /// with explicit per-frame CSMA-CA settings, `max_frame_retries`, and security metadata
+    /// on the home channel (`channel == 0`).
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_raw_with_meta_and_retries(
         &mut self,
@@ -1075,6 +1085,41 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         header_updated: bool,
         tx_key_id: u8,
         tx_frame_counter: u32,
+    ) -> Result<(), ArbiterError> {
+        self.enqueue_raw_with_meta_retries_and_channel(
+            iid,
+            priority,
+            raw_frame,
+            tx_time_us,
+            tid,
+            csma_ca_enabled,
+            max_csma_retries,
+            max_frame_retries,
+            header_updated,
+            tx_key_id,
+            tx_frame_counter,
+            0,
+        )
+    }
+
+    /// Enqueues a raw IEEE 802.15.4 frame directly into the target bounded queue slot
+    /// with explicit per-frame CSMA-CA settings, `max_frame_retries`, security metadata,
+    /// and target channel (`0` = dynamic home channel, `11..=26` = off-channel micro-hop).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_raw_with_meta_retries_and_channel(
+        &mut self,
+        iid: Iid,
+        priority: TxPriority,
+        raw_frame: &[u8],
+        tx_time_us: Option<u64>,
+        tid: u8,
+        csma_ca_enabled: bool,
+        max_csma_retries: u8,
+        max_frame_retries: u8,
+        header_updated: bool,
+        tx_key_id: u8,
+        tx_frame_counter: u32,
+        channel: u8,
     ) -> Result<(), ArbiterError> {
         if raw_frame.is_empty() {
             return Err(ArbiterError::EmptyFrame);
@@ -1100,6 +1145,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                     header_updated,
                     tx_key_id,
                     tx_frame_counter,
+                    channel,
                 )
             }
             (Iid::Thread, TxPriority::Normal) => {
@@ -1118,6 +1164,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                     header_updated,
                     tx_key_id,
                     tx_frame_counter,
+                    channel,
                 )
             }
             (Iid::Zigbee, TxPriority::High) => {
@@ -1136,6 +1183,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                     header_updated,
                     tx_key_id,
                     tx_frame_counter,
+                    channel,
                 )
             }
             (Iid::Zigbee, TxPriority::Normal) => {
@@ -1154,6 +1202,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                     header_updated,
                     tx_key_id,
                     tx_frame_counter,
+                    channel,
                 )
             }
             _ => Err(ArbiterError::UnsupportedIid),
@@ -1211,6 +1260,130 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     #[inline]
     pub fn clear_csl_windows(&mut self) {
         self.csl_window_count = 0;
+    }
+
+    /// Returns `true` if any reserved Thread CSL window overlaps `[start_us, end_us)`.
+    #[inline]
+    pub fn has_csl_window_overlapping(&self, start_us: u64, end_us: u64) -> bool {
+        if self.csl_window_count == 0 || end_us <= start_us {
+            return false;
+        }
+        for w in &self.csl_windows[..self.csl_window_count as usize] {
+            if start_us < w.end_us && end_us > w.start_us {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if any queued `thread_high` TX is either immediate (`!has_tx_time`)
+    /// or has a launch deadline (`tx_time_us - schedule_lead_us`) strictly before `end_us`.
+    #[inline]
+    pub fn has_scheduled_thread_tx_before(&self, end_us: u64) -> bool {
+        let lead = self.schedule_lead_us;
+        for i in 0..self.thread_high.len {
+            let idx = BoundedTxQueue::<QCAP>::wrap(self.thread_high.head + i);
+            let req = &self.thread_high.slots[idx];
+            match req.tx_time_us() {
+                Some(ts) => {
+                    if ts.saturating_sub(lead) < end_us {
+                        return true;
+                    }
+                }
+                None => return true,
+            }
+        }
+        false
+    }
+
+    /// Polls only `iid`'s TX queues for frames tagged with `target_channel` at `now_us`,
+    /// leaving both the sibling IID's queued frames and any home-channel frames from `iid`
+    /// untouched until the radio snaps back from an opportunistic off-channel micro-hop.
+    pub fn poll_next_for_iid(
+        &mut self,
+        iid: Iid,
+        target_channel: u8,
+        now_us: u64,
+    ) -> ArbiterDecision {
+        if now_us < self.active_ack_until_us {
+            return ArbiterDecision::Busy;
+        }
+        if let Some(active) = self.active_tx {
+            if now_us < active.until_us {
+                return ArbiterDecision::Busy;
+            }
+            self.active_tx = None;
+        }
+        self.expire_csl_windows(now_us);
+
+        let lead = self.schedule_lead_us;
+        let zb_any_pending = (self.zigbee_high.len | self.zigbee_normal.len) != 0;
+        let (high_q, norm_q) = match iid {
+            Iid::Thread => (&mut self.thread_high, &mut self.thread_normal),
+            Iid::Zigbee => (&mut self.zigbee_high, &mut self.zigbee_normal),
+            _ => return ArbiterDecision::Idle,
+        };
+        if high_q
+            .peek()
+            .is_some_and(|r| r.channel == target_channel && r.is_ready_at_with_lead(now_us, lead))
+        {
+            let req = high_q.pop_front().unwrap();
+            match iid {
+                Iid::Thread => {
+                    if zb_any_pending {
+                        self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
+                    } else {
+                        self.consecutive_thread_tx = 0;
+                    }
+                }
+                Iid::Zigbee => {
+                    self.consecutive_thread_tx = 0;
+                }
+                _ => {}
+            }
+            return ArbiterDecision::Transmit(req);
+        }
+        if norm_q
+            .peek()
+            .is_some_and(|r| r.channel == target_channel && r.is_ready_at_with_lead(now_us, lead))
+        {
+            let req = norm_q.pop_front().unwrap();
+            match iid {
+                Iid::Thread => {
+                    if zb_any_pending {
+                        self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
+                    } else {
+                        self.consecutive_thread_tx = 0;
+                    }
+                }
+                Iid::Zigbee => {
+                    self.consecutive_thread_tx = 0;
+                }
+                _ => {}
+            }
+            return ArbiterDecision::Transmit(req);
+        }
+        let high_wait = high_q
+            .peek()
+            .filter(|r| r.channel == target_channel)
+            .and_then(|r| r.ready_time_us())
+            .filter(|&ts| now_us < ts);
+        let norm_wait = norm_q
+            .peek()
+            .filter(|r| r.channel == target_channel)
+            .and_then(|r| r.ready_time_us())
+            .filter(|&ts| now_us < ts);
+        match (high_wait, norm_wait) {
+            (Some(a), Some(b)) => ArbiterDecision::ScheduledWait {
+                iid,
+                tx_time_us: if a <= b { a } else { b },
+            },
+            (Some(ts), None) | (None, Some(ts)) => ArbiterDecision::ScheduledWait {
+                iid,
+                tx_time_us: ts,
+            },
+            (None, None) => ArbiterDecision::Idle,
+        }
     }
 
     /// Marks the radio as busy executing an active TX/ACK exchange until `until_us`.
@@ -1526,10 +1699,11 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         let zb_any_ready = zb_high_ready || zb_norm_ready;
         let zb_any_pending = (self.zigbee_high.len | self.zigbee_normal.len) != 0;
 
-        let th_high_sched: Option<u64> = self
-            .thread_high
-            .peek()
-            .and_then(|r| r.tx_time_us())
+        let th_high_sched: Option<u64> = (0..self.thread_high.len)
+            .find_map(|i| {
+                let idx = BoundedTxQueue::<QCAP>::wrap(self.thread_high.head + i);
+                self.thread_high.slots[idx].tx_time_us()
+            })
             .map(|ts| ts.saturating_sub(lead));
 
         let yield_to_zigbee =
@@ -2714,5 +2888,31 @@ mod tests {
             .advance(t_load + 5 * CHANNEL_LOAD_WINDOW_US);
         assert_eq!(arb.recommended_csma(), CsmaParams::DEFAULT_802154);
         assert_eq!(arb.effective_csma_guard_us(), 2_500);
+    }
+
+    #[test]
+    fn poll_next_scans_thread_high_past_backed_off_head_for_scheduled_slot() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        let mut backed_off =
+            TxRequest::new(Iid::Thread, TxPriority::High, &[0x41u8; 10], None, 1).unwrap();
+        backed_off.backoff_until_us = 20_000;
+        arb.enqueue(backed_off).unwrap();
+        // Scheduled Thread High frame at 11_000 sits behind the backed-off immediate frame in EDF order.
+        arb.enqueue_raw(
+            Iid::Thread,
+            TxPriority::High,
+            &[0x41u8; 10],
+            Some(11_000),
+            2,
+        )
+        .unwrap();
+        // Long Zigbee frame (airtime > 2_000 us) at now=10_000 would overrun 11_000 if not guarded.
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &[0x41u8; 80], None, 3)
+            .unwrap();
+        let dec = arb.poll_next(10_000);
+        assert!(
+            !matches!(dec, ArbiterDecision::Transmit(r) if r.iid == Iid::Zigbee),
+            "Zigbee must not launch when a scheduled thread_high slot behind a backed-off head would be overrun: {dec:?}"
+        );
     }
 }

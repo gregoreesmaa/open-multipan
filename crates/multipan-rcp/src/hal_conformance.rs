@@ -14,9 +14,7 @@ use ieee802154_core::spinel::{
 };
 
 use crate::hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US};
-use crate::rcp::{
-    MultipanRcp, RxOutcome, TxPollOutcome, PHY_CHANNELS_24GHZ, SPINEL_STATUS_OK,
-};
+use crate::rcp::{MultipanRcp, RxOutcome, TxPollOutcome, PHY_CHANNELS_24GHZ, SPINEL_STATUS_OK};
 
 /// Verifies that [`RadioHal::now_us`] is monotonically non-decreasing across `samples` reads.
 pub fn assert_monotonic_clock<H: RadioHal>(hal: &H, samples: usize) {

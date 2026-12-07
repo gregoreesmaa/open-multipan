@@ -147,8 +147,11 @@ uint64_t rail_hal_get_eui64(void);
  */
 uint64_t rail_hal_now_us(void);
 
-/** Tunes the EFR32MG24 transceiver to IEEE 802.15.4 channel `channel` (11..=26). */
-void rail_hal_set_channel(uint8_t channel);
+/**
+ * Tunes the EFR32MG24 transceiver to IEEE 802.15.4 channel `channel` (11..=26).
+ * Returns true if the active channel actually changed, false if no-op or invalid.
+ */
+bool rail_hal_set_channel(uint8_t channel);
 
 /** Sets the PA transmit output power in dBm (converted to deci-dBm for RAIL). */
 void rail_hal_set_tx_power(int8_t dbm);
@@ -164,6 +167,12 @@ void rail_hal_abort_tx(void);
 
 /** Returns true while a host TX is in flight in RAIL (CSMA backoff or on-air). */
 bool rail_hal_is_host_tx_in_flight(void);
+
+/**
+ * Returns true while any radio TX (host TX, ACK TX, or RAIL hardware TX state)
+ * is active, guarding channel switches and micro-hop transitions.
+ */
+bool rail_hal_is_radio_tx_busy(void);
 
 /**
  * Returns true if a non-OK TX completion error (ChannelBusy, Fault, or Preempted)

@@ -150,12 +150,12 @@ extern "C" {
     ) -> RailHalStatus;
     fn rail_hal_get_eui64() -> u64;
     fn rail_hal_now_us() -> u64;
-    fn rail_hal_set_channel(channel: u8);
+    fn rail_hal_set_channel(channel: u8) -> bool;
     fn rail_hal_set_tx_power(dbm: i8);
     fn rail_hal_set_cca_threshold(dbm: i8);
     fn rail_hal_get_rssi_dbm() -> i8;
     fn rail_hal_abort_tx();
-    fn rail_hal_is_host_tx_in_flight() -> bool;
+    fn rail_hal_is_radio_tx_busy() -> bool;
     fn rail_hal_has_unconsumed_tx_error() -> bool;
     fn rail_hal_cca_clear() -> bool;
     fn rail_hal_transmit_immediate(frame: *const u8, len: usize) -> RailHalStatus;
@@ -243,7 +243,10 @@ impl RadioHal for Efr32RailHal {
     #[inline]
     fn set_channel(&mut self, channel: u8) {
         // SAFETY: Exclusive `&mut self` ensures single-owner radio register access.
-        unsafe { rail_hal_set_channel(channel) };
+        let changed = unsafe { rail_hal_set_channel(channel) };
+        if changed {
+            RX_IN_PROGRESS.store(false, Ordering::Release);
+        }
     }
 
     #[inline]
@@ -350,11 +353,11 @@ impl RadioHal for Efr32RailHal {
     #[inline]
     fn is_tx_in_flight(&self) -> bool {
         let latched = LAST_TX_POLL.load(Ordering::Acquire);
-        let has_latched_err = latched != RailHalTxPoll::InFlight as u8
-            && latched != RailHalTxPoll::CompleteOk as u8;
-        // SAFETY: Both C shim helpers read volatile TX state atomically.
+        let has_latched_err =
+            latched != RailHalTxPoll::InFlight as u8 && latched != RailHalTxPoll::CompleteOk as u8;
+        // SAFETY: All C shim helpers read volatile TX state atomically.
         has_latched_err
-            || unsafe { rail_hal_is_host_tx_in_flight() || rail_hal_has_unconsumed_tx_error() }
+            || unsafe { rail_hal_is_radio_tx_busy() || rail_hal_has_unconsumed_tx_error() }
     }
 }
 
@@ -812,10 +815,9 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
 
         if let Some(Ok(spinel_frame)) = result {
             // Found on real ZBT-2 hardware (2026-12-05): Split secured PROP_STREAM_RAW TX
-            // so hardware RADIOAES CCM* (`sli_ccm_zigbee`) runs OUTSIDE `PRIMASK` (`cpsid i`).
-            // `sli_radioaes_acquire()` is ISR-preemptible via `sli_radioaes_save_state` /
-            // `sli_radioaes_restore_state`, keeping IRQ blackout <5 us so 192 us SIFS
-            // Enh-Ack ISRs are never delayed by host TX encryption.
+            // so software AES-128 CCM* (`Aes128`) runs OUTSIDE `PRIMASK` (`cpsid i`),
+            // keeping IRQ blackout <5 us so 192 us SIFS Enh-Ack ISRs are never delayed
+            // and hardware RADIOAES (`sli_ccm_zigbee`) remains exclusively owned by the ISR.
             let dispatch = with_critical_section(|| {
                 if !RCP_INITIALIZED.load(Ordering::Acquire) {
                     return None;
@@ -826,7 +828,7 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
                 let out = rcp.handle_spinel_frame_split(spinel_frame).ok();
                 let ack_wait = rcp.has_pending_ack_wait();
                 HAS_PENDING_ACK_WAIT.store(ack_wait, Ordering::Release);
-                if ack_wait || rcp.arbiter().total_pending() > 0 {
+                if ack_wait || rcp.arbiter().total_pending() > 0 || rcp.micro_hop_state().active {
                     TX_POLL_NEEDED.store(true, Ordering::Release);
                 }
                 out
@@ -854,7 +856,10 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
                         };
                         let ack_wait = rcp.has_pending_ack_wait();
                         HAS_PENDING_ACK_WAIT.store(ack_wait, Ordering::Release);
-                        if ack_wait || rcp.arbiter().total_pending() > 0 {
+                        if ack_wait
+                            || rcp.arbiter().total_pending() > 0
+                            || rcp.micro_hop_state().active
+                        {
                             TX_POLL_NEEDED.store(true, Ordering::Release);
                         }
                         out
@@ -965,13 +970,16 @@ pub extern "C" fn open_multipan_rcp_tick() {
             }
             // SAFETY: `RCP_INITIALIZED` is true and PRIMASK critical section
             // serializes access to `UART_TX_RING` and `RCP_STATE` against RAIL ISRs.
+            let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
+            if rcp.micro_hop_state().active {
+                rcp.maybe_finish_micro_hop(rcp.hal().now_us());
+            }
             let tx_ring = unsafe { &*UART_TX_RING.get() };
             if tx_ring.free_space() < MAX_HDLC_ENCODED_FRAME_LEN {
                 // Defer polling until UART TX drains enough headroom for a worst-case
                 // HDLC-encoded Spinel LastStatus frame so it is never dropped.
                 return None;
             }
-            let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
             let (outcome, maybe_len) = rcp.poll_tx_with_spinel(&mut spinel_buf);
             HAS_PENDING_TX_DONE.store(false, Ordering::Release);
             let ack_wait = rcp.has_pending_ack_wait();
@@ -980,6 +988,7 @@ pub extern "C" fn open_multipan_rcp_tick() {
                 && maybe_len.is_none()
                 && rcp.arbiter().total_pending() == 0
                 && !ack_wait
+                && !rcp.micro_hop_state().active
             {
                 TX_POLL_NEEDED.store(false, Ordering::Release);
             }
@@ -1022,9 +1031,8 @@ pub unsafe extern "C" fn open_multipan_on_rx_frame_start(_ctx: *mut c_void) {
 /// # Safety
 ///
 /// `prefix` must be valid for `prefix_len` bytes for the duration of the callback.
-/// RAIL radio IRQs are non-reentrant and thread-mode callers hold PRIMASK when
-/// accessing `RCP_STATE`, so no `cpsid i` is needed here (avoiding global IRQ
-/// blackout on EUSART0 LDMA).
+/// Access to `RCP_STATE` is serialized via `with_critical_section` (nested-safe
+/// PRIMASK) across multi-priority RAIL IRQs and thread mode.
 #[no_mangle]
 #[cfg_attr(target_arch = "arm", link_section = "text_application_ram")]
 pub unsafe extern "C" fn open_multipan_on_header_prefix(
@@ -1058,9 +1066,9 @@ pub unsafe extern "C" fn open_multipan_on_header_prefix(
 /// # Safety
 ///
 /// `psdu` must be valid for `psdu_len` bytes for the duration of the callback.
-/// RAIL radio IRQs are non-reentrant and thread-mode callers hold PRIMASK when
-/// accessing `RCP_STATE` and `UART_TX_RING`, so no `cpsid i` is needed here
-/// (avoiding 50-150 us global IRQ blackout on EUSART0 LDMA).
+/// Access to `RCP_STATE` and `UART_TX_RING` is serialized via `with_critical_section`
+/// (nested-safe PRIMASK), while HDLC-Lite FCS-16 + escaping runs outside the
+/// critical section to minimize IRQ blackout on EUSART0 LDMA.
 #[no_mangle]
 #[cfg_attr(target_arch = "arm", link_section = "text_application_ram")]
 pub unsafe extern "C" fn open_multipan_on_frame_received(
@@ -1090,7 +1098,11 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
         if had_ack_wait && !now_ack_wait {
             HAS_PENDING_TX_DONE.store(true, Ordering::Release);
         }
-        if had_ack_wait || now_ack_wait || rcp.arbiter().total_pending() > 0 {
+        if had_ack_wait
+            || now_ack_wait
+            || rcp.arbiter().total_pending() > 0
+            || rcp.micro_hop_state().active
+        {
             TX_POLL_NEEDED.store(true, Ordering::Release);
         }
         rcp.hal_mut().on_rx_frame_end();
@@ -1123,8 +1135,8 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
 /// # Safety
 ///
 /// Intended to be invoked by the EFR32MG24 RAIL radio ISR registered via
-/// `rail_hal_init`. RAIL radio IRQs are non-reentrant and thread-mode callers
-/// hold PRIMASK when accessing `RCP_STATE`, so no `cpsid i` is needed here.
+/// `rail_hal_init`. Access to `RCP_STATE` is serialized via `with_critical_section`
+/// (nested-safe PRIMASK) across multi-priority RAIL IRQs and thread mode.
 #[no_mangle]
 pub unsafe extern "C" fn open_multipan_on_rx_abort(_ctx: *mut c_void) {
     RX_IN_PROGRESS.store(false, Ordering::Release);
@@ -1188,6 +1200,8 @@ mod preemption_watermark_tests {
     static RX_DROPPED_AT_WATERMARK: AtomicUsize = AtomicUsize::new(0);
     static RX_STORM_SEQ: AtomicU8 = AtomicU8::new(1);
     static LAST_ALLOW_CAL: AtomicBool = AtomicBool::new(true);
+    static MOCK_CHANNEL: AtomicU8 = AtomicU8::new(15);
+    static MOCK_RADIO_TX_BUSY: AtomicBool = AtomicBool::new(false);
 
     fn reset_mock_state() {
         MOCK_NOW_US.store(100_000, Ordering::SeqCst);
@@ -1203,6 +1217,8 @@ mod preemption_watermark_tests {
         RX_DROPPED_AT_WATERMARK.store(0, Ordering::SeqCst);
         RX_STORM_SEQ.store(1, Ordering::SeqCst);
         LAST_ALLOW_CAL.store(true, Ordering::SeqCst);
+        MOCK_CHANNEL.store(15, Ordering::SeqCst);
+        MOCK_RADIO_TX_BUSY.store(false, Ordering::SeqCst);
     }
 
     fn inject_isr_enh_ack_and_rx_storm() {
@@ -1343,7 +1359,12 @@ mod preemption_watermark_tests {
     }
 
     #[no_mangle]
-    extern "C" fn rail_hal_set_channel(_channel: u8) {}
+    extern "C" fn rail_hal_set_channel(channel: u8) -> bool {
+        if !(11..=26).contains(&channel) {
+            return false;
+        }
+        MOCK_CHANNEL.swap(channel, Ordering::AcqRel) != channel
+    }
 
     #[no_mangle]
     extern "C" fn rail_hal_set_tx_power(_dbm: i8) {}
@@ -1363,8 +1384,8 @@ mod preemption_watermark_tests {
     }
 
     #[no_mangle]
-    extern "C" fn rail_hal_is_host_tx_in_flight() -> bool {
-        false
+    extern "C" fn rail_hal_is_radio_tx_busy() -> bool {
+        MOCK_RADIO_TX_BUSY.load(Ordering::Acquire)
     }
 
     #[no_mangle]
@@ -2566,5 +2587,109 @@ mod preemption_watermark_tests {
         }
         MOCK_TX_PENDING.store(RailHalTxPoll::InFlight as u8, Ordering::Release);
         assert!(!hal.is_tx_in_flight());
+    }
+
+    #[test]
+    fn micro_hop_keeps_tx_poll_needed_armed_and_snaps_back_even_when_uart_ring_full() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_mock_state();
+        setup_thread_pan_for_tx_tests();
+
+        // Enable sibling Zigbee PAN so off-channel StreamRaw triggers an opportunistic micro-hop.
+        let zb_pan = encode_spinel_hdlc(
+            Iid::Zigbee,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &0x1A62u16.to_le_bytes(),
+        );
+        let zb_phy = encode_spinel_hdlc(
+            Iid::Zigbee,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::PhyEnabled),
+            &[1],
+        );
+        feed_hdlc(&zb_pan);
+        feed_hdlc(&zb_phy);
+        let mut cap = UartCapture::new();
+        cap.drain_all_irregular();
+
+        // Verify Efr32RailHal::is_tx_in_flight() reflects rail_hal_is_radio_tx_busy().
+        let mut hal = Efr32RailHal { _private: () };
+        assert!(!hal.is_tx_in_flight());
+        MOCK_RADIO_TX_BUSY.store(true, Ordering::Release);
+        assert!(hal.is_tx_in_flight());
+        MOCK_RADIO_TX_BUSY.store(false, Ordering::Release);
+
+        // Verify Efr32RailHal::set_channel() preserves RX_IN_PROGRESS on no-op or invalid
+        // channel, and clears RX_IN_PROGRESS only when the channel actually changes.
+        RX_IN_PROGRESS.store(true, Ordering::Release);
+        hal.set_channel(15); // same channel -> no-op
+        assert!(RX_IN_PROGRESS.load(Ordering::Acquire));
+        hal.set_channel(99); // invalid channel -> no-op
+        assert!(RX_IN_PROGRESS.load(Ordering::Acquire));
+        hal.set_channel(20); // actual change -> clears RX_IN_PROGRESS
+        assert!(!RX_IN_PROGRESS.load(Ordering::Acquire));
+        hal.set_channel(15); // restore home Ch 15
+
+        // Send off-channel Thread probe on Ch 25.
+        let psdu = build_unsecured_tx_psdu(0x88, false);
+        let meta = StreamRawTxMeta {
+            channel: 25,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let mut raw_payload = [0u8; MAX_SPINEL_PACKET_LEN];
+        let plen = encode_stream_raw_tx(&psdu, &meta, &mut raw_payload).unwrap();
+        let tx_hdlc = encode_spinel_hdlc(
+            Iid::Thread,
+            9,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::StreamRaw),
+            &raw_payload[..plen],
+        );
+        feed_hdlc(&tx_hdlc);
+        assert_eq!(MOCK_CHANNEL.load(Ordering::Acquire), 25);
+        assert!(TX_POLL_NEEDED.load(Ordering::Acquire));
+
+        // Launch + complete off-channel TX; TX_POLL_NEEDED MUST stay true and allow_cal false
+        // while the 12 ms listen dwell is still active!
+        open_multipan_rcp_tick();
+        open_multipan_rcp_tick();
+        open_multipan_rcp_tick();
+        assert_eq!(MOCK_CHANNEL.load(Ordering::Acquire), 25);
+        assert!(
+            TX_POLL_NEEDED.load(Ordering::Acquire),
+            "TX_POLL_NEEDED must stay armed while micro-hop is active"
+        );
+        assert!(
+            !LAST_ALLOW_CAL.load(Ordering::Acquire),
+            "allow_cal must stay false while off-channel"
+        );
+
+        // Saturate UART_TX_RING below MAX_HDLC_ENCODED_FRAME_LEN free space, advance clock
+        // past micro-hop deadline, and tick: snap-back MUST still run before the UART ring check!
+        with_critical_section(|| {
+            // SAFETY: Single-threaded test under TEST_LOCK.
+            let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+            let filler = [0xAAu8; 256];
+            while tx_ring.free_space() >= MAX_HDLC_ENCODED_FRAME_LEN {
+                let _ = tx_ring.push_raw_slice(&filler);
+            }
+        });
+        MOCK_NOW_US.fetch_add(25_000, Ordering::AcqRel);
+        open_multipan_rcp_tick();
+        assert_eq!(
+            MOCK_CHANNEL.load(Ordering::Acquire),
+            15,
+            "micro-hop must snap back to home Ch 15 even when UART_TX_RING is full"
+        );
     }
 }
