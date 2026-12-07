@@ -1,10 +1,10 @@
 # Home Assistant Quickstart (Connect ZBT-2 — 5-Minute Setup)
 
-This guide walks you through flashing **Open-MultiPAN** onto a **Home Assistant Connect ZBT-2** and running stock **OpenThread Border Router (OTBR)** alongside stock **Zigbee2MQTT (`adapter: zoh`)** on the same IEEE 802.15.4 channel.
+This guide walks you through flashing **Open-MultiPAN** onto a **Home Assistant Connect ZBT-2** and running stock **OpenThread Border Router (OTBR)** alongside stock **Zigbee2MQTT** (`adapter: zstack` via the onboard ESP32-S3 `zigbee-ncp`, or `adapter: zoh` Spinel passthrough) on a shared IEEE 802.15.4 home channel.
 
 > [!WARNING]
 > **Read Before Starting**
-> - **Same-channel requirement:** Your Thread network and Zigbee network **must** share the exact same 802.15.4 channel (e.g., Channel `15`). Cross-channel operation (such as Apple HomePod Ch `25` + Zigbee Ch `15`) is physically impossible on a single radio.
+> - **Same-channel steady-state requirement:** Your Thread and Zigbee PANs share one **dynamic home channel (`11..=26`)** set by whichever PAN activates first. Brief off-channel scans (`ot-ctl scan`, Zigbee `touchlink/scan`) work automatically via **bounded opportunistic micro-hopping** (`12 ms` listen / `20 ms` ceiling / `150 ms` cooldown, CSL-preemptible), but continuous cross-channel operation (such as Apple HomePod Ch `25` + Zigbee Ch `15`) is physically impossible on a single radio.
 > - **Operating envelope:** Practical real-world capacity is **~100–150+ typical Thread + Zigbee devices** on a **clean, Wi-Fi-free channel** (Ch 15/20/25 between 20 MHz Wi-Fi 1/6/11) with `StormShaper` (`virtual-rf-sim` passes 400+ normal devices on a clean 1-hop channel; `SourceMatchTable` holds 256 direct sleepy children). Capacity is much lower on Wi-Fi-congested channels or with heavy 1 Hz power-monitoring chatter — use two radios on orthogonal channels if CCA failures exceed 5%.
 > - **Unofficial firmware:** Do not open Nabu Casa support tickets while running Open-MultiPAN. You can revert to official stock firmware in `< 60 s` at any time via [REVERT_TO_STOCK.md](REVERT_TO_STOCK.md).
 
@@ -96,12 +96,21 @@ universal-silabs-flasher --device /dev/ttyACM0 flash \
        time.sleep(0.2)
    '
    ```
-2. Wait ~2 seconds for the ZBT-2 to re-enumerate as **`303a:0009`** (ESP32-S3 ROM Download Mode), then flash the single merged factory binary at offset `0x0`:
-   ```bash
-   esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
-     write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
-     0x0 zbt2_multipan_bridge_merged.bin
-   ```
+2. Wait ~2 seconds for the ZBT-2 to re-enumerate as **`303a:0009`** (ESP32-S3 ROM Download Mode), then flash:
+   - **First-time install (merged factory image at `0x0`):**
+     ```bash
+     esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
+       write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
+       0x0 zbt2_multipan_bridge_merged.bin
+     ```
+   - **In-place app upgrade for onboard `zigbee-ncp` (`-DZBT2_ZIGBEE_NCP=1`, preserves Zigbee NVS at `0x9000`):**
+     > [!CAUTION]
+     > **NEVER erase or overwrite `0x9000` (NVS)** when upgrading an existing onboard `zigbee-ncp` installation — `0x9000..0x28FFF` stores your Zigbee network keys, frame counters, and device table. Flash only the factory app binary to **`0x30000`**:
+     ```bash
+     esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
+       write_flash --flash_mode dio --flash_size 2MB --flash_freq 80m \
+       0x30000 zbt2_multipan_bridge.bin
+     ```
 3. Unplug and replug the ZBT-2 (using a **1.5–2 m shielded USB 2.0 extension cable** plugged into a **USB 2.0 black port** on Raspberry Pi 5 to avoid USB 3.0 2.4 GHz EMI). Verify two USB CDC interfaces appear:
    ```bash
    ls -l /dev/serial/by-id/*ZBT-2_Open-MultiPAN*
@@ -128,12 +137,32 @@ Start the **OTBR** add-on first and confirm your Thread mesh comes online on you
 
 ---
 
-## Step 4: Configure Zigbee2MQTT (`if02` + `adapter: zoh`)
+## Step 4: Configure Zigbee2MQTT (`if02`)
+
+Open-MultiPAN supports two Zigbee2MQTT modes on `if02`:
+
+### Option A: Onboard ESP32-S3 `zigbee-ncp` (`adapter: zstack` — Native HAOS UI Support)
+
+When running the onboard `zigbee-ncp` firmware (`-DZBT2_ZIGBEE_NCP=1` / `CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP=y`), the ESP32-S3 speaks TI Z-Stack ZNP natively on `if02`, so **`adapter: zstack` works directly in the stock HAOS Zigbee2MQTT add-on UI** with no `zoh` regex workaround:
+
+```yaml
+serial:
+  port: /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<YOUR_SERIAL>-if02
+  adapter: zstack
+  baudrate: 460800
+  rtscts: false
+
+advanced:
+  channel: 15                 # MUST match your OTBR Thread home channel
+  transmit_power: 6           # EU/ETSI: 6 dBm (+4.16 dBi dipole ~= 10 dBm EIRP); FCC/US: <= 8 dBm
+```
+
+### Option B: Spinel Passthrough (`adapter: zoh`)
 
 > [!IMPORTANT]
-> **HAOS Add-on UI Schema Gotcha:** The official Home Assistant Zigbee2MQTT add-on UI validation regex (`zstack|deconz|zigate|ezsp|ember|zboss`) currently rejects `zoh` if entered in the Supervisor add-on UI `serial` box. **Leave the add-on UI `serial` field empty** and configure `serial:` directly in `/config/zigbee2mqtt/configuration.yaml` instead. Zigbee2MQTT `2.14.4+` (`zigbee-herdsman 11.3.0+`) loads `adapter: zoh` cleanly from `configuration.yaml`.
+> **HAOS Add-on UI Schema Gotcha (`zoh` only):** The official Home Assistant Zigbee2MQTT add-on UI validation regex (`zstack|deconz|zigate|ezsp|ember|zboss`) currently rejects `zoh` if entered in the Supervisor add-on UI `serial` box. **Leave the add-on UI `serial` field empty** and configure `serial:` directly in `/config/zigbee2mqtt/configuration.yaml` instead. Zigbee2MQTT `2.14.4+` (`zigbee-herdsman 11.3.0+`) loads `adapter: zoh` cleanly from `configuration.yaml`.
 
-### 4.1 `/config/zigbee2mqtt/configuration.yaml`
+### 4.1 `/config/zigbee2mqtt/configuration.yaml` (`zoh` mode)
 
 Set `channel` to match your Thread channel (e.g., `15`), bind to `-if02`, and apply the MultiPAN concurrency/pacing settings:
 
@@ -187,8 +216,8 @@ Run through these five quick checks to confirm healthy dual-protocol operation:
    # Check RxErrFcs == 0 (or negligible) and TxErrCca < 5% of TxTotal
    ```
 3. **Zigbee2MQTT Health:**
-   - Open the Zigbee2MQTT UI → **Settings → About** and confirm coordinator type is **`ZigbeeOnHost`** on the **exact same channel** as OTBR.
-   - Check Zigbee2MQTT logs for `Zigbee2MQTT started!` (and `StormShaper extension started` if installed) with zero `Spinel` reset loops.
+   - Open the Zigbee2MQTT UI → **Settings → About** and confirm coordinator type is **`zStack3x0`** (onboard `zigbee-ncp` mode) or **`ZigbeeOnHost`** (`zoh` passthrough mode) on the **exact same home channel** as OTBR.
+   - Check Zigbee2MQTT logs for `Zigbee2MQTT started!` (and `StormShaper extension started` if installed) with zero `Spinel` / `ZNP` reset loops.
 4. **Concurrent Actuation Test:**
    - Toggle a Matter-over-Thread device and a Zigbee device back-to-back; confirm both respond promptly and `ot-ctl state` stays unchanged.
 5. **Restart Isolation Test:**

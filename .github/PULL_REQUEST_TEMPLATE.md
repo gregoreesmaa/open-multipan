@@ -7,7 +7,9 @@
 - [ ] `ieee802154-core` (`no_std`, zero alloc)
 - [ ] `multipan-rcp` (`no_std`, zero alloc)
 - [ ] `esp32s3-bridge` (`no_std`, zero alloc)
-- [ ] `zigbee-host` (`std`)
+- [ ] `zigbee-host` (`std` / ESP-IDF)
+- [ ] `zigbee-znp` (`no_std`)
+- [ ] `zigbee-ncp` (`std` / ESP-IDF)
 - [ ] `virtual-rf-sim` (`std`)
 - [ ] Docs / CI / Tooling
 

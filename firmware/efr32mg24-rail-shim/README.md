@@ -1,6 +1,6 @@
 # `efr32mg24-rail-shim` — EFR32MG24 RAIL + CRYPTOACC BSP Scaffold
 
-> **Status:** Standalone bare-metal BSP scaffold (intentionally excluded from the root `Cargo.toml` workspace so host `cargo test --workspace` stays dependency-free and fast).
+> **Status:** Production-verified bare-metal EFR32MG24 BSP (`open_multipan_zbt2.gbl`, `148,172 B`, live-verified on Connect ZBT-2 Flash #2 `2026-12-07-microhop` @ `c874015`; intentionally excluded from the root `Cargo.toml` workspace so host `cargo test --workspace` stays dependency-free and fast). Verified by **`10/10`** RAIL Rust tests and **`35/35`** C99 mock-RAIL tests (`tests/test_rail_hal_shim.c`).
 
 This directory bridges Silicon Labs' **EFR32MG24** (Cortex-M33, `thumbv8m.main-none-eabihf` — the radio MCU inside Nabu Casa's **ZBT-2**) to the pure-Rust `open-multipan` core crates:
 
@@ -21,6 +21,11 @@ Stock Silicon Labs MultiPAN firmware relies on RAIL's internal 16–32 entry har
 3. **`RAIL_EVENT_RX_PACKET_RECEIVED`** extracts the hardware `RAIL_PACKET_TIME_AT_PACKET_END` timestamp (`rx_end_us`) and calls `MultipanRcp::on_frame_received`, which verifies the trailing 2-byte FCS-16 and schedules `RadioHal::transmit_at(rx_end_us + 192, plan.ack_bytes())` via `RAIL_StartScheduledTx`.
 4. **Atomic CCA + TX:** `Efr32RailHal::transmit_with_cca` overrides the default fallback with `RAIL_StartCcaCsmaTx` / `RAIL_StartScheduledCcaCsmaTx`, eliminating software TOCTOU between CCA and TX ramp-up.
 5. **Hardware AES-128-ECB (`Efr32CryptoAccAes`):** Implements `ieee802154_core::aes_ccm::Aes128BlockCipher` over `sli_aes_crypt_ecb_radio` so Enh-Ack CCM\* authentication finishes well inside `MAX_ACK_GEN_BUDGET_US = 152` µs (leaving 40 µs for RX→TX synthesizer ramp inside the 192 µs `aTurnaroundTime` window).
+6. **RAIL Shim Hardening (`c874015`):**
+   - **Atomic channel & TX-power synchronization** across bounded opportunistic micro-hops (`12 ms` post-TX listen / `20 ms` hard ceiling / `150 ms` cooldown) and immediate home-channel snap-back.
+   - **FCC/ETSI Channel 26 `0 dBm` enforcement & restore:** Automatically clamps conducted TX power to `<= 0 dBm` on Channel 26 and restores the home-channel TX power on snap-back.
+   - **Deferred RX FIFO overflow reset:** Latches overflow flags in ISR and executes FIFO reset safely outside active ISR context.
+   - **Preempted calibration RX recovery & stuck ACK / host TX watchdogs:** Re-arms RX cleanly after preempted VCO/IR calibration and recovers deterministically if an ACK or host TX stalls.
 
 ## Integrating with Simplicity SDK / Gecko SDK
 

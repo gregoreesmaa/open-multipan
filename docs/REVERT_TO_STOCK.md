@@ -38,7 +38,7 @@ In Home Assistant, **stop** both:
 - **OpenThread Border Router**
 - **Zigbee2MQTT** (and/or **ZHA**)
 
-so no container holds `/dev/serial/by-id/*ZBT-2*` open. Identify your CDC 0 (`-if00`) port (e.g., `/dev/serial/by-id/usb-Nabu_Casa_ZBT-2_MultiPAN_<SERIAL>-if00` or `/dev/ttyACM0`).
+so no container holds `/dev/serial/by-id/*ZBT-2*` open. Identify your CDC 0 (`-if00`) port (e.g., `/dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if00` or `/dev/ttyACM0`).
 
 ### Step 2: Flash Official Stock EFR32MG24 `.gbl` Firmware
 

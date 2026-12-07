@@ -10,7 +10,7 @@ Open-MultiPAN is a clean-room `#![no_std]` Rust architecture and virtual-RF simu
 - **Per-sender monotonic anti-replay & NV persistence** rejecting stale frame counters and `u32::MAX` counter exhaustion, with non-volatile `incoming_frame_counters` export/restore across coordinator restarts (`ieee802154-core`, `zigbee-host`)
 - **Cross-IID reset and state isolation** across the split dual-core CDC bridge (`UsbCoreHalf`/`RadioCoreHalf`) and RCP (`esp32s3-bridge`, `multipan-rcp`)
 
-> **Remaining hardware & integration scope:** Binding `RadioHal` to physical silicon (ESP32-H2 / nRF54L15 / EFR32MG24) with dedicated hardware AES-ECB peripherals, running production `zigbee-herdsman` (`adapter: zoh`) / `zigpy-ziggurat` on CDC 1 alongside `otbr-agent` on CDC 0 over physical hardware, and live COTS RF soak-testing remain ahead before production deployment.
+> **Hardware & integration status (`c874015`):** EFR32MG24 silicon (`open_multipan_zbt2.gbl`, `148,172 B`, direct-MMIO `RADIOAES` via `sli_aes_crypt_ecb_radio`) and ESP32-S3 (`zbt2_multipan_bridge.bin`, `597,856 B`, onboard `zigbee-ncp` `adapter: zstack` and Spinel `adapter: zoh` modes) are live-verified on Connect ZBT-2 hardware alongside stock HA OTBR `3.5.0` and Zigbee2MQTT `2.14.4`. Extended 48-hour COTS RF soak, oscilloscope sign-off, and optional non-EFR32 `RadioHal` ports (ESP32-H2 / nRF54L15) remain ahead.
 
 ## Cryptographic Side-Channel Note
 

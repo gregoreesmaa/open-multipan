@@ -3,11 +3,13 @@
 ESP-IDF firmware for the Nabu Casa **Home Assistant Connect ZBT-2** ESP32-S3 USB bridge that exposes **two independent USB CDC-ACM serial ports** multiplexed over the single MG24 Multi-IID Spinel RCP UART:
 
 - **CDC 0 (`TINYUSB_CDC_ACM_0`) — Thread (Spinel IID 0)**: Connects directly to stock `otbr-agent` (no `cpcd`, no `multipan` add-on required). Also owns the unbrickable `150 -> 300 -> 1200` magic command mode and MG24 XMODEM-CRC Gecko Bootloader pass-through.
-- **CDC 1 (`TINYUSB_CDC_ACM_1`) — Zigbee (Spinel IID 1)**: Connects directly to stock `zigbee-herdsman` (`zoh` / Spinel). Isolated from Thread:
-  - Every host->RCP frame on CDC 1 is stamped with IID 1 (`bits 5..4`).
-  - Any Zigbee `CMD_RESET` (`0x01`) is normalized to `RESET_STACK` (`0x02`) so Zigbee can never trigger a chip-wide hardware reset of Thread.
-  - On CDC 1 DTR falling edge (Zigbee host disconnect/crash), the bridge automatically injects an IID 1 `CMD_RESET(RESET_STACK)` frame to cleanly reset only the Zigbee stack.
-  - Every RCP->host frame is routed by IID (`0` -> CDC 0, `1` -> CDC 1, unknown `2`/`3` dropped) with its IID bits stripped back to `0` so each stock host daemon sees a standard IID 0 Spinel stream.
+- **CDC 1 (`TINYUSB_CDC_ACM_1`) — Zigbee (Spinel IID 1 or Onboard `zigbee-ncp` ZNP)**:
+  - **Onboard Zigbee 3.0 NCP mode (`-DZBT2_ZIGBEE_NCP=1` / `CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP=y`):** Runs `zigbee-ncp` + `zigbee-znp` + `zigbee-host` (`@ c2b76f7`: Two-Gear 9 s BTT `StormShaper`, Touchlink per-frame channel metadata, Green Power, direct SED restore/hardening, cold-boot/failover `MTORR`, 30× NOR flash wear reduction) onboard the ESP32-S3, exposing standard TI Z-Stack ZNP over CDC 1 for stock Zigbee2MQTT (`adapter: zstack`) with NVS persistence at `0x9000` (`128 KB`). Verified `zbt2_multipan_bridge.bin` = **`597,856 B`** (69% app partition free, **`280,352 B`** DIRAM free).
+  - **Spinel passthrough mode (default):** Connects directly to stock `zigbee-herdsman` (`adapter: zoh` / Spinel). Isolated from Thread:
+    - Every host->RCP frame on CDC 1 is stamped with IID 1 (`bits 5..4`).
+    - Any Zigbee `CMD_RESET` (`0x01`) is normalized to `RESET_STACK` (`0x02`) so Zigbee can never trigger a chip-wide hardware reset of Thread.
+    - On CDC 1 DTR falling edge (Zigbee host disconnect/crash), the bridge automatically injects an IID 1 `CMD_RESET(RESET_STACK)` frame to cleanly reset only the Zigbee stack.
+    - Every RCP->host frame is routed by IID (`0` -> CDC 0, `1` -> CDC 1, unknown `2`/`3` dropped) with its IID bits stripped back to `0` so each stock host daemon sees a standard IID 0 Spinel stream.
 
 ## Preserved ZBT-2 Hardware Configuration
 
@@ -17,7 +19,7 @@ Derived directly from Nabu Casa's `zwave-esp-bridge` (`puddly/zbt2-final`):
 |---|---|
 | MCU | ESP32-S3 @ 240 MHz (QIO flash, FreeRTOS 1000 Hz) |
 | USB VID:PID | `0x303A:0x831A` (`bcdDevice = 0x0101`) |
-| USB Strings | Manufacturer `"Nabu Casa"`, Product `"ZBT-2 MultiPAN"` |
+| USB Strings | Manufacturer `"Open-MultiPAN"`, Product `"ZBT-2 Open-MultiPAN"` |
 | UART | `UART_NUM_1`, `TXD = GPIO14`, `RXD = GPIO13`, `460800` 8N1 (switches to `115200` on `bz`) |
 | MG24 RESET | `GPIO4` (open-drain output, initialized high `1`) |
 | MG24 BTL | `GPIO10` (output with pull-up, initialized high `1`) |
@@ -45,9 +47,24 @@ cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 -Imain \
 ./test_spinel_iid_mux
 ```
 
-### ESP32-S3 Firmware Build (ESP-IDF >= 5.2)
+### ESP32-S3 Firmware Build (ESP-IDF v5.4.1)
 
 ```sh
+# Spinel passthrough mode (adapter: zoh):
 idf.py set-target esp32s3
 idf.py build
+
+# Onboard Zigbee 3.0 NCP mode (adapter: zstack; requires prebuilt/libzigbee_ncp.a):
+idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" set-target esp32s3
+idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" build
+```
+
+### NVS-Preserving Flashing (Onboard `zigbee-ncp` Mode)
+
+`partitions_ncp.csv` places the `128 KB` Zigbee NVS partition at **`0x9000`** and the factory app at **`0x30000`**. When updating firmware on an existing onboard `zigbee-ncp` device, **never erase `0x9000` NVS** — flash only the app binary at `0x30000`:
+
+```sh
+esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
+  write_flash --flash_mode dio --flash_size 2MB --flash_freq 80m \
+  0x30000 build/zbt2_multipan_bridge.bin
 ```

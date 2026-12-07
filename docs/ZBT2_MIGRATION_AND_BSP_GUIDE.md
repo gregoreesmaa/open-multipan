@@ -49,7 +49,8 @@ IEEE 802.15.4 mandates `A_TURNAROUND_TIME_US = 192 us` (`MAX_ACK_GEN_BUDGET_US =
 2. In the high-priority radio ISR (NVIC priority `1`, preempting LDMA/EUSART at priority `4`), peek the header prefix and call `MultipanRcp::on_header_prefix(...)`. This performs O(1) `SourceMatchTable` FPB lookup and pre-builds + encrypts the full Enh-Ack (including CSL Phase IE) into `PendingAckPlan` while the rest of the RX payload is still arriving over the air.
 3. **Hardware AES acceleration (single-shot DMA `RADIOAES` CCM\* via `sli_ccm_zigbee` / `sli_aes_crypt_ecb_radio`):** On EFR32MG24 (78 MHz Cortex-M33), RustCrypto's `#![no_std]` `Aes128Enc` already fits inside `152 us` for a 48-byte Enh-Ack, and binding the on-chip DMA `RADIOAES` peripheral directly (zero `sl_se_` Secure Engine mailbox latency/overhead, with `SL_RAIL_UTIL_PA_VOLTAGE_MV = 3300` for the PA) cuts Enh-Ack CCM\* encryption to `< 10 us` and frees ISR margin for back-to-back SED polls.
 4. On `RAIL_EVENT_RX_PACKET_RECEIVED`, verify CRC/FCS and immediately call `MultipanRcp::on_frame_received(...)`, which submits `PendingAckPlan` via `transmit_at(rx_end_us + 192, ...)`.
-5. Run the `multipan-rcp` HAL conformance suite (`crates/multipan-rcp/src/hal_conformance.rs`) against the hardware shim before enabling live traffic.
+5. **RAIL Shim Hardening (`c874015`, 35/35 C99 + 10/10 Rust tests):** Enforces atomic channel & TX-power synchronization across micro-hops, automatic FCC/ETSI Channel 26 `0 dBm` enforcement and home-channel power restore, deferred RX FIFO overflow reset (never resetting inside an active ISR), preempted calibration RX recovery, and stuck ACK / host TX watchdogs.
+6. Run the `multipan-rcp` HAL conformance suite (`crates/multipan-rcp/src/hal_conformance.rs`) against the hardware shim before enabling live traffic.
 
 ### 2.3 Gecko Bootloader `0x08006000+` & `.gbl` Flash Safety
 
@@ -101,24 +102,41 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
    - Multiplexes both host ports over HDLC-Lite Multi-IID Spinel onto `UART1` (`GPIO14` TX / `GPIO13` RX, **`460,800 bps`** internal PCB baud, 8N1, `FLOW_CTRL_NONE` / `UART_HW_FLOWCTRL_DISABLE`, matching stock ZBT-2 pinout — see [`ZBT2_HARDWARE_REFERENCE.md`](ZBT2_HARDWARE_REFERENCE.md)). The EFR32MG24 EUSART0 has a 16-byte RX FIFO without hardware RTS/CTS, which requires **`<= 460,800 bps`** so the `347 us` FIFO fill time (`16 B × 10 bits / 460,800 bps`) remains safely above `~150 us` RAIL ISR latency and prevents RX FIFO overruns during concurrent 802.15.4 Enh-Ack interrupts. Host USB CDC baud is also **`460800`**.
    - **Dual-Core Low-Latency Pipeline:** Core 0 services `UART1`/Spinel (`UART_TX_BUF_SIZE=512`, `rx_full=32`, `rx_tout=2`, `UART_ISR_IN_IRAM`) while Core 1 services TinyUSB (`CFG_TUD_CDC_TX_EPSIZE=512`), eliminating ~44 ms UART TX bufferbloat.
    - **Stack-Isolated Crash Recovery (`bridge_ctrl_fsm.c`):** Watches CDC control-line `DTR`/`RTS` transitions so a disconnect of the Zigbee host (`IID 1`) injects `SPINEL_CMD_RESET` (`SPINEL_RESET_STACK = 0x02`) for `IID 1` only, leaving Thread (`IID 0`) uninterrupted. On MG24 reset/crash, the bridge proactively injects dual-IID `LAST_STATUS(RESET_*)` for `< 50 ms` recovery (vs. 10–30 s host timeouts).
+   - **Onboard Zigbee 3.0 NCP Mode (`-DZBT2_ZIGBEE_NCP=1` / `sdkconfig.ncp.defaults`):** Links `libzigbee_ncp.a` (`zigbee-ncp` + `zigbee-znp` + `zigbee-host` @ `c2b76f7`) onto Core 1 so CDC 1 (`if02`) exposes standard TI Z-Stack ZNP to stock Zigbee2MQTT (`adapter: zstack`), with `partitions_ncp.csv` (`nvs` at `0x9000` / `128 KB`, `factory` app at `0x30000` / `1.81 MB`; `zbt2_multipan_bridge.bin` = `597,856 B`, 69% app partition free, `280,352 B` DIRAM free) and 30× NOR flash wear reduction.
 2. **Build (`espressif/idf:v5.4.1`):**
    ```bash
+   # Spinel passthrough mode (adapter: zoh):
    docker run --rm \
      -v "$PWD:/workspace" \
      -w /workspace/firmware/zbt2-stock-multipan/esp32s3 \
      espressif/idf:v5.4.1 \
      bash -euo pipefail -c 'idf.py set-target esp32s3 && idf.py build'
+
+   # Onboard Zigbee 3.0 NCP mode (adapter: zstack; requires prebuilt/libzigbee_ncp.a):
+   docker run --rm \
+     -v "$PWD:/workspace" \
+     -w /workspace/firmware/zbt2-stock-multipan/esp32s3 \
+     espressif/idf:v5.4.1 \
+     bash -euo pipefail -c 'idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" set-target esp32s3 && idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" build'
    ```
    Output artifact: `firmware/zbt2-stock-multipan/esp32s3/build/zbt2_multipan_bridge.bin` (plus `build/bootloader/bootloader.bin` and `build/partition_table/partition-table.bin`).
 3. **Flash via `esptool.py` (ESP32-S3 ROM Download Bootloader):**
-   ```bash
-   cd firmware/zbt2-stock-multipan/esp32s3
-   esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
-     write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
-     0x0 build/bootloader/bootloader.bin \
-     0x8000 build/partition_table/partition-table.bin \
-     0x10000 build/zbt2_multipan_bridge.bin
-   ```
+   - **Onboard `zigbee-ncp` NVS-preserving app upgrade (NEVER erase `0x9000` NVS!):**
+     ```bash
+     cd firmware/zbt2-stock-multipan/esp32s3
+     esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
+       write_flash --flash_mode dio --flash_size 2MB --flash_freq 80m \
+       0x30000 build/zbt2_multipan_bridge.bin
+     ```
+   - **Full initial passthrough flash (bootloader + partition table + app):**
+     ```bash
+     cd firmware/zbt2-stock-multipan/esp32s3
+     esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
+       write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
+       0x0 build/bootloader/bootloader.bin \
+       0x8000 build/partition_table/partition-table.bin \
+       0x10000 build/zbt2_multipan_bridge.bin
+     ```
 4. **Unbrickable `150 -> 300 -> 1200` Magic Baudrate Recovery (`cmd_mode_parser.c`):**
    - Opening CDC 0 with baudrate sequence **`150 -> 300 -> 1200`** within `5 s` enters command mode without opening the enclosure (at the `460,800 bps` internal UART link; `460800` boot-exit also continues working unchanged):
      - Send `bz` -> holds MG24 `PA06` (`ESP GPIO10`) `LOW` and pulses `RESETn` (`ESP GPIO4`) to drop the EFR32MG24 into XMODEM Gecko Bootloader (`115,200 bps`) for `.gbl` flashing or rollback.
@@ -132,23 +150,24 @@ On Home Assistant OS (and standard Linux), install the mandatory [`udev/70-open-
 
 - **OpenThread Border Router (OTBR) Add-on — CDC 0 (`IID 0`):**
   ```yaml
-  device: /dev/serial/by-id/usb-Nabu_Casa_ZBT-2_MultiPAN_<SERIAL>-if00
+  device: /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if00
   baudrate: "460800"
   flow_control: false
   ```
-- **Zigbee2MQTT (`zoh`) — CDC 1 (`IID 1`, `configuration.yaml`):**
+- **Zigbee2MQTT — CDC 1 (`if02`, `configuration.yaml`):**
+  - Use **`adapter: zstack`** for onboard ESP32-S3 `zigbee-ncp` (`-DZBT2_ZIGBEE_NCP=1`, works directly in the HAOS Z2M add-on UI), or **`adapter: zoh`** for Spinel passthrough:
   ```yaml
   serial:
-    port: /dev/serial/by-id/usb-Nabu_Casa_ZBT-2_MultiPAN_<SERIAL>-if02
-    adapter: zoh
+    port: /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if02
+    adapter: zstack # or zoh (Spinel passthrough)
     baudrate: 460800
     rtscts: false
   advanced:
     channel: 15
     adapter_concurrent: 2
     adapter_delay: 25
-    transmit_power: 10
-    enable_external_js: true  # Required to load extensions/z2m-storm-shaper/storm_shaper.mjs
+    transmit_power: 6
+    enable_external_js: true  # Optional: required only to load extensions/z2m-storm-shaper/storm_shaper.mjs
   ```
   - **MultiPAN stability tuning (`adapter_concurrent: 2`, `adapter_delay: 25`):** Bounding Zigbee2MQTT to `2` concurrent adapter transactions with a `25 ms` inter-command pacing delay prevents Zigbee command bursts from saturating the shared single-radio TDM channel and `460,800 bps` Spinel UART, preserving deterministic Thread CSL/Enh-Ack timing.
   - *(HAOS add-on note: the official `45df7312_zigbee2mqtt` Supervisor add-on UI schema regex currently lists `zstack|deconz|zigate|ezsp|ember|zboss` and rejects `zoh` in the add-on UI `serial.adapter` field; configure `serial.adapter: zoh` directly in `/config/zigbee2mqtt/configuration.yaml` instead and leave the add-on UI `serial` override empty — Zigbee2MQTT 2.14.4+ / `zigbee-herdsman 11.3.0+` loads `zoh` cleanly from `configuration.yaml`.)*
@@ -160,7 +179,7 @@ Live silicon bring-up on a production ZBT-2 surfaced six hardware/ecosystem deta
 
 1. **HA OTBR 3.5.0 `DTR=0` Host-Ready Gate:** HA's OTBR 3.5.0 add-on (`otbr-agent` / `serialx`) explicitly clears `DTR=0, RTS=0` before sending Spinel `CMD_RESET`. Gating outbound USB TX on `tud_cdc_n_connected()` (`DTR == 1`) stalled OTBR boot; gating on `tud_cdc_n_ready()` (suppressing CDC 1 only during `in_boot`) fixed it immediately.
 2. **ESP32-S3 USB-OTG ROM Download PID (`303a:0009`):** Unlike ESP32-S3 USB-Serial/JTAG (`303a:1001`), ZBT-2's USB-OTG port re-enumerates as **`303a:0009`** (8 MB flash) when `RTC_CNTL_FORCE_DOWNLOAD_BOOT` is triggered via `150 -> 300 -> 1200` + `'be'`.
-3. **`NCP_VERSION` Semicolon Format for `aiospinel`:** Home Assistant's `aiospinel` / `universal-silabs-flasher` probes parse `SPINEL_PROP_NCP_VERSION` via `version.split(";", 1)`. Formatting as `OPENTHREAD/0.1.0-open-multipan; EFR32MG24; 2026-12-05` restores 100% compatibility across `otbr-agent`, `zoh`, and `universal-silabs-flasher`.
+3. **`NCP_VERSION` Semicolon Format for `aiospinel`:** Home Assistant's `aiospinel` / `universal-silabs-flasher` probes parse `SPINEL_PROP_NCP_VERSION` via `version.split(";", 1)`. Formatting as `OPENTHREAD/0.1.0-open-multipan; EFR32MG24; 2026-12-07-microhop` restores 100% compatibility across `otbr-agent`, `zoh`, and `universal-silabs-flasher`.
 4. **`RAIL_GetRxIncomingPacketInfo` vs. `RAIL_RX_PACKET_HANDLE_NEWEST`:** Inside the mid-frame `BCMATCH` (`RAIL_EVENT_RX_FIFO_ALMOST_FULL`) ISR, `RAIL_RX_PACKET_HANDLE_NEWEST` only resolves *completed* packets; peeking the live in-flight MAC header requires `RAIL_GetRxIncomingPacketInfo()`.
 5. **CSMA-Backoff ACK Preemption:** When an incoming frame requiring a 192 µs Imm-Ack/Enh-Ack arrives while `multipan-rcp` is waiting in a CSMA-CA backoff window, the ACK must preempt the pending backoff TX immediately (`RAIL_HAL_TX_COMPLETE_PREEMPTED` -> `RadioBusy` front-requeue) rather than dropping the ACK.
 6. **HAOS Zigbee2MQTT Add-on Schema for `zoh`:** Configure `serial.adapter: zoh` in `/config/zigbee2mqtt/configuration.yaml` (not the Supervisor add-on UI schema field, which omits `zoh` from its regex).
@@ -176,6 +195,16 @@ Live silicon bring-up on a production ZBT-2 surfaced six hardware/ecosystem deta
 | Matter `ping_node` (5× W500 + ALPSTUGA + GRILLPLATS + KAJPLATS) | **8/8 PASS** while Zigbee2MQTT active simultaneously on Ch 15 |
 | RF Frame Integrity (`RxErrFcs` / `RxErrSec`) | **0 / 0** |
 | MG24 Crash → Dual-IID Recovery Time | **`< 50 ms`** (proactive dual-IID `LAST_STATUS(RESET_*)` vs `10–30 s` stock timeout) |
+
+#### Live Production ZBT-2 Flash #2 Verification (`2026-12-07-microhop` @ `c874015`)
+
+| Metric | Live Measured Result |
+| :--- | :---: |
+| MG24 `.gbl` / ESP32-S3 `.bin` Footprint | `open_multipan_zbt2.gbl` **`148,172 B`** / `zbt2_multipan_bridge.bin` **`597,856 B`** (69% app free, `280,352 B` DIRAM free) |
+| Live Off-Channel `ot-ctl scan` (Ch 11–26) | **`4.92 s`** discovering Ch 25 Apple Thread mesh, **`0` crashes** |
+| Live Off-Channel Zigbee `touchlink/scan` (16 ch) | **`11.1 s`**, **`0` OTBR crashes**, **`160 ms`** instant Ch 15 home recovery |
+| Live `Living room` Group 4 Rapid Slider | **`696 ms`** end-to-end (Two-Gear 9 s BTT `StormShaper`) |
+| Workspace & RAIL Verification Gates | **`815/815`** Rust workspace + **`10/10`** RAIL Rust + **`35/35`** C99 RAIL tests, **`0` clippy warnings** |
 
 ---
 
@@ -240,9 +269,9 @@ python3 scripts/zbt2_canary_check.py --min-duration-s 7200 target/canary_metrics
 
 The 30-item deep audit ([`DEEP_AUDIT_30_RESOLUTIONS.md`](DEEP_AUDIT_30_RESOLUTIONS.md)) identified **12 physical, RF, and ecosystem boundaries** that cannot be solved in software alone and must be enforced operationally before deploying Open-MultiPAN on a single ZBT-2:
 
-1. **Apple HomePod Mini Ch 25 vs. HA/Zigbee Ch 15 Immutable Channel Lock (`AUDIT-01`):**
-   - A single-synthesizer EFR32MG24 cannot run Thread on Apple's Ch 25 and Zigbee on Ch 15 simultaneously. `multipan-rcp` enforces an immutable sibling-IID `PhyChan` lock that rejects `15 -> 25` transitions while Zigbee is active.
-   - **Rule:** On single-radio MultiPAN, pin OTBR to the HA Ch 15 dataset, keep BR-to-BR dataset sync and automatic Matter 1.4 Apple credential adoption disabled, and commission Thread devices strictly to Ch 15. Whenever Thread must join an Apple HomePod Mini Ch 25 fabric, use **separate physical radios** (e.g., ZBT-2 for Thread Ch 25 + dedicated coordinator/bridge for Zigbee Ch 15).
+1. **Apple HomePod Mini Ch 25 vs. HA/Zigbee Shared Home Channel (`AUDIT-01`):**
+   - A single-synthesizer EFR32MG24 cannot run steady-state Thread on Apple's Ch 25 and Zigbee on Ch 15 simultaneously. Whichever PAN activates first sets the dynamic home channel `self.channel` (`11..=26`), `PHY_CHAN_PREFERRED` advertises `[self.channel]` while a sibling IID is active, and off-channel `PhyChan` writes return non-fatal `PropValueIs(PhyChan, &[self.channel])` (preventing OTBR 3.5.0 crashes) while off-channel `PROP_STREAM_RAW` probes (`ot-ctl scan`, Zigbee Touchlink) execute bounded opportunistic micro-hops (`12 ms` listen / `20 ms` ceiling / `150 ms` cooldown, CSL-preemptible) before snapping back to `self.channel`.
+   - **Rule:** On single-radio MultiPAN, pin OTBR and Zigbee to the same steady-state home channel (e.g., Ch 15), keep BR-to-BR dataset sync and automatic Matter 1.4 Apple credential adoption disabled, and commission Thread devices strictly to the shared home channel. Whenever Thread must join an Apple HomePod Mini Ch 25 fabric while Zigbee stays on Ch 15, use **separate physical radios** (e.g., ZBT-2 for Thread Ch 25 + dedicated coordinator/bridge for Zigbee Ch 15).
 2. **SRP/mDNS Advertising Proxy Coherency & OTBR TREL (`AUDIT-02`):**
    - **Rule:** Keep OTBR TREL **disabled** unless all Border Routers are wired Ethernet on a single unified Thread mesh (never across Wi-Fi or split Ch 15 / Ch 25 meshes). Pair `StormShaper` (`extensions/z2m-storm-shaper/storm_shaper.mjs`) with Z2M reporting/polling interval caps. Monitor `ot-ctl counters mac` (`TxErrCca`, `TxErrNoAck`) and `ot-ctl srp server lease` churn during canary runs; split to a dedicated Thread-only RCP if thresholds trip.
 3. **Wi-Fi (HomePod) vs. Ethernet (OTBR) IPv6 RA/RIO/PREF64 Coexistence (`AUDIT-03`):**
