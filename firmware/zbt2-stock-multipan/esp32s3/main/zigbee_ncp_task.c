@@ -18,6 +18,7 @@
 #include "freertos/ringbuf.h"
 #include "freertos/task.h"
 
+#include "bootloader_random.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_random.h"
@@ -313,7 +314,9 @@ static esp_err_t load_or_create_tclk_seed(nvs_handle_t nvs, uint8_t seed_out[32]
         return ESP_OK;
     }
 
+    bootloader_random_enable();
     esp_fill_random(seed_out, 32U);
+    bootloader_random_disable();
     err = nvs_set_blob(nvs, ZIGBEE_NCP_NVS_TCLK_KEY, seed_out, 32U);
     if (err != ESP_OK) {
         return err;
@@ -367,6 +370,12 @@ static void zigbee_ncp_task(void *arg)
 
     while (1) {
         if (atomic_exchange_explicit(&s_host_disconnect_pending, false, memory_order_acq_rel)) {
+            size_t rx_len = 0U;
+            void *item = NULL;
+            while ((item = xRingbufferReceiveUpTo(
+                        s_znp_rx_ringbuf, &rx_len, 0, ZIGBEE_NCP_ZNP_RX_CHUNK_SIZE)) != NULL) {
+                vRingbufferReturnItem(s_znp_rx_ringbuf, item);
+            }
             zigbee_ncp_on_host_disconnect(handle);
         }
 
