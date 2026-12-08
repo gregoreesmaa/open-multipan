@@ -39,6 +39,7 @@ static const char *TAG = "ZIGBEE_NCP";
 #define ZIGBEE_NCP_TICK_PERIOD_US           ((uint64_t)ZIGBEE_NCP_TICK_PERIOD_MS * 1000ULL)
 #define ZIGBEE_NCP_MAX_DRAIN_PER_ITER       16U
 #define ZIGBEE_NCP_MAX_CONSECUTIVE_BURSTS   4U
+#define ZIGBEE_NCP_MAX_NO_YIELD_US          (100000ULL)
 #define ZIGBEE_NCP_LOG_RATE_LIMIT_US        (1000LL * 1000LL)
 
 #define ZIGBEE_NCP_ZNP_RX_RINGBUF_SIZE      4096U
@@ -366,6 +367,7 @@ static void zigbee_ncp_task(void *arg)
              (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
 
     uint64_t last_tick_us = (uint64_t)esp_timer_get_time();
+    uint64_t last_yield_us = last_tick_us;
     uint32_t consecutive_bursts = 0U;
 
     while (1) {
@@ -438,17 +440,18 @@ static void zigbee_ncp_task(void *arg)
         }
 
         /* Under sustained bursts, loop immediately up to 4 times, then sleep 1 tick
-         * so IDLE0 can run and feed the Task Watchdog Timer. */
+         * so IDLE0 can run and feed the Task Watchdog Timer. Also enforce a 100 ms
+         * ceiling without yielding under sustained sub-burst (< 16 items/iter) traffic
+         * where ulTaskNotifyTake() returns immediately without blocking. */
         if (more_pending) {
-            consecutive_bursts++;
-            if (consecutive_bursts >= ZIGBEE_NCP_MAX_CONSECUTIVE_BURSTS) {
-                consecutive_bursts = 0U;
+            if (++consecutive_bursts >= ZIGBEE_NCP_MAX_CONSECUTIVE_BURSTS) {
                 vTaskDelay(1);
+                consecutive_bursts = 0U;
+                last_yield_us = (uint64_t)esp_timer_get_time();
             }
             continue;
         }
 
-        consecutive_bursts = 0U;
         uint64_t elapsed_us = now_us - last_tick_us;
         if (elapsed_us < ZIGBEE_NCP_TICK_PERIOD_US) {
             uint64_t remain_us = ZIGBEE_NCP_TICK_PERIOD_US - elapsed_us;
@@ -457,7 +460,18 @@ static void zigbee_ncp_task(void *arg)
             if (wait_ticks == 0) {
                 wait_ticks = 1;
             }
-            (void)ulTaskNotifyTake(pdTRUE, wait_ticks);
+            uint32_t notified = ulTaskNotifyTake(pdTRUE, wait_ticks);
+            if (notified == 0U) {
+                consecutive_bursts = 0U;
+                last_yield_us = (uint64_t)esp_timer_get_time();
+            } else {
+                uint64_t after_us = (uint64_t)esp_timer_get_time();
+                if ((after_us - last_yield_us) >= ZIGBEE_NCP_MAX_NO_YIELD_US) {
+                    vTaskDelay(1);
+                    consecutive_bursts = 0U;
+                    last_yield_us = (uint64_t)esp_timer_get_time();
+                }
+            }
         }
     }
 }
