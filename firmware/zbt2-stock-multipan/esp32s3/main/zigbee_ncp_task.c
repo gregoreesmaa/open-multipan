@@ -311,8 +311,11 @@ static esp_err_t load_or_create_tclk_seed(nvs_handle_t nvs, uint8_t seed_out[32]
 {
     size_t seed_len = 32U;
     esp_err_t err = nvs_get_blob(nvs, ZIGBEE_NCP_NVS_TCLK_KEY, seed_out, &seed_len);
-    if ((err == ESP_OK) && (seed_len == 32U)) {
-        return ESP_OK;
+    if (err == ESP_OK) {
+        return (seed_len == 32U) ? ESP_OK : ESP_ERR_NVS_INVALID_LENGTH;
+    }
+    if (err != ESP_ERR_NVS_NOT_FOUND) {
+        return err;
     }
 
     bootloader_random_enable();
