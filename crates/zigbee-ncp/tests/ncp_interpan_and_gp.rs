@@ -116,7 +116,23 @@ fn form_test_network() -> ZigbeeNcp<InMemoryNvStore> {
 fn interpan_touchlink_ctl_tx_rx_and_channel_restore() {
     let mut ncp = form_test_network();
 
-    // 1. Register Inter-PAN proxy endpoint 12.
+    // 1. Register AF endpoint 12, then register Inter-PAN proxy endpoint 12.
+    let af_reg = send_znp(
+        &mut ncp,
+        &AfRegisterReq {
+            endpoint: 12,
+            app_prof_id: PROFILE_ZLL,
+            app_device_id: 0x0840,
+            app_dev_ver: 0,
+            latency_req: 0,
+            in_clusters: vec![CLUSTER_TOUCHLINK],
+            out_clusters: vec![CLUSTER_TOUCHLINK],
+        }
+        .to_frame(),
+        9_000,
+    );
+    assert_eq!(af_reg[0].payload, vec![ZnpStatus::Success.as_u8()]);
+
     let reg_rsps = send_znp(
         &mut ncp,
         &AfInterPanCtlReq {
@@ -418,7 +434,7 @@ fn green_power_stub_nwk_rx_emits_ep242_zcl_gp_notification() {
     //  sec_fc=0x00000042 LE, gpd_cmd=0x22, payload_len=0, gpp_short=0x0000 LE, gpp_distance=0xFF]
     let expected_zcl = vec![
         0x01, 0x42, 0x00, // ZCL hdr: cluster-specific C->S, tsn, GP Notification
-        0x00, 0x40, // options: AppId=0, ProxyInfoPresent (bit 14)
+        0x00, 0x50, // options: AppId=0, gpTxQueueFull (bit 12), ProxyInfoPresent (bit 14)
         0x04, 0x03, 0x02, 0x01, // gpd_id (SrcId)
         0x42, 0x00, 0x00, 0x00, // gpd_sec_fc (MAC seq_num for unsecured)
         0x22, // gpd_cmd_id (Toggle)
@@ -428,7 +444,26 @@ fn green_power_stub_nwk_rx_emits_ep242_zcl_gp_notification() {
     ];
     assert_eq!(inc.data, expected_zcl);
 
-    // 2. Extended Data GPDF (`0x8C`) Commissioning (`0xE0`) with StreamRawRxMeta (RSSI=-50, LQI=220).
+    // 2. Enable GP Proxy Commissioning Mode (14-0563-19 §A.3.3.5.3, cmd 0x02, Action=Enter)
+    // before sending Extended Data GPDF (`0x8C`) Commissioning (`0xE0`) with StreamRawRxMeta.
+    let _ = send_znp(
+        &mut ncp,
+        &AfDataRequest {
+            dst_addr: 0xFFFD,
+            dst_endpoint: ENDPOINT_GREEN_POWER,
+            src_endpoint: ENDPOINT_GREEN_POWER,
+            cluster_id: CLUSTER_GREEN_POWER,
+            trans_id: 0x70,
+            options: 0x00,
+            radius: 30,
+            data: vec![0x19, 0x01, 0x02, 0x01],
+        }
+        .to_frame(),
+        150_000,
+    );
+    let _ = ncp.drain_spinel_tx();
+
+    // Extended Data GPDF (`0x8C`) Commissioning (`0xE0`) with StreamRawRxMeta (RSSI=-50, LQI=220).
     let comm_payload = [0x02u8, 0x11];
     let gp_comm = GpFrame {
         nwk_fcf: 0x8C,
@@ -505,7 +540,23 @@ fn green_power_stub_nwk_rx_emits_ep242_zcl_gp_notification() {
 fn intra_pan_ep12_not_hijacked_after_interpan_reg() {
     let mut ncp = form_test_network();
 
-    // Register Inter-PAN endpoint 12 (typical Z2M Touchlink setup).
+    // Register AF endpoint 12, then Inter-PAN endpoint 12 (typical Z2M Touchlink setup).
+    let af_reg = send_znp(
+        &mut ncp,
+        &AfRegisterReq {
+            endpoint: 12,
+            app_prof_id: PROFILE_ZLL,
+            app_device_id: 0x0840,
+            app_dev_ver: 0,
+            latency_req: 0,
+            in_clusters: vec![CLUSTER_TOUCHLINK],
+            out_clusters: vec![CLUSTER_TOUCHLINK],
+        }
+        .to_frame(),
+        9_000,
+    );
+    assert_eq!(af_reg[0].payload, vec![ZnpStatus::Success.as_u8()]);
+
     let reg_rsps = send_znp(
         &mut ncp,
         &AfInterPanCtlReq {
@@ -667,6 +718,7 @@ fn ep242_green_power_profile_zcl_read_roundtrip() {
         profile_id: Some(PROFILE_GP),
         src_endpoint: Some(ENDPOINT_GREEN_POWER),
         aps_counter: 0x22,
+        ext_hdr: None,
     };
     let mut aps_frame = rsp_aps.encode();
     aps_frame.extend_from_slice(&read_rsp_zcl);
@@ -729,8 +781,12 @@ fn ep242_green_power_profile_zcl_read_roundtrip() {
             src_addr: ROUTER_SHORT,
             src_ep: ENDPOINT_GREEN_POWER,
             cluster_id: CLUSTER_GREEN_POWER,
-            payload: read_rsp_zcl.clone(),
+            payload: Vec::new(),
         })
+    );
+    assert_eq!(
+        ncp.host().unwrap().last_rx_zcl_payload(),
+        read_rsp_zcl.as_slice()
     );
 
     let znp_inds = decode_znp_frames(&ncp.drain_znp_tx());
@@ -878,6 +934,7 @@ fn ep242_from_ha_src_ep1_forces_gp_profile_and_src_ep242() {
         profile_id: Some(PROFILE_GP),
         src_endpoint: Some(ENDPOINT_GREEN_POWER),
         aps_counter: 0x33,
+        ext_hdr: None,
     };
     let mut aps_frame = rsp_aps.encode();
     aps_frame.extend_from_slice(&read_rsp_zcl);
@@ -950,7 +1007,23 @@ fn interpan_touchlink_ot_stream_raw_meta_carries_interpan_channel() {
     let mut ncp = form_test_network();
     ncp.set_ot_stream_raw_meta(true);
 
-    // 1. Register Inter-PAN proxy endpoint 12 and set Touchlink channel 25.
+    // 1. Register AF endpoint 12, then Inter-PAN proxy endpoint 12 and set Touchlink channel 25.
+    let af_reg = send_znp(
+        &mut ncp,
+        &AfRegisterReq {
+            endpoint: 12,
+            app_prof_id: PROFILE_ZLL,
+            app_device_id: 0x0840,
+            app_dev_ver: 0,
+            latency_req: 0,
+            in_clusters: vec![CLUSTER_TOUCHLINK],
+            out_clusters: vec![CLUSTER_TOUCHLINK],
+        }
+        .to_frame(),
+        9_000,
+    );
+    assert_eq!(af_reg[0].payload, vec![ZnpStatus::Success.as_u8()]);
+
     let reg_rsps = send_znp(
         &mut ncp,
         &AfInterPanCtlReq {

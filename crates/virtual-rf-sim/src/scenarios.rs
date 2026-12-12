@@ -1392,6 +1392,8 @@ pub fn scenario_multihop_router_relay_and_hidden_node() -> ScenarioMetrics {
         .unwrap();
         buf[..len].to_vec()
     };
+    // Open permit-join so ZigbeeHost can learn uncommissioned router/sensor bindings on the fly.
+    h.zigbee_host.permit_join(60, 0);
     {
         let router_ls_hdr = NwkHeader {
             frame_ctrl: NwkFrameControl::command_secured(),
@@ -1471,26 +1473,35 @@ pub fn scenario_multihop_router_relay_and_hidden_node() -> ScenarioMetrics {
     };
 
     // Compact frame from router_short -> must resolve router_ieee from short_to_ieee[router_short].
+    // Use distinct APS counters (2 and 3) so APS duplicate-rejection doesn't drop them as replays of counter 1.
+    let mut router_compact_aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 2, false).encode();
+    router_compact_aps.extend_from_slice(&zcl_report);
     let router_compact_aux = NwkAuxSecHeader::network_key_compact(2, router_ieee, 0);
     let router_compact_nwk = encrypt_nwk_frame(
         &compact_nwk_hdr,
         &router_compact_aux,
-        &aps_payload,
+        &router_compact_aps,
         &ZIGBEE_NWK_KEY,
     )
     .unwrap();
     let router_compact_sp = wrap_spinel(&build_mac(0x0000, router_short, 2, &router_compact_nwk));
-    assert!(matches!(
-        h.zigbee_host.handle_spinel_rx(&router_compact_sp, 31_000),
-        Ok(HostEvent::AttributeReports { src_addr, .. }) if src_addr == sensor_short
-    ));
+    let router_compact_res = h.zigbee_host.handle_spinel_rx(&router_compact_sp, 31_000);
+    assert!(
+        matches!(
+            router_compact_res,
+            Ok(HostEvent::AttributeReports { src_addr, .. }) if src_addr == sensor_short
+        ),
+        "router_compact_sp failed: {router_compact_res:?}"
+    );
 
     // Compact frame from sensor_short -> must resolve sensor_ieee (NOT router_ieee!) from short_to_ieee[sensor_short].
+    let mut sensor_compact_aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 3, false).encode();
+    sensor_compact_aps.extend_from_slice(&zcl_report);
     let sensor_compact_aux = NwkAuxSecHeader::network_key_compact(2, sensor_ieee, 0);
     let sensor_compact_nwk = encrypt_nwk_frame(
         &compact_nwk_hdr,
         &sensor_compact_aux,
-        &aps_payload,
+        &sensor_compact_aps,
         &ZIGBEE_NWK_KEY,
     )
     .unwrap();
@@ -1897,6 +1908,9 @@ pub fn scenario_coordinator_reboot_nv_frame_counter_persistence() -> ScenarioMet
     // Capture 2 live incoming encrypted NWK+APS frames from bulb 0x1002 (NWK FC=10, and APS FC=5).
     let bulb2_short = h.bulbs[1].short_addr;
     let bulb2_ext = h.bulbs[1].ext_addr;
+    // Register bulb2 as a known joined router so APS Update-Device from bulb2 is accepted.
+    h.zigbee_host
+        .import_backup_device(bulb2_short, bulb2_ext, None);
     let mut rep_aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 1, false).encode();
     rep_aps.extend_from_slice(&build_zcl_report_attributes(
         1,
@@ -1911,12 +1925,14 @@ pub fn scenario_coordinator_reboot_nv_frame_counter_persistence() -> ScenarioMet
         Ok(HostEvent::AttributeReports { src_addr, .. }) if src_addr == bulb2_short
     ));
 
+    h.zigbee_host.permit_join(60, 26_500);
     let aps_sec_cmd = build_aps_secured_update_device(2, 5, bulb2_ext);
     let captured_in_aps = build_bulb_nwk_spinel(bulb2_short, bulb2_ext, 11, 2, &aps_sec_cmd);
-    assert!(matches!(
-        h.zigbee_host.handle_spinel_rx(&captured_in_aps, 27_000),
-        Ok(HostEvent::UpdateDevice { .. })
-    ));
+    let captured_in_aps_res = h.zigbee_host.handle_spinel_rx(&captured_in_aps, 27_000);
+    assert!(
+        matches!(captured_in_aps_res, Ok(HostEvent::UpdateDevice { .. })),
+        "captured_in_aps failed: {captured_in_aps_res:?}"
+    );
 
     // Export NV persistence state before crash!
     let saved_out_nwk_fc = h.zigbee_host.nwk_frame_counter().saturating_add(1_000);
@@ -1955,6 +1971,8 @@ pub fn scenario_coordinator_reboot_nv_frame_counter_persistence() -> ScenarioMet
     restart_cfg.initial_nwk_frame_counter = saved_out_nwk_fc;
     restart_cfg.initial_aps_frame_counter = saved_out_aps_fc;
     h.zigbee_host = ZigbeeHost::new(restart_cfg);
+    h.zigbee_host
+        .import_backup_device(bulb2_short, bulb2_ext, None);
     h.zigbee_host
         .restore_incoming_frame_counters(&saved_in_nwk_fcs);
     h.zigbee_host
@@ -1999,12 +2017,15 @@ pub fn scenario_coordinator_reboot_nv_frame_counter_persistence() -> ScenarioMet
         h.zigbee_host.handle_spinel_rx(&fresh_in_nwk, 125_000),
         Ok(HostEvent::AttributeReports { src_addr, .. }) if src_addr == bulb2_short
     ));
+    h.zigbee_host.permit_join(60, 125_500);
     let fresh_aps_cmd = build_aps_secured_update_device(3, 6, bulb2_ext);
     let fresh_in_aps = build_bulb_nwk_spinel(bulb2_short, bulb2_ext, 14, 5, &fresh_aps_cmd);
     assert!(matches!(
         h.zigbee_host.handle_spinel_rx(&fresh_in_aps, 126_000),
         Ok(HostEvent::UpdateDevice { .. })
     ));
+    // Drain the Transport-Key reply queued in response to Update-Device.
+    let _ = h.zigbee_host.tick(127_000);
 
     // Fresh outgoing coordinator unicast to bulb 0x1001 (Turn ON) -> accepted by bulb!
     h.zigbee_host

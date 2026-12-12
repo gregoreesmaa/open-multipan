@@ -705,7 +705,8 @@ fn rw17_high_gain_gravity_well_beacon_end_device_capacity_false() {
         );
         h.step_to(t + 9_500);
         tick_zigbee_and_step(&mut h, t + 9_500, t + 14_000);
-        t += 16_000;
+        // Space sensors 100 ms apart (10/sec) to stay within zigbee-host's 16/sec open-assoc DoS cap.
+        t += 100_000;
     }
 
     // Control check: a mains-powered FFD router (`capability = 0x8E`, `is_ffd = 1`) IS accepted!

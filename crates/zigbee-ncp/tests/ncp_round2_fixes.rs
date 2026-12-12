@@ -184,6 +184,26 @@ fn clear_state_and_clear_config_wipe_gp_replay_and_gp_keys() {
         );
         form_network(&mut ncp, 8_000);
 
+        // Enter GP Proxy Commissioning Mode (14-0563-19 §A.3.3.5.3) so the unprovisioned
+        // frame emits GP Commissioning Notification (0x04) with SecurityProcessingFailed=1.
+        ncp.feed_znp_bytes(
+            &AfDataRequest {
+                dst_addr: 0xFFFD,
+                dst_endpoint: 242,
+                src_endpoint: 242,
+                cluster_id: 0x0021,
+                trans_id: 1,
+                options: 0,
+                radius: 30,
+                data: vec![0x19, 0x01, 0x02, 0x01],
+            }
+            .to_frame()
+            .encode(),
+            8_500,
+        );
+        let _ = ncp.drain_znp_tx();
+        let _ = ncp.drain_spinel_tx();
+
         // Same GP frame now has no provisioned key (gp_keys cleared) -> Commissioning Notification (0x04)
         // with SecurityProcessingFailed=1 (and not silently dropped by stale gp_replay).
         ncp.feed_spinel_frame(&sp_frame, 9_000).unwrap();
@@ -526,9 +546,10 @@ fn fc_persist_failure_on_initial_boot_blocks_both_af_and_zdo_tx() {
         "secured ZDO TX must be blocked when initial FC persistence failed"
     );
 
-    // 3. Once NV writes recover, ZDO TX retries persist_host_fc_now(true) and succeeds!
+    // 3. Once NV writes recover (after 5 s NV failure backoff), ZDO TX retries
+    // persist_host_fc_now(true) and succeeds!
     ncp.server_mut().nv_mut().fail_fc_writes = false;
-    ncp.feed_znp_bytes(&zdo_req.encode(), 4_000);
+    ncp.feed_znp_bytes(&zdo_req.encode(), 6_000_000);
     let _ = ncp.drain_znp_tx();
     assert!(
         !ncp.drain_spinel_tx().is_empty(),

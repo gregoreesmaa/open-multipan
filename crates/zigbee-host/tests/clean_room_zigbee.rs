@@ -510,10 +510,20 @@ fn cr41_tclk_verify_key_bad_hash_rejects_promotion() {
     );
 
     // Inspect Confirm-Key APS command payload inside the encrypted NWK frame.
+    // Per 05-3474-23 §4.4.8.1.3 steps 4-5, failure Confirm-Key is APS-encrypted when the device
+    // has an active/pending entry.
     let (_nwk_hdr, _aux, aps_bytes) = decode_outgoing_nwk(&confirm_spinel);
     let (aps_hdr, hdr_len) = ApsHeader::parse(&aps_bytes).expect("valid APS header");
     assert_eq!(aps_hdr.frame_type, ApsFrameType::Command);
-    let confirm = ConfirmKeyCommand::parse(&aps_bytes[hdr_len..]).expect("valid Confirm-Key");
+    assert!(aps_hdr.security);
+    let (_, confirm_plain) = zigbee_host::decrypt_aps_command_payload(
+        &aps_bytes,
+        hdr_len,
+        &ZIGBEE_ALLIANCE_09_KEY,
+        Some(COORD_IEEE),
+    )
+    .expect("Confirm-Key APS decrypts with active link key");
+    let confirm = ConfirmKeyCommand::parse(&confirm_plain).expect("valid Confirm-Key");
     assert_eq!(confirm.status, APS_STATUS_SECURITY_FAIL);
     assert_ne!(confirm.status, APS_STATUS_SUCCESS);
     assert_eq!(confirm.key_type, REQUEST_KEY_TYPE_TC_LINK_KEY);
@@ -533,8 +543,16 @@ fn cr41_tclk_verify_key_bad_hash_rejects_promotion() {
         .expect("valid Verify-Key succeeds");
     assert!(verified_ok);
     let (_nwk_hdr2, _aux2, aps_bytes2) = decode_outgoing_nwk(&confirm_ok_spinel);
-    let (_aps_hdr2, hdr_len2) = ApsHeader::parse(&aps_bytes2).expect("valid APS header");
-    let confirm_ok = ConfirmKeyCommand::parse(&aps_bytes2[hdr_len2..]).expect("valid Confirm-Key");
+    let (aps_hdr2, hdr_len2) = ApsHeader::parse(&aps_bytes2).expect("valid APS header");
+    assert!(aps_hdr2.security);
+    let (_, confirm_dec2) = zigbee_host::decrypt_aps_command_payload(
+        &aps_bytes2,
+        hdr_len2,
+        &new_tclk,
+        Some(COORD_IEEE),
+    )
+    .expect("valid encrypted Confirm-Key");
+    let confirm_ok = ConfirmKeyCommand::parse(&confirm_dec2).expect("valid Confirm-Key");
     assert_eq!(confirm_ok.status, APS_STATUS_SUCCESS);
     assert_eq!(host.device_link_key(DEVICE_IEEE), new_tclk);
 }
@@ -629,6 +647,7 @@ fn cr44_short_to_ieee_rejects_unauthenticated_and_mic_failed_poisoning() {
     let victim_short = 0x2222;
 
     // 1. Legitimate initial frame from real victim binds `victim_short -> DEVICE_IEEE`.
+    host.permit_join(60, 0);
     let init_frame = build_device_encrypted_spinel(
         victim_short,
         true,

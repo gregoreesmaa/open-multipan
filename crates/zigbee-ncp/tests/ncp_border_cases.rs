@@ -746,7 +746,7 @@ fn payload_boundary_max_znp_mt_and_ieee802154_psdu_limits() {
         .unwrap();
     assert_eq!(
         AfDataConfirm::decode(&over_cnf.payload).unwrap().status,
-        ZnpStatus::BufferFull.as_u8()
+        ZnpStatus::InvalidParam.as_u8()
     );
     assert!(ncp.drain_spinel_tx().is_empty());
 
@@ -772,7 +772,7 @@ fn payload_boundary_max_znp_mt_and_ieee802154_psdu_limits() {
         .unwrap();
     assert_eq!(
         AfDataConfirm::decode(&max_cnf.payload).unwrap().status,
-        ZnpStatus::BufferFull.as_u8()
+        ZnpStatus::InvalidParam.as_u8()
     );
 }
 
@@ -883,7 +883,7 @@ fn nv_boundary_znp_osal_wire_commands() {
         0
     );
 
-    // 3. Delete nonexistent NV item -> NvOperFailed.
+    // 3. Delete nonexistent NV item -> NvItemUninit (SWRA198 §3.8.1.25).
     ncp.feed_znp_bytes(
         &SysOsalNvDeleteReq {
             id: TEST_NV_ID,
@@ -894,7 +894,7 @@ fn nv_boundary_znp_osal_wire_commands() {
         3_000,
     );
     let rsp = decode_znp_frames(&ncp.drain_znp_tx());
-    assert_eq!(rsp[0].payload, &[ZnpStatus::NvOperFailed.as_u8()]);
+    assert_eq!(rsp[0].payload, &[ZnpStatus::NvItemUninit.as_u8()]);
 
     // 4. Write 0-byte NV value -> Success; read back -> Success + empty value; length -> 0.
     ncp.feed_znp_bytes(

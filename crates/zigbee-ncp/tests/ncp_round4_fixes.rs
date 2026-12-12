@@ -603,6 +603,26 @@ fn green_power_shared_nwk_key_fallback_and_zcl_gp_pairing_sniff() {
     let _ = ncp.drain_znp_tx();
     let _ = ncp.drain_spinel_tx();
 
+    // Enable GP Proxy Commissioning Mode (14-0563-19 §A.3.3.5.3) so the removed GPD's
+    // unknown-key frame emits GP Commissioning Notification (0x04) with SecurityProcessingFailed=1.
+    ncp.feed_znp_bytes(
+        &AfDataRequest {
+            dst_addr: 0xFFFD,
+            dst_endpoint: 242,
+            src_endpoint: 242,
+            cluster_id: 0x0021,
+            trans_id: 3,
+            options: 0,
+            radius: 30,
+            data: vec![0x19, 0x01, 0x02, 0x01],
+        }
+        .to_frame()
+        .encode(),
+        45_000,
+    );
+    let _ = ncp.drain_znp_tx();
+    let _ = ncp.drain_spinel_tx();
+
     let gp_indiv_next = GpFrame {
         sec_frame_counter: Some(21),
         ..gp_indiv
@@ -716,14 +736,12 @@ fn bdb_join_uses_install_code_key_refuses_unknown_and_accepts_provisioned_device
     ));
     let _ = ncp.drain_spinel_tx();
 
-    // Poll 1 -> Association Response, Poll 2 -> Transport-Key encrypted with install-code key.
+    // Single Data Request from FFD router (0x8E) -> Association Response AND direct Transport-Key
+    // encrypted with install-code key (`05-3474-23` §4.6.3.1).
     ncp.feed_spinel_frame(&build_data_request_spinel(pan_id, allowed_ieee, 3), 35_000)
         .unwrap();
-    let _ = ncp.drain_spinel_tx();
-    ncp.feed_spinel_frame(&build_data_request_spinel(pan_id, allowed_ieee, 4), 40_000)
-        .unwrap();
-    let poll2 = ncp.drain_spinel_tx();
-    let tk_raw = poll2
+    let poll1 = ncp.drain_spinel_tx();
+    let tk_raw = poll1
         .iter()
         .find(|raw| {
             let sp = decode_spinel_frame(raw).unwrap();

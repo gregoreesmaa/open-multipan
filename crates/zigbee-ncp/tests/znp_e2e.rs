@@ -328,7 +328,10 @@ fn z2m_zstack_boot_and_commissioning_flow() {
         .expect("missing BDB_COMMISSIONING_NOTIFICATION");
     let bdb_notif = AppCnfBdbCommissioningNotification::decode(&bdb_notif_frame.payload).unwrap();
     assert_eq!(bdb_notif.status, ZnpStatus::Success.as_u8());
-    assert_eq!(bdb_notif.commissioning_mode, bdb_mode::NETWORK_FORMATION);
+    assert_eq!(
+        bdb_notif.commissioning_mode,
+        zigbee_znp::bdb_notif_mode::FORMATION
+    );
 
     // Verify Spinel IID 1 radio config frames emitted on FormNetwork
     let props: Vec<Option<SpinelProp>> = spinel_frames
@@ -423,7 +426,8 @@ fn permit_join_and_simulated_device_join_emits_tc_dev_ind_and_end_device_annce()
     ncp.feed_spinel_frame(&assoc_req, 30_000).unwrap();
     let _ = ncp.drain_spinel_tx();
 
-    // Poll 1: device retrieves MAC Association Response from indirect TX queue.
+    // Single Data Request from FFD router (0x8E): retrieves MAC Association Response AND
+    // receives APS Transport-Key(NWK) directly right after it (`05-3474-23` §4.6.3.1).
     let poll1 = build_data_request_spinel(pan_id, DEVICE_IEEE, 3);
     ncp.feed_spinel_frame(&poll1, 35_000).unwrap();
     let poll1_spinel = ncp.drain_spinel_tx();
@@ -434,14 +438,9 @@ fn permit_join_and_simulated_device_join_emits_tc_dev_ind_and_end_device_annce()
                 && sp.prop == Some(SpinelProp::StreamRaw)
                 && parse_frame(sp.payload).unwrap().prefix.fcf.frame_type == FrameType::MacCommand
         }),
-        "expected MAC Association Response on first Data Request poll"
+        "expected MAC Association Response on Data Request poll"
     );
-
-    // Poll 2: device retrieves APS Transport-Key queued behind Association Response.
-    let poll2 = build_data_request_spinel(pan_id, DEVICE_IEEE, 4);
-    ncp.feed_spinel_frame(&poll2, 40_000).unwrap();
-    let poll2_spinel = ncp.drain_spinel_tx();
-    let tk_raw = poll2_spinel
+    let tk_raw = poll1_spinel
         .iter()
         .find(|raw| {
             let sp = decode_spinel_frame(raw).unwrap();
@@ -449,7 +448,7 @@ fn permit_join_and_simulated_device_join_emits_tc_dev_ind_and_end_device_annce()
                 && sp.prop == Some(SpinelProp::StreamRaw)
                 && parse_frame(sp.payload).unwrap().prefix.fcf.frame_type == FrameType::Data
         })
-        .expect("expected APS Transport-Key on second Data Request poll");
+        .expect("expected direct APS Transport-Key right after Association Response");
 
     // Verify Transport-Key decrypts with ZIGBEE_ALLIANCE_09_KEY and carries TEST_NWK_KEY
     let tk_sp = decode_spinel_frame(tk_raw).unwrap();
@@ -541,7 +540,7 @@ fn af_data_request_ext_on_off_emits_encrypted_spinel_and_confirm() {
         src_endpoint: 1,
         cluster_id: CLUSTER_ON_OFF,
         trans_id: 42,
-        options: 0x30,
+        options: 0x20, // discover route (no AF_ACK_REQUEST -> immediate confirm)
         radius: 30,
         data: zcl_on.clone(),
     };
@@ -618,17 +617,65 @@ fn incoming_zcl_route_record_tx_power_soft_reset_and_disconnect() {
     assert_eq!(decoded_in.cluster_id, CLUSTER_ON_OFF);
     assert_eq!(decoded_in.data, vec![0x18, 0x05, 0x0B, 0x01, 0x00]);
 
-    // Incoming NWK Route Record -> ZDO_SRC_RTG_IND
+    // Incoming NWK Route Record -> ZDO_SRC_RTG_IND (relays: [0x1000, 0x2000], forwarded by 0x2000)
+    if let Some(h) = ncp.host_mut() {
+        h.import_backup_device(0x2222, DEVICE_IEEE, None);
+        h.import_backup_device(0x1000, 0x0015_8D00_0000_1000, None);
+        h.import_backup_device(0x2000, 0x0015_8D00_0000_2000, None);
+    }
     let rr_payload = [NWK_CMD_ROUTE_RECORD, 2, 0x00, 0x10, 0x00, 0x20];
-    let rx_rr = build_encrypted_device_spinel(
-        pan_id,
-        0x2222,
-        DEVICE_IEEE,
-        &TEST_NWK_KEY,
-        2,
-        NwkFrameType::Command,
-        &rr_payload,
-    );
+    let rr_hdr = NwkHeader {
+        frame_ctrl: NwkFrameControl::command_secured(),
+        dst_addr: 0x0000,
+        src_addr: 0x2222,
+        radius: 5,
+        seq_num: 2,
+        dst_ieee: None,
+        src_ieee: None,
+        multicast_ctrl: None,
+        source_route: None,
+    };
+    let rr_aux = NwkAuxSecHeader::network_key(2, 0x0015_8D00_0000_2000, 0);
+    let rr_nwk = encrypt_nwk_frame(&rr_hdr, &rr_aux, &rr_payload, &TEST_NWK_KEY).unwrap();
+    let mut rr_psdu = [0u8; MAX_PSDU_LEN];
+    let rr_psdu_len = build_frame(
+        &FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(2),
+            dst_pan_id: Some(pan_id),
+            dst_addr: Addr::Short(0x0000),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x2000),
+            aux_security: None,
+            header_ies: &[],
+            payload: &rr_nwk,
+        },
+        &mut rr_psdu,
+    )
+    .unwrap();
+    let rx_rr = {
+        let sp = SpinelFrame {
+            header: SpinelHeader::new(Iid::Zigbee, 0),
+            cmd: SpinelCmd::PropValueIs,
+            prop: Some(SpinelProp::StreamRaw),
+            payload: &rr_psdu[..rr_psdu_len],
+        };
+        let mut out = vec![0u8; rr_psdu_len + 16];
+        let n = encode_spinel_frame(&sp, &mut out).unwrap();
+        out.truncate(n);
+        out
+    };
     ncp.feed_spinel_frame(&rx_rr, 110_000).unwrap();
     let rr_znp = decode_znp_frames(&ncp.drain_znp_tx());
     let rtg = rr_znp

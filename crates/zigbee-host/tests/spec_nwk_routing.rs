@@ -248,9 +248,15 @@ fn unsecured_nwk_rx_accepts_rejoin_request_for_known_and_install_code_devices() 
         42,
         &sample_aps_report_payload(1),
     );
+    host.permit_join(60, 100_000);
     host.handle_spinel_rx(&init_rx, 100_000)
         .expect("initial secured frame binds known device");
+    host.permit_join(0, 100_000);
     assert_eq!(host.short_to_ieee(known_short), Some(known_ieee));
+
+    // Under strict Zigbee 3.0 policy (allow_rejoins_with_well_known_key = false), a device
+    // without a unique link key or install code is denied unsecured TC Rejoin when closed.
+    host.set_allow_rejoins_with_well_known_key(false);
 
     let rejoin_payload = build_rejoin_request_cmd(&RejoinRequestCmd { capability: 0x8E });
     let rejoin_rx = build_unsecured_nwk_spinel(
@@ -270,6 +276,7 @@ fn unsecured_nwk_rx_accepts_rejoin_request_for_known_and_install_code_devices() 
             device_ieee: known_ieee,
             assigned_short: 0xFFFF,
             status: MAC_ASSOC_STATUS_PAN_ACCESS_DENIED,
+            secured: false,
         }
     );
     let tx_denied = host.tick(200_000);
@@ -325,6 +332,7 @@ fn unsecured_nwk_rx_accepts_rejoin_request_for_known_and_install_code_devices() 
             device_ieee: ic_ieee,
             assigned_short: ic_short,
             status: MAC_ASSOC_STATUS_SUCCESS,
+            secured: false,
         }
     );
     // Unauthenticated Rejoin Request must NOT wipe incoming_frame_counters or insert neighbors!
@@ -376,6 +384,7 @@ fn unsecured_nwk_rx_denies_unknown_rejoin_when_closed_without_table_poisoning() 
             device_ieee: unknown_ieee,
             assigned_short: 0xFFFF,
             status: MAC_ASSOC_STATUS_PAN_ACCESS_DENIED,
+            secured: false,
         }
     );
 
@@ -408,6 +417,7 @@ fn unsecured_nwk_rx_denies_unknown_rejoin_when_closed_without_table_poisoning() 
             device_ieee: unknown_ieee,
             assigned_short: unknown_short,
             status: MAC_ASSOC_STATUS_SUCCESS,
+            secured: false,
         }
     );
     assert_eq!(host.short_to_ieee(unknown_short), Some(unknown_ieee));
@@ -425,9 +435,11 @@ fn unsecured_nwk_rx_rejects_data_and_all_other_nwk_commands() {
     let dev_ieee = 0x0015_8D00_2222_0001;
 
     // Seed a known router so we can prove unsecured commands cannot mutate/purge its state.
+    host.permit_join(60, 100_000);
     let annce_rx = build_device_annce_spinel(dev_short, dev_ieee, true, 1);
     host.handle_spinel_rx(&annce_rx, 100_000)
         .expect("Device_annce registers router");
+    host.permit_join(0, 100_000);
     assert_eq!(host.short_to_ieee(dev_short), Some(dev_ieee));
     assert!(host.neighbors().get(dev_short).is_some());
 
@@ -534,7 +546,7 @@ fn unsecured_nwk_rx_rejects_data_and_all_other_nwk_commands() {
     // 6. Unsecured NetworkStatus (0x03) and EndDeviceTimeoutReq (0x0B) -> SecurityNotEnabled
     let ns_payload = build_network_status_cmd(&NetworkStatusCmd {
         status_code: NWK_STATUS_SOURCE_ROUTE_FAILURE,
-        target_addr: dev_short,
+        target_addr: Some(dev_short),
     });
     let unsecured_ns = build_unsecured_nwk_spinel(
         dev_short,
@@ -788,9 +800,11 @@ fn nwk_end_device_timeout_req_rsp_valid_indices_0_to_14_and_invalid_15() {
     assert_eq!(rsp_inv.status, ED_TIMEOUT_STATUS_INCORRECT_VALUE);
     assert_eq!(rsp_inv.parent_info, 0);
 
-    // Invalid index 15 on a fresh device leaves its stored timeout as None.
+    // Invalid index 15 on a fresh child without an established timeout leaves its stored timeout as None.
     let fresh_short = 0x5101;
     let fresh_ieee = 0x0015_8D00_3333_0002;
+    host.import_backup_device(fresh_short, fresh_ieee, None);
+    host.mark_backup_end_device(fresh_short, true);
     let rx_fresh_inv = build_secured_nwk_spinel(
         fresh_short,
         fresh_short,
@@ -882,6 +896,7 @@ fn periodic_15s_link_status_top20_ffds_sorted_excludes_rfds_and_evicts_silent_af
     cfg.max_end_device_children = 8;
     let mut host = ZigbeeHost::new(cfg);
     host.set_periodic_link_status(true);
+    host.permit_join(60, 0);
 
     // Register 30 routers (inserted out of order) and 5 RFDs via ZDO Device_annce.
     let router_addrs: Vec<u16> = (0..30u16).map(|i| 0x3020 - i).collect(); // 0x3003..=0x3020
@@ -967,12 +982,33 @@ fn periodic_15s_link_status_top20_ffds_sorted_excludes_rfds_and_evicts_silent_af
     assert!(!active_routers.contains(&silent_router));
 
     // Interval 3 at t0 + 30 s:
-    // - 24 silent routers reach age 3 (LINK_STATUS_MAX_MISSED) -> evicted!
-    // - 6 active routers age 0 -> 1 -> retained!
-    // - 5 RFDs are NOT aged/evicted by router Link Status aging -> retained, still excluded!
+    // - 24 silent routers reach age 3 (== LINK_STATUS_MAX_MISSED): NOT yet > 3, still retained.
     let t2 = t0 + 2 * LINK_STATUS_PERIOD_US;
     let tx3 = host.tick(t2);
     assert_eq!(tx3.len(), 1);
+    assert_eq!(host.neighbors().len(), 35);
+
+    // Interval 4 at t0 + 45 s:
+    // - 24 silent routers reach age 4 (> LINK_STATUS_MAX_MISSED): outgoing_cost zeroed before eviction!
+    let t3 = t0 + 3 * LINK_STATUS_PERIOD_US;
+    let tx4 = host.tick(t3);
+    assert_eq!(tx4.len(), 1);
+    assert_eq!(host.neighbors().len(), 35);
+    assert_eq!(
+        host.neighbors()
+            .get(silent_router)
+            .expect("retained with zeroed outgoing_cost at age 4")
+            .outgoing_cost,
+        0
+    );
+
+    // Interval 5 at t0 + 60 s:
+    // - 24 silent routers reach age 5 -> evicted!
+    // - 6 active routers age 2 -> 3 -> retained!
+    // - 5 RFDs are NOT aged/evicted by router Link Status aging -> retained, still excluded!
+    let t4 = t0 + 4 * LINK_STATUS_PERIOD_US;
+    let tx5 = host.tick(t4);
+    assert_eq!(tx5.len(), 1);
 
     // Verify neighbor table now has exactly 6 active routers + 5 RFDs = 11 entries.
     assert_eq!(host.neighbors().len(), 6 + 5);
@@ -985,7 +1021,7 @@ fn periodic_15s_link_status_top20_ffds_sorted_excludes_rfds_and_evicts_silent_af
     }
 
     // Verify emitted Link Status contains ONLY the 6 active routers sorted ascending.
-    let (_mac_dst3, _nwk3, payload3) = decode_outgoing_spinel_nwk(&tx3[0]);
+    let (_mac_dst3, _nwk3, payload3) = decode_outgoing_spinel_nwk(&tx5[0]);
     let (_first3, _last3, entries3) = parse_link_status_cmd(&payload3).expect("valid Link Status");
     let emitted_addrs: Vec<u16> = entries3.iter().map(|e| e.neighbor_addr).collect();
     assert_eq!(emitted_addrs, active_routers);
@@ -1041,15 +1077,25 @@ fn source_route_failover_on_nwk_network_status_and_outbound_routing() {
     let dst_ieee = 0x0015_8D00_6666_0001;
     let router_short = 0x1001;
     let router_ieee = 0x0015_8D00_6666_0002;
+    let router2_ieee = 0x0015_8D00_6666_0003;
+    let router3_ieee = 0x0015_8D00_6666_0004;
+    host.import_backup_device(dst, dst_ieee, None);
+    host.import_backup_device(router_short, router_ieee, None);
+    host.import_backup_device(0x1002, router2_ieee, None);
+    host.import_backup_device(0x1003, router3_ieee, None);
 
     // Seed 3 distinct source routes via encrypted NWK Route Record (0x05) commands.
-    let routes: [&[u16]; 3] = [&[0x1001], &[0x1002, 0x1001], &[0x1003]];
-    for (i, relays) in routes.iter().enumerate() {
+    let routes: [(&[u16], u64); 3] = [
+        (&[0x1001], router_ieee),
+        (&[0x1002, 0x1001], router_ieee),
+        (&[0x1003], router3_ieee),
+    ];
+    for (i, (relays, last_hop_ieee)) in routes.iter().enumerate() {
         let rr = build_route_record_payload(relays);
         let rx = build_secured_nwk_spinel(
             *relays.last().unwrap(),
             dst,
-            dst_ieee,
+            *last_hop_ieee,
             None,
             NwkFrameType::Command,
             (i + 1) as u32,
@@ -1092,7 +1138,7 @@ fn source_route_failover_on_nwk_network_status_and_outbound_routing() {
     // Failover #1 via NWK_STATUS_SOURCE_ROUTE_FAILURE (0x0B) -> promotes [0x1002, 0x1001].
     let ns1 = build_network_status_cmd(&NetworkStatusCmd {
         status_code: NWK_STATUS_SOURCE_ROUTE_FAILURE,
-        target_addr: dst,
+        target_addr: Some(dst),
     });
     let ns1_rx = build_secured_nwk_spinel(
         router_short,
@@ -1100,7 +1146,7 @@ fn source_route_failover_on_nwk_network_status_and_outbound_routing() {
         router_ieee,
         None,
         NwkFrameType::Command,
-        1,
+        11,
         &ns1,
     );
     assert_eq!(
@@ -1123,7 +1169,7 @@ fn source_route_failover_on_nwk_network_status_and_outbound_routing() {
     // Failover #2 via NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE (0x0C) -> promotes [0x1001].
     let ns2 = build_network_status_cmd(&NetworkStatusCmd {
         status_code: NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE,
-        target_addr: dst,
+        target_addr: Some(dst),
     });
     let ns2_rx = build_secured_nwk_spinel(
         router_short,
@@ -1131,7 +1177,7 @@ fn source_route_failover_on_nwk_network_status_and_outbound_routing() {
         router_ieee,
         None,
         NwkFrameType::Command,
-        2,
+        12,
         &ns2,
     );
     host.handle_spinel_rx(&ns2_rx, 1_300_000)
@@ -1147,7 +1193,7 @@ fn source_route_failover_on_nwk_network_status_and_outbound_routing() {
     // Failover #3 via NWK_STATUS_NO_ROUTE_AVAILABLE (0x00) -> exhausts cache -> direct TX.
     let ns3 = build_network_status_cmd(&NetworkStatusCmd {
         status_code: NWK_STATUS_NO_ROUTE_AVAILABLE,
-        target_addr: dst,
+        target_addr: Some(dst),
     });
     let ns3_rx = build_secured_nwk_spinel(
         router_short,
@@ -1155,7 +1201,7 @@ fn source_route_failover_on_nwk_network_status_and_outbound_routing() {
         router_ieee,
         None,
         NwkFrameType::Command,
-        3,
+        13,
         &ns3,
     );
     host.handle_spinel_rx(&ns3_rx, 1_400_000)
@@ -1174,6 +1220,9 @@ fn fallback_source_route_seeding_from_mac_src_short_and_update_device() {
     // (a) Direct 1-hop frame (mac.src_short == nwk.src_addr) must NOT seed a self-loop route.
     let direct_short = 0x2001;
     let direct_ieee = 0x0015_8D00_7777_0001;
+    host.import_backup_device(direct_short, direct_ieee, None);
+    host.import_backup_device(0x2002, 0x0015_8D00_7777_2002, None);
+    host.import_backup_device(0x5678, 0x0015_8D00_7777_0002, None);
     let direct_rx = build_secured_nwk_spinel(
         direct_short,
         direct_short,
@@ -1277,6 +1326,8 @@ fn fallback_source_route_seeding_from_mac_src_short_and_update_device() {
     //     P2 = 0x3002 (whose cached route is [0x3001]) prepends P2 -> [0x3002, 0x3001] for child 0x6002.
     let p2_short = 0x3002;
     let p2_ieee = 0x0015_8D00_7777_0020;
+    host.import_backup_device(p1_short, p1_ieee, None);
+    host.import_backup_device(p2_short, p2_ieee, None);
     let p2_rr = build_route_record_payload(&[p1_short]);
     let p2_rr_rx = build_secured_nwk_spinel(
         p1_short,
@@ -1339,32 +1390,59 @@ fn incoming_nwk_frame_counter_wrap_to_zero_accepted_once_duplicate_rejected() {
     let dev_short = 0x4444;
     let dev_ieee = 0x0015_8D00_8888_0001;
 
-    // 1. Accept frame at u32::MAX.
-    let rx_max = build_secured_nwk_spinel(
+    // 1. Frame at u32::MAX MUST be rejected with FrameCounterExhausted (05-3474-23 §4.3.1.2).
+    let rx_max = {
+        let hdr = NwkHeader {
+            frame_ctrl: NwkFrameControl::data_secured(),
+            dst_addr: COORD_SHORT,
+            src_addr: dev_short,
+            radius: 10,
+            seq_num: 0xFF,
+            dst_ieee: None,
+            src_ieee: None,
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        let aux_valid = NwkAuxSecHeader::network_key(u32::MAX - 1, dev_ieee, 0);
+        let mut enc = encrypt_nwk_frame(
+            &hdr,
+            &aux_valid,
+            &sample_aps_report_payload(1),
+            &TEST_NWK_KEY,
+        )
+        .expect("valid fc encrypts");
+        let fc_off = hdr.encoded_len() + 1;
+        enc[fc_off..fc_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        wrap_mac_data_spinel(dev_short, 0xFF, &enc)
+    };
+    assert_eq!(
+        host.handle_spinel_rx(&rx_max, 100_000),
+        Err(HostError::Nwk(NwkError::FrameCounterExhausted))
+    );
+    // 2. Accept frame at u32::MAX - 1, then duplicate -> ReplayDetected.
+    let rx_near_max = build_secured_nwk_spinel(
         dev_short,
         dev_short,
         dev_ieee,
         None,
         NwkFrameType::Data,
-        u32::MAX,
+        u32::MAX - 1,
         &sample_aps_report_payload(1),
     );
-    let ev_max = host
-        .handle_spinel_rx(&rx_max, 100_000)
-        .expect("frame at u32::MAX must be accepted");
-    assert!(matches!(ev_max, HostEvent::AttributeReports { .. }));
+    let ev_near_max = host
+        .handle_spinel_rx(&rx_near_max, 105_000)
+        .expect("frame at u32::MAX - 1 must be accepted");
+    assert!(matches!(ev_near_max, HostEvent::AttributeReports { .. }));
     assert_eq!(
         host.export_incoming_frame_counters(),
-        vec![(dev_ieee, u32::MAX)]
+        vec![(dev_ieee, u32::MAX - 1)]
     );
-
-    // 2. Duplicate u32::MAX -> ReplayDetected.
     assert_eq!(
-        host.handle_spinel_rx(&rx_max, 110_000),
+        host.handle_spinel_rx(&rx_near_max, 110_000),
         Err(HostError::Nwk(NwkError::ReplayDetected))
     );
 
-    // 3. Non-zero fc = 1 while previous == u32::MAX -> ReplayDetected (strictly only 0 wraps).
+    // 3. Non-zero fc = 1 while previous == u32::MAX - 1 -> ReplayDetected.
     let rx_one_before_wrap = build_secured_nwk_spinel(
         dev_short,
         dev_short,
@@ -1379,8 +1457,8 @@ fn incoming_nwk_frame_counter_wrap_to_zero_accepted_once_duplicate_rejected() {
         Err(HostError::Nwk(NwkError::ReplayDetected))
     );
 
-    // 4. Wrap-to-zero (u32::MAX -> 0) -> REJECTED as ReplayDetected per PRO §4.3.1.2!
-    let rx_zero = build_secured_nwk_spinel(
+    // 4. Re-test wrap-to-zero behavior is blocked at u32::MAX - 1 (cannot jump to 0).
+    let rx_wrap = build_secured_nwk_spinel(
         dev_short,
         dev_short,
         dev_ieee,
@@ -1390,11 +1468,7 @@ fn incoming_nwk_frame_counter_wrap_to_zero_accepted_once_duplicate_rejected() {
         &sample_aps_report_payload(3),
     );
     assert_eq!(
-        host.handle_spinel_rx(&rx_zero, 130_000),
+        host.handle_spinel_rx(&rx_wrap, 130_000),
         Err(HostError::Nwk(NwkError::ReplayDetected))
-    );
-    assert_eq!(
-        host.export_incoming_frame_counters(),
-        vec![(dev_ieee, u32::MAX)]
     );
 }

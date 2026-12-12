@@ -1567,6 +1567,7 @@ mod tests {
             profile_id: Some(PROFILE_ZDO),
             src_endpoint: Some(0),
             aps_counter: 0x41,
+            ext_hdr: None,
         };
         let mut zdo_aps = zdo_hdr.encode();
         zdo_aps.extend_from_slice(&build_zcl_on_off(0x11, OnOffCmd::Off));
@@ -1602,6 +1603,7 @@ mod tests {
             profile_id: Some(PROFILE_HA),
             src_endpoint: Some(1),
             aps_counter: 0x42,
+            ext_hdr: None,
         };
         let mut ack_aps = aps_ack_hdr.encode();
         ack_aps.extend_from_slice(&build_zcl_on_off(0x12, OnOffCmd::Off));

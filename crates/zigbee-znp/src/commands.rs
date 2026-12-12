@@ -35,6 +35,7 @@ pub enum ZnpStatus {
     MemError = 0x10,
     BufferFull = 0x11,
     UnsupportedMode = 0x12,
+    ApsNoAck = 0xB7,
     DuplicateEntry = 0xB8,
     NwkNoRoute = 0xCD,
     MacNoAck = 0xE9,
@@ -52,7 +53,8 @@ impl ZnpStatus {
 pub mod rpc_err {
     pub const SUBSYSTEM_NOT_SUPPORTED: u8 = 0x01;
     pub const COMMAND_ID_NOT_SUPPORTED: u8 = 0x02;
-    pub const INVALID_LENGTH: u8 = 0x03;
+    pub const INVALID_PARAMETER: u8 = 0x03;
+    pub const INVALID_LENGTH: u8 = 0x04;
 }
 
 /// Build an RPC error `SRSP` frame for an unsupported or malformed `SREQ`.
@@ -125,8 +127,10 @@ pub mod zdo_cmd {
     pub const NWK_ADDR_REQ: u8 = 0x00;
     pub const IEEE_ADDR_REQ: u8 = 0x01;
     pub const NODE_DESC_REQ: u8 = 0x02;
+    pub const POWER_DESC_REQ: u8 = 0x03;
     pub const SIMPLE_DESC_REQ: u8 = 0x04;
     pub const ACTIVE_EP_REQ: u8 = 0x05;
+    pub const MATCH_DESC_REQ: u8 = 0x06;
     pub const BIND_REQ: u8 = 0x21;
     pub const UNBIND_REQ: u8 = 0x22;
     pub const MGMT_LQI_REQ: u8 = 0x31;
@@ -134,7 +138,9 @@ pub mod zdo_cmd {
     pub const MGMT_BIND_REQ: u8 = 0x33;
     pub const MGMT_LEAVE_REQ: u8 = 0x34;
     pub const MGMT_PERMIT_JOIN_REQ: u8 = 0x36;
+    pub const MGMT_NWK_UPDATE_REQ: u8 = 0x37;
     pub const MSG_CB_REGISTER: u8 = 0x3E;
+    pub const MSG_CB_REMOVE: u8 = 0x3F;
     pub const STARTUP_FROM_APP: u8 = 0x40;
     pub const EXT_ROUTE_DISC: u8 = 0x45;
     pub const EXT_ROUTE_CHECK: u8 = 0x46;
@@ -142,10 +148,28 @@ pub mod zdo_cmd {
     pub const EXT_ADD_GROUP: u8 = 0x4B;
     pub const EXT_REMOVE_GROUP: u8 = 0x47;
     pub const EXT_NWK_INFO: u8 = 0x50;
+    pub const NWK_ADDR_RSP: u8 = 0x80;
+    pub const IEEE_ADDR_RSP: u8 = 0x81;
     pub const NODE_DESC_RSP: u8 = 0x82;
+    pub const POWER_DESC_RSP: u8 = 0x83;
     pub const SIMPLE_DESC_RSP: u8 = 0x84;
     pub const ACTIVE_EP_RSP: u8 = 0x85;
+    pub const MATCH_DESC_RSP: u8 = 0x86;
+    pub const COMPLEX_DESC_RSP: u8 = 0x87;
+    pub const USER_DESC_RSP: u8 = 0x88;
+    pub const USER_DESC_CONF: u8 = 0x89;
+    pub const SERVER_DISC_RSP: u8 = 0x8A;
+    pub const END_DEVICE_BIND_RSP: u8 = 0xA0;
+    pub const BIND_RSP: u8 = 0xA1;
+    pub const UNBIND_RSP: u8 = 0xA2;
+    pub const MGMT_NWK_DISC_RSP: u8 = 0xB0;
+    pub const MGMT_LQI_RSP: u8 = 0xB1;
+    pub const MGMT_RTG_RSP: u8 = 0xB2;
+    pub const MGMT_BIND_RSP: u8 = 0xB3;
+    pub const MGMT_LEAVE_RSP: u8 = 0xB4;
+    pub const MGMT_DIRECT_JOIN_RSP: u8 = 0xB5;
     pub const MGMT_PERMIT_JOIN_RSP: u8 = 0xB6;
+    pub const MGMT_NWK_UPDATE_NOTIFY: u8 = 0xB8;
     pub const STATE_CHANGE_IND: u8 = 0xC0;
     pub const END_DEVICE_ANNCE_IND: u8 = 0xC1;
     pub const SRC_RTG_IND: u8 = 0xC4;
@@ -199,6 +223,16 @@ pub mod bdb_mode {
     pub const NETWORK_STEERING: u8 = 0x02;
     pub const NETWORK_FORMATION: u8 = 0x04;
     pub const FINDING_AND_BINDING: u8 = 0x08;
+}
+
+/// BDB commissioning mode enum values in `APP_CNF_BDB_COMMISSIONING_NOTIFICATION` (`SWRA198` §3.13.2.1).
+pub mod bdb_notif_mode {
+    pub const INITIALIZATION: u8 = 0x00;
+    pub const NWK_STEERING: u8 = 0x01;
+    pub const FORMATION: u8 = 0x02;
+    pub const FINDING_BINDING: u8 = 0x03;
+    pub const TOUCHLINK: u8 = 0x04;
+    pub const PARENT_LOST: u8 = 0x05;
 }
 
 /// ZDO device states reported in `ZDO_STATE_CHANGE_IND` / `UTIL_GET_DEVICE_INFO`.
@@ -535,11 +569,12 @@ impl SysOsalNvItemInitReq {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(5 + self.init_data.len());
+        let len = self.init_data.len().min(255);
+        let mut out = Vec::with_capacity(5 + len);
         out.extend_from_slice(&self.id.to_le_bytes());
         out.extend_from_slice(&self.item_len.to_le_bytes());
-        out.push(self.init_data.len().min(255) as u8);
-        out.extend_from_slice(&self.init_data);
+        out.push(len as u8);
+        out.extend_from_slice(&self.init_data[..len]);
         MtFrame::sreq(MtSubsys::Sys, sys_cmd::OSAL_NV_ITEM_INIT, out)
     }
 }
@@ -585,10 +620,11 @@ impl SysNvReadRsp {
     }
 
     pub fn to_frame(&self, cmd1: u8) -> MtFrame {
-        let mut out = Vec::with_capacity(2 + self.value.len());
+        let len = self.value.len().min(255);
+        let mut out = Vec::with_capacity(2 + len);
         out.push(self.status);
-        out.push(self.value.len().min(255) as u8);
-        out.extend_from_slice(&self.value);
+        out.push(len as u8);
+        out.extend_from_slice(&self.value[..len]);
         MtFrame::srsp(MtSubsys::Sys, cmd1, out)
     }
 }
@@ -612,11 +648,12 @@ impl SysOsalNvWriteReq {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(4 + self.value.len());
+        let len = self.value.len().min(255);
+        let mut out = Vec::with_capacity(4 + len);
         out.extend_from_slice(&self.id.to_le_bytes());
         out.push(self.offset);
-        out.push(self.value.len().min(255) as u8);
-        out.extend_from_slice(&self.value);
+        out.push(len as u8);
+        out.extend_from_slice(&self.value[..len]);
         MtFrame::sreq(MtSubsys::Sys, sys_cmd::OSAL_NV_WRITE, out)
     }
 }
@@ -703,18 +740,18 @@ impl SysOsalNvWriteExtReq {
         let mut r = Reader::new(payload);
         let id = r.read_u16()?;
         let offset = r.read_u16()?;
-        let len = usize::from(r.read_u16()?);
+        let len = usize::from(r.read_u8()?);
         let value = r.read_bytes(len)?.to_vec();
         Ok(Self { id, offset, value })
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(6 + self.value.len());
+        let len = self.value.len().min(255);
+        let mut out = Vec::with_capacity(5 + len);
         out.extend_from_slice(&self.id.to_le_bytes());
         out.extend_from_slice(&self.offset.to_le_bytes());
-        let len = self.value.len().min(u16::MAX as usize) as u16;
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&self.value);
+        out.push(len as u8);
+        out.extend_from_slice(&self.value[..len]);
         MtFrame::sreq(MtSubsys::Sys, sys_cmd::OSAL_NV_WRITE_EXT, out)
     }
 }
@@ -888,13 +925,14 @@ impl SysNvWriteReq {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(8 + self.value.len());
+        let len = self.value.len().min(255);
+        let mut out = Vec::with_capacity(8 + len);
         out.push(self.sys_id);
         out.extend_from_slice(&self.item_id.to_le_bytes());
         out.extend_from_slice(&self.sub_id.to_le_bytes());
         out.extend_from_slice(&self.offset.to_le_bytes());
-        out.push(self.value.len().min(255) as u8);
-        out.extend_from_slice(&self.value);
+        out.push(len as u8);
+        out.extend_from_slice(&self.value[..len]);
         MtFrame::sreq(MtSubsys::Sys, sys_cmd::NV_WRITE, out)
     }
 }
@@ -925,12 +963,13 @@ impl SysNvUpdateReq {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(6 + self.value.len());
+        let len = self.value.len().min(255);
+        let mut out = Vec::with_capacity(6 + len);
         out.push(self.sys_id);
         out.extend_from_slice(&self.item_id.to_le_bytes());
         out.extend_from_slice(&self.sub_id.to_le_bytes());
-        out.push(self.value.len().min(255) as u8);
-        out.extend_from_slice(&self.value);
+        out.push(len as u8);
+        out.extend_from_slice(&self.value[..len]);
         MtFrame::sreq(MtSubsys::Sys, sys_cmd::NV_UPDATE, out)
     }
 }
@@ -960,11 +999,17 @@ impl AfRegisterReq {
         let app_dev_ver = r.read_u8()?;
         let latency_req = r.read_u8()?;
         let in_count = usize::from(r.read_u8()?);
+        if r.remaining() < in_count * 2 {
+            return Err(CodecError::Truncated);
+        }
         let mut in_clusters = Vec::with_capacity(in_count);
         for _ in 0..in_count {
             in_clusters.push(r.read_u16()?);
         }
         let out_count = usize::from(r.read_u8()?);
+        if r.remaining() < out_count * 2 {
+            return Err(CodecError::Truncated);
+        }
         let mut out_clusters = Vec::with_capacity(out_count);
         for _ in 0..out_count {
             out_clusters.push(r.read_u16()?);
@@ -981,19 +1026,20 @@ impl AfRegisterReq {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out =
-            Vec::with_capacity(9 + (self.in_clusters.len() + self.out_clusters.len()) * 2);
+        let in_len = self.in_clusters.len().min(255);
+        let out_len = self.out_clusters.len().min(255);
+        let mut out = Vec::with_capacity(9 + (in_len + out_len) * 2);
         out.push(self.endpoint);
         out.extend_from_slice(&self.app_prof_id.to_le_bytes());
         out.extend_from_slice(&self.app_device_id.to_le_bytes());
         out.push(self.app_dev_ver);
         out.push(self.latency_req);
-        out.push(self.in_clusters.len().min(255) as u8);
-        for c in &self.in_clusters {
+        out.push(in_len as u8);
+        for c in &self.in_clusters[..in_len] {
             out.extend_from_slice(&c.to_le_bytes());
         }
-        out.push(self.out_clusters.len().min(255) as u8);
-        for c in &self.out_clusters {
+        out.push(out_len as u8);
+        for c in &self.out_clusters[..out_len] {
             out.extend_from_slice(&c.to_le_bytes());
         }
         MtFrame::sreq(MtSubsys::Af, af_cmd::REGISTER, out)
@@ -1161,7 +1207,8 @@ impl AfDataRequest {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(10 + self.data.len());
+        let len = self.data.len().min(255);
+        let mut out = Vec::with_capacity(10 + len);
         out.extend_from_slice(&self.dst_addr.to_le_bytes());
         out.push(self.dst_endpoint);
         out.push(self.src_endpoint);
@@ -1169,8 +1216,8 @@ impl AfDataRequest {
         out.push(self.trans_id);
         out.push(self.options);
         out.push(self.radius);
-        out.push(self.data.len().min(255) as u8);
-        out.extend_from_slice(&self.data);
+        out.push(len as u8);
+        out.extend_from_slice(&self.data[..len]);
         MtFrame::sreq(MtSubsys::Af, af_cmd::DATA_REQUEST, out)
     }
 }
@@ -1255,7 +1302,8 @@ impl AfDataRequestExt {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(20 + self.data.len());
+        let len = self.data.len().min(u16::MAX as usize);
+        let mut out = Vec::with_capacity(20 + len);
         out.push(self.dst_addr_mode);
         out.extend_from_slice(&self.dst_addr);
         out.push(self.dst_endpoint);
@@ -1265,8 +1313,8 @@ impl AfDataRequestExt {
         out.push(self.trans_id);
         out.push(self.options);
         out.push(self.radius);
-        out.extend_from_slice(&(self.data.len() as u16).to_le_bytes());
-        out.extend_from_slice(&self.data);
+        out.extend_from_slice(&(len as u16).to_le_bytes());
+        out.extend_from_slice(&self.data[..len]);
         MtFrame::sreq(MtSubsys::Af, af_cmd::DATA_REQUEST_EXT, out)
     }
 }
@@ -1369,6 +1417,9 @@ impl AfDataRequestSrcRtg {
         let options = r.read_u8()?;
         let radius = r.read_u8()?;
         let relay_count = usize::from(r.read_u8()?);
+        if r.remaining() < relay_count * 2 {
+            return Err(CodecError::Truncated);
+        }
         let mut relay_list = Vec::with_capacity(relay_count);
         for _ in 0..relay_count {
             relay_list.push(r.read_u16()?);
@@ -1389,7 +1440,9 @@ impl AfDataRequestSrcRtg {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(11 + self.relay_list.len() * 2 + self.data.len());
+        let relay_len = self.relay_list.len().min(255);
+        let data_len = self.data.len().min(255);
+        let mut out = Vec::with_capacity(11 + relay_len * 2 + data_len);
         out.extend_from_slice(&self.dst_addr.to_le_bytes());
         out.push(self.dst_endpoint);
         out.push(self.src_endpoint);
@@ -1397,12 +1450,12 @@ impl AfDataRequestSrcRtg {
         out.push(self.trans_id);
         out.push(self.options);
         out.push(self.radius);
-        out.push(self.relay_list.len().min(255) as u8);
-        for hop in &self.relay_list {
+        out.push(relay_len as u8);
+        for hop in &self.relay_list[..relay_len] {
             out.extend_from_slice(&hop.to_le_bytes());
         }
-        out.push(self.data.len().min(255) as u8);
-        out.extend_from_slice(&self.data);
+        out.push(data_len as u8);
+        out.extend_from_slice(&self.data[..data_len]);
         MtFrame::sreq(MtSubsys::Af, af_cmd::DATA_REQUEST_SRC_RTG, out)
     }
 }
@@ -1604,7 +1657,8 @@ impl AfIncomingMsg {
                 return MtFrame::areq(MtSubsys::Af, af_cmd::INCOMING_MSG, out);
             }
         }
-        let mut out = Vec::with_capacity(total);
+        let data_len = self.data.len().min(255);
+        let mut out = Vec::with_capacity(17 + data_len + 3);
         out.extend_from_slice(&self.group_id.to_le_bytes());
         out.extend_from_slice(&self.cluster_id.to_le_bytes());
         out.extend_from_slice(&self.src_addr.to_le_bytes());
@@ -1615,8 +1669,8 @@ impl AfIncomingMsg {
         out.push(self.security_use);
         out.extend_from_slice(&self.timestamp.to_le_bytes());
         out.push(self.trans_seq_num);
-        out.push(self.data.len().min(255) as u8);
-        out.extend_from_slice(&self.data);
+        out.push(data_len as u8);
+        out.extend_from_slice(&self.data[..data_len]);
         if let (Some(mac_src), Some(radius)) = (self.mac_src_addr, self.msg_result_radius) {
             out.extend_from_slice(&mac_src.to_le_bytes());
             out.push(radius);
@@ -1790,7 +1844,8 @@ impl AfIncomingMsgExt {
                 return MtFrame::areq(MtSubsys::Af, af_cmd::INCOMING_MSG_EXT, out);
             }
         }
-        let mut out = Vec::with_capacity(total);
+        let data_len = self.data.len().min(u16::MAX as usize);
+        let mut out = Vec::with_capacity(27 + data_len);
         out.extend_from_slice(&self.group_id.to_le_bytes());
         out.extend_from_slice(&self.cluster_id.to_le_bytes());
         out.push(self.src_addr_mode);
@@ -1803,8 +1858,8 @@ impl AfIncomingMsgExt {
         out.push(self.security_use);
         out.extend_from_slice(&self.timestamp.to_le_bytes());
         out.push(self.trans_seq_num);
-        out.extend_from_slice(&(self.data.len() as u16).to_le_bytes());
-        out.extend_from_slice(&self.data);
+        out.extend_from_slice(&(data_len as u16).to_le_bytes());
+        out.extend_from_slice(&self.data[..data_len]);
         MtFrame::areq(MtSubsys::Af, af_cmd::INCOMING_MSG_EXT, out)
     }
 }
@@ -1951,11 +2006,12 @@ impl ZdoExtFindGroupRsp {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(4 + self.group_name.len());
+        let len = self.group_name.len().min(255);
+        let mut out = Vec::with_capacity(4 + len);
         out.push(self.status);
         out.extend_from_slice(&self.group_id.to_le_bytes());
-        out.push(self.group_name.len().min(255) as u8);
-        out.extend_from_slice(&self.group_name);
+        out.push(len as u8);
+        out.extend_from_slice(&self.group_name[..len]);
         MtFrame::srsp(MtSubsys::Zdo, zdo_cmd::EXT_FIND_GROUP, out)
     }
 }
@@ -1983,11 +2039,12 @@ impl ZdoExtAddGroupReq {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(4 + self.group_name.len());
+        let len = self.group_name.len().min(255);
+        let mut out = Vec::with_capacity(4 + len);
         out.push(self.endpoint);
         out.extend_from_slice(&self.group_id.to_le_bytes());
-        out.push(self.group_name.len().min(255) as u8);
-        out.extend_from_slice(&self.group_name);
+        out.push(len as u8);
+        out.extend_from_slice(&self.group_name[..len]);
         MtFrame::sreq(MtSubsys::Zdo, zdo_cmd::EXT_ADD_GROUP, out)
     }
 }
@@ -2255,6 +2312,9 @@ impl ZdoSrcRtgInd {
         let mut r = Reader::new(payload);
         let dst_addr = r.read_u16()?;
         let count = usize::from(r.read_u8()?);
+        if r.remaining() < count * 2 {
+            return Err(CodecError::Truncated);
+        }
         let mut relay_list = Vec::with_capacity(count);
         for _ in 0..count {
             relay_list.push(r.read_u16()?);
@@ -2266,10 +2326,11 @@ impl ZdoSrcRtgInd {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(3 + self.relay_list.len() * 2);
+        let relay_len = self.relay_list.len().min(255);
+        let mut out = Vec::with_capacity(3 + relay_len * 2);
         out.extend_from_slice(&self.dst_addr.to_le_bytes());
-        out.push(self.relay_list.len().min(255) as u8);
-        for hop in &self.relay_list {
+        out.push(relay_len as u8);
+        for hop in &self.relay_list[..relay_len] {
             out.extend_from_slice(&hop.to_le_bytes());
         }
         MtFrame::areq(MtSubsys::Zdo, zdo_cmd::SRC_RTG_IND, out)
@@ -2379,6 +2440,9 @@ impl UtilGetDeviceInfoRsp {
         let device_type = r.read_u8()?;
         let device_state = r.read_u8()?;
         let num_assoc = usize::from(r.read_u8()?);
+        if r.remaining() < num_assoc * 2 {
+            return Err(CodecError::Truncated);
+        }
         let mut assoc_devices = Vec::with_capacity(num_assoc);
         for _ in 0..num_assoc {
             assoc_devices.push(r.read_u16()?);
@@ -2394,14 +2458,15 @@ impl UtilGetDeviceInfoRsp {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(14 + self.assoc_devices.len() * 2);
+        let dev_len = self.assoc_devices.len().min(255);
+        let mut out = Vec::with_capacity(14 + dev_len * 2);
         out.push(self.status);
         out.extend_from_slice(&self.ieee_addr);
         out.extend_from_slice(&self.short_addr.to_le_bytes());
         out.push(self.device_type);
         out.push(self.device_state);
-        out.push(self.assoc_devices.len().min(255) as u8);
-        for dev in &self.assoc_devices {
+        out.push(dev_len as u8);
+        for dev in &self.assoc_devices[..dev_len] {
             out.extend_from_slice(&dev.to_le_bytes());
         }
         MtFrame::srsp(MtSubsys::Util, util_cmd::GET_DEVICE_INFO, out)
@@ -2838,11 +2903,12 @@ impl SapiReadConfigurationRsp {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(3 + self.value.len());
+        let len = self.value.len().min(255);
+        let mut out = Vec::with_capacity(3 + len);
         out.push(self.status);
         out.push(self.config_id);
-        out.push(self.value.len().min(255) as u8);
-        out.extend_from_slice(&self.value);
+        out.push(len as u8);
+        out.extend_from_slice(&self.value[..len]);
         MtFrame::srsp(MtSubsys::Sapi, sapi_cmd::READ_CONFIGURATION, out)
     }
 }
@@ -2864,10 +2930,11 @@ impl SapiWriteConfigurationReq {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(2 + self.value.len());
+        let len = self.value.len().min(255);
+        let mut out = Vec::with_capacity(2 + len);
         out.push(self.config_id);
-        out.push(self.value.len().min(255) as u8);
-        out.extend_from_slice(&self.value);
+        out.push(len as u8);
+        out.extend_from_slice(&self.value[..len]);
         MtFrame::sreq(MtSubsys::Sapi, sapi_cmd::WRITE_CONFIGURATION, out)
     }
 }
@@ -2876,7 +2943,7 @@ impl SapiWriteConfigurationReq {
 // GP (Green Power) commands
 // ---------------------------------------------------------------------------
 
-/// Borrowed encode/decode view of `GP_DATA_IND` (`AREQ 0x55 0x04`).
+/// Borrowed encode/decode view of `GP_DATA_IND` (`AREQ 0x55 0x04`, `SWRA198` Rev 1.19 §3.14.2.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpDataIndRef<'a> {
     pub status: u8,
@@ -2886,20 +2953,31 @@ pub struct GpDataIndRef<'a> {
     pub src_addr_mode: u8,
     pub src_pan_id: u16,
     pub src_addr: [u8; 8],
-    pub dst_addr_mode: u8,
-    pub dst_pan_id: u16,
-    pub dst_addr: [u8; 8],
-    pub gp_mpdu: &'a [u8],
+    pub frame_type: u8,
+    pub app_id: u8,
+    pub gpdf_sec_lvl: u8,
+    pub gpdf_key_type: u8,
+    pub auto_commissioning: u8,
+    pub rx_after_tx: u8,
+    pub src_id: u32,
+    pub endpoint: u8,
+    pub gpd_sec_frame_counter: u32,
+    pub gpd_cmd_id: u8,
+    pub gpd_asdu: &'a [u8],
+    pub mic: u32,
 }
 
 impl<'a> GpDataIndRef<'a> {
-    /// Fixed header length before `gp_mpdu` bytes (27 bytes).
-    pub const HEADER_LEN: usize = 27;
+    /// Fixed header length before `gpd_asdu` bytes (32 bytes, `SWRA198` Rev 1.19 §3.14.2.3).
+    pub const HEADER_LEN: usize = 32;
 
-    /// Wire payload length in bytes.
+    /// Trailing `MIC` field length in bytes (4 bytes).
+    pub const TRAILER_LEN: usize = 4;
+
+    /// Wire payload length in bytes (`36 + gpd_asdu.len()`).
     #[inline]
     pub const fn payload_len(&self) -> usize {
-        Self::HEADER_LEN + self.gp_mpdu.len()
+        Self::HEADER_LEN + self.gpd_asdu.len() + Self::TRAILER_LEN
     }
 
     pub fn decode(payload: &'a [u8]) -> Result<Self, CodecError> {
@@ -2911,11 +2989,19 @@ impl<'a> GpDataIndRef<'a> {
         let src_addr_mode = r.read_u8()?;
         let src_pan_id = r.read_u16()?;
         let src_addr = r.read_array::<8>()?;
-        let dst_addr_mode = r.read_u8()?;
-        let dst_pan_id = r.read_u16()?;
-        let dst_addr = r.read_array::<8>()?;
-        let gp_mpdu_len = usize::from(r.read_u8()?);
-        let gp_mpdu = r.read_bytes(gp_mpdu_len)?;
+        let frame_type = r.read_u8()?;
+        let app_id = r.read_u8()?;
+        let gpdf_sec_lvl = r.read_u8()?;
+        let gpdf_key_type = r.read_u8()?;
+        let auto_commissioning = r.read_u8()?;
+        let rx_after_tx = r.read_u8()?;
+        let src_id = r.read_u32()?;
+        let endpoint = r.read_u8()?;
+        let gpd_sec_frame_counter = r.read_u32()?;
+        let gpd_cmd_id = r.read_u8()?;
+        let gpd_asdu_len = usize::from(r.read_u8()?);
+        let gpd_asdu = r.read_bytes(gpd_asdu_len)?;
+        let mic = r.read_u32()?;
         Ok(Self {
             status,
             rssi,
@@ -2924,10 +3010,18 @@ impl<'a> GpDataIndRef<'a> {
             src_addr_mode,
             src_pan_id,
             src_addr,
-            dst_addr_mode,
-            dst_pan_id,
-            dst_addr,
-            gp_mpdu,
+            frame_type,
+            app_id,
+            gpdf_sec_lvl,
+            gpdf_key_type,
+            auto_commissioning,
+            rx_after_tx,
+            src_id,
+            endpoint,
+            gpd_sec_frame_counter,
+            gpd_cmd_id,
+            gpd_asdu,
+            mic,
         })
     }
 
@@ -2943,6 +3037,7 @@ impl<'a> GpDataIndRef<'a> {
                 available: out.len(),
             });
         }
+        let asdu_end = Self::HEADER_LEN + self.gpd_asdu.len();
         out[0] = self.status;
         out[1] = self.rssi as u8;
         out[2] = self.link_quality;
@@ -2950,11 +3045,19 @@ impl<'a> GpDataIndRef<'a> {
         out[4] = self.src_addr_mode;
         out[5..7].copy_from_slice(&self.src_pan_id.to_le_bytes());
         out[7..15].copy_from_slice(&self.src_addr);
-        out[15] = self.dst_addr_mode;
-        out[16..18].copy_from_slice(&self.dst_pan_id.to_le_bytes());
-        out[18..26].copy_from_slice(&self.dst_addr);
-        out[26] = self.gp_mpdu.len() as u8;
-        out[27..total].copy_from_slice(self.gp_mpdu);
+        out[15] = self.frame_type;
+        out[16] = self.app_id;
+        out[17] = self.gpdf_sec_lvl;
+        out[18] = self.gpdf_key_type;
+        out[19] = self.auto_commissioning;
+        out[20] = self.rx_after_tx;
+        out[21..25].copy_from_slice(&self.src_id.to_le_bytes());
+        out[25] = self.endpoint;
+        out[26..30].copy_from_slice(&self.gpd_sec_frame_counter.to_le_bytes());
+        out[30] = self.gpd_cmd_id;
+        out[31] = self.gpd_asdu.len() as u8;
+        out[32..asdu_end].copy_from_slice(self.gpd_asdu);
+        out[asdu_end..total].copy_from_slice(&self.mic.to_le_bytes());
         Ok(total)
     }
 
@@ -2967,7 +3070,8 @@ impl<'a> GpDataIndRef<'a> {
                 return MtFrame::areq(MtSubsys::Gp, gp_cmd::DATA_IND, out);
             }
         }
-        let mut out = Vec::with_capacity(total);
+        let asdu_len = self.gpd_asdu.len().min(255);
+        let mut out = Vec::with_capacity(Self::HEADER_LEN + asdu_len + Self::TRAILER_LEN);
         out.push(self.status);
         out.push(self.rssi as u8);
         out.push(self.link_quality);
@@ -2975,11 +3079,19 @@ impl<'a> GpDataIndRef<'a> {
         out.push(self.src_addr_mode);
         out.extend_from_slice(&self.src_pan_id.to_le_bytes());
         out.extend_from_slice(&self.src_addr);
-        out.push(self.dst_addr_mode);
-        out.extend_from_slice(&self.dst_pan_id.to_le_bytes());
-        out.extend_from_slice(&self.dst_addr);
-        out.push(self.gp_mpdu.len().min(255) as u8);
-        out.extend_from_slice(self.gp_mpdu);
+        out.push(self.frame_type);
+        out.push(self.app_id);
+        out.push(self.gpdf_sec_lvl);
+        out.push(self.gpdf_key_type);
+        out.push(self.auto_commissioning);
+        out.push(self.rx_after_tx);
+        out.extend_from_slice(&self.src_id.to_le_bytes());
+        out.push(self.endpoint);
+        out.extend_from_slice(&self.gpd_sec_frame_counter.to_le_bytes());
+        out.push(self.gpd_cmd_id);
+        out.push(asdu_len as u8);
+        out.extend_from_slice(&self.gpd_asdu[..asdu_len]);
+        out.extend_from_slice(&self.mic.to_le_bytes());
         MtFrame::areq(MtSubsys::Gp, gp_cmd::DATA_IND, out)
     }
 }

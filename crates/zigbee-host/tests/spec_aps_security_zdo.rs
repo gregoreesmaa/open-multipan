@@ -33,15 +33,16 @@ use zigbee_host::{
     build_mgmt_lqi_req, build_power_desc_req, build_zigbee_nonce, decode_snapshot,
     decrypt_nwk_frame, encode_snapshot, encode_snapshot_into, encrypt_nwk_frame,
     snapshot_encoded_len, AddrRsp, ApsDeliveryMode, ApsDupTable, ApsFrameType, ApsHeader,
-    AttributeReport, ConfirmKeyCommand, CoordinatorSnapshot, DeviceAnnce, DeviceSnapshotEntry,
-    HostEvent, IeeeAddrReq, MemNvStore, MgmtLqiRsp, NvError, NvStore, NwkAddrReq, NwkAuxSecHeader,
-    NwkFrameControl, NwkHeader, PowerDescRsp, RequestKeyCommand, SimpleDescRsp, SimpleDescriptor,
-    VerifyKeyCommand, ZclValue, ZigbeeHost, ZigbeeHostConfig, ZigbeeKeyType, APS_DUP_TTL_US,
-    APS_STATUS_SUCCESS, CLUSTER_ON_OFF, COORDINATOR_POWER_DESC, MAC_ASSOC_STATUS_SUCCESS,
-    MAC_CMD_ASSOCIATION_REQUEST, MAC_CMD_DATA_REQUEST, MAX_INDIRECT_TX_PER_DEVICE,
-    MGMT_LQI_MAX_ENTRIES_PER_RSP, PROFILE_HA, REQUEST_KEY_TYPE_TC_LINK_KEY,
-    SNAPSHOT_FC_SAFETY_JUMP, SNAPSHOT_MAGIC, ZDO_IEEE_ADDR_REQ, ZDO_MGMT_LQI_REQ, ZDO_NWK_ADDR_REQ,
-    ZDO_POWER_DESC_REQ, ZDO_SIMPLE_DESC_REQ, ZDO_STATUS_INVALID_EP, ZDO_STATUS_SUCCESS,
+    ApsZclError, AttributeReport, ConfirmKeyCommand, CoordinatorSnapshot, DeviceAnnce,
+    DeviceSnapshotEntry, HostError, HostEvent, IeeeAddrReq, MemNvStore, MgmtLqiRsp, NvError,
+    NvStore, NwkAddrReq, NwkAuxSecHeader, NwkFrameControl, NwkHeader, PowerDescRsp,
+    RequestKeyCommand, SimpleDescRsp, SimpleDescriptor, VerifyKeyCommand, ZclValue, ZigbeeHost,
+    ZigbeeHostConfig, ZigbeeKeyType, APS_DUP_TTL_US, APS_STATUS_SUCCESS, CLUSTER_ON_OFF,
+    COORDINATOR_POWER_DESC, MAC_ASSOC_STATUS_SUCCESS, MAC_CMD_ASSOCIATION_REQUEST,
+    MAC_CMD_DATA_REQUEST, MAX_INDIRECT_TX_PER_DEVICE, MGMT_LQI_MAX_ENTRIES_PER_RSP, PROFILE_HA,
+    REQUEST_KEY_TYPE_TC_LINK_KEY, SNAPSHOT_FC_SAFETY_JUMP, SNAPSHOT_MAGIC, ZDO_IEEE_ADDR_REQ,
+    ZDO_MGMT_LQI_REQ, ZDO_NWK_ADDR_REQ, ZDO_POWER_DESC_REQ, ZDO_SIMPLE_DESC_REQ,
+    ZDO_STATUS_DEVICE_NOT_FOUND, ZDO_STATUS_INVALID_EP, ZDO_STATUS_NOT_ACTIVE, ZDO_STATUS_SUCCESS,
     ZIGBEE_ALLIANCE_09_KEY,
 };
 
@@ -226,6 +227,7 @@ fn aps_dup_table_o1_ttl_boundary_and_src_isolation() {
 fn host_aps_duplicate_within_8s_returns_event_without_dup_ack_and_recovers_after_ttl() {
     let cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
     let mut host = ZigbeeHost::new(cfg);
+    host.permit_join(60, 0);
 
     let dev_a_short = 0x2222u16;
     let dev_a_ieee = 0x0015_8D00_2222_0001u64;
@@ -331,6 +333,7 @@ fn bdb_tclk_handshake_auto_derives_unique_per_device_keys_and_confirms_success()
     let mut cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
     cfg.tclk_rng_seed = Some([0x3Cu8; 32]);
     let mut host = ZigbeeHost::new(cfg);
+    host.permit_join(60, 0);
 
     let dev_a_short = 0x4101u16;
     let dev_a_ieee = 0x0015_8D00_4101_0001u64;
@@ -424,8 +427,15 @@ fn bdb_tclk_handshake_auto_derives_unique_per_device_keys_and_confirms_success()
     let (confirm_a_aps, confirm_a_hdr_len) =
         ApsHeader::parse(&confirm_a_payload).expect("Confirm-Key APS header");
     assert_eq!(confirm_a_aps.frame_type, ApsFrameType::Command);
-    let confirm_a = ConfirmKeyCommand::parse(&confirm_a_payload[confirm_a_hdr_len..])
-        .expect("Confirm-Key A payload");
+    assert!(confirm_a_aps.security);
+    let (_, confirm_a_dec) = zigbee_host::decrypt_aps_command_payload(
+        &confirm_a_payload,
+        confirm_a_hdr_len,
+        &tk_a.link_key,
+        Some(COORD_IEEE),
+    )
+    .expect("Confirm-Key A decrypts with newly verified TCLK");
+    let confirm_a = ConfirmKeyCommand::parse(&confirm_a_dec).expect("Confirm-Key A payload");
     assert_eq!(confirm_a.status, APS_STATUS_SUCCESS);
     assert_eq!(confirm_a.key_type, REQUEST_KEY_TYPE_TC_LINK_KEY);
     assert_eq!(confirm_a.dst_ieee, dev_a_ieee);
@@ -459,10 +469,17 @@ fn bdb_tclk_handshake_auto_derives_unique_per_device_keys_and_confirms_success()
     let confirm_b_tx = host.tick(4_000);
     assert_eq!(confirm_b_tx.len(), 1);
     let (_, confirm_b_payload) = decode_outgoing_nwk(&confirm_b_tx[0]);
-    let (_, confirm_b_hdr_len) =
+    let (confirm_b_aps, confirm_b_hdr_len) =
         ApsHeader::parse(&confirm_b_payload).expect("Confirm-Key B APS header");
-    let confirm_b = ConfirmKeyCommand::parse(&confirm_b_payload[confirm_b_hdr_len..])
-        .expect("Confirm-Key B payload");
+    assert!(confirm_b_aps.security);
+    let (_, confirm_b_dec) = zigbee_host::decrypt_aps_command_payload(
+        &confirm_b_payload,
+        confirm_b_hdr_len,
+        &tk_b.link_key,
+        Some(COORD_IEEE),
+    )
+    .expect("Confirm-Key B decrypts with newly verified TCLK");
+    let confirm_b = ConfirmKeyCommand::parse(&confirm_b_dec).expect("Confirm-Key B payload");
     assert_eq!(confirm_b.status, APS_STATUS_SUCCESS);
     assert_eq!(confirm_b.dst_ieee, dev_b_ieee);
     assert_eq!(host.device_link_key(dev_b_ieee), tk_b.link_key);
@@ -473,6 +490,7 @@ fn bdb_tclk_broadcast_verify_key_is_dropped() {
     let mut cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
     cfg.tclk_rng_seed = Some([0x7Au8; 32]);
     let mut host = ZigbeeHost::new(cfg);
+    host.permit_join(60, 0);
 
     let dev_short = 0x4201u16;
     let dev_ieee = 0x0015_8D00_4201_0001u64;
@@ -515,14 +533,154 @@ fn bdb_tclk_broadcast_verify_key_is_dropped() {
         !matches!(res, Ok(HostEvent::TclkVerified { .. })),
         "broadcast Verify-Key must NOT verify/promote pending TCLK, got {res:?}"
     );
-    assert!(
-        host.tick(2_000).is_empty(),
-        "broadcast Verify-Key must be dropped without emitting Confirm-Key"
-    );
+    let emitted = host.tick(2_000);
+    for raw in &emitted {
+        let (nwk_hdr, _) = decode_outgoing_nwk(raw);
+        assert_ne!(
+            nwk_hdr.dst_addr, dev_short,
+            "broadcast Verify-Key must be dropped without emitting Confirm-Key"
+        );
+    }
     assert_eq!(
         host.device_link_key(dev_ieee),
         ZIGBEE_ALLIANCE_09_KEY,
         "pending TCLK must remain unpromoted after dropped broadcast Verify-Key"
+    );
+}
+
+#[test]
+fn bdb_tclk_nwk_only_request_key_allowed_on_initial_join_and_rejected_after_tclk_or_for_non_tclk() {
+    let mut cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
+    cfg.tclk_rng_seed = Some([0x5Au8; 32]);
+    let mut host = ZigbeeHost::new(cfg);
+    host.permit_join(60, 0);
+
+    let dev_short = 0x4301u16;
+    let dev_ieee = 0x54EF_4410_014F_615Eu64;
+
+    // 1. NWK-only (aps.security = false) Request-Key(0x04) is rejected per 05-3474-23 Table 4-6/4-7.
+    let req_bytes = RequestKeyCommand::trust_center_link_key().encode();
+    let mut nwk_only_req_aps = ApsHeader::command(1, false, false).encode();
+    nwk_only_req_aps.extend_from_slice(&req_bytes);
+    let req_rx_unsec = build_device_nwk_data_spinel(
+        dev_short,
+        dev_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        1,
+        &nwk_only_req_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&req_rx_unsec, 500),
+        Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled))
+    );
+
+    // APS-encrypted Request-Key(0x04) succeeds for newly joined device while permit_join is open.
+    let req_aps_sec = encrypt_aps_command(1, 1, dev_ieee, &ZIGBEE_ALLIANCE_09_KEY, &req_bytes);
+    let req_rx = build_device_nwk_data_spinel(
+        dev_short,
+        dev_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        2,
+        &req_aps_sec,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&req_rx, 1_000)
+            .expect("APS-encrypted Request-Key(TCLK) must succeed for newly joined device"),
+        HostEvent::TclkRequested {
+            src_addr: dev_short,
+            device_ieee: dev_ieee,
+        }
+    );
+
+    let tx = host.tick(1_000);
+    assert_eq!(tx.len(), 1);
+    let (_, tk_nwk_payload) = decode_outgoing_nwk(&tx[0]);
+    let (_, _, tk) =
+        parse_transport_link_key_aps(&tk_nwk_payload, &ZIGBEE_ALLIANCE_09_KEY, Some(COORD_IEEE))
+            .expect("Transport-Key(TCLK) decrypts with ZigBeeAlliance09");
+    assert_eq!(tk.dst_ieee, dev_ieee);
+    assert_eq!(tk.src_ieee, COORD_IEEE);
+    assert_ne!(tk.link_key, ZIGBEE_ALLIANCE_09_KEY);
+    assert_eq!(host.device_link_key(dev_ieee), ZIGBEE_ALLIANCE_09_KEY);
+
+    // 2. Device completes Verify-Key -> Confirm-Key(SUCCESS) & custom TCLK promoted.
+    let verify = VerifyKeyCommand::for_tclk(dev_ieee, &tk.link_key);
+    let mut verify_aps = ApsHeader::command(2, false, false).encode();
+    verify_aps.extend_from_slice(&verify.encode());
+    let verify_rx = build_device_nwk_data_spinel(
+        dev_short,
+        dev_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        3,
+        &verify_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&verify_rx, 2_000)
+            .expect("Verify-Key"),
+        HostEvent::TclkVerified {
+            device_ieee: dev_ieee,
+        }
+    );
+    let confirm_tx = host.tick(2_000);
+    assert_eq!(confirm_tx.len(), 1);
+    let (_, confirm_payload) = decode_outgoing_nwk(&confirm_tx[0]);
+    let (confirm_aps, confirm_hdr_len) =
+        ApsHeader::parse(&confirm_payload).expect("Confirm-Key APS header");
+    assert!(confirm_aps.security);
+    let (_, confirm_dec) = zigbee_host::decrypt_aps_command_payload(
+        &confirm_payload,
+        confirm_hdr_len,
+        &tk.link_key,
+        Some(COORD_IEEE),
+    )
+    .expect("Confirm-Key decrypts with newly verified TCLK");
+    let confirm = ConfirmKeyCommand::parse(&confirm_dec).expect("Confirm-Key payload");
+    assert_eq!(confirm.status, APS_STATUS_SUCCESS);
+    assert_eq!(confirm.key_type, REQUEST_KEY_TYPE_TC_LINK_KEY);
+    assert_eq!(confirm.dst_ieee, dev_ieee);
+    assert_eq!(host.device_link_key(dev_ieee), tk.link_key);
+
+    // 3. Same device (already has a verified custom link key) sending NWK-only Request-Key(0x04)
+    // must be rejected with SecurityNotEnabled.
+    let mut nwk_only_req2_aps = ApsHeader::command(3, false, false).encode();
+    nwk_only_req2_aps.extend_from_slice(&req_bytes);
+    let req2_rx = build_device_nwk_data_spinel(
+        dev_short,
+        dev_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        4,
+        &nwk_only_req2_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&req2_rx, 3_000),
+        Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled)),
+        "device with verified custom TCLK must use APS security for Request-Key"
+    );
+
+    // 4. Newly joined device sending NWK-only non-TCLK Request-Key (e.g. Application Link Key 0x02)
+    // must still be rejected with SecurityNotEnabled.
+    let dev2_short = 0x4302u16;
+    let dev2_ieee = 0x54EF_4410_014F_615Fu64;
+    let mut non_tclk_req = vec![0x08u8, 0x02u8]; // APS_CMD_REQUEST_KEY, key_type = 0x02 (app link key)
+    non_tclk_req.extend_from_slice(&COORD_IEEE.to_le_bytes()); // partner_addr
+    let mut non_tclk_aps = ApsHeader::command(1, false, false).encode();
+    non_tclk_aps.extend_from_slice(&non_tclk_req);
+    let non_tclk_rx = build_device_nwk_data_spinel(
+        dev2_short,
+        dev2_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        1,
+        &non_tclk_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&non_tclk_rx, 4_000),
+        Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled)),
+        "NWK-only non-TCLK Request-Key must be rejected"
     );
 }
 
@@ -690,11 +848,12 @@ fn indirect_tx_queue_cap_evicts_four_oldest_and_delivers_sixteen_fifo_on_data_re
 fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     let cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
     let mut host = ZigbeeHost::new(cfg);
+    host.permit_join(60, 0);
 
     // Seed 260 neighbors (> 255) to verify Mgmt_Lqi_rsp clamping to 0xFF while respecting
-    // MAX_DEVICES (128) fail-closed NWK anti-replay. First 128 use distinct NWK aux IEEE
-    // senders; remaining 132 reuse bound router 0x1001's NWK security context with direct MAC src.
-    let helper_router_short = 0x1001u16;
+    // MAX_DEVICES (128) fail-closed NWK anti-replay. First 128 use distinct Device_annce
+    // senders; remaining 132 register via 1-hop Link Status reusing bound router 0x1001's
+    // NWK security context.
     let helper_router_ieee = 0x0015_8D00_6000_0001u64;
     for i in 0..260u16 {
         let short = 0x1000 + i;
@@ -717,10 +876,10 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
             build_device_nwk_data_spinel(short, ieee, COORD_SHORT, COORD_SHORT, 1, &zdo_aps)
         } else {
             let nwk_hdr = NwkHeader {
-                frame_ctrl: NwkFrameControl::data_secured(),
-                dst_addr: COORD_SHORT,
-                src_addr: helper_router_short,
-                radius: 10,
+                frame_ctrl: NwkFrameControl::command_secured(),
+                dst_addr: 0xFFFC,
+                src_addr: short,
+                radius: 1,
                 seq_num: (i & 0xFF) as u8,
                 dst_ieee: None,
                 src_ieee: None,
@@ -728,7 +887,7 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
                 source_route: None,
             };
             let aux = NwkAuxSecHeader::network_key(u32::from(i) + 10, helper_router_ieee, 0);
-            let enc_nwk = encrypt_nwk_frame(&nwk_hdr, &aux, &zdo_aps, &TEST_NWK_KEY).unwrap();
+            let enc_nwk = encrypt_nwk_frame(&nwk_hdr, &aux, &[0x08, 0x60], &TEST_NWK_KEY).unwrap();
             let mut psdu = [0u8; MAX_PSDU_LEN];
             let psdu_len = build_frame(
                 &FrameBuilder {
@@ -824,6 +983,7 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     assert_eq!(nwk_coord_rsp.nwk_addr, COORD_SHORT);
     assert_eq!(nwk_coord_rsp.ieee_addr, COORD_IEEE);
 
+    // Router neighbor must NOT be proxy-answered; unicast query returns DEVICE_NOT_FOUND.
     let known_neighbor_ieee = 0x0015_8D00_6000_0005u64;
     let nwk_dev_rsp = AddrRsp::parse(&send_zdo(
         ZDO_NWK_ADDR_REQ,
@@ -837,12 +997,12 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
         }
         .encode(),
     ))
-    .expect("NWK_addr_rsp neighbor");
-    assert_eq!(nwk_dev_rsp.status, ZDO_STATUS_SUCCESS);
-    assert_eq!(nwk_dev_rsp.nwk_addr, 0x1005);
+    .expect("NWK_addr_rsp router neighbor miss");
+    assert_eq!(nwk_dev_rsp.status, ZDO_STATUS_DEVICE_NOT_FOUND);
+    assert_eq!(nwk_dev_rsp.nwk_addr, 0xFFFF);
     assert_eq!(nwk_dev_rsp.ieee_addr, known_neighbor_ieee);
 
-    // 4.2 IEEE_addr_req (0x0001) for coordinator and for a known neighbor
+    // 4.2 IEEE_addr_req (0x0001) for coordinator and for a router neighbor (not proxy-answered)
     let ieee_coord_rsp = AddrRsp::parse(&send_zdo(
         ZDO_IEEE_ADDR_REQ,
         12,
@@ -873,9 +1033,9 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
         }
         .encode(),
     ))
-    .expect("IEEE_addr_rsp neighbor");
-    assert_eq!(ieee_dev_rsp.status, ZDO_STATUS_SUCCESS);
-    assert_eq!(ieee_dev_rsp.ieee_addr, known_neighbor_ieee);
+    .expect("IEEE_addr_rsp router neighbor miss");
+    assert_eq!(ieee_dev_rsp.status, ZDO_STATUS_DEVICE_NOT_FOUND);
+    assert_eq!(ieee_dev_rsp.ieee_addr, u64::MAX);
     assert_eq!(ieee_dev_rsp.nwk_addr, 0x1005);
 
     // 4.3 Power_Desc_req (0x0003)
@@ -917,12 +1077,13 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     ))
     .expect("Simple_Desc_rsp ep 99");
     assert_eq!(simple_bad.tsn, 16);
-    assert_eq!(simple_bad.status, ZDO_STATUS_INVALID_EP);
+    assert_eq!(simple_bad.status, ZDO_STATUS_NOT_ACTIVE);
     assert_eq!(simple_bad.nwk_addr_of_interest, COORD_SHORT);
     assert!(simple_bad.descriptor.is_none());
 
-    // 4.5 Mgmt_Lqi_req (0x0031): 260 router announcements cap NeighborTable at MAX_NEIGHBORS (256),
-    // evicting the 4 oldest routers (0x1000..=0x1003), clamped to 0xFF, paginated in 2-entry slices
+    // 4.5 Mgmt_Lqi_req (0x0031): 128 bound router announcements populate NeighborTable (the 132
+    // spoofed Link Status frames reusing helper_router_ieee are rejected by EE11-2), paginated in
+    // 2-entry slices starting at 0x1000.
     let lqi_page0 = MgmtLqiRsp::parse(&send_zdo(
         ZDO_MGMT_LQI_REQ,
         17,
@@ -932,11 +1093,11 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     .expect("Mgmt_Lqi_rsp page 0");
     assert_eq!(lqi_page0.tsn, 17);
     assert_eq!(lqi_page0.status, ZDO_STATUS_SUCCESS);
-    assert_eq!(lqi_page0.neighbor_table_entries, u8::MAX);
+    assert_eq!(lqi_page0.neighbor_table_entries, 128);
     assert_eq!(lqi_page0.start_index, 0);
     assert_eq!(lqi_page0.entries.len(), MGMT_LQI_MAX_ENTRIES_PER_RSP);
-    assert_eq!(lqi_page0.entries[0].network_addr, 0x1004);
-    assert_eq!(lqi_page0.entries[1].network_addr, 0x1005);
+    assert_eq!(lqi_page0.entries[0].network_addr, 0x1000);
+    assert_eq!(lqi_page0.entries[1].network_addr, 0x1001);
 
     let lqi_page1 = MgmtLqiRsp::parse(&send_zdo(
         ZDO_MGMT_LQI_REQ,
@@ -945,11 +1106,23 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
         &build_mgmt_lqi_req(18, 2),
     ))
     .expect("Mgmt_Lqi_rsp page 1");
-    assert_eq!(lqi_page1.neighbor_table_entries, u8::MAX);
+    assert_eq!(lqi_page1.neighbor_table_entries, 128);
     assert_eq!(lqi_page1.start_index, 2);
     assert_eq!(lqi_page1.entries.len(), MGMT_LQI_MAX_ENTRIES_PER_RSP);
-    assert_eq!(lqi_page1.entries[0].network_addr, 0x1006);
-    assert_eq!(lqi_page1.entries[1].network_addr, 0x1007);
+    assert_eq!(lqi_page1.entries[0].network_addr, 0x1002);
+    assert_eq!(lqi_page1.entries[1].network_addr, 0x1003);
+
+    let simple_oob = SimpleDescRsp::parse(&send_zdo(
+        ZDO_SIMPLE_DESC_REQ,
+        19,
+        19,
+        &build_simple_desc_req(19, COORD_SHORT, 0),
+    ))
+    .expect("Simple_Desc_rsp ep 0");
+    assert_eq!(simple_oob.tsn, 19);
+    assert_eq!(simple_oob.status, ZDO_STATUS_INVALID_EP);
+    assert_eq!(simple_oob.nwk_addr_of_interest, COORD_SHORT);
+    assert!(simple_oob.descriptor.is_none());
 }
 
 // ============================================================================
@@ -1097,8 +1270,8 @@ fn snapshot_tlv_rejects_every_truncation_and_corruption_mode() {
         assert_eq!(decode_snapshot(&bad), Err(NvError::BackendError));
     }
 
-    // 3. Unsupported versions (0 and 2)
-    for bad_ver in [0u16, 2u16, u16::MAX] {
+    // 3. Unsupported versions (0 and 3)
+    for bad_ver in [0u16, 3u16, u16::MAX] {
         let mut bad = blob.clone();
         bad[4..6].copy_from_slice(&bad_ver.to_le_bytes());
         assert_eq!(decode_snapshot(&bad), Err(NvError::BackendError));
@@ -1157,4 +1330,264 @@ fn snapshot_tlv_rejects_every_truncation_and_corruption_mode() {
             "omitting required FC tag 0x{required_tag:02X} must fail decode"
         );
     }
+}
+
+#[test]
+fn bdb_tclk_retries_not_suppressed_by_aps_dup_table_and_recorded_in_diag() {
+    let mut cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
+    cfg.tclk_rng_seed = Some([0x77u8; 32]);
+    let mut host = ZigbeeHost::new(cfg);
+    host.permit_join(60, 0);
+
+    // Case 1: APS-encrypted Request-Key & Verify-Key retries with ack_request=true and same aps_counter.
+    let dev_short = 0x4302u16;
+    let dev_ieee = 0x54EF_4410_014F_615Eu64;
+
+    let req_bytes = RequestKeyCommand::trust_center_link_key().encode();
+    let req_aps = encrypt_aps_command(7, 1, dev_ieee, &ZIGBEE_ALLIANCE_09_KEY, &req_bytes);
+    let mut req_aps_ack = req_aps;
+    req_aps_ack[0] |= 1 << 6; // ack_request = true
+                              // Re-encrypt with ack_request = true in APS FCF so AAD matches!
+    let req_aps_hdr = ApsHeader::command(7, true, true);
+    let mut req_aps = req_aps_hdr.encode();
+    let req_aux = NwkAuxSecHeader {
+        key_type: ZigbeeKeyType::DataKey,
+        extended_nonce: true,
+        sec_ctrl_upper: 0,
+        frame_counter: 1,
+        source_ieee: Some(dev_ieee),
+        key_seq_num: None,
+    };
+    let mut aad = req_aps.clone();
+    aad.extend_from_slice(&req_aux.encode_crypto());
+    let nonce = zigbee_host::build_zigbee_nonce(dev_ieee, 1, req_aux.sec_ctrl_crypto());
+    let mut ct = req_bytes.clone();
+    let mut mic = [0u8; 4];
+    ieee802154_core::aes_ccm::ccm_star_encrypt(
+        &ZIGBEE_ALLIANCE_09_KEY,
+        &nonce,
+        &aad,
+        &mut ct,
+        ieee802154_core::aes_ccm::SecurityLevel::EncMic32,
+        &mut mic,
+    )
+    .unwrap();
+    req_aps.extend_from_slice(&req_aux.encode_wire());
+    req_aps.extend_from_slice(&ct);
+    req_aps.extend_from_slice(&mic);
+    let _ = req_aps_ack;
+
+    let req_rx1 =
+        build_device_nwk_data_spinel(dev_short, dev_ieee, COORD_SHORT, COORD_SHORT, 1, &req_aps);
+    assert_eq!(
+        host.handle_spinel_rx(&req_rx1, 100_000).expect("req1"),
+        HostEvent::TclkRequested {
+            src_addr: dev_short,
+            device_ieee: dev_ieee,
+        }
+    );
+    let tx1 = host.tick(100_000);
+    // APS ACK + Transport-Key(TCLK)
+    assert_eq!(tx1.len(), 2);
+    let (_, tk1_nwk_payload) = decode_outgoing_nwk(&tx1[1]);
+    let (_, _, tk1) =
+        parse_transport_link_key_aps(&tk1_nwk_payload, &ZIGBEE_ALLIANCE_09_KEY, Some(COORD_IEEE))
+            .expect("tk1");
+
+    // Retry with identical aps_counter=7 within dup TTL: MUST NOT be suppressed, MUST re-send same staged key.
+    let req_rx2 =
+        build_device_nwk_data_spinel(dev_short, dev_ieee, COORD_SHORT, COORD_SHORT, 2, &req_aps);
+    assert_eq!(
+        host.handle_spinel_rx(&req_rx2, 500_000)
+            .expect("req2 retry"),
+        HostEvent::TclkRequested {
+            src_addr: dev_short,
+            device_ieee: dev_ieee,
+        }
+    );
+    let tx2 = host.tick(500_000);
+    assert_eq!(tx2.len(), 2);
+    let (_, tk2_nwk_payload) = decode_outgoing_nwk(&tx2[1]);
+    let (_, _, tk2) =
+        parse_transport_link_key_aps(&tk2_nwk_payload, &ZIGBEE_ALLIANCE_09_KEY, Some(COORD_IEEE))
+            .expect("tk2");
+    assert_eq!(tk1.link_key, tk2.link_key);
+
+    // Verify-Key with ack_request=true, then retry with identical aps_counter=8.
+    let verify = VerifyKeyCommand::for_tclk(dev_ieee, &tk1.link_key);
+    let mut verify_aps = ApsHeader::command(8, false, true).encode();
+    verify_aps.extend_from_slice(&verify.encode());
+
+    let verify_rx1 = build_device_nwk_data_spinel(
+        dev_short,
+        dev_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        3,
+        &verify_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&verify_rx1, 900_000)
+            .expect("verify1"),
+        HostEvent::TclkVerified {
+            device_ieee: dev_ieee,
+        }
+    );
+    let vtx1 = host.tick(900_000);
+    assert_eq!(vtx1.len(), 2);
+    let (confirm_nwk_hdr, confirm_payload) = decode_outgoing_nwk(&vtx1[1]);
+    assert_eq!(
+        confirm_nwk_hdr.src_ieee, None,
+        "Confirm-Key omits NWK src_ieee (matches Transport-Key(TCLK) and zigbee-on-host)"
+    );
+    assert_eq!(
+        confirm_nwk_hdr.dst_ieee, None,
+        "Confirm-Key omits NWK dst_ieee"
+    );
+    let (confirm_aps, confirm_hdr_len) = ApsHeader::parse(&confirm_payload).expect("confirm hdr");
+    assert!(confirm_aps.security);
+    let (confirm_aux, _) =
+        NwkAuxSecHeader::parse(&confirm_payload[confirm_hdr_len..]).expect("confirm aux");
+    assert_eq!(confirm_aux.key_type, ZigbeeKeyType::DataKey);
+    assert!(confirm_aux.extended_nonce);
+    assert_eq!(confirm_aux.source_ieee, Some(COORD_IEEE));
+    let (_, confirm_dec) = zigbee_host::decrypt_aps_command_payload(
+        &confirm_payload,
+        confirm_hdr_len,
+        &tk1.link_key,
+        Some(COORD_IEEE),
+    )
+    .expect("Confirm-Key decrypts with newly verified TCLK");
+    let confirm = ConfirmKeyCommand::parse(&confirm_dec).expect("confirm");
+    assert_eq!(confirm.status, APS_STATUS_SUCCESS);
+
+    // R6 S12-2: While Confirm-Key is still unACKed (`pending_confirm_key_retries` contains
+    // `dev_short`), a retried NWK-only Verify-Key with the same aps_counter MUST NOT be
+    // dropped as a duplicate so a device that missed Confirm-Key can complete TCLK exchange.
+    let verify_rx2 = build_device_nwk_data_spinel(
+        dev_short,
+        dev_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        4,
+        &verify_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&verify_rx2, 1_300_000)
+            .expect("verify2 while confirm unACKed"),
+        HostEvent::TclkVerified {
+            device_ieee: dev_ieee,
+        }
+    );
+    // Once Confirm-Key is ACKed (clearing `pending_confirm_key_retries`), subsequent duplicate
+    // Verify-Key frames with the same aps_counter are deduplicated by aps_dup_table.
+    let vtx2 = host.tick(1_300_000);
+    let (_, confirm2_payload) = decode_outgoing_nwk(vtx2.last().expect("Confirm-Key re-tx"));
+    let (confirm2_aps, _) = ApsHeader::parse(&confirm2_payload).expect("confirm2 aps");
+    let ack_aps = [0x12u8, confirm2_aps.aps_counter];
+    let ack_rx =
+        build_device_nwk_data_spinel(dev_short, dev_ieee, COORD_SHORT, COORD_SHORT, 5, &ack_aps);
+    let _ = host
+        .handle_spinel_rx(&ack_rx, 1_400_000)
+        .expect("confirm ack");
+
+    let verify_rx3 = build_device_nwk_data_spinel(
+        dev_short,
+        dev_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        6,
+        &verify_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&verify_rx3, 1_500_000)
+            .expect("verify3 dup after confirm ack"),
+        HostEvent::DuplicateApsFrame {
+            src_addr: dev_short,
+            aps_counter: 8,
+        }
+    );
+    let _ = host.tick(1_500_000);
+
+    // Case 2: APS-encrypted Request-Key verbatim retry (same aps_fc, aps_counter, ack_request=true).
+    let dev2_short = 0x4303u16;
+    let dev2_ieee = 0x54EF_4410_014F_615Fu64;
+    let enc_req = {
+        let aps_hdr = ApsHeader::command(11, true, true).encode();
+        let aux = NwkAuxSecHeader {
+            key_type: ZigbeeKeyType::DataKey,
+            extended_nonce: true,
+            sec_ctrl_upper: 0,
+            frame_counter: 1,
+            source_ieee: Some(dev2_ieee),
+            key_seq_num: None,
+        };
+        let mut aad = Vec::with_capacity(aps_hdr.len() + aux.encoded_len());
+        aad.extend_from_slice(&aps_hdr);
+        aad.extend_from_slice(&aux.encode_crypto());
+        let mut ct = req_bytes.to_vec();
+        let nonce = build_zigbee_nonce(dev2_ieee, 1, aux.sec_ctrl_crypto());
+        let mut mic = [0u8; 4];
+        ccm_star_encrypt(
+            &ZIGBEE_ALLIANCE_09_KEY,
+            &nonce,
+            &aad,
+            &mut ct,
+            SecurityLevel::EncMic32,
+            &mut mic,
+        )
+        .expect("APS CCM* encrypt");
+        let mut out = aps_hdr;
+        out.extend_from_slice(&aux.encode_wire());
+        out.extend_from_slice(&ct);
+        out.extend_from_slice(&mic);
+        out
+    };
+    let enc_rx1 = build_device_nwk_data_spinel(
+        dev2_short,
+        dev2_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        10,
+        &enc_req,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&enc_rx1, 2_000_000)
+            .expect("enc req1"),
+        HostEvent::TclkRequested {
+            src_addr: dev2_short,
+            device_ieee: dev2_ieee,
+        }
+    );
+    let etx1 = host.tick(2_000_000);
+    // 2 frames for dev2 (APS ACK + Transport-Key); dev1's Confirm-Key was already ACKed above.
+    assert_eq!(etx1.len(), 2);
+
+    let enc_rx2 = build_device_nwk_data_spinel(
+        dev2_short,
+        dev2_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        11,
+        &enc_req,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&enc_rx2, 2_400_000)
+            .expect("enc req2 verbatim retry"),
+        HostEvent::TclkRequested {
+            src_addr: dev2_short,
+            device_ieee: dev2_ieee,
+        }
+    );
+    let etx2 = host.tick(2_400_000);
+    assert_eq!(etx2.len(), 2);
+
+    // Diagnostic ring must contain our chronological events.
+    let mut diag = [0u8; 200];
+    let diag_len = host.encode_tclk_diag(&mut diag);
+    assert!(diag_len >= 4 + 8 * 8);
+    let total = u16::from_le_bytes([diag[0], diag[1]]);
+    let count = diag[2];
+    assert_eq!(total, 12);
+    assert_eq!(count, 12);
 }

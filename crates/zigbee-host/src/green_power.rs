@@ -40,6 +40,14 @@ pub const GP_CCM_SECURITY_CONTROL_IEEE_TO_ZGPD: u8 = 0xC5;
 
 /// Fixed capacity of [`GpReplayTable`] (`32` devices, zero heap allocations).
 pub const GP_REPLAY_CAP: usize = 32;
+/// Fixed capacity of [`GpDuplicateTable`] (`32` entries, zero heap allocations).
+pub const GP_DUPLICATE_CAP: usize = 32;
+/// Default Green Power duplicate filter timeout (`gpDuplicateTimeout` = 2 s,
+/// ZGP `14-0563-19` §A.3.6.1.2.1 p. 184).
+pub const GP_DUPLICATE_TIMEOUT_US: u64 = 2_000_000;
+/// Default Green Power Proxy commissioning window (`gppCommissioningWindow` = 180 s,
+/// ZGP `14-0563-19` §A.3.6.3.2 p. 197).
+pub const GP_DEFAULT_COMMISSIONING_WINDOW_SECS: u16 = 180;
 
 /// Green Power Stub NWK Frame Type (NWK FCF bits 0..=1, ZGP `14-0563` §A.1.4.1.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +138,7 @@ pub enum GpError {
     MissingSecurityFrameCounter,
     MissingMic,
     ReplayDetected,
+    FrameCounterExhausted,
     Crypto(CcmError),
 }
 
@@ -150,6 +159,7 @@ impl core::fmt::Display for GpError {
             }
             Self::MissingMic => f.write_str("missing GP 4-byte MIC for secured frame"),
             Self::ReplayDetected => f.write_str("GP frame counter replay detected"),
+            Self::FrameCounterExhausted => f.write_str("GP frame counter exhausted"),
             Self::Crypto(e) => write!(f, "GP crypto error: {e}"),
         }
     }
@@ -212,6 +222,9 @@ pub struct GpFrame<'a> {
 impl<'a> GpFrame<'a> {
     /// Whether encoding this frame requires the Extended NWK Frame Control byte.
     pub const fn needs_ext_fcf(&self) -> bool {
+        if matches!(self.frame_type, GpFrameType::Maintenance) {
+            return false;
+        }
         self.ext_nwk_fcf_present
             || !matches!(self.app_id, GpAppId::SrcId)
             || !matches!(self.security_level, GpSecurityLevel::NoSecurity)
@@ -277,6 +290,11 @@ pub fn parse_gp_frame<'a>(
     let auto_commissioning = (b0 & GP_NWK_FCF_AUTO_COMM_BIT) != 0;
     let ext_nwk_fcf_present = (b0 & GP_NWK_FCF_EXT_BIT) != 0;
 
+    if matches!(frame_type, GpFrameType::Maintenance) && ext_nwk_fcf_present {
+        // Per ZGP 14-0563-19 §A.1.4.1.1, Maintenance GPDFs never carry Extended NWK FCF.
+        return Err(GpError::InvalidNwkFrameControl(b0));
+    }
+
     let (app_id, security_level, security_key, rx_after_tx, direction) = if ext_nwk_fcf_present {
         let (&ext, rest) = cur.split_first().ok_or(GpError::TooShort)?;
         cur = rest;
@@ -296,6 +314,10 @@ pub fn parse_gp_frame<'a>(
             GpDirection::FromZgpd,
         )
     };
+    if auto_commissioning && rx_after_tx {
+        // Per ZGP 14-0563-19 §A.1.4.1.2–3, Auto-Commissioning and RxAfterTx are mutually exclusive.
+        return Err(GpError::InvalidNwkFrameControl(b0));
+    }
 
     let (src_id, src_ieee, endpoint, sec_frame_counter, mic, payload_slice) = match frame_type {
         GpFrameType::Maintenance => {
@@ -386,6 +408,18 @@ fn encode_gp_header_into(frame: &GpFrame<'_>, out: &mut [u8]) -> Result<usize, G
         && !matches!(frame.security_level, GpSecurityLevel::NoSecurity)
     {
         return Err(GpError::InvalidSecurityLevel(frame.security_level as u8));
+    }
+    if !matches!(frame.frame_type, GpFrameType::Maintenance)
+        && frame.auto_commissioning
+        && frame.rx_after_tx
+    {
+        // Per ZGP 14-0563-19 §A.1.4.1.2–3, Auto-Commissioning and RxAfterTx are mutually exclusive.
+        return Err(GpError::InvalidNwkFrameControl(
+            (frame.frame_type as u8)
+                | GP_NWK_FCF_PROTO_VER_GP
+                | GP_NWK_FCF_AUTO_COMM_BIT
+                | GP_NWK_FCF_EXT_BIT,
+        ));
     }
     let hdr_len = frame.header_len();
     if out.len() < hdr_len {
@@ -546,6 +580,9 @@ pub fn encrypt_gp_frame_into(
         let fc = frame
             .sec_frame_counter
             .ok_or(GpError::MissingSecurityFrameCounter)?;
+        if fc == u32::MAX {
+            return Err(GpError::FrameCounterExhausted);
+        }
         Some(build_gp_nonce(
             frame.app_id,
             frame.direction,
@@ -634,6 +671,9 @@ pub fn decrypt_gp_frame_into(
             let fc = frame
                 .sec_frame_counter
                 .ok_or(GpError::MissingSecurityFrameCounter)?;
+            if fc == u32::MAX {
+                return Err(GpError::FrameCounterExhausted);
+            }
             let mic = frame.mic.ok_or(GpError::MissingMic)?;
             let expected_len = frame
                 .payload_offset
@@ -662,6 +702,9 @@ pub fn decrypt_gp_frame_into(
             let fc = frame
                 .sec_frame_counter
                 .ok_or(GpError::MissingSecurityFrameCounter)?;
+            if fc == u32::MAX {
+                return Err(GpError::FrameCounterExhausted);
+            }
             let mic = frame.mic.ok_or(GpError::MissingMic)?;
             let ct_end = frame
                 .payload_offset
@@ -701,9 +744,11 @@ pub fn decrypt_gp_frame_into(
 struct GpReplayEntry {
     app_id: GpAppId,
     device_id: u64,
+    endpoint: u8,
     last_fc: u32,
     lru_seq: u64,
     occupied: bool,
+    is_individual: bool,
 }
 
 impl Default for GpReplayEntry {
@@ -711,17 +756,20 @@ impl Default for GpReplayEntry {
         Self {
             app_id: GpAppId::SrcId,
             device_id: 0,
+            endpoint: 0,
             last_fc: 0,
             lru_seq: 0,
             occupied: false,
+            is_individual: false,
         }
     }
 }
 
 /// Fixed-capacity bounded Green Power replay protection table (`GP_REPLAY_CAP = 32`, zero heap).
 ///
-/// Tracks `(app_id, src_id_or_ieee, last_fc)` and enforces strict frame-counter monotonicity
-/// (`fc <= last_fc` is rejected with [`GpError::ReplayDetected`]).
+/// Tracks `(app_id, src_id_or_ieee, endpoint, last_fc)` per ZGP `14-0563-19` §A.3.6.1.2–A.3.6.1.3
+/// (p. 182, 184) and enforces strict frame-counter monotonicity (`fc <= last_fc` is rejected with
+/// [`GpError::ReplayDetected`]). For `GpAppId::SrcId`, `endpoint` is normalized to `0`.
 #[derive(Clone, Debug)]
 pub struct GpReplayTable {
     entries: [GpReplayEntry; GP_REPLAY_CAP],
@@ -742,17 +790,27 @@ impl GpReplayTable {
             entries: [GpReplayEntry {
                 app_id: GpAppId::SrcId,
                 device_id: 0,
+                endpoint: 0,
                 last_fc: 0,
                 lru_seq: 0,
                 occupied: false,
+                is_individual: false,
             }; GP_REPLAY_CAP],
             count: 0,
             seq: 0,
         }
     }
 
-    /// Check `fc` against the last accepted frame counter for `(app_id, device_id)` and
-    /// record it if strictly greater (or if the device has not been seen before).
+    #[inline]
+    const fn normalize_endpoint(app_id: GpAppId, endpoint: u8) -> u8 {
+        match app_id {
+            GpAppId::SrcId => 0,
+            GpAppId::Ieee => endpoint,
+        }
+    }
+
+    /// Check `fc` against the last accepted frame counter for `(app_id, device_id)` (endpoint `0`)
+    /// and record it if strictly greater (or if the device has not been seen before).
     ///
     /// Returns `Err(GpError::ReplayDetected)` if `fc <= last_fc`.
     pub fn check_and_update(
@@ -761,31 +819,159 @@ impl GpReplayTable {
         device_id: u64,
         fc: u32,
     ) -> Result<(), GpError> {
-        let mut first_free: Option<usize> = None;
-        let mut oldest_idx = 0usize;
-        let mut oldest_seq = u64::MAX;
+        self.check_and_update_ep(app_id, device_id, 0, fc)
+    }
 
-        for (i, entry) in self.entries.iter_mut().enumerate() {
+    /// Check `fc` against the last accepted frame counter for `(app_id, device_id, endpoint)`
+    /// (`14-0563-19` §A.3.6.1.3 p. 184) and record it if strictly greater.
+    pub fn check_and_update_ep(
+        &mut self,
+        app_id: GpAppId,
+        device_id: u64,
+        endpoint: u8,
+        fc: u32,
+    ) -> Result<(), GpError> {
+        self.check_and_update_ep_with_key_type(app_id, device_id, endpoint, fc, false)
+    }
+
+    /// Check `fc` against the last accepted frame counter for `(app_id, device_id, endpoint)`
+    /// with key-type pinning: shared-key (`is_individual == false`) insertions never evict
+    /// individual-key (`is_individual == true`) replay entries.
+    pub fn check_and_update_ep_with_key_type(
+        &mut self,
+        app_id: GpAppId,
+        device_id: u64,
+        endpoint: u8,
+        fc: u32,
+        is_individual: bool,
+    ) -> Result<(), GpError> {
+        if fc == u32::MAX {
+            return Err(GpError::FrameCounterExhausted);
+        }
+        let ep = Self::normalize_endpoint(app_id, endpoint);
+        let mut first_free: Option<usize> = None;
+        let mut oldest_shared: Option<(usize, u64)> = None;
+        let mut oldest_any: Option<(usize, u64)> = None;
+        let mut exact_idx: Option<usize> = None;
+        let mut ieee_wildcard_max: Option<(usize, u32)> = None;
+        let mut ieee_any_max_fc: Option<u32> = None;
+        let mut ieee_any_individual = false;
+        let mut ieee_wildcard_individual = false;
+        let is_ieee_wildcard_ep = app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF);
+
+        for (i, entry) in self.entries.iter().enumerate() {
             if entry.occupied {
                 if entry.app_id == app_id && entry.device_id == device_id {
-                    if fc <= entry.last_fc {
-                        return Err(GpError::ReplayDetected);
+                    if entry.endpoint == ep {
+                        exact_idx = Some(i);
                     }
-                    self.seq = self.seq.wrapping_add(1);
-                    entry.last_fc = fc;
-                    entry.lru_seq = self.seq;
-                    return Ok(());
+                    if app_id == GpAppId::Ieee {
+                        if entry.is_individual {
+                            ieee_any_individual = true;
+                            if matches!(entry.endpoint, 0x00 | 0xFF) {
+                                ieee_wildcard_individual = true;
+                            }
+                        }
+                        if !is_individual || entry.is_individual {
+                            ieee_any_max_fc = Some(
+                                ieee_any_max_fc.map_or(entry.last_fc, |m| m.max(entry.last_fc)),
+                            );
+                            if matches!(entry.endpoint, 0x00 | 0xFF)
+                                && ieee_wildcard_max.is_none_or(|(_, w_fc)| entry.last_fc > w_fc)
+                            {
+                                ieee_wildcard_max = Some((i, entry.last_fc));
+                            }
+                        }
+                    }
                 }
-                if entry.lru_seq < oldest_seq {
-                    oldest_seq = entry.lru_seq;
-                    oldest_idx = i;
+                if oldest_any.is_none_or(|(_, s)| entry.lru_seq < s) {
+                    oldest_any = Some((i, entry.lru_seq));
+                }
+                if !entry.is_individual && oldest_shared.is_none_or(|(_, s)| entry.lru_seq < s) {
+                    oldest_shared = Some((i, entry.lru_seq));
                 }
             } else if first_free.is_none() {
                 first_free = Some(i);
             }
         }
 
-        let target = first_free.unwrap_or(oldest_idx);
+        if app_id == GpAppId::Ieee {
+            if is_ieee_wildcard_ep {
+                if !is_individual && ieee_any_individual {
+                    return Err(GpError::ReplayDetected);
+                }
+                if let Some(max_fc) = ieee_any_max_fc {
+                    if fc <= max_fc {
+                        return Err(GpError::ReplayDetected);
+                    }
+                }
+                if let Some(idx) = exact_idx.or_else(|| ieee_wildcard_max.map(|(i, _)| i)) {
+                    if !is_individual && self.entries[idx].is_individual {
+                        return Err(GpError::ReplayDetected);
+                    }
+                    self.seq = self.seq.wrapping_add(1);
+                    let entry = &mut self.entries[idx];
+                    entry.last_fc = fc;
+                    entry.lru_seq = self.seq;
+                    entry.is_individual |= is_individual;
+                    return Ok(());
+                }
+            } else {
+                if !is_individual && ieee_wildcard_individual {
+                    return Err(GpError::ReplayDetected);
+                }
+                if let Some(idx) = exact_idx {
+                    if !is_individual && self.entries[idx].is_individual {
+                        return Err(GpError::ReplayDetected);
+                    }
+                    if (!is_individual || self.entries[idx].is_individual)
+                        && fc <= self.entries[idx].last_fc
+                    {
+                        return Err(GpError::ReplayDetected);
+                    }
+                }
+                if let Some((w_idx, w_fc)) = ieee_wildcard_max {
+                    if !is_individual && self.entries[w_idx].is_individual {
+                        return Err(GpError::ReplayDetected);
+                    }
+                    if fc <= w_fc {
+                        return Err(GpError::ReplayDetected);
+                    }
+                }
+                if let Some(idx) = exact_idx.or_else(|| ieee_wildcard_max.map(|(i, _)| i)) {
+                    self.seq = self.seq.wrapping_add(1);
+                    let entry = &mut self.entries[idx];
+                    entry.last_fc = fc;
+                    entry.lru_seq = self.seq;
+                    entry.is_individual |= is_individual;
+                    return Ok(());
+                }
+            }
+        } else if let Some(idx) = exact_idx {
+            let entry = &mut self.entries[idx];
+            if !is_individual && entry.is_individual {
+                return Err(GpError::ReplayDetected);
+            }
+            if (!is_individual || entry.is_individual) && fc <= entry.last_fc {
+                return Err(GpError::ReplayDetected);
+            }
+            self.seq = self.seq.wrapping_add(1);
+            entry.last_fc = fc;
+            entry.lru_seq = self.seq;
+            entry.is_individual |= is_individual;
+            return Ok(());
+        }
+
+        let target = if let Some(idx) = first_free {
+            idx
+        } else if is_individual {
+            oldest_shared.or(oldest_any).map_or(0, |(idx, _)| idx)
+        } else if let Some((idx, _)) = oldest_shared {
+            idx
+        } else {
+            // All slots are pinned by individual-key entries; refuse shared-key eviction.
+            return Err(GpError::ReplayDetected);
+        };
         if !self.entries[target].occupied {
             self.count += 1;
         }
@@ -793,9 +979,11 @@ impl GpReplayTable {
         self.entries[target] = GpReplayEntry {
             app_id,
             device_id,
+            endpoint: ep,
             last_fc: fc,
             lru_seq: self.seq,
             occupied: true,
+            is_individual,
         };
         Ok(())
     }
@@ -807,27 +995,73 @@ impl GpReplayTable {
     /// `check_frame`. Advancing the replay counter on an unauthenticated frame would allow an
     /// attacker to spoof a high frame counter and permanently deny service to the legitimate GPD.
     ///
-    /// Unsecured frames (`NoSecurity`) have no frame counter and are always accepted.
+    /// Unsecured frames (`NoSecurity`) have no frame counter and are always accepted here
+    /// (they are deduplicated by [`GpDuplicateTable`] per `14-0563-19` §A.3.6.1.2).
     pub fn check_frame(&mut self, frame: &GpFrame<'_>) -> Result<(), GpError> {
+        self.check_frame_with_key_type(frame, frame.security_key)
+    }
+
+    /// Check and update replay state from a parsed [`GpFrame`] with explicit individual-key
+    /// pinning (`is_individual = true` protects the slot from shared-key LRU eviction).
+    pub fn check_frame_with_key_type(
+        &mut self,
+        frame: &GpFrame<'_>,
+        is_individual: bool,
+    ) -> Result<(), GpError> {
         let Some(fc) = frame.sec_frame_counter else {
             return Ok(());
         };
-        let device_id = match frame.app_id {
-            GpAppId::SrcId => u64::from(frame.src_id.ok_or(GpError::MissingSrcId)?),
-            GpAppId::Ieee => frame.src_ieee.ok_or(GpError::MissingMacSrcIeee)?,
+        let (device_id, endpoint) = match frame.app_id {
+            GpAppId::SrcId => (u64::from(frame.src_id.ok_or(GpError::MissingSrcId)?), 0),
+            GpAppId::Ieee => (
+                frame.src_ieee.ok_or(GpError::MissingMacSrcIeee)?,
+                frame.endpoint.unwrap_or(0),
+            ),
         };
-        self.check_and_update(frame.app_id, device_id, fc)
+        self.check_and_update_ep_with_key_type(frame.app_id, device_id, endpoint, fc, is_individual)
     }
 
-    /// Return the last accepted security frame counter for `(app_id, device_id)`, if tracked.
+    /// Return `true` if the replay table holds an occupied individual-key (`is_individual == true`)
+    /// entry matching `(app_id, device_id, ep)` (exact match, stored wildcard `0x00`/`0xFF`, or
+    /// any endpoint for that IEEE when incoming `ep` is `0x00`/`0xFF`).
+    pub fn has_individual_ep(&self, app_id: GpAppId, device_id: u64, ep: u8) -> bool {
+        let ep = Self::normalize_endpoint(app_id, ep);
+        let is_ieee_wildcard_ep = app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF);
+        self.entries.iter().any(|e| {
+            e.occupied
+                && e.is_individual
+                && e.app_id == app_id
+                && e.device_id == device_id
+                && (e.endpoint == ep
+                    || (app_id == GpAppId::Ieee
+                        && (is_ieee_wildcard_ep || matches!(e.endpoint, 0x00 | 0xFF))))
+        })
+    }
+
+    /// Return the last accepted security frame counter for `(app_id, device_id)` (endpoint `0`).
     pub fn get_last_fc(&self, app_id: GpAppId, device_id: u64) -> Option<u32> {
+        self.get_last_fc_ep(app_id, device_id, 0)
+    }
+
+    /// Return the last accepted security frame counter for `(app_id, device_id, endpoint)`.
+    pub fn get_last_fc_ep(&self, app_id: GpAppId, device_id: u64, endpoint: u8) -> Option<u32> {
+        let ep = Self::normalize_endpoint(app_id, endpoint);
         self.entries
             .iter()
-            .find(|e| e.occupied && e.app_id == app_id && e.device_id == device_id)
+            .find(|e| {
+                e.occupied && e.app_id == app_id && e.device_id == device_id && e.endpoint == ep
+            })
             .map(|e| e.last_fc)
     }
 
-    /// Iterate over all occupied `(app_id, device_id, last_fc)` replay entries for NV snapshot export.
+    /// Return `true` if any occupied replay entry exists for `(app_id, device_id)` on any endpoint.
+    pub fn has_any_ep(&self, app_id: GpAppId, device_id: u64) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.occupied && e.app_id == app_id && e.device_id == device_id)
+    }
+
+    /// Iterate over all occupied `(app_id, device_id, last_fc)` replay entries.
     pub fn iter_entries(&self) -> impl Iterator<Item = (GpAppId, u64, u32)> + '_ {
         self.entries
             .iter()
@@ -835,22 +1069,226 @@ impl GpReplayTable {
             .map(|e| (e.app_id, e.device_id, e.last_fc))
     }
 
+    /// Iterate over all occupied `(app_id, device_id, endpoint, last_fc)` replay entries
+    /// for NV snapshot export.
+    pub fn iter_entries_with_ep(&self) -> impl Iterator<Item = (GpAppId, u64, u8, u32)> + '_ {
+        self.entries
+            .iter()
+            .filter(|e| e.occupied)
+            .map(|e| (e.app_id, e.device_id, e.endpoint, e.last_fc))
+    }
+
     /// Seed (or advance without regressing) the last accepted security frame counter for
-    /// `(app_id, device_id)` when restoring persisted Green Power replay state across reboot.
+    /// `(app_id, device_id)` (endpoint `0`) when restoring persisted state across reboot.
     pub fn seed_last_fc(&mut self, app_id: GpAppId, device_id: u64, last_fc: u32) {
+        self.seed_last_fc_ep(app_id, device_id, 0, last_fc);
+    }
+
+    /// Seed (or advance without regressing) the last accepted security frame counter for
+    /// `(app_id, device_id, endpoint)` when restoring persisted state across reboot.
+    pub fn seed_last_fc_ep(&mut self, app_id: GpAppId, device_id: u64, endpoint: u8, last_fc: u32) {
+        self.seed_last_fc_ep_with_key_type(app_id, device_id, endpoint, last_fc, false);
+    }
+
+    /// Seed (or advance without regressing) the last accepted security frame counter for
+    /// `(app_id, device_id, endpoint)` with individual-key pinning metadata.
+    pub fn seed_last_fc_ep_with_key_type(
+        &mut self,
+        app_id: GpAppId,
+        device_id: u64,
+        endpoint: u8,
+        last_fc: u32,
+        is_individual: bool,
+    ) {
+        let ep = Self::normalize_endpoint(app_id, endpoint);
         let mut first_free: Option<usize> = None;
-        let mut oldest_idx = 0usize;
-        let mut oldest_seq = u64::MAX;
+        let mut oldest_shared: Option<(usize, u64)> = None;
+        let mut oldest_any: Option<(usize, u64)> = None;
 
         for (i, entry) in self.entries.iter_mut().enumerate() {
             if entry.occupied {
-                if entry.app_id == app_id && entry.device_id == device_id {
-                    if last_fc > entry.last_fc {
+                if entry.app_id == app_id && entry.device_id == device_id && entry.endpoint == ep {
+                    if (!entry.is_individual && is_individual) || last_fc > entry.last_fc {
                         entry.last_fc = last_fc;
                     }
                     self.seq = self.seq.wrapping_add(1);
                     entry.lru_seq = self.seq;
+                    entry.is_individual |= is_individual;
                     return;
+                }
+                if oldest_any.is_none_or(|(_, s)| entry.lru_seq < s) {
+                    oldest_any = Some((i, entry.lru_seq));
+                }
+                if !entry.is_individual && oldest_shared.is_none_or(|(_, s)| entry.lru_seq < s) {
+                    oldest_shared = Some((i, entry.lru_seq));
+                }
+            } else if first_free.is_none() {
+                first_free = Some(i);
+            }
+        }
+
+        let target = if let Some(idx) = first_free {
+            idx
+        } else if is_individual {
+            oldest_shared.or(oldest_any).map_or(0, |(idx, _)| idx)
+        } else if let Some((idx, _)) = oldest_shared {
+            idx
+        } else {
+            return;
+        };
+        if !self.entries[target].occupied {
+            self.count += 1;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.entries[target] = GpReplayEntry {
+            app_id,
+            device_id,
+            endpoint: ep,
+            last_fc,
+            lru_seq: self.seq,
+            occupied: true,
+            is_individual,
+        };
+    }
+
+    /// Remove a tracked device entry for `(app_id, device_id)` (endpoint `0`).
+    /// Returns `true` if a matching entry was present and removed.
+    pub fn remove(&mut self, app_id: GpAppId, device_id: u64) -> bool {
+        self.remove_ep(app_id, device_id, 0)
+    }
+
+    /// Remove a tracked device entry for `(app_id, device_id, endpoint)` (e.g., on decommission).
+    /// Returns `true` if a matching entry was present and removed.
+    pub fn remove_ep(&mut self, app_id: GpAppId, device_id: u64, endpoint: u8) -> bool {
+        let ep = Self::normalize_endpoint(app_id, endpoint);
+        for entry in &mut self.entries {
+            if entry.occupied
+                && entry.app_id == app_id
+                && entry.device_id == device_id
+                && entry.endpoint == ep
+            {
+                entry.occupied = false;
+                self.count -= 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Remove all tracked endpoint entries for `(app_id, device_id)` (e.g., on wildcard
+    /// endpoint `0x00`/`0xFF` decommission or key rotation per `14-0563-19` §A.3.6.1.3).
+    /// Returns `true` if at least one matching entry was present and removed.
+    pub fn remove_all_ep(&mut self, app_id: GpAppId, device_id: u64) -> bool {
+        let mut removed = false;
+        for entry in &mut self.entries {
+            if entry.occupied && entry.app_id == app_id && entry.device_id == device_id {
+                entry.occupied = false;
+                self.count -= 1;
+                removed = true;
+            }
+        }
+        removed
+    }
+
+    /// Return the number of currently tracked GP devices.
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Return `true` if no devices are tracked.
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GpDuplicateEntry {
+    app_id: GpAppId,
+    device_id: u64,
+    endpoint: u8,
+    mac_seq: u8,
+    expires_at_us: u64,
+    lru_seq: u64,
+    occupied: bool,
+}
+
+/// Fixed-capacity `#![no_std]` duplicate filter for unsecured (`SecurityLevel = 0b00`) Green Power
+/// frames (`14-0563-19` §A.1.5.1.1 p. 44, §A.3.6.1.2 p. 182–183, §A.3.6.1.2.1 `gpDuplicateTimeout`
+/// = 2 s p. 184).
+///
+/// Keys entries by `(app_id, device_id, endpoint)` (`endpoint = 0` for `GpAppId::SrcId`) and
+/// rejects duplicate `mac_seq` receptions until `GP_DUPLICATE_TIMEOUT_US` (2 s) elapses.
+#[derive(Clone, Debug)]
+pub struct GpDuplicateTable {
+    entries: [GpDuplicateEntry; GP_DUPLICATE_CAP],
+    count: usize,
+    seq: u64,
+}
+
+impl Default for GpDuplicateTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpDuplicateTable {
+    /// Create a new empty Green Power duplicate filter table.
+    pub const fn new() -> Self {
+        Self {
+            entries: [GpDuplicateEntry {
+                app_id: GpAppId::SrcId,
+                device_id: 0,
+                endpoint: 0,
+                mac_seq: 0,
+                expires_at_us: 0,
+                lru_seq: 0,
+                occupied: false,
+            }; GP_DUPLICATE_CAP],
+            count: 0,
+            seq: 0,
+        }
+    }
+
+    /// Clear all tracked duplicate filter entries.
+    pub fn clear(&mut self) {
+        for entry in &mut self.entries {
+            entry.occupied = false;
+        }
+        self.count = 0;
+    }
+
+    /// Check whether `(app_id, device_id, endpoint, mac_seq)` at `now_us` is a duplicate of a
+    /// non-expired entry within `GP_DUPLICATE_TIMEOUT_US` (2 s). If not a duplicate, records the
+    /// new `(mac_seq, now_us + GP_DUPLICATE_TIMEOUT_US)` and returns `false`.
+    pub fn is_duplicate_and_record(
+        &mut self,
+        app_id: GpAppId,
+        device_id: u64,
+        endpoint: u8,
+        mac_seq: u8,
+        now_us: u64,
+    ) -> bool {
+        let ep = match app_id {
+            GpAppId::SrcId => 0,
+            GpAppId::Ieee => endpoint,
+        };
+        let mut first_free: Option<usize> = None;
+        let mut oldest_idx = 0usize;
+        let mut oldest_seq = u64::MAX;
+        let mut matched_idx: Option<usize> = None;
+
+        for (i, entry) in self.entries.iter_mut().enumerate() {
+            if entry.occupied && now_us >= entry.expires_at_us {
+                entry.occupied = false;
+                self.count -= 1;
+            }
+            if entry.occupied {
+                if entry.app_id == app_id
+                    && entry.device_id == device_id
+                    && entry.endpoint == ep
+                    && entry.mac_seq == mac_seq
+                {
+                    matched_idx = Some(i);
                 }
                 if entry.lru_seq < oldest_seq {
                     oldest_seq = entry.lru_seq;
@@ -861,39 +1299,47 @@ impl GpReplayTable {
             }
         }
 
+        if matched_idx.is_some() {
+            return true;
+        }
+
         let target = first_free.unwrap_or(oldest_idx);
         if !self.entries[target].occupied {
             self.count += 1;
         }
         self.seq = self.seq.wrapping_add(1);
-        self.entries[target] = GpReplayEntry {
+        self.entries[target] = GpDuplicateEntry {
             app_id,
             device_id,
-            last_fc,
+            endpoint: ep,
+            mac_seq,
+            expires_at_us: now_us.saturating_add(GP_DUPLICATE_TIMEOUT_US),
             lru_seq: self.seq,
             occupied: true,
         };
-    }
-
-    /// Remove a tracked device entry (e.g., on decommission).
-    /// Returns `true` if a matching entry was present and removed.
-    pub fn remove(&mut self, app_id: GpAppId, device_id: u64) -> bool {
-        for entry in &mut self.entries {
-            if entry.occupied && entry.app_id == app_id && entry.device_id == device_id {
-                entry.occupied = false;
-                self.count -= 1;
-                return true;
-            }
-        }
         false
     }
 
-    /// Return the number of currently tracked GP devices.
+    /// Check an unsecured (`GpSecurityLevel::NoSecurity`) parsed [`GpFrame`] against the 2 s
+    /// duplicate filter. Secured frames return `false` (they use [`GpReplayTable`] after CCM*
+    /// verification).
+    pub fn check_unsecured_frame(&mut self, frame: &GpFrame<'_>, mac_seq: u8, now_us: u64) -> bool {
+        if frame.security_level != GpSecurityLevel::NoSecurity {
+            return false;
+        }
+        let (device_id, endpoint) = match frame.app_id {
+            GpAppId::SrcId => (u64::from(frame.src_id.unwrap_or(0)), 0),
+            GpAppId::Ieee => (frame.src_ieee.unwrap_or(0), frame.endpoint.unwrap_or(0)),
+        };
+        self.is_duplicate_and_record(frame.app_id, device_id, endpoint, mac_seq, now_us)
+    }
+
+    /// Return the number of currently occupied entries (before lazy expiry).
     pub const fn len(&self) -> usize {
         self.count
     }
 
-    /// Return `true` if no devices are tracked.
+    /// Return `true` if no entries are currently occupied.
     pub const fn is_empty(&self) -> bool {
         self.count == 0
     }
@@ -1321,15 +1767,19 @@ mod tests {
 
     #[test]
     fn gp_parse_rejects_nonzero_security_level_on_maintenance_gpdf() {
-        // Maintenance GPDF (frame_type = 1, proto_ver = 3, ext = 1 -> 0x8D) with SecLevel 2 (0x10)
-        // and SecLevel 3 (0x18) must be rejected per ZGP 14-0563 §A.1.4.1.
+        // Maintenance GPDF (frame_type = 1, proto_ver = 3, ext = 1 -> 0x8D) must be rejected
+        // whenever ExtNWKFCF is present per ZGP 14-0563-19 §A.1.4.1.1.
+        assert_eq!(
+            parse_gp_frame(&[0x8D, 0x00, 0xE3, 0x01, 0x02], None),
+            Err(GpError::InvalidNwkFrameControl(0x8D))
+        );
         assert_eq!(
             parse_gp_frame(&[0x8D, 0x10, 0xE3, 0x01, 0x02], None),
-            Err(GpError::InvalidSecurityLevel(2))
+            Err(GpError::InvalidNwkFrameControl(0x8D))
         );
         assert_eq!(
             parse_gp_frame(&[0x8D, 0x18, 0xE3, 0x01, 0x02], None),
-            Err(GpError::InvalidSecurityLevel(3))
+            Err(GpError::InvalidNwkFrameControl(0x8D))
         );
     }
 
@@ -1371,5 +1821,67 @@ mod tests {
         assert!(table.remove(GpAppId::SrcId, 0x1234_5678));
         assert!(table.is_empty());
         assert!(!table.remove(GpAppId::SrcId, 0x1234_5678));
+    }
+
+    #[test]
+    fn r1_a7_gp_replay_remove_all_ep_clears_all_endpoints_for_device() {
+        let mut table = GpReplayTable::new();
+        let ieee1 = 0x0015_8D00_1111_0001u64;
+        let ieee2 = 0x0015_8D00_1111_0002u64;
+        table
+            .check_and_update_ep(GpAppId::Ieee, ieee1, 1, 10)
+            .unwrap();
+        table
+            .check_and_update_ep(GpAppId::Ieee, ieee1, 2, 20)
+            .unwrap();
+        table
+            .check_and_update_ep(GpAppId::Ieee, ieee2, 1, 30)
+            .unwrap();
+        assert_eq!(table.len(), 3);
+
+        assert!(table.remove_all_ep(GpAppId::Ieee, ieee1));
+        assert_eq!(table.get_last_fc_ep(GpAppId::Ieee, ieee1, 1), None);
+        assert_eq!(table.get_last_fc_ep(GpAppId::Ieee, ieee1, 2), None);
+        assert_eq!(table.get_last_fc_ep(GpAppId::Ieee, ieee2, 1), Some(30));
+        assert_eq!(table.len(), 1);
+        assert!(!table.remove_all_ep(GpAppId::Ieee, ieee1));
+    }
+
+    #[test]
+    fn r1_s10_gp_replay_shared_eviction_cannot_evict_individual_entries() {
+        let mut table = GpReplayTable::new();
+        // Fill 31 slots with individual-key entries and 1 slot with a shared-key entry.
+        for i in 1..=31u64 {
+            table
+                .check_and_update_ep_with_key_type(GpAppId::SrcId, i, 0, 100, true)
+                .unwrap();
+        }
+        table
+            .check_and_update_ep_with_key_type(GpAppId::SrcId, 0xAA01, 0, 10, false)
+            .unwrap();
+        assert_eq!(table.len(), GP_REPLAY_CAP);
+
+        // Inserting another shared-key entry must evict the shared entry (0xAA01), NOT any individual entry.
+        table
+            .check_and_update_ep_with_key_type(GpAppId::SrcId, 0xAA02, 0, 10, false)
+            .unwrap();
+        assert_eq!(table.get_last_fc(GpAppId::SrcId, 0xAA01), None);
+        assert_eq!(table.get_last_fc(GpAppId::SrcId, 0xAA02), Some(10));
+        for i in 1..=31u64 {
+            assert_eq!(table.get_last_fc(GpAppId::SrcId, i), Some(100));
+        }
+
+        // Fill all 32 slots with individual-key entries -> shared-key insertion must fail without evicting.
+        table
+            .check_and_update_ep_with_key_type(GpAppId::SrcId, 32, 0, 100, true)
+            .unwrap();
+        assert_eq!(table.get_last_fc(GpAppId::SrcId, 0xAA02), None);
+        assert_eq!(
+            table.check_and_update_ep_with_key_type(GpAppId::SrcId, 0xAA03, 0, 10, false),
+            Err(GpError::ReplayDetected)
+        );
+        for i in 1..=32u64 {
+            assert_eq!(table.get_last_fc(GpAppId::SrcId, i), Some(100));
+        }
     }
 }

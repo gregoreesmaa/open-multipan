@@ -415,11 +415,17 @@ fn nwk_and_aps_frame_counters_never_collide_across_mixed_tx_paths() {
     );
 
     // Flush StormShaper's broadcast token bucket (2 s refill) so both groupcast and broadcast emit.
+    // Note: passive-ACK retries (Zigbee PRO §3.6.6) intentionally re-transmit the exact same
+    // encrypted broadcast bytes (same NWK seq + FC), so deduplicate identical raw frames.
     ncp.tick(2_200_000);
     let frames = ncp.drain_spinel_tx();
+    let mut seen_raw = BTreeSet::new();
     let mut seen_fcs = BTreeSet::new();
     let mut fc_list = Vec::new();
     for raw in &frames {
+        if !seen_raw.insert(raw.as_slice()) {
+            continue;
+        }
         let sp = decode_spinel_frame(raw).unwrap();
         if sp.prop == Some(SpinelProp::StreamRaw) {
             let mac = parse_frame(sp.payload).unwrap();
@@ -511,6 +517,7 @@ fn snapshot_persists_to_nv_and_restores_across_cold_reboot_with_fc_jump() {
     assert!(prev_aps_fc >= 2, "APS FC must advance on Transport-Key");
 
     // Verify internal snapshot key (0xFE, 0x0001, 0x0000) is persisted in NvStore.
+    ncp.flush_persistence(20_000);
     assert!(ncp.server().nv().get(0xFE, 0x0001, 0x0000).is_some());
 
     // Simulate cold reboot with the persisted NV store.
@@ -595,6 +602,11 @@ fn storm_shaper_coalesces_group_registered_zcl_on_off_via_add_group() {
     // Register 3 bulbs in group 0x1001 by sending ZCL Groups::AddGroup over ZNP!
     let bulbs = [0x2001u16, 0x2002, 0x2003];
     for (i, &bulb) in bulbs.iter().enumerate() {
+        ncp.host_mut()
+            .unwrap()
+            .import_backup_device(bulb, 0x0015_8D00_2000_0001 + i as u64, None);
+    }
+    for (i, &bulb) in bulbs.iter().enumerate() {
         let mut dst = [0u8; 8];
         dst[0..2].copy_from_slice(&bulb.to_le_bytes());
         let req = AfDataRequestExt {
@@ -628,7 +640,7 @@ fn storm_shaper_coalesces_group_registered_zcl_on_off_via_add_group() {
             src_endpoint: 1,
             cluster_id: CLUSTER_ON_OFF,
             trans_id: 10 + (i as u8),
-            options: 0x30,
+            options: 0x20,
             radius: 30,
             data: build_zcl_on_off(10 + (i as u8), OnOffCmd::Off),
         };
@@ -906,6 +918,11 @@ fn af_data_request_src_rtg_seeds_source_route_and_routes_through_storm_shaper() 
     // 2. Group-registered multi-hop bulbs: AF_DATA_REQUEST_SRC_RTG must coalesce through
     //    StormShaper into a single APS Groupcast instead of bypassing StormShaper!
     let bulbs = [0x3101u16, 0x3102, 0x3103];
+    for (i, &bulb) in bulbs.iter().enumerate() {
+        ncp.host_mut()
+            .unwrap()
+            .import_backup_device(bulb, 0x0015_8D00_3100_0001 + i as u64, None);
+    }
     ncp.register_group(0x2002, bulbs);
 
     for (i, &bulb) in bulbs.iter().enumerate() {
@@ -915,7 +932,7 @@ fn af_data_request_src_rtg_seeds_source_route_and_routes_through_storm_shaper() 
             src_endpoint: 1,
             cluster_id: CLUSTER_ON_OFF,
             trans_id: 10 + (i as u8),
-            options: 0x30,
+            options: 0x20,
             radius: 30,
             relay_list: vec![0x1111],
             data: build_zcl_on_off(10 + (i as u8), OnOffCmd::Off),

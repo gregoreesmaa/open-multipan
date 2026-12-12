@@ -22,17 +22,17 @@ extern "C" {
 pub struct EspIdfAllocator;
 
 // SAFETY: ESP-IDF's libc `malloc`, `memalign`, `free`, and `realloc` are thread-safe
-// (backed by FreeRTOS heap_caps) and satisfy `GlobalAlloc` for all power-of-two
-// Rust alignments on 32-bit Xtensa ESP32-S3.
+// (backed by FreeRTOS heap_caps) and satisfy `GlobalAlloc` for all Rust alignments
+// on 32-bit Xtensa ESP32-S3 (using `memalign` when `layout.align() > 4`).
 unsafe impl GlobalAlloc for EspIdfAllocator {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if layout.align() <= 4 {
+        if layout.align() > 4 {
+            // SAFETY: `memalign` honors power-of-two alignments > 4 on ESP-IDF newlib.
+            unsafe { memalign(layout.align(), layout.size()) }
+        } else {
             // SAFETY: Forwarding non-zero allocation size to ESP-IDF `malloc` (4-byte aligned).
             unsafe { malloc(layout.size()) }
-        } else {
-            // SAFETY: `layout.align()` is a power of two; ESP-IDF `memalign` honors alignments > 4.
-            unsafe { memalign(layout.align(), layout.size()) }
         }
     }
 
@@ -44,22 +44,22 @@ unsafe impl GlobalAlloc for EspIdfAllocator {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if layout.align() <= 4 {
-            // SAFETY: `ptr` was allocated by `EspIdfAllocator` and `new_size` is valid.
-            unsafe { realloc(ptr, new_size) }
-        } else {
-            // SAFETY: `layout.align()` is a power of two; allocate an over-aligned replacement.
+        if layout.align() > 4 {
+            // SAFETY: Allocate a newly aligned buffer via `memalign`; on OOM return null
+            // without freeing `ptr` per `GlobalAlloc::realloc` contract.
             let new_ptr = unsafe { memalign(layout.align(), new_size) };
             if !new_ptr.is_null() {
                 let copy_len = layout.size().min(new_size);
-                // SAFETY: `ptr` is valid for `layout.size()` bytes, `new_ptr` is valid for
-                // `new_size` bytes, and the two heap allocations do not overlap.
+                // SAFETY: `ptr` and `new_ptr` are distinct valid allocations of at least `copy_len` bytes.
                 unsafe {
                     core::ptr::copy_nonoverlapping(ptr, new_ptr, copy_len);
                     free(ptr);
                 }
             }
             new_ptr
+        } else {
+            // SAFETY: `ptr` was allocated by `EspIdfAllocator` with align <= 4 and `new_size` is valid.
+            unsafe { realloc(ptr, new_size) }
         }
     }
 }

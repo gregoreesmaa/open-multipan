@@ -113,7 +113,7 @@ impl<'a> AfSendRequestRef<'a> {
 }
 
 /// Borrowed high-level action emitted by [`ZnpServer`] for the Zigbee host runtime to execute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZnpActionRef<'a> {
     /// Host requested a soft or hard coordinator reset.
     SoftReset {
@@ -126,7 +126,7 @@ pub enum ZnpActionRef<'a> {
         channel_mask: u32,
         pan_id: u16,
         extended_pan_id: [u8; 8],
-        network_key: Option<[u8; 16]>,
+        network_key: Option<Zeroizing<[u8; 16]>>,
     },
     /// Open/start BDB network steering.
     StartNetworkSteering,
@@ -157,20 +157,22 @@ pub enum ZnpActionRef<'a> {
     },
     /// Enable or disable BDB `bdbJoinUsesInstallCodeKey` enforcement.
     SetJoinUsesInstallCodeKey(bool),
+    /// Enable or disable BDB `bdbTrustCenterRequireKeyExchange` (`APP_CNF_BDB_SET_TC_REQUIRE_KEY_EXCHANGE`).
+    SetTcRequireKeyExchange(bool),
 }
 
 impl<'a> ZnpActionRef<'a> {
     /// Allocate an owned [`ZnpAction`] copy of this action.
     pub fn to_owned(&self) -> ZnpAction {
-        match *self {
+        match self {
             Self::SoftReset {
                 reset_type,
                 clear_config,
                 clear_state,
             } => ZnpAction::SoftReset {
-                reset_type,
-                clear_config,
-                clear_state,
+                reset_type: *reset_type,
+                clear_config: *clear_config,
+                clear_state: *clear_state,
             },
             Self::FormNetwork {
                 channel_mask,
@@ -178,10 +180,10 @@ impl<'a> ZnpActionRef<'a> {
                 extended_pan_id,
                 network_key,
             } => ZnpAction::FormNetwork {
-                channel_mask,
-                pan_id,
-                extended_pan_id,
-                network_key,
+                channel_mask: *channel_mask,
+                pan_id: *pan_id,
+                extended_pan_id: *extended_pan_id,
+                network_key: network_key.clone(),
             },
             Self::StartNetworkSteering => ZnpAction::StartNetworkSteering,
             Self::PermitJoin {
@@ -190,17 +192,17 @@ impl<'a> ZnpActionRef<'a> {
                 duration,
                 tc_significance,
             } => ZnpAction::PermitJoin {
-                addr_mode,
-                dst_addr,
-                duration,
-                tc_significance,
+                addr_mode: *addr_mode,
+                dst_addr: *dst_addr,
+                duration: *duration,
+                tc_significance: *tc_significance,
             },
             Self::SendAfData(req) => ZnpAction::SendAfData(req.to_owned()),
             Self::SendZdo {
                 cluster_id,
                 payload,
             } => ZnpAction::SendZdo {
-                cluster_id,
+                cluster_id: *cluster_id,
                 payload: payload.to_vec(),
             },
             Self::AddInstallCode {
@@ -208,23 +210,24 @@ impl<'a> ZnpActionRef<'a> {
                 ieee_addr,
                 code,
             } => ZnpAction::AddInstallCode {
-                format,
-                ieee_addr,
+                format: *format,
+                ieee_addr: *ieee_addr,
                 code: code.to_vec(),
             },
-            Self::SetTxPower { dbm } => ZnpAction::SetTxPower { dbm },
+            Self::SetTxPower { dbm } => ZnpAction::SetTxPower { dbm: *dbm },
             Self::InterPanCtl {
                 cmd,
                 channel,
                 endpoint,
             } => ZnpAction::InterPanCtl {
-                cmd,
-                channel,
-                endpoint,
+                cmd: *cmd,
+                channel: *channel,
+                endpoint: *endpoint,
             },
             Self::SetJoinUsesInstallCodeKey(enabled) => {
-                ZnpAction::SetJoinUsesInstallCodeKey(enabled)
+                ZnpAction::SetJoinUsesInstallCodeKey(*enabled)
             }
+            Self::SetTcRequireKeyExchange(require) => ZnpAction::SetTcRequireKeyExchange(*require),
         }
     }
 }
@@ -243,7 +246,7 @@ pub enum ZnpAction {
         channel_mask: u32,
         pan_id: u16,
         extended_pan_id: [u8; 8],
-        network_key: Option<[u8; 16]>,
+        network_key: Option<Zeroizing<[u8; 16]>>,
     },
     /// Open/start BDB network steering.
     StartNetworkSteering,
@@ -274,6 +277,8 @@ pub enum ZnpAction {
     },
     /// Enable or disable BDB `bdbJoinUsesInstallCodeKey` enforcement.
     SetJoinUsesInstallCodeKey(bool),
+    /// Enable or disable BDB `bdbTrustCenterRequireKeyExchange` (`APP_CNF_BDB_SET_TC_REQUIRE_KEY_EXCHANGE`).
+    SetTcRequireKeyExchange(bool),
 }
 
 /// Result of handling one incoming [`MtFrame`].
@@ -307,9 +312,9 @@ pub struct ZnpServer<N: NvStore> {
     addr_mgr: BTreeMap<u64, u16>,
     use_external_addr_mgr: bool,
     assoc_devices: Vec<u16>,
+    assoc_relations: BTreeMap<u16, u8>,
     groups: Vec<(u8, u16, Vec<u8>)>,
     deleted_virtual_nv: Vec<u64>,
-    ex_table_dirty_max: [u16; 3],
     interpan_channel: Option<u8>,
     interpan_endpoint: Option<u8>,
 }
@@ -324,13 +329,21 @@ impl<N: NvStore> ZnpServer<N> {
                 Some(8) => ext_buf,
                 Some(_) => ieee_addr,
                 None => {
-                    nv.set_osal(NV_EXTADDR, &ieee_addr);
+                    if matches!(
+                        nv.try_len(NV_SYS_ID_OSAL, NV_EXTADDR, NV_OSAL_SUB_ID),
+                        Ok(None)
+                    ) {
+                        nv.set_osal(NV_EXTADDR, &ieee_addr);
+                    }
                     ieee_addr
                 }
             };
         // Pre-seed NV_NWKKEY (0x0082, 21 zero bytes) so Z2M AdapterNvMemory.init()
         // detects unaligned Z-Stack 3.x NV struct layout.
-        if !nv.exists(NV_SYS_ID_OSAL, NV_NWKKEY, NV_OSAL_SUB_ID) {
+        if matches!(
+            nv.try_len(NV_SYS_ID_OSAL, NV_NWKKEY, NV_OSAL_SUB_ID),
+            Ok(None)
+        ) {
             nv.set_osal(NV_NWKKEY, &[0u8; 21]);
         }
 
@@ -363,17 +376,6 @@ impl<N: NvStore> ZnpServer<N> {
 
         let channel = first_channel_from_mask(primary_channel_mask).unwrap_or(DEFAULT_CHANNEL);
 
-        let mut bdb_buf = [0u8; 1];
-        let on_network = nv
-            .get_into(
-                NV_SYS_ID_OSAL,
-                NV_BDBNODEISONANETWORK,
-                NV_OSAL_SUB_ID,
-                &mut bdb_buf,
-            )
-            .is_some_and(|len| len >= 1 && bdb_buf[0] != 0);
-        let ex_table_dirty_max = if on_network { [64, 64, 64] } else { [0, 0, 0] };
-
         let mut server = Self {
             nv,
             ieee_addr: persisted_ieee,
@@ -394,9 +396,9 @@ impl<N: NvStore> ZnpServer<N> {
             addr_mgr: BTreeMap::new(),
             use_external_addr_mgr: false,
             assoc_devices: Vec::new(),
+            assoc_relations: BTreeMap::new(),
             groups: Vec::new(),
             deleted_virtual_nv: Vec::new(),
-            ex_table_dirty_max,
             interpan_channel: None,
             interpan_endpoint: None,
         };
@@ -444,6 +446,31 @@ impl<N: NvStore> ZnpServer<N> {
     #[inline]
     pub const fn channel(&self) -> u8 {
         self.channel
+    }
+
+    /// Update the active IEEE 802.15.4 channel (11..=26) and synchronize `NV_CHANLIST` and `NV_NIB[22]`.
+    pub fn set_channel(&mut self, channel: u8) {
+        if !(11..=26).contains(&channel) {
+            return;
+        }
+        let mask = 1u32 << channel;
+        self.channel = channel;
+        self.primary_channel_mask = mask;
+        self.set_osal_if_changed(NV_CHANLIST, &mask.to_le_bytes());
+        let mut nib = [0u8; 110];
+        let mask_bytes = mask.to_le_bytes();
+        if self
+            .nv
+            .get_into(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID, &mut nib)
+            == Some(110)
+            && (nib[22] != channel || nib[36..40] != mask_bytes)
+        {
+            nib[22] = channel;
+            nib[36..40].copy_from_slice(&mask_bytes);
+            let _ = self
+                .nv
+                .try_set(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID, &nib);
+        }
     }
 
     /// Active Inter-PAN channel if configured via `AF_INTER_PAN_CTL(Set)`.
@@ -522,21 +549,47 @@ impl<N: NvStore> ZnpServer<N> {
 
     /// Record or update an IEEE <-> short address mapping for `UTIL_ADDRMGR_EXT_ADDR_LOOKUP`.
     pub fn register_device_addr(&mut self, ieee_addr: [u8; 8], short_addr: u16) {
+        if short_addr == 0x0000 || short_addr >= 0xFFF8 {
+            return;
+        }
         if !self.use_external_addr_mgr {
-            if let Some(old_short) = self
-                .addr_mgr
-                .insert(u64::from_le_bytes(ieee_addr), short_addr)
-            {
-                if old_short != short_addr {
+            let ieee_u64 = u64::from_le_bytes(ieee_addr);
+            let mut displaced_other = false;
+            self.addr_mgr.retain(|&k, &mut v| {
+                if k != ieee_u64 && v == short_addr {
+                    displaced_other = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if displaced_other {
+                self.assoc_relations.remove(&short_addr);
+            }
+            if let Some(old_short) = self.addr_mgr.insert(ieee_u64, short_addr) {
+                if old_short != short_addr && !self.addr_mgr.values().any(|&v| v == old_short) {
                     self.assoc_devices.retain(|&a| a != old_short);
+                    self.assoc_relations.remove(&old_short);
                 }
             }
         }
-        if short_addr != 0x0000 && !self.assoc_devices.contains(&short_addr) {
+        if !self.assoc_devices.contains(&short_addr) {
             if self.assoc_devices.len() >= MAX_ASSOC_DEVICES {
-                self.assoc_devices.remove(0);
+                let evicted = self.assoc_devices.remove(0);
+                self.assoc_relations.remove(&evicted);
+                if !self.use_external_addr_mgr {
+                    self.addr_mgr.retain(|_, &mut s| s != evicted);
+                }
             }
             self.assoc_devices.push(short_addr);
+        }
+    }
+
+    /// Record the Z-Stack `nodeRelation` (`0x00`=parent, `0x01`=child_rfd, `0x02`=child_rfd_rx_idle,
+    /// `0x03`=child_ffd, `0x04`=child_ffd_rx_idle, `0x05`=neighbor) for an associated device.
+    pub fn set_assoc_node_relation(&mut self, short_addr: u16, node_relation: u8) {
+        if short_addr != 0x0000 && self.assoc_devices.contains(&short_addr) {
+            self.assoc_relations.insert(short_addr, node_relation);
         }
     }
 
@@ -552,6 +605,13 @@ impl<N: NvStore> ZnpServer<N> {
     /// address manager replaces or evicts an existing device's short address.
     pub fn remove_assoc_short_addr(&mut self, short_addr: u16) {
         self.assoc_devices.retain(|&a| a != short_addr);
+        self.assoc_relations.remove(&short_addr);
+    }
+
+    /// Clear all tracked associated device entries and their node relations.
+    pub fn clear_assoc_devices(&mut self) {
+        self.assoc_devices.clear();
+        self.assoc_relations.clear();
     }
 
     /// Notify the ZNP server that the host stack has formed/restored the network.
@@ -568,6 +628,11 @@ impl<N: NvStore> ZnpServer<N> {
         self.pan_id = pan_id;
         self.extended_pan_id = extended_pan_id;
         self.channel = channel;
+        if (11..=26).contains(&channel) {
+            let mask = 1u32 << channel;
+            self.primary_channel_mask = mask;
+            self.set_osal_if_changed(NV_CHANLIST, &mask.to_le_bytes());
+        }
         self.interpan_channel = None;
         self.device_state = ZdoDeviceState::ZbCoord;
 
@@ -585,83 +650,173 @@ impl<N: NvStore> ZnpServer<N> {
 
         // Populate NV_NIB (0x0021) — 110-byte unaligned Z-Stack 3.x NIB.
         // Preserve restored fields (e.g., nwkUpdateId, nwkManagerAddr) when a full
-        // 110-byte NIB is already present in NV.
+        // 110-byte NIB is already present in NV; fail closed on transient NV read errors.
         let mut nib = NIB_TEMPLATE;
-        if self
-            .nv
-            .get_into(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID, &mut nib)
-            != Some(nib.len())
-        {
-            nib = NIB_TEMPLATE;
+        let nib_io_err = match self.nv.try_len(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID) {
+            Err(()) => true,
+            Ok(None) => false,
+            Ok(Some(len)) => {
+                if len == nib.len() {
+                    self.nv
+                        .get_into(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID, &mut nib)
+                        != Some(nib.len())
+                } else {
+                    false
+                }
+            }
+        };
+        if !nib_io_err {
+            update_unaligned_nib(
+                &mut nib,
+                self.short_addr,
+                self.ieee_addr,
+                pan_id,
+                extended_pan_id,
+                channel,
+                security_level,
+            );
+            self.set_osal_if_changed(NV_NIB, &nib);
         }
-        update_unaligned_nib(
-            &mut nib,
-            self.short_addr,
-            self.ieee_addr,
-            pan_id,
-            extended_pan_id,
-            channel,
-            security_level,
-        );
-        self.set_osal_if_changed(NV_NIB, &nib);
 
         // Populate NV_NWK_ACTIVE_KEY_INFO (0x003A, 17 B) and NV_NWKKEY (0x0082, 21 B),
-        // preserving any existing keySeqNum from NV_NWK_ACTIVE_KEY_INFO[0] or NV_NWKKEY[0].
-        let mut seq_buf = [0u8; 1];
-        let key_seq_num = if self
-            .nv
-            .get_into(
-                NV_SYS_ID_OSAL,
-                NV_NWK_ACTIVE_KEY_INFO,
-                NV_OSAL_SUB_ID,
-                &mut seq_buf,
-            )
-            .is_some_and(|n| n >= 1)
-            || self
+        // preserving any existing keySeqNum from NV_NWK_ACTIVE_KEY_INFO[0] or NV_NWKKEY[0],
+        // and failing closed on any transient NV read error.
+        let (precfg_key, precfg_io_err) =
+            match self
                 .nv
-                .get_into(NV_SYS_ID_OSAL, NV_NWKKEY, NV_OSAL_SUB_ID, &mut seq_buf)
-                .is_some_and(|n| n >= 1)
-        {
-            seq_buf[0]
-        } else {
-            0x00
+                .try_len(NV_SYS_ID_OSAL, NV_PRECFGKEY, NV_OSAL_SUB_ID)
+            {
+                Err(()) => (None, true),
+                Ok(None) => (None, false),
+                Ok(Some(_)) => {
+                    let mut key_buf = Zeroizing::new([0u8; 16]);
+                    match self.nv.get_into(
+                        NV_SYS_ID_OSAL,
+                        NV_PRECFGKEY,
+                        NV_OSAL_SUB_ID,
+                        &mut key_buf[..],
+                    ) {
+                        Some(16) if *key_buf != [0u8; 16] => (Some(key_buf), false),
+                        Some(_) => (None, false),
+                        None => (None, true),
+                    }
+                }
+            };
+        let (active_info_seq, active_info_key, active_info_io_err) = match self.nv.try_len(
+            NV_SYS_ID_OSAL,
+            NV_NWK_ACTIVE_KEY_INFO,
+            NV_OSAL_SUB_ID,
+        ) {
+            Err(()) => (None, None, true),
+            Ok(None) => (None, None, false),
+            Ok(Some(_)) => {
+                let mut active_buf = Zeroizing::new([0u8; 17]);
+                match self.nv.get_into(
+                    NV_SYS_ID_OSAL,
+                    NV_NWK_ACTIVE_KEY_INFO,
+                    NV_OSAL_SUB_ID,
+                    &mut active_buf[..],
+                ) {
+                    Some(n) => {
+                        let seq = (n >= 1).then_some(active_buf[0]);
+                        let key = if n >= 17 && active_buf[1..17] != [0u8; 16] {
+                            let mut k = Zeroizing::new([0u8; 16]);
+                            k.copy_from_slice(&active_buf[1..17]);
+                            Some(k)
+                        } else {
+                            None
+                        };
+                        (seq, key, false)
+                    }
+                    None => (None, None, true),
+                }
+            }
         };
-        let active_key = Zeroizing::new(self.read_configured_network_key().unwrap_or([0u8; 16]));
+        let (nwk_key_seq, nwk_key_fc, nwk_key_io_err) =
+            match self.nv.try_len(NV_SYS_ID_OSAL, NV_NWKKEY, NV_OSAL_SUB_ID) {
+                Err(()) => (None, 0u32, true),
+                Ok(None) => (None, 0u32, false),
+                Ok(Some(_)) => {
+                    let mut nwk_key_read_buf = Zeroizing::new([0u8; 21]);
+                    match self.nv.get_into(
+                        NV_SYS_ID_OSAL,
+                        NV_NWKKEY,
+                        NV_OSAL_SUB_ID,
+                        &mut nwk_key_read_buf[..],
+                    ) {
+                        Some(n) => {
+                            let seq = (n >= 1).then_some(nwk_key_read_buf[0]);
+                            let fc = if n >= 21 {
+                                u32::from_le_bytes([
+                                    nwk_key_read_buf[17],
+                                    nwk_key_read_buf[18],
+                                    nwk_key_read_buf[19],
+                                    nwk_key_read_buf[20],
+                                ])
+                            } else {
+                                0
+                            };
+                            (seq, fc, false)
+                        }
+                        None => (None, 0u32, true),
+                    }
+                }
+            };
+        let (sec_mat_fc, sec_mat_io_err) = match self.nv.try_len(
+            NV_SYS_ID_ZSTACK,
+            EX_NWK_SEC_MATERIAL_TABLE,
+            0,
+        ) {
+            Err(()) => (0u32, true),
+            Ok(None) => (0u32, false),
+            Ok(Some(_)) => match self
+                .nv
+                .get(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0)
+            {
+                Some(v) if v.len() >= 4 => (u32::from_le_bytes([v[0], v[1], v[2], v[3]]), false),
+                Some(_) => (0u32, false),
+                None => (0u32, true),
+            },
+        };
+
+        let key_seq_num = active_info_seq.or(nwk_key_seq).unwrap_or(0x00);
+        let active_key = precfg_key
+            .or(active_info_key)
+            .unwrap_or_else(|| Zeroizing::new([0u8; 16]));
+        let key_material_io_err = precfg_io_err || active_info_io_err;
+        let active_info_write_ok =
+            !key_material_io_err && (active_info_seq.is_some() || !nwk_key_io_err);
         let mut active_key_info = Zeroizing::new([0u8; 17]);
         active_key_info[0] = key_seq_num;
         active_key_info[1..17].copy_from_slice(&active_key[..]);
-        self.set_osal_if_changed(NV_NWK_ACTIVE_KEY_INFO, &active_key_info[..]);
-        if !self
-            .nv
-            .exists(NV_SYS_ID_OSAL, NV_NWK_ALTERN_KEY_INFO, NV_OSAL_SUB_ID)
-        {
-            self.set_osal_if_changed(NV_NWK_ALTERN_KEY_INFO, &active_key_info[..]);
+        if active_info_write_ok {
+            self.set_osal_if_changed(NV_NWK_ACTIVE_KEY_INFO, &active_key_info[..]);
+            if matches!(
+                self.nv
+                    .try_len(NV_SYS_ID_OSAL, NV_NWK_ALTERN_KEY_INFO, NV_OSAL_SUB_ID),
+                Ok(None)
+            ) {
+                self.set_osal_if_changed(NV_NWK_ALTERN_KEY_INFO, &active_key_info[..]);
+            }
         }
 
-        let existing_fc = self
-            .nv
-            .get(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0)
-            .and_then(|v| {
-                if v.len() >= 4 {
-                    Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-
-        let mut nwk_key = Zeroizing::new([0u8; 21]);
-        nwk_key[0] = key_seq_num;
-        nwk_key[1..17].copy_from_slice(&active_key[..]);
-        nwk_key[17..21].copy_from_slice(&existing_fc.to_le_bytes());
-        self.set_osal_if_changed(NV_NWKKEY, &nwk_key[..]);
+        let existing_fc = sec_mat_fc.max(nwk_key_fc);
+        if !key_material_io_err && !nwk_key_io_err && !sec_mat_io_err {
+            let mut nwk_key = Zeroizing::new([0u8; 21]);
+            nwk_key[0] = key_seq_num;
+            nwk_key[1..17].copy_from_slice(&active_key[..]);
+            nwk_key[17..21].copy_from_slice(&existing_fc.to_le_bytes());
+            self.set_osal_if_changed(NV_NWKKEY, &nwk_key[..]);
+        }
 
         // Populate EX_NWK_SEC_MATERIAL_TABLE (sys_id=1, item_id=7, sub_id=0, 12 B):
         // FrameCounter (u32 LE) + extendedPanID (8 B).
-        let mut sec_mat = [0u8; 12];
-        sec_mat[0..4].copy_from_slice(&existing_fc.to_le_bytes());
-        sec_mat[4..12].copy_from_slice(&extended_pan_id);
-        self.set_nv_if_changed(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0, &sec_mat);
+        if !sec_mat_io_err && !nwk_key_io_err {
+            let mut sec_mat = [0u8; 12];
+            sec_mat[0..4].copy_from_slice(&existing_fc.to_le_bytes());
+            sec_mat[4..12].copy_from_slice(&extended_pan_id);
+            self.set_nv_if_changed(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0, &sec_mat);
+        }
 
         vec![
             ZdoStateChangeInd {
@@ -670,7 +825,7 @@ impl<N: NvStore> ZnpServer<N> {
             .to_frame(),
             AppCnfBdbCommissioningNotification {
                 status: ZnpStatus::Success.as_u8(),
-                commissioning_mode: bdb_mode::NETWORK_FORMATION,
+                commissioning_mode: bdb_notif_mode::FORMATION,
                 remaining_commissioning_modes: 0,
             }
             .to_frame(),
@@ -720,9 +875,19 @@ impl<N: NvStore> ZnpServer<N> {
 
     /// Build `ZDO_LEAVE_IND` frame.
     pub fn build_zdo_leave_ind(&mut self, ind: &ZdoLeaveInd) -> MtFrame {
-        if ind.rejoin == 0 {
-            self.addr_mgr.remove(&u64::from_le_bytes(ind.ext_addr));
-            self.assoc_devices.retain(|&a| a != ind.src_addr);
+        if ind.rejoin == 0 && !self.use_external_addr_mgr {
+            let ieee = u64::from_le_bytes(ind.ext_addr);
+            let old_short = self.addr_mgr.remove(&ieee);
+            if let Some(s) = old_short {
+                if !self.addr_mgr.values().any(|&v| v == s) {
+                    self.assoc_devices.retain(|&a| a != s);
+                    self.assoc_relations.remove(&s);
+                }
+            }
+            if !self.addr_mgr.values().any(|&v| v == ind.src_addr) {
+                self.assoc_devices.retain(|&a| a != ind.src_addr);
+                self.assoc_relations.remove(&ind.src_addr);
+            }
         }
         ind.to_frame()
     }
@@ -768,13 +933,13 @@ impl<N: NvStore> ZnpServer<N> {
     pub fn handle_frame_ref_with<FR, FA>(
         &mut self,
         frame: MtFrameRef<'_>,
-        on_response: FR,
-        on_action: FA,
+        mut on_response: FR,
+        mut on_action: FA,
     ) where
         FR: FnMut(MtFrameRef<'_>),
         FA: FnMut(ZnpActionRef<'_>),
     {
-        self.handle_frame_ref_with_addr_lookup(frame, on_response, on_action, |_| None);
+        self.handle_frame_ref_dyn(frame, &mut on_response, &mut on_action, &|_| None);
     }
 
     /// Dispatch an incoming [`MtFrameRef`] with an external IEEE-to-short address
@@ -790,17 +955,28 @@ impl<N: NvStore> ZnpServer<N> {
         FA: FnMut(ZnpActionRef<'_>),
         FL: Fn(u64) -> Option<u16>,
     {
+        self.handle_frame_ref_dyn(frame, &mut on_response, &mut on_action, &lookup_short);
+    }
+
+    #[inline(never)]
+    fn handle_frame_ref_dyn(
+        &mut self,
+        frame: MtFrameRef<'_>,
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+        on_action: &mut dyn FnMut(ZnpActionRef<'_>),
+        lookup_short: &dyn Fn(u64) -> Option<u16>,
+    ) {
         match frame.subsys {
-            MtSubsys::Sys => self.handle_sys_ref(frame, &mut on_response, &mut on_action),
-            MtSubsys::Af => self.handle_af_ref(frame, &mut on_response, &mut on_action),
-            MtSubsys::Zdo => self.handle_zdo_ref(frame, &mut on_response, &mut on_action),
-            MtSubsys::Util => self.handle_util_ref(frame, &mut on_response, &lookup_short),
-            MtSubsys::AppCnf => self.handle_app_cnf_ref(frame, &mut on_response, &mut on_action),
-            MtSubsys::Sapi => self.handle_sapi_ref(frame, &mut on_response),
-            MtSubsys::Gp => self.handle_gp_ref(frame, &mut on_response),
+            MtSubsys::Sys => self.handle_sys_ref(frame, on_response, on_action),
+            MtSubsys::Af => self.handle_af_ref(frame, on_response, on_action),
+            MtSubsys::Zdo => self.handle_zdo_ref(frame, on_response, on_action),
+            MtSubsys::Util => self.handle_util_ref(frame, on_response, lookup_short),
+            MtSubsys::AppCnf => self.handle_app_cnf_ref(frame, on_response, on_action),
+            MtSubsys::Sapi => self.handle_sapi_ref(frame, on_response),
+            MtSubsys::Gp => self.handle_gp_ref(frame, on_response),
             _ => {
                 if frame.cmd_type == MtCmdType::Sreq {
-                    emit_rpc_error(rpc_err::SUBSYSTEM_NOT_SUPPORTED, frame, &mut on_response);
+                    emit_rpc_error(rpc_err::SUBSYSTEM_NOT_SUPPORTED, frame, on_response);
                 }
             }
         }
@@ -810,15 +986,13 @@ impl<N: NvStore> ZnpServer<N> {
     // SYS subsystem
     // -----------------------------------------------------------------------
 
-    fn handle_sys_ref<FR, FA>(
+    #[inline(never)]
+    fn handle_sys_ref(
         &mut self,
         frame: MtFrameRef<'_>,
-        on_response: &mut FR,
-        on_action: &mut FA,
-    ) where
-        FR: FnMut(MtFrameRef<'_>),
-        FA: FnMut(ZnpActionRef<'_>),
-    {
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+        on_action: &mut dyn FnMut(ZnpActionRef<'_>),
+    ) {
         match frame.cmd1 {
             sys_cmd::RESET_REQ => {
                 let reset_type = SysResetReq::decode(frame.payload)
@@ -861,20 +1035,25 @@ impl<N: NvStore> ZnpServer<N> {
                 }
                 if clear_state {
                     self.assoc_devices.clear();
+                    self.assoc_relations.clear();
                     self.addr_mgr.clear();
                     self.groups.clear();
                     self.deleted_virtual_nv.clear();
                     self.nv.delete_osal(NV_APS_LINK_KEY_TABLE);
                     self.nv.delete_osal(NV_TCLK_SEED);
-                    for (idx, item_id) in [EX_ADDRMGR, EX_TCLK_TABLE, EX_APS_KEY_DATA_TABLE]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let limit = self.ex_table_dirty_max[idx].min(256);
-                        for sub_id in 0u16..limit {
+                    self.nv.delete_osal(NV_DEVICE_LIST);
+                    self.nv.delete_osal(NV_ADDRMGR);
+                    for item_id in [
+                        EX_ADDRMGR,
+                        EX_BINDING_TABLE,
+                        EX_DEVICE_LIST,
+                        EX_TCLK_TABLE,
+                        EX_TCLK_IC_TABLE,
+                        EX_APS_KEY_DATA_TABLE,
+                    ] {
+                        for sub_id in 0u16..256 {
                             self.nv.delete(NV_SYS_ID_ZSTACK, item_id, sub_id);
                         }
-                        self.ex_table_dirty_max[idx] = 0;
                     }
                 }
                 if clear_config {
@@ -898,6 +1077,8 @@ impl<N: NvStore> ZnpServer<N> {
                 self.zdo_callbacks.clear();
                 self.interpan_channel = None;
                 self.interpan_endpoint = None;
+                self.tc_require_key_exchange = true;
+                self.join_uses_install_code_key = false;
 
                 on_action(ZnpActionRef::SoftReset {
                     reset_type,
@@ -930,14 +1111,13 @@ impl<N: NvStore> ZnpServer<N> {
             }
             sys_cmd::SET_EXTADDR => match SysSetExtAddrReq::decode(frame.payload) {
                 Ok(req) => {
-                    self.ieee_addr = req.ext_addr;
-                    self.set_osal_if_changed(NV_EXTADDR, &req.ext_addr);
-                    emit_status_srsp(
-                        MtSubsys::Sys,
-                        sys_cmd::SET_EXTADDR,
-                        ZnpStatus::Success.as_u8(),
-                        on_response,
-                    );
+                    let status = if self.set_osal_if_changed(NV_EXTADDR, &req.ext_addr) {
+                        self.ieee_addr = req.ext_addr;
+                        ZnpStatus::Success.as_u8()
+                    } else {
+                        ZnpStatus::NvOperFailed.as_u8()
+                    };
+                    emit_status_srsp(MtSubsys::Sys, sys_cmd::SET_EXTADDR, status, on_response);
                 }
                 Err(_) => {
                     emit_status_srsp(
@@ -952,57 +1132,91 @@ impl<N: NvStore> ZnpServer<N> {
                 let addr = self.ieee_addr;
                 on_response(MtFrameRef::srsp(MtSubsys::Sys, sys_cmd::GET_EXTADDR, &addr));
             }
-            sys_cmd::OSAL_NV_ITEM_INIT => match SysOsalNvItemInitReq::decode(frame.payload) {
-                Ok(mut req) => {
-                    let status = if self
-                        .nv_effective_len(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID)
-                        .is_some()
-                    {
-                        ZnpStatus::Success.as_u8()
-                    } else {
-                        let target_len = usize::from(req.item_len).max(req.init_data.len());
-                        if target_len > MAX_NV_ITEM_LEN {
-                            ZnpStatus::NvBadItemLen.as_u8()
-                        } else {
-                            let mut buf = vec![0u8; target_len];
-                            let copy_len = req.init_data.len().min(target_len);
-                            buf[..copy_len].copy_from_slice(&req.init_data[..copy_len]);
-                            let status =
-                                if self
-                                    .nv
-                                    .try_set(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID, &buf)
-                                {
-                                    self.clear_virtual_nv_tombstone(
+            sys_cmd::OSAL_NV_ITEM_INIT => {
+                let parsed = if frame.payload.len() >= 5 {
+                    let id = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+                    let item_len = u16::from_le_bytes([frame.payload[2], frame.payload[3]]);
+                    let init_len = usize::from(frame.payload[4]);
+                    frame
+                        .payload
+                        .get(5..5 + init_len)
+                        .map(|init_data| (id, item_len, init_data))
+                } else {
+                    None
+                };
+                match parsed {
+                    Some((id, item_len, init_data)) => {
+                        let status = match self.nv_try_effective_len(
+                            NV_SYS_ID_OSAL,
+                            id,
+                            NV_OSAL_SUB_ID,
+                        ) {
+                            Err(()) => ZnpStatus::NvOperFailed.as_u8(),
+                            Ok(Some(_)) => ZnpStatus::Success.as_u8(),
+                            Ok(None) => {
+                                let target_len = usize::from(item_len).max(init_data.len());
+                                if target_len > MAX_NV_ITEM_LEN {
+                                    ZnpStatus::NvBadItemLen.as_u8()
+                                } else if target_len <= 256 {
+                                    let mut buf = Zeroizing::new([0u8; 256]);
+                                    let copy_len = init_data.len().min(target_len);
+                                    buf[..copy_len].copy_from_slice(&init_data[..copy_len]);
+                                    if self.nv.try_set(
                                         NV_SYS_ID_OSAL,
-                                        req.id,
+                                        id,
                                         NV_OSAL_SUB_ID,
-                                    );
-                                    self.sync_from_osal_nv(req.id, &buf);
-                                    ZnpStatus::NvItemUninit.as_u8()
+                                        &buf[..target_len],
+                                    ) {
+                                        self.clear_virtual_nv_tombstone(
+                                            NV_SYS_ID_OSAL,
+                                            id,
+                                            NV_OSAL_SUB_ID,
+                                        );
+                                        self.sync_from_osal_nv(id, &buf[..target_len]);
+                                        ZnpStatus::NvItemUninit.as_u8()
+                                    } else {
+                                        ZnpStatus::NvOperFailed.as_u8()
+                                    }
                                 } else {
-                                    ZnpStatus::NvOperFailed.as_u8()
-                                };
-                            buf.as_mut_slice().zeroize();
-                            status
-                        }
-                    };
-                    req.init_data.as_mut_slice().zeroize();
-                    emit_status_srsp(
-                        MtSubsys::Sys,
-                        sys_cmd::OSAL_NV_ITEM_INIT,
-                        status,
-                        on_response,
-                    );
+                                    let mut buf = vec![0u8; target_len];
+                                    let copy_len = init_data.len().min(target_len);
+                                    buf[..copy_len].copy_from_slice(&init_data[..copy_len]);
+                                    let status = if self
+                                        .nv
+                                        .try_set(NV_SYS_ID_OSAL, id, NV_OSAL_SUB_ID, &buf)
+                                    {
+                                        self.clear_virtual_nv_tombstone(
+                                            NV_SYS_ID_OSAL,
+                                            id,
+                                            NV_OSAL_SUB_ID,
+                                        );
+                                        self.sync_from_osal_nv(id, &buf);
+                                        ZnpStatus::NvItemUninit.as_u8()
+                                    } else {
+                                        ZnpStatus::NvOperFailed.as_u8()
+                                    };
+                                    buf.as_mut_slice().zeroize();
+                                    status
+                                }
+                            }
+                        };
+                        emit_status_srsp(
+                            MtSubsys::Sys,
+                            sys_cmd::OSAL_NV_ITEM_INIT,
+                            status,
+                            on_response,
+                        );
+                    }
+                    None => {
+                        emit_status_srsp(
+                            MtSubsys::Sys,
+                            sys_cmd::OSAL_NV_ITEM_INIT,
+                            ZnpStatus::InvalidParam.as_u8(),
+                            on_response,
+                        );
+                    }
                 }
-                Err(_) => {
-                    emit_status_srsp(
-                        MtSubsys::Sys,
-                        sys_cmd::OSAL_NV_ITEM_INIT,
-                        ZnpStatus::InvalidParam.as_u8(),
-                        on_response,
-                    );
-                }
-            },
+            }
             sys_cmd::OSAL_NV_READ => match SysOsalNvReadReq::decode(frame.payload) {
                 Ok(req) => {
                     self.emit_nv_read_rsp(
@@ -1053,13 +1267,40 @@ impl<N: NvStore> ZnpServer<N> {
             }
             sys_cmd::OSAL_NV_DELETE => match SysOsalNvDeleteReq::decode(frame.payload) {
                 Ok(req) => {
-                    let deleted_stored = self.nv.delete_osal(req.id);
-                    let tombstoned =
-                        self.tombstone_virtual_nv(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID);
-                    let status = if deleted_stored || tombstoned {
-                        ZnpStatus::Success.as_u8()
-                    } else {
-                        ZnpStatus::NvOperFailed.as_u8()
+                    let status = match self.nv.try_len(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID) {
+                        Err(()) => ZnpStatus::NvOperFailed.as_u8(),
+                        Ok(Some(len)) if len != usize::from(req.item_len) => {
+                            ZnpStatus::NvBadItemLen.as_u8()
+                        }
+                        Ok(Some(_)) => {
+                            if self.nv.delete_osal(req.id) {
+                                let _ = self.tombstone_virtual_nv(
+                                    NV_SYS_ID_OSAL,
+                                    req.id,
+                                    NV_OSAL_SUB_ID,
+                                );
+                                ZnpStatus::Success.as_u8()
+                            } else {
+                                ZnpStatus::NvOperFailed.as_u8()
+                            }
+                        }
+                        Ok(None) => {
+                            match self.nv_default_len_active(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID)
+                            {
+                                None => ZnpStatus::NvItemUninit.as_u8(),
+                                Some(len) if len != usize::from(req.item_len) => {
+                                    ZnpStatus::NvBadItemLen.as_u8()
+                                }
+                                Some(_) => {
+                                    let _ = self.tombstone_virtual_nv(
+                                        NV_SYS_ID_OSAL,
+                                        req.id,
+                                        NV_OSAL_SUB_ID,
+                                    );
+                                    ZnpStatus::Success.as_u8()
+                                }
+                            }
+                        }
                     };
                     emit_status_srsp(MtSubsys::Sys, sys_cmd::OSAL_NV_DELETE, status, on_response);
                 }
@@ -1116,12 +1357,12 @@ impl<N: NvStore> ZnpServer<N> {
                 }
             },
             sys_cmd::OSAL_NV_WRITE_EXT => {
-                if frame.payload.len() >= 6 {
+                if frame.payload.len() >= 5 {
                     let id = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
                     let offset =
                         usize::from(u16::from_le_bytes([frame.payload[2], frame.payload[3]]));
-                    let len = usize::from(u16::from_le_bytes([frame.payload[4], frame.payload[5]]));
-                    if let Some(value) = frame.payload.get(6..6 + len) {
+                    let len = usize::from(frame.payload[4]);
+                    if let Some(value) = frame.payload.get(5..5 + len) {
                         let status =
                             self.write_nv_slice(NV_SYS_ID_OSAL, id, NV_OSAL_SUB_ID, offset, value);
                         emit_status_srsp(
@@ -1187,19 +1428,26 @@ impl<N: NvStore> ZnpServer<N> {
                 Ok(req) => {
                     let (sys_id, item_id, sub_id) =
                         normalize_nv_key(req.sys_id, req.item_id, req.sub_id);
-                    let status = if self.nv.exists(sys_id, item_id, sub_id) {
-                        ZnpStatus::NvOperFailed.as_u8()
-                    } else if req.length as usize > MAX_NV_ITEM_LEN {
-                        ZnpStatus::NvBadItemLen.as_u8()
-                    } else {
-                        let len = req.length as usize;
-                        let zeros = vec![0u8; len];
-                        if self.nv.try_set(sys_id, item_id, sub_id, &zeros) {
-                            self.record_ex_table_write(sys_id, item_id, sub_id);
-                            self.clear_virtual_nv_tombstone(sys_id, item_id, sub_id);
-                            ZnpStatus::Success.as_u8()
-                        } else {
-                            ZnpStatus::NvOperFailed.as_u8()
+                    let status = match self.nv.try_len(sys_id, item_id, sub_id) {
+                        Err(()) | Ok(Some(_)) => ZnpStatus::NvOperFailed.as_u8(),
+                        Ok(None) if req.length as usize > MAX_NV_ITEM_LEN => {
+                            ZnpStatus::NvBadItemLen.as_u8()
+                        }
+                        Ok(None) => {
+                            static ZEROS: [u8; 256] = [0u8; 256];
+                            let len = req.length as usize;
+                            let written = if len <= ZEROS.len() {
+                                self.nv.try_set(sys_id, item_id, sub_id, &ZEROS[..len])
+                            } else {
+                                let zeros = vec![0u8; len];
+                                self.nv.try_set(sys_id, item_id, sub_id, &zeros)
+                            };
+                            if written {
+                                self.clear_virtual_nv_tombstone(sys_id, item_id, sub_id);
+                                ZnpStatus::Success.as_u8()
+                            } else {
+                                ZnpStatus::NvOperFailed.as_u8()
+                            }
                         }
                     };
                     emit_status_srsp(MtSubsys::Sys, sys_cmd::NV_CREATE, status, on_response);
@@ -1217,12 +1465,23 @@ impl<N: NvStore> ZnpServer<N> {
                 Ok(req) => {
                     let (sys_id, item_id, sub_id) =
                         normalize_nv_key(req.sys_id, req.item_id, req.sub_id);
-                    let deleted_stored = self.nv.delete(sys_id, item_id, sub_id);
-                    let tombstoned = self.tombstone_virtual_nv(sys_id, item_id, sub_id);
-                    let status = if deleted_stored || tombstoned {
-                        ZnpStatus::Success.as_u8()
-                    } else {
-                        ZnpStatus::NvOperFailed.as_u8()
+                    let status = match self.nv.try_len(sys_id, item_id, sub_id) {
+                        Err(()) => ZnpStatus::NvOperFailed.as_u8(),
+                        Ok(Some(_)) => {
+                            if self.nv.delete(sys_id, item_id, sub_id) {
+                                let _ = self.tombstone_virtual_nv(sys_id, item_id, sub_id);
+                                ZnpStatus::Success.as_u8()
+                            } else {
+                                ZnpStatus::NvOperFailed.as_u8()
+                            }
+                        }
+                        Ok(None) => {
+                            if self.tombstone_virtual_nv(sys_id, item_id, sub_id) {
+                                ZnpStatus::Success.as_u8()
+                            } else {
+                                ZnpStatus::NvOperFailed.as_u8()
+                            }
+                        }
                     };
                     emit_status_srsp(MtSubsys::Sys, sys_cmd::NV_DELETE, status, on_response);
                 }
@@ -1344,15 +1603,13 @@ impl<N: NvStore> ZnpServer<N> {
     // AF subsystem
     // -----------------------------------------------------------------------
 
-    fn handle_af_ref<FR, FA>(
+    #[inline(never)]
+    fn handle_af_ref(
         &mut self,
         frame: MtFrameRef<'_>,
-        on_response: &mut FR,
-        on_action: &mut FA,
-    ) where
-        FR: FnMut(MtFrameRef<'_>),
-        FA: FnMut(ZnpActionRef<'_>),
-    {
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+        on_action: &mut dyn FnMut(ZnpActionRef<'_>),
+    ) {
         match frame.cmd1 {
             af_cmd::REGISTER => match AfRegisterReq::decode(frame.payload) {
                 Ok(req) => {
@@ -1415,7 +1672,7 @@ impl<N: NvStore> ZnpServer<N> {
                         on_response,
                     );
                     on_action(ZnpActionRef::SendAfData(AfSendRequestRef {
-                        dst_addr_mode: 0x02,
+                        dst_addr_mode: if req.dst_addr >= 0xFFF8 { 0x0F } else { 0x02 },
                         dst_addr,
                         dst_endpoint: req.dst_endpoint,
                         dst_pan_id: self.pan_id,
@@ -1479,7 +1736,7 @@ impl<N: NvStore> ZnpServer<N> {
                         on_response,
                     );
                     on_action(ZnpActionRef::SendAfData(AfSendRequestRef {
-                        dst_addr_mode: 0x02,
+                        dst_addr_mode: if req.dst_addr >= 0xFFF8 { 0x0F } else { 0x02 },
                         dst_addr,
                         dst_endpoint: req.dst_endpoint,
                         dst_pan_id: self.pan_id,
@@ -1534,7 +1791,9 @@ impl<N: NvStore> ZnpServer<N> {
                             endpoint: None,
                         });
                     }
-                    Some(InterPanCtlCmd::Reg) if req.data_len >= 1 => {
+                    Some(InterPanCtlCmd::Reg)
+                        if req.data_len >= 1 && self.endpoints.contains_key(&req.data[0]) =>
+                    {
                         let ep = req.data[0];
                         self.interpan_endpoint = Some(ep);
                         emit_status_srsp(
@@ -1589,15 +1848,13 @@ impl<N: NvStore> ZnpServer<N> {
     // ZDO subsystem
     // -----------------------------------------------------------------------
 
-    fn handle_zdo_ref<FR, FA>(
+    #[inline(never)]
+    fn handle_zdo_ref(
         &mut self,
         frame: MtFrameRef<'_>,
-        on_response: &mut FR,
-        on_action: &mut FA,
-    ) where
-        FR: FnMut(MtFrameRef<'_>),
-        FA: FnMut(ZnpActionRef<'_>),
-    {
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+        on_action: &mut dyn FnMut(ZnpActionRef<'_>),
+    ) {
         match frame.cmd1 {
             zdo_cmd::STARTUP_FROM_APP => match ZdoStartupFromAppReq::decode(frame.payload) {
                 Ok(_) => {
@@ -1648,21 +1905,31 @@ impl<N: NvStore> ZnpServer<N> {
                     on_response,
                 );
                 let dst_addr = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+                let nwk_addr_of_interest = u16::from_le_bytes([frame.payload[2], frame.payload[3]]);
                 if dst_addr == self.short_addr {
-                    let count = self.endpoints.len().min(MAX_PAYLOAD_LEN - 6);
-                    let mut p = [0u8; MAX_PAYLOAD_LEN];
-                    p[0..2].copy_from_slice(&self.short_addr.to_le_bytes()); // srcaddr
-                    p[2] = ZnpStatus::Success.as_u8(); // status
-                    p[3..5].copy_from_slice(&self.short_addr.to_le_bytes()); // nwkaddr
-                    p[5] = count as u8; // activeepcount
-                    for (slot, &ep) in p[6..6 + count].iter_mut().zip(self.endpoints.keys()) {
-                        *slot = ep;
+                    if nwk_addr_of_interest != self.short_addr {
+                        let mut p = [0u8; 6];
+                        p[0..2].copy_from_slice(&self.short_addr.to_le_bytes()); // srcaddr
+                        p[2] = 0x81; // ZDO_DEVICE_NOT_FOUND
+                        p[3..5].copy_from_slice(&nwk_addr_of_interest.to_le_bytes()); // nwkaddr
+                        p[5] = 0; // activeepcount
+                        on_response(MtFrameRef::areq(MtSubsys::Zdo, zdo_cmd::ACTIVE_EP_RSP, &p));
+                    } else {
+                        let count = self.endpoints.len().min(MAX_PAYLOAD_LEN - 6);
+                        let mut p = [0u8; MAX_PAYLOAD_LEN];
+                        p[0..2].copy_from_slice(&self.short_addr.to_le_bytes()); // srcaddr
+                        p[2] = ZnpStatus::Success.as_u8(); // status
+                        p[3..5].copy_from_slice(&self.short_addr.to_le_bytes()); // nwkaddr
+                        p[5] = count as u8; // activeepcount
+                        for (slot, &ep) in p[6..6 + count].iter_mut().zip(self.endpoints.keys()) {
+                            *slot = ep;
+                        }
+                        on_response(MtFrameRef::areq(
+                            MtSubsys::Zdo,
+                            zdo_cmd::ACTIVE_EP_RSP,
+                            &p[..6 + count],
+                        ));
                     }
-                    on_response(MtFrameRef::areq(
-                        MtSubsys::Zdo,
-                        zdo_cmd::ACTIVE_EP_RSP,
-                        &p[..6 + count],
-                    ));
                 } else {
                     on_action(ZnpActionRef::SendZdo {
                         cluster_id: u16::from(frame.cmd1),
@@ -1687,21 +1954,30 @@ impl<N: NvStore> ZnpServer<N> {
                     on_response,
                 );
                 let dst_addr = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+                let nwk_addr_of_interest = u16::from_le_bytes([frame.payload[2], frame.payload[3]]);
                 if dst_addr == self.short_addr {
-                    let mut p = [0u8; 18];
-                    p[0..2].copy_from_slice(&self.short_addr.to_le_bytes()); // srcaddr
-                    p[2] = ZnpStatus::Success.as_u8(); // status
-                    p[3..5].copy_from_slice(&self.short_addr.to_le_bytes()); // nwkaddr
-                    p[5] = 0x00; // logicaltype=Coordinator(0) | complex/user=0
-                    p[6] = 0x40; // apsflags=0 | freqband=2.4GHz (bit 6)
-                    p[7] = 0x8F; // maccapflags (Coordinator, FFD, mains, rxOn, allocAddr)
-                    p[8..10].copy_from_slice(&0x0000u16.to_le_bytes()); // manufacturercode
-                    p[10] = 0x50; // maxbuffersize (80)
-                    p[11..13].copy_from_slice(&0x00A0u16.to_le_bytes()); // maxintransfersize (160)
-                    p[13..15].copy_from_slice(&0x2C41u16.to_le_bytes()); // servermask (Primary TC | Network Manager | Stack Rev 22)
-                    p[15..17].copy_from_slice(&0x00A0u16.to_le_bytes()); // maxouttransfersize (160)
-                    p[17] = 0x00; // descriptorcap
-                    on_response(MtFrameRef::areq(MtSubsys::Zdo, zdo_cmd::NODE_DESC_RSP, &p));
+                    if nwk_addr_of_interest != self.short_addr {
+                        let mut p = [0u8; 18];
+                        p[0..2].copy_from_slice(&self.short_addr.to_le_bytes()); // srcaddr
+                        p[2] = 0x81; // ZDO_DEVICE_NOT_FOUND
+                        p[3..5].copy_from_slice(&nwk_addr_of_interest.to_le_bytes()); // nwkaddr
+                        on_response(MtFrameRef::areq(MtSubsys::Zdo, zdo_cmd::NODE_DESC_RSP, &p));
+                    } else {
+                        let mut p = [0u8; 18];
+                        p[0..2].copy_from_slice(&self.short_addr.to_le_bytes()); // srcaddr
+                        p[2] = ZnpStatus::Success.as_u8(); // status
+                        p[3..5].copy_from_slice(&self.short_addr.to_le_bytes()); // nwkaddr
+                        p[5] = 0x00; // logicaltype=Coordinator(0) | complex/user=0
+                        p[6] = 0x40; // apsflags=0 | freqband=2.4GHz (bit 6)
+                        p[7] = 0x8F; // maccapflags (Coordinator, FFD, mains, rxOn, allocAddr)
+                        p[8..10].copy_from_slice(&0x0000u16.to_le_bytes()); // manufacturercode
+                        p[10] = 82; // maxbuffersize (82, matching aps_zcl.rs)
+                        p[11..13].copy_from_slice(&82u16.to_le_bytes()); // maxintransfersize (82)
+                        p[13..15].copy_from_slice(&0x2C41u16.to_le_bytes()); // servermask (Primary TC | Network Manager | Stack Rev 22)
+                        p[15..17].copy_from_slice(&82u16.to_le_bytes()); // maxouttransfersize (82)
+                        p[17] = 0x00; // descriptorcap
+                        on_response(MtFrameRef::areq(MtSubsys::Zdo, zdo_cmd::NODE_DESC_RSP, &p));
+                    }
                 } else {
                     on_action(ZnpActionRef::SendZdo {
                         cluster_id: u16::from(frame.cmd1),
@@ -1726,49 +2002,203 @@ impl<N: NvStore> ZnpServer<N> {
                     on_response,
                 );
                 let dst_addr = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+                let nwk_addr_of_interest = u16::from_le_bytes([frame.payload[2], frame.payload[3]]);
                 if dst_addr == self.short_addr {
-                    let ep_id = frame.payload[4];
-                    if let Some(ep) = self.endpoints.get(&ep_id) {
-                        let max_clusters = (MAX_PAYLOAD_LEN - 14) / 2;
-                        let in_count = ep.in_clusters.len().min(max_clusters);
-                        let out_count = ep.out_clusters.len().min(max_clusters - in_count);
-                        let desc_len = 8 + in_count * 2 + out_count * 2;
-                        let mut p = [0u8; MAX_PAYLOAD_LEN];
-                        p[0..2].copy_from_slice(&self.short_addr.to_le_bytes()); // srcaddr
-                        p[2] = ZnpStatus::Success.as_u8(); // status
-                        p[3..5].copy_from_slice(&self.short_addr.to_le_bytes()); // nwkaddr
-                        p[5] = desc_len as u8; // len
-                        p[6] = ep.endpoint;
-                        p[7..9].copy_from_slice(&ep.app_prof_id.to_le_bytes());
-                        p[9..11].copy_from_slice(&ep.app_device_id.to_le_bytes());
-                        p[11] = ep.app_dev_ver;
-                        p[12] = in_count as u8;
-                        let mut off = 13;
-                        for &c in ep.in_clusters.iter().take(in_count) {
-                            p[off..off + 2].copy_from_slice(&c.to_le_bytes());
-                            off += 2;
-                        }
-                        p[off] = out_count as u8;
-                        off += 1;
-                        for &c in ep.out_clusters.iter().take(out_count) {
-                            p[off..off + 2].copy_from_slice(&c.to_le_bytes());
-                            off += 2;
-                        }
-                        on_response(MtFrameRef::areq(
-                            MtSubsys::Zdo,
-                            zdo_cmd::SIMPLE_DESC_RSP,
-                            &p[..off],
-                        ));
-                    } else {
+                    if nwk_addr_of_interest != self.short_addr {
                         let mut p = [0u8; 6];
                         p[0..2].copy_from_slice(&self.short_addr.to_le_bytes());
-                        p[2] = 0x82; // ZDO_INVALID_EP
-                        p[3..5].copy_from_slice(&self.short_addr.to_le_bytes());
+                        p[2] = 0x81; // ZDO_DEVICE_NOT_FOUND
+                        p[3..5].copy_from_slice(&nwk_addr_of_interest.to_le_bytes());
                         p[5] = 0;
                         on_response(MtFrameRef::areq(
                             MtSubsys::Zdo,
                             zdo_cmd::SIMPLE_DESC_RSP,
                             &p,
+                        ));
+                    } else {
+                        let ep_id = frame.payload[4];
+                        if let Some(ep) = self.endpoints.get(&ep_id) {
+                            let max_clusters = (MAX_PAYLOAD_LEN - 14) / 2;
+                            let in_count = ep.in_clusters.len().min(max_clusters);
+                            let out_count = ep.out_clusters.len().min(max_clusters - in_count);
+                            let desc_len = 8 + in_count * 2 + out_count * 2;
+                            let mut p = [0u8; MAX_PAYLOAD_LEN];
+                            p[0..2].copy_from_slice(&self.short_addr.to_le_bytes()); // srcaddr
+                            p[2] = ZnpStatus::Success.as_u8(); // status
+                            p[3..5].copy_from_slice(&self.short_addr.to_le_bytes()); // nwkaddr
+                            p[5] = desc_len as u8; // len
+                            p[6] = ep.endpoint;
+                            p[7..9].copy_from_slice(&ep.app_prof_id.to_le_bytes());
+                            p[9..11].copy_from_slice(&ep.app_device_id.to_le_bytes());
+                            p[11] = ep.app_dev_ver;
+                            p[12] = in_count as u8;
+                            let mut off = 13;
+                            for &c in ep.in_clusters.iter().take(in_count) {
+                                p[off..off + 2].copy_from_slice(&c.to_le_bytes());
+                                off += 2;
+                            }
+                            p[off] = out_count as u8;
+                            off += 1;
+                            for &c in ep.out_clusters.iter().take(out_count) {
+                                p[off..off + 2].copy_from_slice(&c.to_le_bytes());
+                                off += 2;
+                            }
+                            on_response(MtFrameRef::areq(
+                                MtSubsys::Zdo,
+                                zdo_cmd::SIMPLE_DESC_RSP,
+                                &p[..off],
+                            ));
+                        } else {
+                            let mut p = [0u8; 6];
+                            p[0..2].copy_from_slice(&self.short_addr.to_le_bytes());
+                            p[2] = if matches!(ep_id, 1..=240 | 242) {
+                                0x83 // ZDO_NOT_ACTIVE
+                            } else {
+                                0x82 // ZDO_INVALID_EP
+                            };
+                            p[3..5].copy_from_slice(&self.short_addr.to_le_bytes());
+                            p[5] = 0;
+                            on_response(MtFrameRef::areq(
+                                MtSubsys::Zdo,
+                                zdo_cmd::SIMPLE_DESC_RSP,
+                                &p,
+                            ));
+                        }
+                    }
+                } else {
+                    on_action(ZnpActionRef::SendZdo {
+                        cluster_id: u16::from(frame.cmd1),
+                        payload: frame.payload,
+                    });
+                }
+            }
+            zdo_cmd::POWER_DESC_REQ => {
+                if frame.payload.len() < 4 {
+                    emit_status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::POWER_DESC_REQ,
+                        ZnpStatus::InvalidParam.as_u8(),
+                        on_response,
+                    );
+                    return;
+                }
+                emit_status_srsp(
+                    MtSubsys::Zdo,
+                    zdo_cmd::POWER_DESC_REQ,
+                    ZnpStatus::Success.as_u8(),
+                    on_response,
+                );
+                let dst_addr = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+                let nwk_addr_of_interest = u16::from_le_bytes([frame.payload[2], frame.payload[3]]);
+                if dst_addr == self.short_addr {
+                    if nwk_addr_of_interest != self.short_addr {
+                        let mut p = [0u8; 7];
+                        p[0..2].copy_from_slice(&self.short_addr.to_le_bytes());
+                        p[2] = 0x81; // ZDO_DEVICE_NOT_FOUND
+                        p[3..5].copy_from_slice(&nwk_addr_of_interest.to_le_bytes());
+                        on_response(MtFrameRef::areq(MtSubsys::Zdo, zdo_cmd::POWER_DESC_RSP, &p));
+                    } else {
+                        // SWRA198 §3.12.2.4: [SrcAddr(2), Status(1), NwkAddr(2), PowerDesc(2)]
+                        // PowerDesc = 0xC110 (constant mains power, receiver on when idle, full level).
+                        let mut p = [0u8; 7];
+                        p[0..2].copy_from_slice(&self.short_addr.to_le_bytes());
+                        p[2] = ZnpStatus::Success.as_u8();
+                        p[3..5].copy_from_slice(&self.short_addr.to_le_bytes());
+                        p[5..7].copy_from_slice(&0xC110u16.to_le_bytes());
+                        on_response(MtFrameRef::areq(MtSubsys::Zdo, zdo_cmd::POWER_DESC_RSP, &p));
+                    }
+                } else {
+                    on_action(ZnpActionRef::SendZdo {
+                        cluster_id: u16::from(frame.cmd1),
+                        payload: frame.payload,
+                    });
+                }
+            }
+            zdo_cmd::MATCH_DESC_REQ => {
+                if frame.payload.len() < 8 {
+                    emit_status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::MATCH_DESC_REQ,
+                        ZnpStatus::InvalidParam.as_u8(),
+                        on_response,
+                    );
+                    return;
+                }
+                let num_in = usize::from(frame.payload[6]);
+                let out_cnt_off = 7 + num_in * 2;
+                let Some(&num_out_u8) = frame.payload.get(out_cnt_off) else {
+                    emit_status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::MATCH_DESC_REQ,
+                        ZnpStatus::InvalidParam.as_u8(),
+                        on_response,
+                    );
+                    return;
+                };
+                let num_out = usize::from(num_out_u8);
+                let total_req_len = out_cnt_off + 1 + num_out * 2;
+                if frame.payload.len() < total_req_len {
+                    emit_status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::MATCH_DESC_REQ,
+                        ZnpStatus::InvalidParam.as_u8(),
+                        on_response,
+                    );
+                    return;
+                }
+                emit_status_srsp(
+                    MtSubsys::Zdo,
+                    zdo_cmd::MATCH_DESC_REQ,
+                    ZnpStatus::Success.as_u8(),
+                    on_response,
+                );
+                let dst_addr = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+                let nwk_addr_of_interest = u16::from_le_bytes([frame.payload[2], frame.payload[3]]);
+                if dst_addr == self.short_addr {
+                    if nwk_addr_of_interest != self.short_addr && nwk_addr_of_interest < 0xFFF8 {
+                        let mut p = [0u8; 6];
+                        p[0..2].copy_from_slice(&self.short_addr.to_le_bytes());
+                        p[2] = 0x81; // ZDO_DEVICE_NOT_FOUND
+                        p[3..5].copy_from_slice(&nwk_addr_of_interest.to_le_bytes());
+                        p[5] = 0;
+                        on_response(MtFrameRef::areq(MtSubsys::Zdo, zdo_cmd::MATCH_DESC_RSP, &p));
+                    } else {
+                        let profile_id = u16::from_le_bytes([frame.payload[4], frame.payload[5]]);
+                        let in_bytes = &frame.payload[7..out_cnt_off];
+                        let out_bytes = &frame.payload[out_cnt_off + 1..total_req_len];
+                        let mut p = [0u8; MAX_PAYLOAD_LEN];
+                        p[0..2].copy_from_slice(&self.short_addr.to_le_bytes());
+                        p[2] = ZnpStatus::Success.as_u8();
+                        p[3..5].copy_from_slice(&self.short_addr.to_le_bytes());
+                        let mut count = 0usize;
+                        let max_eps = MAX_PAYLOAD_LEN - 6;
+                        for ep in self.endpoints.values() {
+                            if count >= max_eps {
+                                break;
+                            }
+                            if ep.app_prof_id != profile_id && profile_id != 0xFFFF {
+                                continue;
+                            }
+                            let in_match = in_bytes
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .any(|&c| ep.in_clusters.contains(&u16::from_le_bytes(c)));
+                            let out_match = out_bytes
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .any(|&c| ep.out_clusters.contains(&u16::from_le_bytes(c)));
+                            if in_match || out_match {
+                                p[6 + count] = ep.endpoint;
+                                count += 1;
+                            }
+                        }
+                        p[5] = count as u8;
+                        on_response(MtFrameRef::areq(
+                            MtSubsys::Zdo,
+                            zdo_cmd::MATCH_DESC_RSP,
+                            &p[..6 + count],
                         ));
                     }
                 } else {
@@ -1778,6 +2208,29 @@ impl<N: NvStore> ZnpServer<N> {
                     });
                 }
             }
+            zdo_cmd::MGMT_NWK_UPDATE_REQ => {
+                // SWRA198 §3.12.1.23 (pp. 140–141): 11-byte payload maps to Zigbee PRO
+                // §2.4.3.3.9 OTA cluster 0x0038 (`Mgmt_NWK_Update_req`), NOT 0x0037.
+                if frame.payload.len() < 11 {
+                    emit_status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::MGMT_NWK_UPDATE_REQ,
+                        ZnpStatus::InvalidParam.as_u8(),
+                        on_response,
+                    );
+                    return;
+                }
+                emit_status_srsp(
+                    MtSubsys::Zdo,
+                    zdo_cmd::MGMT_NWK_UPDATE_REQ,
+                    ZnpStatus::Success.as_u8(),
+                    on_response,
+                );
+                on_action(ZnpActionRef::SendZdo {
+                    cluster_id: 0x0038,
+                    payload: frame.payload,
+                });
+            }
             zdo_cmd::NWK_ADDR_REQ
             | zdo_cmd::IEEE_ADDR_REQ
             | zdo_cmd::BIND_REQ
@@ -1786,6 +2239,28 @@ impl<N: NvStore> ZnpServer<N> {
             | zdo_cmd::MGMT_RTG_REQ
             | zdo_cmd::MGMT_BIND_REQ
             | zdo_cmd::MGMT_LEAVE_REQ => {
+                let valid_len = match frame.cmd1 {
+                    zdo_cmd::NWK_ADDR_REQ => frame.payload.len() >= 10,
+                    zdo_cmd::IEEE_ADDR_REQ => frame.payload.len() >= 4,
+                    zdo_cmd::BIND_REQ | zdo_cmd::UNBIND_REQ => {
+                        frame.payload.len() >= 16
+                            && (frame.payload[13] != 0x03 || frame.payload.len() >= 23)
+                    }
+                    zdo_cmd::MGMT_LQI_REQ | zdo_cmd::MGMT_RTG_REQ | zdo_cmd::MGMT_BIND_REQ => {
+                        frame.payload.len() >= 3
+                    }
+                    zdo_cmd::MGMT_LEAVE_REQ => frame.payload.len() >= 11,
+                    _ => true,
+                };
+                if !valid_len {
+                    emit_status_srsp(
+                        MtSubsys::Zdo,
+                        frame.cmd1,
+                        ZnpStatus::InvalidParam.as_u8(),
+                        on_response,
+                    );
+                    return;
+                }
                 emit_status_srsp(
                     MtSubsys::Zdo,
                     frame.cmd1,
@@ -1934,6 +2409,24 @@ impl<N: NvStore> ZnpServer<N> {
                     );
                 }
             },
+            zdo_cmd::MSG_CB_REMOVE => match ZdoMsgCbRegisterReq::decode(frame.payload) {
+                Ok(req) => {
+                    let status = if self.zdo_callbacks.remove(&req.cluster_id) {
+                        ZnpStatus::Success.as_u8()
+                    } else {
+                        ZnpStatus::Failure.as_u8()
+                    };
+                    emit_status_srsp(MtSubsys::Zdo, zdo_cmd::MSG_CB_REMOVE, status, on_response);
+                }
+                Err(_) => {
+                    emit_status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::MSG_CB_REMOVE,
+                        ZnpStatus::InvalidParam.as_u8(),
+                        on_response,
+                    );
+                }
+            },
             zdo_cmd::MGMT_PERMIT_JOIN_REQ => match ZdoMgmtPermitJoinReq::decode(frame.payload) {
                 Ok(req) => {
                     // EDGE-CASE: Legacy ZNP hosts may pass `0xFF` ("always open"), but
@@ -1974,15 +2467,13 @@ impl<N: NvStore> ZnpServer<N> {
     // UTIL subsystem
     // -----------------------------------------------------------------------
 
-    fn handle_util_ref<FR, FL>(
+    #[inline(never)]
+    fn handle_util_ref(
         &mut self,
         frame: MtFrameRef<'_>,
-        on_response: &mut FR,
-        lookup_short: &FL,
-    ) where
-        FR: FnMut(MtFrameRef<'_>),
-        FL: Fn(u64) -> Option<u16>,
-    {
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+        lookup_short: &dyn Fn(u64) -> Option<u16>,
+    ) {
         match frame.cmd1 {
             util_cmd::GET_DEVICE_INFO => {
                 let count = self.assoc_devices.len().min(MAX_ASSOC_DEVICES);
@@ -2015,27 +2506,22 @@ impl<N: NvStore> ZnpServer<N> {
                     Some(n) if n >= 1 => sec_buf[0],
                     _ => DEFAULT_SECURITY_LEVEL,
                 };
-                let mut key_buf = Zeroizing::new([0u8; 16]);
-                let preconfig_key = match self.nv.get_into(
+                let mut payload = Zeroizing::new([0u8; 32]);
+                payload[0] = ZnpStatus::Success.as_u8();
+                payload[1..9].copy_from_slice(&self.ieee_addr);
+                payload[9..13].copy_from_slice(&self.primary_channel_mask.to_le_bytes());
+                payload[13..15].copy_from_slice(&self.pan_id.to_le_bytes());
+                payload[15] = security_level;
+                if self.nv.get_into(
                     NV_SYS_ID_OSAL,
                     NV_PRECFGKEY,
                     NV_OSAL_SUB_ID,
-                    &mut key_buf[..],
-                ) {
-                    Some(16) => *key_buf,
-                    _ => [0u8; 16],
-                };
-                let payload = Zeroizing::new(
-                    UtilGetNvInfoRsp {
-                        status: ZnpStatus::Success.as_u8(),
-                        ieee_addr: self.ieee_addr,
-                        scan_channels: self.primary_channel_mask,
-                        pan_id: self.pan_id,
-                        security_level,
-                        preconfig_key,
-                    }
-                    .to_payload(),
-                );
+                    &mut payload[16..32],
+                ) != Some(16)
+                {
+                    payload[0] |= 1 << 4;
+                    payload[16..32].fill(0xFF);
+                }
                 on_response(MtFrameRef::srsp(
                     MtSubsys::Util,
                     util_cmd::GET_NV_INFO,
@@ -2067,7 +2553,11 @@ impl<N: NvStore> ZnpServer<N> {
                         UtilAssocFindDeviceRsp {
                             short_addr,
                             addr_idx: idx as u16,
-                            node_relation: 0x02,
+                            node_relation: self
+                                .assoc_relations
+                                .get(&short_addr)
+                                .copied()
+                                .unwrap_or(0x02),
                             ..UtilAssocFindDeviceRsp::not_found()
                         }
                     } else {
@@ -2112,7 +2602,11 @@ impl<N: NvStore> ZnpServer<N> {
                             UtilAssocFindDeviceRsp {
                                 short_addr: s,
                                 addr_idx: idx as u16,
-                                node_relation: 0x02,
+                                node_relation: self
+                                    .assoc_relations
+                                    .get(&s)
+                                    .copied()
+                                    .unwrap_or(0x02),
                                 ..UtilAssocFindDeviceRsp::not_found()
                             }
                         } else {
@@ -2173,15 +2667,13 @@ impl<N: NvStore> ZnpServer<N> {
     // APP_CNF subsystem
     // -----------------------------------------------------------------------
 
-    fn handle_app_cnf_ref<FR, FA>(
+    #[inline(never)]
+    fn handle_app_cnf_ref(
         &mut self,
         frame: MtFrameRef<'_>,
-        on_response: &mut FR,
-        on_action: &mut FA,
-    ) where
-        FR: FnMut(MtFrameRef<'_>),
-        FA: FnMut(ZnpActionRef<'_>),
-    {
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+        on_action: &mut dyn FnMut(ZnpActionRef<'_>),
+    ) {
         match frame.cmd1 {
             app_cnf_cmd::BDB_SET_CHANNEL => match AppCnfBdbSetChannelReq::decode(frame.payload) {
                 Ok(req) => {
@@ -2247,8 +2739,11 @@ impl<N: NvStore> ZnpServer<N> {
                     let mut ieee_addr = [0u8; 8];
                     ieee_addr.copy_from_slice(&frame.payload[1..9]);
                     let code = &frame.payload[9..];
-                    let valid = (format == 0x01 && matches!(code.len(), 8 | 10 | 14 | 18))
-                        || (format == 0x02 && code.len() == 16);
+                    let valid = (format == 0x01 && matches!(code.len(), 8 | 10 | 14 | 18) && {
+                        let (body, crc_bytes) = code.split_at(code.len() - 2);
+                        let expected_crc = u16::from_le_bytes([crc_bytes[0], crc_bytes[1]]);
+                        zigbee_install_code_crc16(body) == expected_crc
+                    }) || (format == 0x02 && code.len() == 16);
                     if valid {
                         emit_status_srsp(
                             MtSubsys::AppCnf,
@@ -2312,6 +2807,9 @@ impl<N: NvStore> ZnpServer<N> {
                             ZnpStatus::Success.as_u8(),
                             on_response,
                         );
+                        on_action(ZnpActionRef::SetTcRequireKeyExchange(
+                            req.require_key_exchange,
+                        ));
                     }
                     Err(_) => {
                         emit_status_srsp(
@@ -2335,20 +2833,31 @@ impl<N: NvStore> ZnpServer<N> {
     // SAPI subsystem
     // -----------------------------------------------------------------------
 
-    fn handle_sapi_ref<FR>(&mut self, frame: MtFrameRef<'_>, on_response: &mut FR)
-    where
-        FR: FnMut(MtFrameRef<'_>),
-    {
+    #[inline(never)]
+    fn handle_sapi_ref(
+        &mut self,
+        frame: MtFrameRef<'_>,
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+    ) {
         match frame.cmd1 {
             sapi_cmd::READ_CONFIGURATION => match SapiReadConfigurationReq::decode(frame.payload) {
                 Ok(req) => {
+                    let id = u16::from(req.config_id);
                     let mut buf = Zeroizing::new([0u8; MAX_PAYLOAD_LEN]);
-                    match self.nv.get_into(
-                        NV_SYS_ID_OSAL,
-                        u16::from(req.config_id),
-                        NV_OSAL_SUB_ID,
-                        &mut buf[3..],
-                    ) {
+                    let fetched = self
+                        .nv
+                        .get_into(NV_SYS_ID_OSAL, id, NV_OSAL_SUB_ID, &mut buf[3..])
+                        .or_else(|| {
+                            if !matches!(
+                                self.nv.try_len(NV_SYS_ID_OSAL, id, NV_OSAL_SUB_ID),
+                                Ok(None)
+                            ) {
+                                return None;
+                            }
+                            self.nv_default_len_active(NV_SYS_ID_OSAL, id, NV_OSAL_SUB_ID)?;
+                            fill_nv_default(NV_SYS_ID_OSAL, id, NV_OSAL_SUB_ID, &mut buf[3..])
+                        });
+                    match fetched {
                         Some(full_len) => {
                             let take = full_len.min(MAX_PAYLOAD_LEN - 3);
                             buf[0] = ZnpStatus::Success.as_u8();
@@ -2426,10 +2935,12 @@ impl<N: NvStore> ZnpServer<N> {
     // GP (Green Power) subsystem
     // -----------------------------------------------------------------------
 
-    fn handle_gp_ref<FR>(&mut self, frame: MtFrameRef<'_>, on_response: &mut FR)
-    where
-        FR: FnMut(MtFrameRef<'_>),
-    {
+    #[inline(never)]
+    fn handle_gp_ref(
+        &mut self,
+        frame: MtFrameRef<'_>,
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+    ) {
         match frame.cmd1 {
             gp_cmd::DATA_REQ | gp_cmd::SEC_RSP => {
                 if frame.cmd_type == MtCmdType::Sreq {
@@ -2493,14 +3004,27 @@ impl<N: NvStore> ZnpServer<N> {
 
     #[inline]
     fn nv_effective_len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize> {
-        self.nv
-            .len(sys_id, item_id, sub_id)
-            .or_else(|| self.nv_default_len_active(sys_id, item_id, sub_id))
+        self.nv_try_effective_len(sys_id, item_id, sub_id)
+            .ok()
+            .flatten()
+    }
+
+    #[inline]
+    fn nv_try_effective_len(
+        &self,
+        sys_id: u8,
+        item_id: u16,
+        sub_id: u16,
+    ) -> Result<Option<usize>, ()> {
+        match self.nv.try_len(sys_id, item_id, sub_id)? {
+            Some(len) => Ok(Some(len)),
+            None => Ok(self.nv_default_len_active(sys_id, item_id, sub_id)),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn emit_nv_read_rsp<FR>(
+    fn emit_nv_read_rsp(
         &self,
         cmd1: u8,
         sys_id: u8,
@@ -2508,13 +3032,56 @@ impl<N: NvStore> ZnpServer<N> {
         sub_id: u16,
         offset: usize,
         max_len: Option<usize>,
-        on_response: &mut FR,
-    ) where
-        FR: FnMut(MtFrameRef<'_>),
-    {
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+    ) {
         let mut buf = Zeroizing::new([0u8; 2 + 257]);
         let total = self.read_nv_slice_into(sys_id, item_id, sub_id, offset, max_len, &mut buf);
         on_response(MtFrameRef::srsp(MtSubsys::Sys, cmd1, &buf[..total]));
+    }
+
+    /// Slow heap-backed path for [`Self::read_nv_slice_into`] when `offset + take` exceeds
+    /// the inline stack buffer.
+    #[inline(never)]
+    fn read_nv_slice_slow_into(
+        &self,
+        sys_id: u8,
+        item_id: u16,
+        sub_id: u16,
+        offset: usize,
+        max_len: Option<usize>,
+        buf: &mut [u8; 2 + 257],
+    ) -> usize {
+        let data_opt = self.nv.get(sys_id, item_id, sub_id).or_else(|| {
+            if !matches!(self.nv.try_len(sys_id, item_id, sub_id), Ok(None)) {
+                return None;
+            }
+            let def_len = self.nv_default_len_active(sys_id, item_id, sub_id)?;
+            let mut d = vec![0u8; def_len];
+            fill_nv_default(sys_id, item_id, sub_id, &mut d)?;
+            Some(d)
+        });
+        match data_opt {
+            Some(mut data) => {
+                if offset > data.len() {
+                    data.as_mut_slice().zeroize();
+                    buf[0] = ZnpStatus::InvalidParam.as_u8();
+                    buf[1] = 0;
+                    return 2;
+                }
+                let avail = &data[offset..];
+                let take = max_len.map_or(avail.len(), |m| m.min(avail.len())).min(248);
+                buf[0] = ZnpStatus::Success.as_u8();
+                buf[1] = take as u8;
+                buf[2..2 + take].copy_from_slice(&avail[..take]);
+                data.as_mut_slice().zeroize();
+                2 + take
+            }
+            None => {
+                buf[0] = ZnpStatus::NvOperFailed.as_u8();
+                buf[1] = 0;
+                2
+            }
+        }
     }
 
     /// Read an NV item slice into `buf[2..]` and write the `[status, len]` header
@@ -2530,40 +3097,16 @@ impl<N: NvStore> ZnpServer<N> {
         buf: &mut [u8; 2 + 257],
     ) -> usize {
         if offset >= buf.len() - 2 {
-            let data_opt = self.nv.get(sys_id, item_id, sub_id).or_else(|| {
-                let def_len = self.nv_default_len_active(sys_id, item_id, sub_id)?;
-                let mut d = vec![0u8; def_len];
-                fill_nv_default(sys_id, item_id, sub_id, &mut d)?;
-                Some(d)
-            });
-            return match data_opt {
-                Some(mut data) => {
-                    if offset > data.len() {
-                        data.as_mut_slice().zeroize();
-                        buf[0] = ZnpStatus::InvalidParam.as_u8();
-                        buf[1] = 0;
-                        return 2;
-                    }
-                    let avail = &data[offset..];
-                    let take = max_len.map_or(avail.len(), |m| m.min(avail.len())).min(248);
-                    buf[0] = ZnpStatus::Success.as_u8();
-                    buf[1] = take as u8;
-                    buf[2..2 + take].copy_from_slice(&avail[..take]);
-                    data.as_mut_slice().zeroize();
-                    2 + take
-                }
-                None => {
-                    buf[0] = ZnpStatus::NvOperFailed.as_u8();
-                    buf[1] = 0;
-                    2
-                }
-            };
+            return self.read_nv_slice_slow_into(sys_id, item_id, sub_id, offset, max_len, buf);
         }
 
         let fetched = self
             .nv
             .get_into(sys_id, item_id, sub_id, &mut buf[2..])
             .or_else(|| {
+                if !matches!(self.nv.try_len(sys_id, item_id, sub_id), Ok(None)) {
+                    return None;
+                }
                 self.nv_default_len_active(sys_id, item_id, sub_id)?;
                 fill_nv_default(sys_id, item_id, sub_id, &mut buf[2..])
             });
@@ -2585,34 +3128,7 @@ impl<N: NvStore> ZnpServer<N> {
                     buf[1] = take as u8;
                     2 + take
                 } else {
-                    let data_opt = self.nv.get(sys_id, item_id, sub_id).or_else(|| {
-                        let def_len = self.nv_default_len_active(sys_id, item_id, sub_id)?;
-                        let mut d = vec![0u8; def_len];
-                        fill_nv_default(sys_id, item_id, sub_id, &mut d)?;
-                        Some(d)
-                    });
-                    match data_opt {
-                        Some(mut data) => {
-                            if offset > data.len() {
-                                data.as_mut_slice().zeroize();
-                                buf[0] = ZnpStatus::InvalidParam.as_u8();
-                                buf[1] = 0;
-                                return 2;
-                            }
-                            let avail = &data[offset..];
-                            let take = max_len.map_or(avail.len(), |m| m.min(avail.len())).min(248);
-                            buf[0] = ZnpStatus::Success.as_u8();
-                            buf[1] = take as u8;
-                            buf[2..2 + take].copy_from_slice(&avail[..take]);
-                            data.as_mut_slice().zeroize();
-                            2 + take
-                        }
-                        None => {
-                            buf[0] = ZnpStatus::NvOperFailed.as_u8();
-                            buf[1] = 0;
-                            2
-                        }
-                    }
+                    self.read_nv_slice_slow_into(sys_id, item_id, sub_id, offset, max_len, buf)
                 }
             }
             None => {
@@ -2623,6 +3139,7 @@ impl<N: NvStore> ZnpServer<N> {
         }
     }
 
+    #[inline(never)]
     fn set_nv_if_changed(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) -> bool {
         if value.len() <= 256 {
             let mut buf = Zeroizing::new([0u8; 257]);
@@ -2641,7 +3158,6 @@ impl<N: NvStore> ZnpServer<N> {
             }
         }
         if self.nv.try_set(sys_id, item_id, sub_id, value) {
-            self.record_ex_table_write(sys_id, item_id, sub_id);
             self.clear_virtual_nv_tombstone(sys_id, item_id, sub_id);
             true
         } else {
@@ -2650,27 +3166,11 @@ impl<N: NvStore> ZnpServer<N> {
     }
 
     #[inline]
-    fn record_ex_table_write(&mut self, sys_id: u8, item_id: u16, sub_id: u16) {
-        if sys_id != NV_SYS_ID_ZSTACK {
-            return;
-        }
-        let idx = match item_id {
-            EX_ADDRMGR => 0,
-            EX_TCLK_TABLE => 1,
-            EX_APS_KEY_DATA_TABLE => 2,
-            _ => return,
-        };
-        let next = sub_id.saturating_add(1).min(256);
-        if next > self.ex_table_dirty_max[idx] {
-            self.ex_table_dirty_max[idx] = next;
-        }
-    }
-
-    #[inline]
     fn set_osal_if_changed(&mut self, item_id: u16, value: &[u8]) -> bool {
         self.set_nv_if_changed(NV_SYS_ID_OSAL, item_id, NV_OSAL_SUB_ID, value)
     }
 
+    #[inline(never)]
     fn write_nv_slice(
         &mut self,
         sys_id: u8,
@@ -2686,20 +3186,80 @@ impl<N: NvStore> ZnpServer<N> {
         if end > MAX_NV_ITEM_LEN {
             return ZnpStatus::NvBadItemLen.as_u8();
         }
+        let existing_len = match self.nv.try_len(sys_id, item_id, sub_id) {
+            Ok(len) => len,
+            Err(()) => return ZnpStatus::NvOperFailed.as_u8(),
+        };
+        if end <= 256 {
+            let default_len = if existing_len.is_none() {
+                self.nv_default_len_active(sys_id, item_id, sub_id)
+            } else {
+                None
+            };
+            let cur_len = existing_len.or(default_len).unwrap_or(0);
+            if cur_len <= 256 {
+                let mut stack_buf = Zeroizing::new([0u8; 256]);
+                let populated_len = if existing_len.is_some() {
+                    let Some(n) =
+                        self.nv
+                            .get_into(sys_id, item_id, sub_id, &mut stack_buf[..cur_len])
+                    else {
+                        return ZnpStatus::NvOperFailed.as_u8();
+                    };
+                    n.min(cur_len)
+                } else if let Some(def_len) = default_len {
+                    let _ = fill_nv_default(sys_id, item_id, sub_id, &mut stack_buf[..def_len]);
+                    def_len
+                } else {
+                    0
+                };
+                if (existing_len.is_some() || default_len.is_some())
+                    && end <= populated_len
+                    && &stack_buf[offset..end] == chunk
+                {
+                    if sys_id == NV_SYS_ID_OSAL && sub_id == NV_OSAL_SUB_ID {
+                        self.sync_from_osal_nv(item_id, &stack_buf[..populated_len]);
+                    }
+                    return ZnpStatus::Success.as_u8();
+                }
+                let final_len = populated_len.max(end);
+                stack_buf[offset..end].copy_from_slice(chunk);
+                if !self
+                    .nv
+                    .try_set(sys_id, item_id, sub_id, &stack_buf[..final_len])
+                {
+                    return ZnpStatus::NvOperFailed.as_u8();
+                }
+                self.clear_virtual_nv_tombstone(sys_id, item_id, sub_id);
+                if sys_id == NV_SYS_ID_OSAL && sub_id == NV_OSAL_SUB_ID {
+                    self.sync_from_osal_nv(item_id, &stack_buf[..final_len]);
+                }
+                return ZnpStatus::Success.as_u8();
+            }
+        }
         let existing = self.nv.get(sys_id, item_id, sub_id);
         let mut data = match existing {
             Some(mut d) => {
                 if end <= d.len() && &d[offset..end] == chunk {
+                    if sys_id == NV_SYS_ID_OSAL && sub_id == NV_OSAL_SUB_ID {
+                        self.sync_from_osal_nv(item_id, &d);
+                    }
                     d.as_mut_slice().zeroize();
                     return ZnpStatus::Success.as_u8();
                 }
                 d
+            }
+            None if existing_len.is_some() => {
+                return ZnpStatus::NvOperFailed.as_u8();
             }
             None => match self.nv_default_len_active(sys_id, item_id, sub_id) {
                 Some(def_len) => {
                     let mut d = vec![0u8; def_len];
                     let _ = fill_nv_default(sys_id, item_id, sub_id, &mut d);
                     if end <= d.len() && &d[offset..end] == chunk {
+                        if sys_id == NV_SYS_ID_OSAL && sub_id == NV_OSAL_SUB_ID {
+                            self.sync_from_osal_nv(item_id, &d);
+                        }
                         d.as_mut_slice().zeroize();
                         return ZnpStatus::Success.as_u8();
                     }
@@ -2716,7 +3276,6 @@ impl<N: NvStore> ZnpServer<N> {
             data.as_mut_slice().zeroize();
             return ZnpStatus::NvOperFailed.as_u8();
         }
-        self.record_ex_table_write(sys_id, item_id, sub_id);
         self.clear_virtual_nv_tombstone(sys_id, item_id, sub_id);
         if sys_id == NV_SYS_ID_OSAL && sub_id == NV_OSAL_SUB_ID {
             self.sync_from_osal_nv(item_id, &data);
@@ -2771,7 +3330,7 @@ impl<N: NvStore> ZnpServer<N> {
         }
     }
 
-    fn read_configured_network_key(&self) -> Option<[u8; 16]> {
+    fn read_configured_network_key(&self) -> Option<Zeroizing<[u8; 16]>> {
         let mut key_buf = Zeroizing::new([0u8; 16]);
         if let Some(16) = self.nv.get_into(
             NV_SYS_ID_OSAL,
@@ -2780,7 +3339,7 @@ impl<N: NvStore> ZnpServer<N> {
             &mut key_buf[..],
         ) {
             if *key_buf != [0u8; 16] {
-                return Some(*key_buf);
+                return Some(key_buf);
             }
         }
         let mut active_buf = Zeroizing::new([0u8; 17]);
@@ -2793,7 +3352,7 @@ impl<N: NvStore> ZnpServer<N> {
             if len >= 17 {
                 key_buf.copy_from_slice(&active_buf[1..17]);
                 if *key_buf != [0u8; 16] {
-                    return Some(*key_buf);
+                    return Some(key_buf);
                 }
             }
         }
@@ -2863,19 +3422,18 @@ fn fill_nv_default(sys_id: u8, item_id: u16, sub_id: u16, out: &mut [u8]) -> Opt
 }
 
 #[inline]
-fn emit_status_srsp<FR>(subsys: MtSubsys, cmd1: u8, status: u8, on_response: &mut FR)
-where
-    FR: FnMut(MtFrameRef<'_>),
-{
+fn emit_status_srsp(
+    subsys: MtSubsys,
+    cmd1: u8,
+    status: u8,
+    on_response: &mut dyn FnMut(MtFrameRef<'_>),
+) {
     let buf = [status];
     on_response(MtFrameRef::srsp(subsys, cmd1, &buf));
 }
 
 #[inline]
-fn emit_rpc_error<FR>(err_code: u8, req: MtFrameRef<'_>, on_response: &mut FR)
-where
-    FR: FnMut(MtFrameRef<'_>),
-{
+fn emit_rpc_error(err_code: u8, req: MtFrameRef<'_>, on_response: &mut dyn FnMut(MtFrameRef<'_>)) {
     let buf = [err_code, req.cmd0(), req.cmd1];
     on_response(MtFrameRef::srsp(MtSubsys::RpcError, 0x00, &buf));
 }
@@ -2943,4 +3501,21 @@ fn update_unaligned_nib(
     nib[36..40].copy_from_slice(&chan_mask.to_le_bytes()); // channelList
     nib[53..61].copy_from_slice(&extended_pan_id); // extendedPANID
     nib[61] = 1; // nwkKeyLoaded
+}
+
+/// Zigbee 3.0 BDB (`13-0402` §10.1.1) install code CRC-16-X25
+/// (reflected polynomial `0x8408`, init `0xFFFF`, final XOR `0xFFFF`).
+fn zigbee_install_code_crc16(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &byte in data {
+        crc ^= u16::from(byte);
+        for _ in 0..8 {
+            if (crc & 0x0001) != 0 {
+                crc = (crc >> 1) ^ 0x8408;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
 }

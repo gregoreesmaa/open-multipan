@@ -451,7 +451,10 @@ fn sys_reset_req_emits_soft_reset_iid_and_reset_ind_and_allows_clean_reformation
         .expect("missing BDB_COMMISSIONING_NOTIFICATION on re-formation");
     let decoded_bdb = AppCnfBdbCommissioningNotification::decode(&bdb_notif.payload).unwrap();
     assert_eq!(decoded_bdb.status, ZnpStatus::Success.as_u8());
-    assert_eq!(decoded_bdb.commissioning_mode, bdb_mode::NETWORK_FORMATION);
+    assert_eq!(
+        decoded_bdb.commissioning_mode,
+        zigbee_znp::bdb_notif_mode::FORMATION
+    );
 
     // Verify Spinel IID 1 radio setup emitted with new channel 20.
     let reform_spinel = ncp.drain_spinel_tx();
@@ -533,14 +536,10 @@ fn install_code_join_uses_derived_link_key_post_formation() {
     ncp.feed_spinel_frame(&assoc_req, 30_000).unwrap();
     let _ = ncp.drain_spinel_tx();
 
-    // Poll 1: receive MAC Association Response queued in indirect_tx_queue.
+    // Single Data Request from FFD router (0x8E): delivers MAC Association Response AND
+    // flushes APS Transport-Key(NWK) directly right after it (`05-3474-23` §4.6.3.1).
     let poll1 = build_data_request_spinel(pan_id, INSTALL_CODE_IEEE, 3);
     ncp.feed_spinel_frame(&poll1, 35_000).unwrap();
-    let _ = ncp.drain_spinel_tx();
-
-    // Poll 2: receive APS Transport-Key queued behind Association Response.
-    let poll2 = build_data_request_spinel(pan_id, INSTALL_CODE_IEEE, 4);
-    ncp.feed_spinel_frame(&poll2, 40_000).unwrap();
 
     // Find the APS Transport-Key frame in Spinel TX (unicast MAC Data with
     // unencrypted NWK header, skipping any initial Link Status broadcast).
@@ -650,7 +649,10 @@ fn router_update_device_route_record_and_nwk_leave_emit_zdo_indications() {
     let _ = ncp.drain_znp_tx();
     let _ = ncp.drain_spinel_tx();
 
-    // 1. Router (0x1000) sends NWK-encrypted APS Update-Device for child 0x3456.
+    // 1. Router (0x1000) is an already-joined mesh router sending NWK-encrypted APS Update-Device for child 0x3456.
+    ncp.host_mut()
+        .expect("host active")
+        .import_backup_device(ROUTER_SHORT, ROUTER_IEEE, None);
     let upd = UpdateDeviceCommand {
         device_ieee: CHILD_IEEE,
         device_short: CHILD_SHORT,
@@ -702,17 +704,65 @@ fn router_update_device_route_record_and_nwk_leave_emit_zdo_indications() {
         "expected Spinel TX frame addressed to parent router 0x1000"
     );
 
-    // 2. Child sends NWK Route Record (relays: [0x1000, 0x2000]) -> ZDO_SRC_RTG_IND.
+    // 2. Child sends NWK Route Record (relays: [0x1000, 0x2000]) forwarded by 0x2000 -> ZDO_SRC_RTG_IND.
+    let relay2_short = 0x2000u16;
+    let relay2_ieee = 0x0012_4B00_0000_2000u64;
+    ncp.host_mut()
+        .expect("host active")
+        .import_backup_device(relay2_short, relay2_ieee, None);
     let rr_payload = [NWK_CMD_ROUTE_RECORD, 2, 0x00, 0x10, 0x00, 0x20];
-    let rr_spinel = build_encrypted_device_spinel(
-        pan_id,
-        CHILD_SHORT,
-        CHILD_IEEE,
-        &TEST_NWK_KEY,
-        1,
-        NwkFrameType::Command,
-        &rr_payload,
-    );
+    let nwk_hdr = NwkHeader {
+        frame_ctrl: NwkFrameControl::command_secured(),
+        dst_addr: 0x0000,
+        src_addr: CHILD_SHORT,
+        radius: 5,
+        seq_num: 1,
+        dst_ieee: None,
+        src_ieee: None,
+        multicast_ctrl: None,
+        source_route: None,
+    };
+    let aux = NwkAuxSecHeader::network_key(1, relay2_ieee, 0);
+    let nwk_enc = encrypt_nwk_frame(&nwk_hdr, &aux, &rr_payload, &TEST_NWK_KEY).unwrap();
+    let mut psdu = [0u8; MAX_PSDU_LEN];
+    let psdu_len = build_frame(
+        &FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(1),
+            dst_pan_id: Some(pan_id),
+            dst_addr: Addr::Short(0x0000),
+            src_pan_id: None,
+            src_addr: Addr::Short(relay2_short),
+            aux_security: None,
+            header_ies: &[],
+            payload: &nwk_enc,
+        },
+        &mut psdu,
+    )
+    .unwrap();
+    let rr_spinel = {
+        let sp = SpinelFrame {
+            header: SpinelHeader::new(Iid::Zigbee, 0),
+            cmd: SpinelCmd::PropValueIs,
+            prop: Some(SpinelProp::StreamRaw),
+            payload: &psdu[..psdu_len],
+        };
+        let mut out = vec![0u8; psdu_len + 16];
+        let n = encode_spinel_frame(&sp, &mut out).unwrap();
+        out.truncate(n);
+        out
+    };
     ncp.feed_spinel_frame(&rr_spinel, 30_000).unwrap();
 
     let rr_znp = decode_znp_frames(&ncp.drain_znp_tx());

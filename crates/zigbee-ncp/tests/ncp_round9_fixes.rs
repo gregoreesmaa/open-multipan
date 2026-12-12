@@ -208,6 +208,7 @@ fn round9_device_short_addr_replacement_prunes_stale_assoc_entry() {
             profile_id: Some(PROFILE_ZDO),
             src_endpoint: Some(0),
             aps_counter: mac_seq,
+            ext_hdr: None,
         };
         let mut aps_frame = aps_hdr.encode();
         aps_frame.extend_from_slice(&zdo_payload);
@@ -262,6 +263,9 @@ fn round9_device_short_addr_replacement_prunes_stale_assoc_entry() {
         let psdu_len = build_frame(&mac, &mut psdu).unwrap();
         wrap_spinel_rx_psdu(&psdu[..psdu_len])
     };
+
+    // Open permit-join so Device_annce for a newly-joining device is permitted to bind (DD11-2).
+    ncp.host_mut().unwrap().permit_join(60, 5_000);
 
     // First Device_annce with short_addr 0x1234.
     let _ = ncp.feed_spinel_frame(&build_device_annce_spinel(0x1234, 1, 1), 10_000);

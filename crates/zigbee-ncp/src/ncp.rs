@@ -1,4 +1,9 @@
 //! Core `ZigbeeNcp<N: NvStore>` state machine wiring `ZnpServer` ↔ `ZigbeeHost`.
+//!
+//! Z-Stack MT (`SWRA198` §3) subsystem handlers live under [`crate::zstack_mt_swra198`]:
+//! - `mt_af` (§3.2 `MT_AF`)
+//! - `mt_zdo` (§3.12 `MT_ZDO`)
+//! - `mt_gp` (§3.14 `MT_GREENPOWER`)
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -7,21 +12,18 @@ use alloc::vec::Vec;
 use ieee802154_core::frame::MAX_PSDU_LEN;
 use ieee802154_core::spinel::{
     decode_spinel_frame, decode_stream_raw_rx, decode_uint21, encode_spinel_frame, Iid, SpinelCmd,
-    SpinelFrame, SpinelHeader, SpinelProp,
+    SpinelFrame, SpinelHeader, SpinelProp, SPINEL_MD_FLAG_BAD_FCS, SPINEL_MD_FLAG_TX,
 };
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 use zigbee_host::green_power::GpReplayTable;
 use zigbee_host::security::ZIGBEE_ALLIANCE_09_KEY;
 use zigbee_host::{
-    decode_snapshot, decrypt_gp_frame_into, derive_domain_key, encode_snapshot, parse_gp_frame,
-    ApsDeliveryMode, ApsFrameType, ApsHeader, CoalescedZclCmd, GpAppId, GpDirection, GpFrameType,
-    GpKeySnapshotEntry, GpReplaySnapshotEntry, GpSecurityLevel, HostError, HostEvent,
+    decode_snapshot, derive_domain_key, encode_snapshot, ApsDeliveryMode, ApsHeader,
+    CoalescedZclCmd, GpAppId, GpKeySnapshotEntry, GpReplaySnapshotEntry, HostError, HostEvent,
     LocalEndpointDesc, RxApsMeta, UpdateDeviceStatus, ZigbeeHost, ZigbeeHostConfig,
-    CLUSTER_COLOR_CONTROL, CLUSTER_GREEN_POWER, CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL,
-    CLUSTER_ON_OFF, CLUSTER_TOUCHLINK, ENDPOINT_GREEN_POWER, LINK_STATUS_JITTER_US,
-    MAC_ASSOC_STATUS_SUCCESS, NWK_CMD_ROUTE_RECORD, PROFILE_GP, PROFILE_HA, PROFILE_ZDO,
-    PROFILE_ZLL, SNAPSHOT_FC_SAFETY_JUMP, ZCL_CMD_COLOR_MOVE_TO_COLOR,
+    CLUSTER_COLOR_CONTROL, CLUSTER_LEVEL_CONTROL, LINK_STATUS_JITTER_US, MAC_ASSOC_STATUS_SUCCESS,
+    NWK_CMD_ROUTE_RECORD, PROFILE_ZDO, SNAPSHOT_FC_SAFETY_JUMP, ZCL_CMD_COLOR_MOVE_TO_COLOR,
     ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE, ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION,
     ZCL_CMD_LEVEL_MOVE_TO_LEVEL, ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF,
 };
@@ -31,11 +33,15 @@ use zigbee_znp::nv::{
     NV_OSAL_SUB_ID, NV_PRECFGKEY, NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK, NV_TCLK_SEED,
 };
 use zigbee_znp::{
-    af_cmd, app_cnf_cmd, bdb_mode, gp_cmd, sys_cmd, zdo_cmd, AfIncomingMsgExtRef, AfIncomingMsgRef,
-    AfSendRequestRef, InterPanCtlCmd, MtCmdType, MtFrame, MtFrameDecoder, MtFrameRef, MtSubsys,
-    NvStore, SysNvKeyReq, SysNvReadReq, SysOsalNvLengthReq, SysOsalNvReadExtReq, SysOsalNvReadReq,
-    ZdoLeaveInd, ZdoMsgCbIncomingRef, ZnpActionRef, ZnpServer, ZnpStatus, MAX_PAYLOAD_LEN,
+    af_cmd, app_cnf_cmd, bdb_mode, gp_cmd, sys_cmd, zdo_cmd, MtCmdType, MtFrame, MtFrameDecoder,
+    MtFrameRef, MtSubsys, NvStore, SysNvKeyReq, SysNvReadReq, SysOsalNvLengthReq,
+    SysOsalNvReadExtReq, SysOsalNvReadReq, UtilAssocFindDeviceRsp, ZnpActionRef, ZnpServer,
+    ZnpStatus, MAX_PAYLOAD_LEN,
 };
+
+use crate::zstack_mt_swra198::mt_af::handle_send_af_data;
+use crate::zstack_mt_swra198::mt_gp::{GpKeyEntry, GpKeyId, MAX_GP_KEYS};
+use crate::zstack_mt_swra198::mt_zdo::{handle_send_zdo, SendZdoOutcome};
 
 /// Default fallback 128-bit Zigbee network key when the host forms a network
 /// without first writing `NV_PRECFGKEY` and no `tclk_seed` was supplied.
@@ -44,15 +50,13 @@ const FALLBACK_NETWORK_KEY: [u8; 16] = [
 ];
 
 /// Coordinator short address (`0x0000`).
-const COORD_SHORT_ADDR: u16 = 0x0000;
+pub(crate) const COORD_SHORT_ADDR: u16 = 0x0000;
 /// IEEE 802.15.4 MAC broadcast short address (`0xFFFF`).
-const MAC_BROADCAST_ADDR: u16 = 0xFFFF;
+pub(crate) const MAC_BROADCAST_ADDR: u16 = 0xFFFF;
 /// Zigbee NWK broadcast to all rx-on-when-idle devices (`0xFFFD`).
-const NWK_BROADCAST_RX_ON_IDLE: u16 = 0xFFFD;
-/// Zigbee NWK broadcast to all routers & coordinator (`0xFFFC`).
-const NWK_BROADCAST_ROUTERS: u16 = 0xFFFC;
+pub(crate) const NWK_BROADCAST_RX_ON_IDLE: u16 = 0xFFFD;
 /// Zigbee ZDO Device_annce cluster ID (`0x0013`).
-const ZDO_DEVICE_ANNCE_CLUSTER: u16 = 0x0013;
+pub(crate) const ZDO_DEVICE_ANNCE_CLUSTER: u16 = 0x0013;
 
 /// Internal NV storage key for persisting [`CoordinatorSnapshot`].
 const NV_SYS_ID_INTERNAL: u8 = 0xFE;
@@ -80,6 +84,12 @@ const _: () = assert!(
 const SNAPSHOT_FLUSH_INTERVAL_US: u64 = 60_000_000;
 /// Periodic RX frame-counter-only snapshot flush interval in [`ZigbeeNcp::tick`] (30 minutes).
 const RX_FC_SNAPSHOT_FLUSH_INTERVAL_US: u64 = 1_800_000_000;
+/// Minimum cooldown between OTA-triggered snapshot writes (5 seconds); earlier OTA triggers
+/// defer via `snapshot_dirty = true` to avoid flash wear bursts.
+const OTA_SNAPSHOT_COOLDOWN_US: u64 = 5_000_000;
+/// Backoff interval after an NV write failure on snapshot or FC persistence (5 seconds) so
+/// flash errors never hammer NVS on every `tick()`.
+const NV_FAIL_BACKOFF_US: u64 = 5_000_000;
 /// Delay after coordinator network start before sending the one-shot post-boot Many-to-One
 /// Route Request (`MTORR`) so routers report their `Route Record`s (2 seconds).
 const BOOT_MTORR_DELAY_US: u64 = 2_000_000;
@@ -92,14 +102,15 @@ const SPINEL_STATUS_RESET_MAX: u32 = 120;
 const DEFAULT_LINK_QUALITY: u8 = 200;
 /// Maximum number of queued install codes buffered before network formation.
 const MAX_PENDING_INSTALL_CODES: usize = 32;
+/// Maximum time an async `PendingAfConfirm` entry may remain unresolved before
+/// expiring with `AF_DATA_CONFIRM(ZnpStatus::ApsNoAck)` (15 seconds).
+const PENDING_AF_CONFIRM_TIMEOUT_US: u64 = 15_000_000;
 /// Maximum number of Zigbee groups tracked in `group_members`.
 const MAX_GROUPS: usize = 64;
-/// Maximum number of provisioned Green Power device keys cached in RAM.
-const MAX_GP_KEYS: usize = 32;
 
 /// Flat byte-arena queue storing variable-length frames with zero per-frame heap allocations
 /// in steady state.
-struct FrameQueue {
+pub(crate) struct FrameQueue {
     buf: Vec<u8>,
     lens: Vec<u16>,
 }
@@ -113,6 +124,7 @@ impl FrameQueue {
     }
 
     fn clear(&mut self) {
+        self.buf.as_mut_slice().zeroize();
         self.buf.clear();
         self.lens.clear();
     }
@@ -178,15 +190,20 @@ impl FrameQueue {
     }
 }
 
-/// Copy-only server actions deferred until `ZnpServer::handle_frame_ref_with_addr_lookup`
+impl Drop for FrameQueue {
+    fn drop(&mut self) {
+        self.buf.as_mut_slice().zeroize();
+    }
+}
+
+/// Server actions deferred until `ZnpServer::handle_frame_ref_with_addr_lookup`
 /// releases its mutable borrow of `self.server`, preserving SRSP-before-AREQ wire order.
-#[derive(Clone, Copy)]
 enum DeferredServerAction {
     FormNetwork {
         channel_mask: u32,
         pan_id: u16,
         extended_pan_id: [u8; 8],
-        network_key: Option<[u8; 16]>,
+        network_key: Option<Zeroizing<[u8; 16]>>,
     },
     StartNetworkSteering,
     PermitJoin {
@@ -217,59 +234,23 @@ impl Drop for ZeroizedBytes {
     }
 }
 
-/// Green Power device key identifier (`ApplicationID` `0x00` = SrcId, `0x02` = IEEE).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GpKeyId {
-    SrcId(u32),
-    Ieee(u64),
-}
-
-impl GpKeyId {
-    fn to_app_and_device_id(self) -> (GpAppId, u64) {
-        match self {
-            Self::SrcId(id) => (GpAppId::SrcId, u64::from(id)),
-            Self::Ieee(ieee) => (GpAppId::Ieee, ieee),
-        }
-    }
-}
-
-/// Authoritative live NV `SYS_NV_READ` / `SYS_OSAL_NV_READ*` overlay result when `self.host.is_some()`.
-enum LiveNvReadOverlay {
-    AddrMgr {
-        offset: u16,
-        max_len: u8,
-        rec: [u8; 11],
-    },
-    TclkEntry {
-        offset: u16,
-        max_len: u8,
-    },
-    ApsKeyData {
-        offset: u16,
-        max_len: u8,
-        rec: Zeroizing<[u8; 24]>,
-    },
-    ApsLinkKeyTable {
-        offset: u16,
-        max_len: Option<u8>,
-        table: Vec<u8>,
-    },
-    NotFound,
-}
-
-/// Authoritative live NV length overlay (`SYS_NV_LENGTH` -> `u32`, `SYS_OSAL_NV_LENGTH` -> `u16`).
+/// Pending async `AF_DATA_CONFIRM` (`SWRA198` §3.2.2.1) for a unicast `AF_DATA_REQUEST*`
+/// with `AF_ACK_REQUEST (0x10)` set, resolved on APS ACK (`0x00`) or retry exhaustion (`0xB7`).
 #[derive(Clone, Copy)]
-enum LiveNvLenOverlay {
-    U32(u32),
-    U16(u16),
+struct PendingAfConfirm {
+    dst_addr: u16,
+    aps_counter: u8,
+    src_endpoint: u8,
+    trans_id: u8,
+    enqueued_at_us: u64,
 }
 
 /// Complete onboard Zigbee 3.0 Network Co-Processor bridging Z-Stack 3.x.0 ZNP
 /// serial MT frames to OpenThread Multi-IID Spinel (`IID 1`) radio frames.
 pub struct ZigbeeNcp<N: NvStore> {
-    server: ZnpServer<N>,
+    pub(crate) server: ZnpServer<N>,
     decoder: MtFrameDecoder,
-    host: Option<Box<ZigbeeHost>>,
+    pub(crate) host: Option<Box<ZigbeeHost>>,
     coordinator_ieee: u64,
     tclk_seed: Option<[u8; 32]>,
     znp_tx: FrameQueue,
@@ -278,20 +259,34 @@ pub struct ZigbeeNcp<N: NvStore> {
     pending_install_codes: Vec<(u8, u64, ZeroizedBytes)>,
     use_ot_stream_raw_meta: bool,
     tx_power_dbm: Option<i8>,
-    snapshot_dirty: bool,
-    rx_fc_snapshot_dirty: bool,
+    pub(crate) snapshot_dirty: bool,
+    pub(crate) rx_fc_snapshot_dirty: bool,
     last_snapshot_save_us: u64,
+    last_saved_snapshot_hash: Option<u64>,
+    snapshot_fail_until_us: Option<u64>,
+    snapshot_write_blocked: bool,
+    fc_fail_until_us: Option<u64>,
+    fc_needs_reconcile: bool,
     last_tick_us: u64,
     boot_mtorr_due_us: Option<u64>,
+    pending_channel_switch: Option<(u8, u64)>,
     persisted_nwk_fc: u32,
     persisted_aps_fc: u32,
+    assoc_device_ieee: BTreeMap<u16, u64>,
     group_members: BTreeMap<u16, Vec<u16>>,
+    non_ep1_group_members: BTreeMap<u16, Vec<(u16, u8)>>,
+    non_ep1_overflowed: bool,
+    group_member_ieee: BTreeMap<u16, u64>,
     spinel_tid: u8,
     zdo_tsn: u8,
     init_nwk_fc: u32,
     init_aps_fc: u32,
-    gp_replay: Option<Box<GpReplayTable>>,
-    gp_keys: Vec<(GpKeyId, Zeroizing<[u8; 16]>)>,
+    pub(crate) gp_replay: Option<Box<GpReplayTable>>,
+    pub(crate) gp_keys: Vec<GpKeyEntry>,
+    pub(crate) gp_commissioning_until_us: Option<u64>,
+    pub(crate) gp_commissioning_exit_on_pairing: bool,
+    pub(crate) gp_unverified_dedup: Vec<(GpAppId, u64, u8, u32, u64)>,
+    pending_af_confirms: Vec<PendingAfConfirm>,
 }
 
 impl<N: NvStore> Drop for ZigbeeNcp<N> {
@@ -303,6 +298,12 @@ impl<N: NvStore> Drop for ZigbeeNcp<N> {
 }
 
 impl<N: NvStore> ZigbeeNcp<N> {
+    /// Construct a heap-allocated [`ZigbeeNcp`] to minimize stack usage on embedded targets.
+    #[inline(never)]
+    pub fn new_boxed(nv: N, coordinator_ieee: u64, tclk_seed: Option<[u8; 32]>) -> Box<Self> {
+        Box::new(Self::new(nv, coordinator_ieee, tclk_seed))
+    }
+
     /// Construct a new `ZigbeeNcp` with the given NV backend, coordinator 64-bit
     /// IEEE address, and optional 32-byte CSPRNG seed for per-device TCLKs.
     pub fn new(nv: N, coordinator_ieee: u64, tclk_seed: Option<[u8; 32]>) -> Self {
@@ -323,17 +324,31 @@ impl<N: NvStore> ZigbeeNcp<N> {
             snapshot_dirty: false,
             rx_fc_snapshot_dirty: false,
             last_snapshot_save_us: 0,
+            last_saved_snapshot_hash: None,
+            snapshot_fail_until_us: None,
+            snapshot_write_blocked: false,
+            fc_fail_until_us: None,
+            fc_needs_reconcile: false,
             last_tick_us: 0,
             boot_mtorr_due_us: None,
+            pending_channel_switch: None,
             persisted_nwk_fc: 0,
             persisted_aps_fc: 0,
+            assoc_device_ieee: BTreeMap::new(),
             group_members: BTreeMap::new(),
+            non_ep1_group_members: BTreeMap::new(),
+            non_ep1_overflowed: false,
+            group_member_ieee: BTreeMap::new(),
             spinel_tid: 1,
             zdo_tsn: 1,
             init_nwk_fc: 1,
             init_aps_fc: 1,
             gp_replay: None,
             gp_keys: Vec::new(),
+            gp_commissioning_until_us: None,
+            gp_commissioning_exit_on_pairing: false,
+            gp_unverified_dedup: Vec::new(),
+            pending_af_confirms: Vec::new(),
         }
     }
 
@@ -349,7 +364,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             if self.snapshot_dirty || self.rx_fc_snapshot_dirty {
                 self.save_snapshot_now(now_us);
             }
-            let _ = self.persist_host_fc_now(true);
+            let _ = self.persist_host_fc_now(true, now_us);
         }
     }
 
@@ -405,14 +420,31 @@ impl<N: NvStore> ZigbeeNcp<N> {
     pub fn register_group(&mut self, group_id: u16, members: impl IntoIterator<Item = u16>) {
         register_group_in(
             &mut self.group_members,
+            &self.non_ep1_group_members,
+            self.non_ep1_overflowed,
             self.host.as_deref_mut(),
             group_id,
             members,
         );
+        if let Some(host) = self.host.as_ref() {
+            if let Some(list) = self.group_members.get(&group_id) {
+                for &m in list {
+                    if let Some(ieee) = host.short_to_ieee(m) {
+                        self.group_member_ieee.insert(m, ieee);
+                    }
+                }
+            }
+        }
     }
 
-    fn remove_from_all_groups(&mut self, member: u16) {
-        remove_from_all_groups_in(&mut self.group_members, self.host.as_deref_mut(), member);
+    pub(crate) fn remove_from_all_groups(&mut self, member: u16) {
+        self.group_member_ieee.remove(&member);
+        remove_from_all_groups_in(
+            &mut self.group_members,
+            &mut self.non_ep1_group_members,
+            self.host.as_deref_mut(),
+            member,
+        );
     }
 
     /// Feed raw serial bytes received from the ZNP host (e.g. Zigbee2MQTT / ZHA).
@@ -425,82 +457,45 @@ impl<N: NvStore> ZigbeeNcp<N> {
         self.last_tick_us = self.last_tick_us.max(now_us);
         let mut decoder = core::mem::take(&mut self.decoder);
         decoder.feed_with(bytes, |frame| {
-            // Track ZDO_EXT_ADD_GROUP (subsys=Zdo, cmd1=0x4B: ep(1) + group_id(2)).
-            if frame.subsys == MtSubsys::Zdo
-                && frame.cmd1 == zdo_cmd::EXT_ADD_GROUP
-                && frame.payload.len() >= 3
+            let mut deferred: [Option<DeferredServerAction>; 2] = [None, None];
+            let mut deferred_len = 0usize;
+            // Live TCLK/join diagnostic ring query: SYS SREQ cmd1=0xFE -> SRSP cmd1=0xFE.
+            if frame.cmd_type == MtCmdType::Sreq
+                && frame.subsys == MtSubsys::Sys
+                && frame.cmd1 == 0xFE
             {
-                let group_id = u16::from_le_bytes([frame.payload[1], frame.payload[2]]);
-                if self.group_members.contains_key(&group_id)
-                    || self.group_members.len() < MAX_GROUPS
-                {
-                    self.group_members.entry(group_id).or_default();
+                let mut diag_buf = [0u8; 200];
+                let len = if let Some(host) = self.host.as_ref() {
+                    host.encode_tclk_diag(&mut diag_buf)
+                } else {
+                    4
+                };
+                self.push_znp_frame_ref(MtFrameRef::srsp(MtSubsys::Sys, 0xFE, &diag_buf[..len]));
+                return;
+            }
+
+            // Track ZDO_EXT_ADD_GROUP (subsys=Zdo, cmd1=0x4B: ep(1) + group_id(2))
+            // and prune empty entries on ZDO_EXT_REMOVE_GROUP (cmd1=0x47).
+            if frame.subsys == MtSubsys::Zdo && frame.payload.len() >= 3 {
+                if frame.cmd1 == zdo_cmd::EXT_ADD_GROUP {
+                    let group_id = u16::from_le_bytes([frame.payload[1], frame.payload[2]]);
+                    if !self.non_ep1_overflowed
+                        && (self.group_members.contains_key(&group_id)
+                            || self.group_members.len() < MAX_GROUPS)
+                    {
+                        self.group_members.entry(group_id).or_default();
+                    }
+                } else if frame.cmd1 == zdo_cmd::EXT_REMOVE_GROUP {
+                    let group_id = u16::from_le_bytes([frame.payload[1], frame.payload[2]]);
+                    if self.group_members.get(&group_id).is_some_and(Vec::is_empty) {
+                        self.group_members.remove(&group_id);
+                    }
                 }
             }
 
-            // Capture Green Power device key from GP_SEC_RSP (subsys=Gp 0x15, cmd1=0x02):
-            // [status(1), handle(1), app_id(1), src_id(4), ieee(8), ep(1), sec_lvl(1), key_type(1), key(16), ...]
-            if frame.subsys == MtSubsys::Gp
-                && frame.cmd1 == gp_cmd::SEC_RSP
-                && frame.payload.len() >= 34
-                && frame.payload[0] == 0x00
-            {
-                let key_id = match frame.payload[2] {
-                    0x00 => {
-                        let src_id = u32::from_le_bytes([
-                            frame.payload[3],
-                            frame.payload[4],
-                            frame.payload[5],
-                            frame.payload[6],
-                        ]);
-                        (src_id != 0).then_some(GpKeyId::SrcId(src_id))
-                    }
-                    0x02 => {
-                        let ieee = u64::from_le_bytes([
-                            frame.payload[7],
-                            frame.payload[8],
-                            frame.payload[9],
-                            frame.payload[10],
-                            frame.payload[11],
-                            frame.payload[12],
-                            frame.payload[13],
-                            frame.payload[14],
-                        ]);
-                        (ieee != 0).then_some(GpKeyId::Ieee(ieee))
-                    }
-                    _ => None,
-                };
-                if let Some(key_id) = key_id {
-                    let mut key = Zeroizing::new([0u8; 16]);
-                    key.copy_from_slice(&frame.payload[18..34]);
-                    if *key != [0u8; 16] {
-                        let mut mutated = false;
-                        if let Some((_, existing)) =
-                            self.gp_keys.iter_mut().find(|(id, _)| *id == key_id)
-                        {
-                            if !bool::from(existing.ct_eq(&*key)) {
-                                *existing = key;
-                                if let Some(replay) = self.gp_replay.as_deref_mut() {
-                                    let (app_id, dev_id) = key_id.to_app_and_device_id();
-                                    replay.remove(app_id, dev_id);
-                                }
-                                mutated = true;
-                            }
-                        } else {
-                            if self.gp_keys.len() >= MAX_GP_KEYS {
-                                self.gp_keys.remove(0);
-                            }
-                            self.gp_keys.push((key_id, key));
-                            mutated = true;
-                        }
-                        if mutated {
-                            self.snapshot_dirty = true;
-                            if self.host.is_some() {
-                                self.save_snapshot_now(now_us);
-                            }
-                        }
-                    }
-                }
+            // Capture Green Power device key from GP_SEC_RSP (subsys=Gp 0x15, cmd1=0x02).
+            if frame.subsys == MtSubsys::Gp && frame.cmd1 == gp_cmd::SEC_RSP {
+                self.handle_mt_gp_sec_rsp(frame.payload, now_us);
             }
 
             // Guard against FC nonce reuse before secured AF/ZDO TX: retry NV persist once if
@@ -512,7 +507,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 ))
                 || frame.subsys == MtSubsys::Zdo
             {
-                self.check_or_retry_fc_persist_blocked()
+                self.check_or_retry_fc_persist_blocked(now_us)
             } else {
                 false
             };
@@ -566,175 +561,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 None
             };
 
-            // Authoritative deterministic live NV overlays when `self.host.is_some()`:
-            // - `EX_ADDRMGR` (11 B: user, short, ieee)
-            // - `EX_TCLK_TABLE` (19 B zeroed so stale raw seed-derived TCLKs never conflict with live link keys)
-            // - `NV_APS_LINK_KEY_TABLE` (2 + cap * 5 B: header + cap × (ami, key_nv_id, auth_opt))
-            // - `EX_APS_KEY_DATA_TABLE` (24 B: link_key(16), tx_fc(4), rx_fc(4))
-            let nv_live_read_overlay: Option<LiveNvReadOverlay> = if frame.subsys == MtSubsys::Sys {
-                self.host.as_ref().and_then(|host| match frame.cmd1 {
-                    sys_cmd::NV_READ => {
-                        let req = SysNvReadReq::decode(frame.payload).ok()?;
-                        if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_ADDRMGR {
-                            if let Some((short_addr, ext_addr, _)) =
-                                host.export_device_entries().nth(usize::from(req.sub_id))
-                            {
-                                let mut rec = [0u8; 11];
-                                rec[0] = if short_addr != 0 && short_addr < 0xFFF8 {
-                                    0x01 // ADDRMGR_USER_ASSOC
-                                } else {
-                                    0x02 // ADDRMGR_USER_SECURITY
-                                };
-                                rec[1..3].copy_from_slice(&short_addr.to_le_bytes());
-                                rec[3..11].copy_from_slice(&ext_addr.to_le_bytes());
-                                return Some(LiveNvReadOverlay::AddrMgr {
-                                    offset: req.offset,
-                                    max_len: req.len,
-                                    rec,
-                                });
-                            } else if req.sub_id < 64 {
-                                return Some(LiveNvReadOverlay::AddrMgr {
-                                    offset: req.offset,
-                                    max_len: req.len,
-                                    rec: [0u8; 11],
-                                });
-                            } else {
-                                return Some(LiveNvReadOverlay::NotFound);
-                            }
-                        }
-                        if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_TCLK_TABLE {
-                            if req.sub_id < 64 {
-                                return Some(LiveNvReadOverlay::TclkEntry {
-                                    offset: req.offset,
-                                    max_len: req.len,
-                                });
-                            } else {
-                                return Some(LiveNvReadOverlay::NotFound);
-                            }
-                        }
-                        if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_APS_KEY_DATA_TABLE {
-                            let cap = live_aps_link_key_cap(host);
-                            if usize::from(req.sub_id) < cap {
-                                let mut rec = Zeroizing::new([0u8; 24]);
-                                if let Some(lk) = host
-                                    .export_device_entries()
-                                    .filter_map(|(_, _, lk)| lk)
-                                    .nth(usize::from(req.sub_id))
-                                {
-                                    rec[0..16].copy_from_slice(lk);
-                                    rec[16..20]
-                                        .copy_from_slice(&host.aps_frame_counter().to_le_bytes());
-                                }
-                                return Some(LiveNvReadOverlay::ApsKeyData {
-                                    offset: req.offset,
-                                    max_len: req.len,
-                                    rec,
-                                });
-                            } else {
-                                return Some(LiveNvReadOverlay::NotFound);
-                            }
-                        }
-                        if (req.sys_id == NV_SYS_ID_OSAL
-                            && req.item_id == NV_APS_LINK_KEY_TABLE
-                            && req.sub_id == NV_OSAL_SUB_ID)
-                            || (req.sys_id == NV_SYS_ID_ZSTACK
-                                && req.item_id == EX_LEGACY_ZNP
-                                && req.sub_id == NV_APS_LINK_KEY_TABLE)
-                        {
-                            return Some(LiveNvReadOverlay::ApsLinkKeyTable {
-                                offset: req.offset,
-                                max_len: Some(req.len),
-                                table: build_live_aps_link_key_table(host),
-                            });
-                        }
-                        None
-                    }
-                    sys_cmd::OSAL_NV_READ => {
-                        let req = SysOsalNvReadReq::decode(frame.payload).ok()?;
-                        if req.id == NV_APS_LINK_KEY_TABLE {
-                            Some(LiveNvReadOverlay::ApsLinkKeyTable {
-                                offset: u16::from(req.offset),
-                                max_len: None,
-                                table: build_live_aps_link_key_table(host),
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    sys_cmd::OSAL_NV_READ_EXT => {
-                        let req = SysOsalNvReadExtReq::decode(frame.payload).ok()?;
-                        if req.id == NV_APS_LINK_KEY_TABLE {
-                            Some(LiveNvReadOverlay::ApsLinkKeyTable {
-                                offset: req.offset,
-                                max_len: None,
-                                table: build_live_aps_link_key_table(host),
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                })
-            } else {
-                None
-            };
-
-            let nv_live_len_overlay: Option<LiveNvLenOverlay> = if frame.subsys == MtSubsys::Sys {
-                self.host.as_ref().and_then(|host| match frame.cmd1 {
-                    sys_cmd::NV_LENGTH => {
-                        let req = SysNvKeyReq::decode(frame.payload).ok()?;
-                        if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_ADDRMGR {
-                            let len = if req.sub_id < 64
-                                || host
-                                    .export_device_entries()
-                                    .nth(usize::from(req.sub_id))
-                                    .is_some()
-                            {
-                                11
-                            } else {
-                                0
-                            };
-                            Some(LiveNvLenOverlay::U32(len))
-                        } else if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_TCLK_TABLE {
-                            Some(LiveNvLenOverlay::U32(if req.sub_id < 64 { 19 } else { 0 }))
-                        } else if req.sys_id == NV_SYS_ID_ZSTACK
-                            && req.item_id == EX_APS_KEY_DATA_TABLE
-                        {
-                            let cap = live_aps_link_key_cap(host);
-                            Some(LiveNvLenOverlay::U32(if usize::from(req.sub_id) < cap {
-                                24
-                            } else {
-                                0
-                            }))
-                        } else if (req.sys_id == NV_SYS_ID_OSAL
-                            && req.item_id == NV_APS_LINK_KEY_TABLE
-                            && req.sub_id == NV_OSAL_SUB_ID)
-                            || (req.sys_id == NV_SYS_ID_ZSTACK
-                                && req.item_id == EX_LEGACY_ZNP
-                                && req.sub_id == NV_APS_LINK_KEY_TABLE)
-                        {
-                            let len = (2 + live_aps_link_key_cap(host) * 5) as u32;
-                            Some(LiveNvLenOverlay::U32(len))
-                        } else {
-                            None
-                        }
-                    }
-                    sys_cmd::OSAL_NV_LENGTH => {
-                        let req = SysOsalNvLengthReq::decode(frame.payload).ok()?;
-                        if req.id == NV_APS_LINK_KEY_TABLE {
-                            let len = (2 + live_aps_link_key_cap(host) * 5)
-                                .min(usize::from(u16::MAX))
-                                as u16;
-                            Some(LiveNvLenOverlay::U16(len))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                })
-            } else {
-                None
-            };
+            // Authoritative deterministic live NV overlays when `self.host.is_some()` (extracted
+            // into a cold non-inlined helper to keep the hot `feed_znp_bytes` stack frame small).
+            if frame.subsys == MtSubsys::Sys && self.try_handle_live_nv_overlay(frame) {
+                return;
+            }
 
             let interpan_channel = self.server.interpan_channel();
             let interpan_active = interpan_channel.is_some();
@@ -748,11 +579,14 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 None
             };
 
-            let mut deferred = [None; 2];
-            let mut deferred_len = 0usize;
             let mut pending_af_confirm: Option<(u8, u8, u8)> = None;
+            let mut async_af_confirm: Option<PendingAfConfirm> = None;
+            let mut local_zdo_rsp: Option<(u8, Vec<u8>)> = None;
+            let mut bumped_nwk_update_id: Option<u8> = None;
+            let mut scheduled_channel_switch: Option<u8> = None;
             let mut sent_spinel = false;
             let mut gp_keys_mutated = false;
+            let coord_ieee = self.coordinator_ieee;
 
             {
                 let server = &mut self.server;
@@ -760,142 +594,56 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 let spinel_tx = &mut self.spinel_tx;
                 let host = &mut self.host;
                 let group_members = &mut self.group_members;
+                let non_ep1_group_members = &mut self.non_ep1_group_members;
+                let non_ep1_overflowed = &mut self.non_ep1_overflowed;
+                let group_member_ieee = &mut self.group_member_ieee;
                 let gp_keys = &mut self.gp_keys;
                 let gp_replay = &mut self.gp_replay;
+                let gp_commissioning_until_us = &mut self.gp_commissioning_until_us;
+                let gp_commissioning_exit_on_pairing = &mut self.gp_commissioning_exit_on_pairing;
                 let pending_install_codes = &mut self.pending_install_codes;
                 let zdo_tsn = &mut self.zdo_tsn;
                 let use_ot_meta = self.use_ot_stream_raw_meta;
                 let last_tick_us = self.last_tick_us;
 
-                if let Some(ref overlay) = nv_live_read_overlay {
-                    match overlay {
-                        LiveNvReadOverlay::AddrMgr {
-                            offset,
-                            max_len,
-                            rec,
-                        } => {
-                            let off = usize::from(*offset);
-                            if off <= rec.len() {
-                                let avail = rec.len() - off;
-                                let take = usize::from(*max_len).min(avail);
-                                let mut out = [0u8; 2 + 11];
-                                out[0] = ZnpStatus::Success.as_u8();
-                                out[1] = take as u8;
-                                out[2..2 + take].copy_from_slice(&rec[off..off + take]);
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out[..2 + take]),
-                                );
-                            } else {
-                                let out = [ZnpStatus::InvalidParam.as_u8(), 0];
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out),
-                                );
+                if frame.subsys == MtSubsys::Zdo
+                    && matches!(
+                        frame.cmd1,
+                        zdo_cmd::EXT_ROUTE_DISC | zdo_cmd::EXT_ROUTE_CHECK
+                    )
+                {
+                    let status = if frame.payload.len() < 2 {
+                        ZnpStatus::InvalidParam.as_u8()
+                    } else if frame.cmd1 == zdo_cmd::EXT_ROUTE_DISC {
+                        if fc_persist_blocked {
+                            ZnpStatus::Failure.as_u8()
+                        } else if let Some(h) = host.as_mut() {
+                            h.enqueue_mtorr(true);
+                            if !interpan_active {
+                                flush_host_spinel_into(Some(h), spinel_tx, use_ot_meta, now_us);
                             }
+                            sent_spinel = true;
+                            ZnpStatus::Success.as_u8()
+                        } else {
+                            ZnpStatus::Failure.as_u8()
                         }
-                        LiveNvReadOverlay::TclkEntry { offset, max_len } => {
-                            const TCLK_REC_LEN: usize = 19;
-                            let off = usize::from(*offset);
-                            if off <= TCLK_REC_LEN {
-                                let avail = TCLK_REC_LEN - off;
-                                let take = usize::from(*max_len).min(avail);
-                                let mut out = [0u8; 2 + TCLK_REC_LEN];
-                                out[0] = ZnpStatus::Success.as_u8();
-                                out[1] = take as u8;
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out[..2 + take]),
-                                );
-                            } else {
-                                let out = [ZnpStatus::InvalidParam.as_u8(), 0];
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out),
-                                );
-                            }
+                    } else {
+                        let dst_addr = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+                        let has_route = host.as_ref().is_some_and(|h| {
+                            dst_addr == COORD_SHORT_ADDR
+                                || h.neighbors().get(dst_addr).is_some()
+                                || h.source_routes().get_relays(dst_addr).is_some()
+                        });
+                        if has_route {
+                            ZnpStatus::Success.as_u8()
+                        } else {
+                            ZnpStatus::Failure.as_u8()
                         }
-                        LiveNvReadOverlay::ApsKeyData {
-                            offset,
-                            max_len,
-                            rec,
-                        } => {
-                            let off = usize::from(*offset);
-                            if off <= rec.len() {
-                                let avail = rec.len() - off;
-                                let take = usize::from(*max_len).min(avail);
-                                let mut out = Zeroizing::new([0u8; 2 + 24]);
-                                out[0] = ZnpStatus::Success.as_u8();
-                                out[1] = take as u8;
-                                out[2..2 + take].copy_from_slice(&rec[off..off + take]);
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out[..2 + take]),
-                                );
-                            } else {
-                                let out = [ZnpStatus::InvalidParam.as_u8(), 0];
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out),
-                                );
-                            }
-                        }
-                        LiveNvReadOverlay::ApsLinkKeyTable {
-                            offset,
-                            max_len,
-                            table,
-                        } => {
-                            let off = usize::from(*offset);
-                            if off <= table.len() {
-                                let avail = table.len() - off;
-                                let take = max_len
-                                    .map_or(avail, |m| usize::from(m).min(avail))
-                                    .min(248);
-                                let mut out = [0u8; 2 + 248];
-                                out[0] = ZnpStatus::Success.as_u8();
-                                out[1] = take as u8;
-                                out[2..2 + take].copy_from_slice(&table[off..off + take]);
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out[..2 + take]),
-                                );
-                            } else {
-                                let out = [ZnpStatus::InvalidParam.as_u8(), 0];
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out),
-                                );
-                            }
-                        }
-                        LiveNvReadOverlay::NotFound => {
-                            let out = [ZnpStatus::NvOperFailed.as_u8(), 0];
-                            push_znp_frame_ref_into(
-                                znp_tx,
-                                MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out),
-                            );
-                        }
-                    }
-                } else if let Some(len_overlay) = nv_live_len_overlay {
-                    match len_overlay {
-                        LiveNvLenOverlay::U32(len) => {
-                            let len_bytes = len.to_le_bytes();
-                            push_znp_frame_ref_into(
-                                znp_tx,
-                                MtFrameRef::srsp(MtSubsys::Sys, sys_cmd::NV_LENGTH, &len_bytes),
-                            );
-                        }
-                        LiveNvLenOverlay::U16(len) => {
-                            let len_bytes = len.to_le_bytes();
-                            push_znp_frame_ref_into(
-                                znp_tx,
-                                MtFrameRef::srsp(
-                                    MtSubsys::Sys,
-                                    sys_cmd::OSAL_NV_LENGTH,
-                                    &len_bytes,
-                                ),
-                            );
-                        }
-                    }
+                    };
+                    push_znp_frame_ref_into(
+                        znp_tx,
+                        MtFrameRef::srsp(MtSubsys::Zdo, frame.cmd1, &[status]),
+                    );
                 } else if frame.subsys == MtSubsys::Util {
                     let host_ref = host.as_deref();
                     server.handle_frame_ref_with_addr_lookup(
@@ -1019,11 +767,15 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 }
                             }
                             ZnpActionRef::SendAfData(req) => {
-                                let (status, gp_mutated) = handle_send_af_data(
+                                let (status, gp_mutated, deferred_ack) = handle_send_af_data(
                                     host.as_deref_mut(),
                                     group_members,
+                                    non_ep1_group_members,
+                                    non_ep1_overflowed,
                                     gp_keys,
                                     gp_replay,
+                                    gp_commissioning_until_us,
+                                    gp_commissioning_exit_on_pairing,
                                     spinel_tx,
                                     use_ot_meta,
                                     interpan_channel,
@@ -1036,25 +788,91 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 if gp_mutated {
                                     gp_keys_mutated = true;
                                 }
-                                pending_af_confirm = Some((status, req.src_endpoint, req.trans_id));
+                                if status == 0 && req.cluster_id == 0x0004 {
+                                    if let Some(h) = host.as_ref() {
+                                        for members in group_members.values() {
+                                            for &m in members {
+                                                if let Some(ieee) = h.short_to_ieee(m) {
+                                                    group_member_ieee.insert(m, ieee);
+                                                }
+                                            }
+                                        }
+                                        for members in non_ep1_group_members.values() {
+                                            for &(m, _) in members {
+                                                if let Some(ieee) = h.short_to_ieee(m) {
+                                                    group_member_ieee.insert(m, ieee);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    group_member_ieee.retain(|&m, _| {
+                                        group_members.values().any(|v| v.contains(&m))
+                                            || non_ep1_group_members
+                                                .values()
+                                                .any(|v| v.iter().any(|&(s, _)| s == m))
+                                    });
+                                }
+                                if let Some((dst_addr, aps_counter)) = deferred_ack {
+                                    async_af_confirm = Some(PendingAfConfirm {
+                                        dst_addr,
+                                        aps_counter,
+                                        src_endpoint: req.src_endpoint,
+                                        trans_id: req.trans_id,
+                                        enqueued_at_us: now_us,
+                                    });
+                                } else {
+                                    pending_af_confirm =
+                                        Some((status, req.src_endpoint, req.trans_id));
+                                }
                                 sent_spinel = true;
                             }
                             ZnpActionRef::SendZdo {
                                 cluster_id,
                                 payload,
                             } => {
-                                handle_send_zdo(
+                                match handle_send_zdo(
                                     host.as_deref_mut(),
                                     spinel_tx,
                                     use_ot_meta,
                                     interpan_active,
                                     fc_persist_blocked,
+                                    coord_ieee,
                                     zdo_tsn,
                                     cluster_id,
                                     payload,
                                     now_us,
-                                );
-                                sent_spinel = true;
+                                ) {
+                                    SendZdoOutcome::LocalRsp(cmd1, rsp_payload) => {
+                                        if cmd1 == zdo_cmd::MGMT_LEAVE_RSP {
+                                            sent_spinel = true;
+                                        }
+                                        local_zdo_rsp = Some((cmd1, rsp_payload));
+                                    }
+                                    SendZdoOutcome::SentRf {
+                                        bumped_nwk_update_id: bumped,
+                                        scheduled_channel_switch: sched_ch,
+                                    } => {
+                                        if bumped.is_some() {
+                                            bumped_nwk_update_id = bumped;
+                                        }
+                                        if sched_ch.is_some() {
+                                            scheduled_channel_switch = sched_ch;
+                                        }
+                                        sent_spinel = true;
+                                    }
+                                    SendZdoOutcome::Handled {
+                                        bumped_nwk_update_id: bumped,
+                                        scheduled_channel_switch: sched_ch,
+                                    } => {
+                                        if bumped.is_some() {
+                                            bumped_nwk_update_id = bumped;
+                                        }
+                                        if sched_ch.is_some() {
+                                            scheduled_channel_switch = sched_ch;
+                                        }
+                                    }
+                                    SendZdoOutcome::None => {}
+                                }
                             }
                             ZnpActionRef::InterPanCtl {
                                 cmd,
@@ -1070,6 +888,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             ZnpActionRef::SetJoinUsesInstallCodeKey(enabled) => {
                                 if let Some(h) = host.as_mut() {
                                     h.set_join_uses_install_code_key(enabled);
+                                }
+                            }
+                            ZnpActionRef::SetTcRequireKeyExchange(require) => {
+                                if let Some(h) = host.as_mut() {
+                                    h.set_tc_require_key_exchange(require);
+                                    h.set_allow_rejoins_with_well_known_key(!require);
                                 }
                             }
                         },
@@ -1096,6 +920,30 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
             }
 
+            if let Some(new_update_id) = bumped_nwk_update_id {
+                let mut nib = [0u8; 110];
+                if self
+                    .server
+                    .nv()
+                    .get_into(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID, &mut nib)
+                    == Some(110)
+                    && nib[109] != new_update_id
+                {
+                    nib[109] = new_update_id;
+                    let _ =
+                        self.server
+                            .nv_mut()
+                            .try_set(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID, &nib);
+                }
+                self.snapshot_dirty = true;
+            }
+
+            if let Some(new_ch) = scheduled_channel_switch {
+                const NWK_CHANNEL_SWITCH_DELAY_US: u64 = 9_000_000;
+                self.pending_channel_switch =
+                    Some((new_ch, now_us.saturating_add(NWK_CHANNEL_SWITCH_DELAY_US)));
+            }
+
             if gp_keys_mutated {
                 self.snapshot_dirty = true;
                 if self.host.is_some() {
@@ -1103,19 +951,293 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
             }
 
+            // Drain any superseded/purged StormShaper confirms BEFORE registering the new
+            // `async_af_confirm` so superseded prior entries resolve cleanly first.
+            self.drain_canceled_aps_confirms_to_af_confirms();
+
+            let mut flush_after_async_register = false;
+            if let Some(entry) = async_af_confirm {
+                self.resolve_pending_af_confirms(
+                    entry.dst_addr,
+                    entry.aps_counter,
+                    ZnpStatus::ApsNoAck.as_u8(),
+                );
+                if self.pending_af_confirms.len() >= 64 {
+                    let evicted = self.pending_af_confirms.remove(0);
+                    self.push_af_data_confirm(
+                        ZnpStatus::BufferFull.as_u8(),
+                        evicted.src_endpoint,
+                        evicted.trans_id,
+                    );
+                }
+                self.pending_af_confirms.push(entry);
+                flush_after_async_register = self.server.interpan_channel().is_none();
+            }
+
+            if flush_after_async_register {
+                self.flush_host_spinel(now_us);
+                self.drain_canceled_aps_confirms_to_af_confirms();
+            }
+
             if let Some((status, endpoint, trans_id)) = pending_af_confirm {
                 self.push_af_data_confirm(status, endpoint, trans_id);
             }
 
-            for act in deferred.into_iter().take(deferred_len).flatten() {
-                self.execute_deferred_action(act, now_us);
+            if let Some((cmd1, rsp_payload)) = local_zdo_rsp {
+                self.push_znp_frame_ref(MtFrameRef::areq(MtSubsys::Zdo, cmd1, &rsp_payload));
             }
 
+            self.drain_aps_tx_failures_to_af_confirms();
+
             if sent_spinel {
-                self.maybe_persist_host_fc();
+                self.maybe_persist_host_fc(now_us);
+            }
+
+            for slot in deferred.iter_mut().take(deferred_len) {
+                if let Some(act) = slot.take() {
+                    self.execute_deferred_action(act, now_us);
+                }
             }
         });
         self.decoder = decoder;
+    }
+
+    /// Cold non-inlined handler for live `SYS_NV_*` / `SYS_OSAL_NV_*` overlays when
+    /// `self.host.is_some()`, keeping the hot `feed_znp_bytes` stack frame minimal.
+    #[cold]
+    #[inline(never)]
+    fn try_handle_live_nv_overlay(&mut self, frame: MtFrameRef<'_>) -> bool {
+        let Some(host) = self.host.as_mut() else {
+            return false;
+        };
+        let znp_tx = &mut self.znp_tx;
+        let emit_slice =
+            |znp_tx: &mut FrameQueue, cmd1: u8, rec: &[u8], offset: u16, max_len: u8| {
+                let off = usize::from(offset);
+                if off <= rec.len() {
+                    let avail = rec.len() - off;
+                    let take = usize::from(max_len).min(avail);
+                    let mut out = Zeroizing::new([0u8; 2 + UtilAssocFindDeviceRsp::WIRE_LEN]);
+                    out[0] = ZnpStatus::Success.as_u8();
+                    out[1] = take as u8;
+                    out[2..2 + take].copy_from_slice(&rec[off..off + take]);
+                    push_znp_frame_ref_into(
+                        znp_tx,
+                        MtFrameRef::srsp(MtSubsys::Sys, cmd1, &out[..2 + take]),
+                    );
+                } else {
+                    let out = [ZnpStatus::InvalidParam.as_u8(), 0];
+                    push_znp_frame_ref_into(znp_tx, MtFrameRef::srsp(MtSubsys::Sys, cmd1, &out));
+                }
+            };
+        let emit_aps_link_key_table = |host: &mut ZigbeeHost,
+                                       znp_tx: &mut FrameQueue,
+                                       cmd1: u8,
+                                       offset: u16,
+                                       max_len: Option<u8>| {
+            let cap = live_aps_link_key_cap(host);
+            let max_take = max_len.map_or(248, |m| usize::from(m).min(248));
+            let mut out = [0u8; 2 + 248];
+            if let Some(take) = host.export_aps_link_key_table_slice(
+                usize::from(offset),
+                cap,
+                &mut out[2..2 + max_take],
+            ) {
+                out[0] = ZnpStatus::Success.as_u8();
+                out[1] = take as u8;
+                push_znp_frame_ref_into(
+                    znp_tx,
+                    MtFrameRef::srsp(MtSubsys::Sys, cmd1, &out[..2 + take]),
+                );
+            } else {
+                let err_out = [ZnpStatus::InvalidParam.as_u8(), 0];
+                push_znp_frame_ref_into(znp_tx, MtFrameRef::srsp(MtSubsys::Sys, cmd1, &err_out));
+            }
+        };
+        let emit_not_found = |znp_tx: &mut FrameQueue, cmd1: u8| {
+            let out = [ZnpStatus::NvOperFailed.as_u8(), 0];
+            push_znp_frame_ref_into(znp_tx, MtFrameRef::srsp(MtSubsys::Sys, cmd1, &out));
+        };
+
+        match frame.cmd1 {
+            sys_cmd::NV_READ => {
+                let Ok(req) = SysNvReadReq::decode(frame.payload) else {
+                    return false;
+                };
+                if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_ADDRMGR {
+                    if let Some((short_addr, ext_addr, _)) =
+                        host.export_device_entry_at(usize::from(req.sub_id))
+                    {
+                        let mut rec = [0u8; 11];
+                        rec[0] = if short_addr != 0 && short_addr < 0xFFF8 {
+                            0x01 // ADDRMGR_USER_ASSOC
+                        } else {
+                            0x02 // ADDRMGR_USER_SECURITY
+                        };
+                        rec[1..3].copy_from_slice(&short_addr.to_le_bytes());
+                        rec[3..11].copy_from_slice(&ext_addr.to_le_bytes());
+                        emit_slice(znp_tx, frame.cmd1, &rec, req.offset, req.len);
+                    } else if req.sub_id < 64 {
+                        emit_slice(znp_tx, frame.cmd1, &[0u8; 11], req.offset, req.len);
+                    } else {
+                        emit_not_found(znp_tx, frame.cmd1);
+                    }
+                    return true;
+                }
+                if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_DEVICE_LIST {
+                    if let Some((short_addr, addr_idx, rx_on_when_idle)) =
+                        host.export_direct_end_device_entry(usize::from(req.sub_id))
+                    {
+                        let rx_lqi = host.neighbors().get(short_addr).map_or(255, |n| n.lqi);
+                        let rec = UtilAssocFindDeviceRsp {
+                            short_addr,
+                            addr_idx,
+                            node_relation: if rx_on_when_idle { 0x02 } else { 0x01 },
+                            dev_status: 0,
+                            assoc_cnt: 0,
+                            age: 0,
+                            tx_counter: 0,
+                            tx_cost: 1,
+                            rx_lqi,
+                            in_key_seq_num: host.config().network_key_seq_num,
+                            in_frm_cntr: 0,
+                            tx_failure: 0,
+                            end_dev_cfg: 0,
+                            device_timeout: 0,
+                            timeout_counter: 0,
+                            keepalive_rcv: 0,
+                        }
+                        .to_payload();
+                        emit_slice(znp_tx, frame.cmd1, &rec, req.offset, req.len);
+                    } else {
+                        emit_not_found(znp_tx, frame.cmd1);
+                    }
+                    return true;
+                }
+                if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_TCLK_TABLE {
+                    if req.sub_id < 64 {
+                        emit_slice(znp_tx, frame.cmd1, &[0u8; 19], req.offset, req.len);
+                    } else {
+                        emit_not_found(znp_tx, frame.cmd1);
+                    }
+                    return true;
+                }
+                if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_APS_KEY_DATA_TABLE {
+                    let cap = live_aps_link_key_cap(host);
+                    if usize::from(req.sub_id) < cap {
+                        let mut rec = Zeroizing::new([0u8; 24]);
+                        let aps_fc = host.aps_frame_counter();
+                        if let Some(lk) = host.export_link_key_at(usize::from(req.sub_id)) {
+                            rec[0..16].copy_from_slice(lk);
+                            rec[16..20].copy_from_slice(&aps_fc.to_le_bytes());
+                        }
+                        emit_slice(znp_tx, frame.cmd1, &rec[..], req.offset, req.len);
+                    } else {
+                        emit_not_found(znp_tx, frame.cmd1);
+                    }
+                    return true;
+                }
+                if (req.sys_id == NV_SYS_ID_OSAL
+                    && req.item_id == NV_APS_LINK_KEY_TABLE
+                    && req.sub_id == NV_OSAL_SUB_ID)
+                    || (req.sys_id == NV_SYS_ID_ZSTACK
+                        && req.item_id == EX_LEGACY_ZNP
+                        && req.sub_id == NV_APS_LINK_KEY_TABLE)
+                {
+                    emit_aps_link_key_table(host, znp_tx, frame.cmd1, req.offset, Some(req.len));
+                    return true;
+                }
+                false
+            }
+            sys_cmd::OSAL_NV_READ => {
+                let Ok(req) = SysOsalNvReadReq::decode(frame.payload) else {
+                    return false;
+                };
+                if req.id == NV_APS_LINK_KEY_TABLE {
+                    emit_aps_link_key_table(host, znp_tx, frame.cmd1, u16::from(req.offset), None);
+                    true
+                } else {
+                    false
+                }
+            }
+            sys_cmd::OSAL_NV_READ_EXT => {
+                let Ok(req) = SysOsalNvReadExtReq::decode(frame.payload) else {
+                    return false;
+                };
+                if req.id == NV_APS_LINK_KEY_TABLE {
+                    emit_aps_link_key_table(host, znp_tx, frame.cmd1, req.offset, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            sys_cmd::NV_LENGTH => {
+                let Ok(req) = SysNvKeyReq::decode(frame.payload) else {
+                    return false;
+                };
+                let len = if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_ADDRMGR {
+                    if req.sub_id < 64 || usize::from(req.sub_id) < host.export_device_count() {
+                        Some(11u32)
+                    } else {
+                        Some(0u32)
+                    }
+                } else if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_DEVICE_LIST {
+                    Some(
+                        if host
+                            .export_direct_end_device_entry(usize::from(req.sub_id))
+                            .is_some()
+                        {
+                            UtilAssocFindDeviceRsp::WIRE_LEN as u32
+                        } else {
+                            0
+                        },
+                    )
+                } else if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_TCLK_TABLE {
+                    Some(if req.sub_id < 64 { 19 } else { 0 })
+                } else if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_APS_KEY_DATA_TABLE {
+                    let cap = live_aps_link_key_cap(host);
+                    Some(if usize::from(req.sub_id) < cap { 24 } else { 0 })
+                } else if (req.sys_id == NV_SYS_ID_OSAL
+                    && req.item_id == NV_APS_LINK_KEY_TABLE
+                    && req.sub_id == NV_OSAL_SUB_ID)
+                    || (req.sys_id == NV_SYS_ID_ZSTACK
+                        && req.item_id == EX_LEGACY_ZNP
+                        && req.sub_id == NV_APS_LINK_KEY_TABLE)
+                {
+                    Some((2 + live_aps_link_key_cap(host) * 5) as u32)
+                } else {
+                    None
+                };
+                if let Some(len) = len {
+                    let len_bytes = len.to_le_bytes();
+                    push_znp_frame_ref_into(
+                        znp_tx,
+                        MtFrameRef::srsp(MtSubsys::Sys, sys_cmd::NV_LENGTH, &len_bytes),
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            sys_cmd::OSAL_NV_LENGTH => {
+                let Ok(req) = SysOsalNvLengthReq::decode(frame.payload) else {
+                    return false;
+                };
+                if req.id == NV_APS_LINK_KEY_TABLE {
+                    let len =
+                        (2 + live_aps_link_key_cap(host) * 5).min(usize::from(u16::MAX)) as u16;
+                    let len_bytes = len.to_le_bytes();
+                    push_znp_frame_ref_into(
+                        znp_tx,
+                        MtFrameRef::srsp(MtSubsys::Sys, sys_cmd::OSAL_NV_LENGTH, &len_bytes),
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
     }
 
     /// Feed one decoded Spinel `IID 1` frame received from the MultiPAN RCP (MG24).
@@ -1168,6 +1290,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
             if sp.cmd == SpinelCmd::PropValueIs {
                 match decode_stream_raw_rx(sp.payload) {
                     Ok((p, meta)) if p.len() >= 3 && p.len() <= MAX_PSDU_LEN => {
+                        if (meta.flags & (SPINEL_MD_FLAG_TX | SPINEL_MD_FLAG_BAD_FCS)) != 0
+                            || meta.rx_error != 0
+                        {
+                            return Ok(None);
+                        }
                         (p, Some(meta.lqi), meta.rssi)
                     }
                     _ => (sp.payload, None, 0),
@@ -1177,7 +1304,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             };
 
         let (event, aps_meta) = match self.host.as_mut() {
-            Some(host) => host.handle_mac_psdu_rx_raw(psdu, rx_lqi_opt, now_us)?,
+            Some(host) => host.handle_mac_psdu_rx_raw_zero_alloc(psdu, rx_lqi_opt, now_us)?,
             None => return Ok(None),
         };
         let rx_lqi = rx_lqi_opt.unwrap_or(DEFAULT_LINK_QUALITY);
@@ -1185,7 +1312,24 @@ impl<N: NvStore> ZigbeeNcp<N> {
         // Flush any immediate Spinel replies generated by `handle_mac_psdu_rx_raw`
         // (Beacon response, Association response, Rejoin response, APS ACK,
         // ZDO auto-replies, TCLK Transport-Key/Confirm-Key).
-        if !self.check_or_retry_fc_persist_blocked() {
+        if let Some((new_ch, due_us)) = self.pending_channel_switch {
+            if now_us >= due_us {
+                self.pending_channel_switch = None;
+                if let Some(host) = self.host.as_mut() {
+                    host.set_channel(new_ch);
+                }
+                self.server.set_channel(new_ch);
+                self.snapshot_dirty = true;
+                if self.host.is_some() {
+                    self.save_snapshot_now(now_us);
+                }
+                if self.server.interpan_channel().is_none() {
+                    self.push_spinel_set(SpinelProp::PhyChan, &[new_ch]);
+                }
+            }
+        }
+
+        if !self.check_or_retry_fc_persist_blocked(now_us) {
             if let Some(due_us) = self.boot_mtorr_due_us {
                 if now_us >= due_us {
                     if let Some(host) = self.host.as_mut() {
@@ -1201,16 +1345,33 @@ impl<N: NvStore> ZigbeeNcp<N> {
         }
 
         // Translate `HostEvent` into ZNP AREQ indications + Trust Center actions.
+        let aps_sec_event = aps_meta.as_ref().is_some_and(|m| m.security_use)
+            || matches!(
+                event,
+                HostEvent::UpdateDevice { .. }
+                    | HostEvent::TclkRequested { .. }
+                    | HostEvent::TclkVerified { .. }
+                    | HostEvent::TclkVerifyFailed { .. }
+            );
         self.handle_host_event(&event, now_us, rx_lqi, rx_rssi, aps_meta);
-        if let Some(host) = self.host.as_mut() {
-            if host.take_addr_table_dirty() {
+        self.drain_canceled_aps_confirms_to_af_confirms();
+        let (addr_table_dirty, rx_fc_dirty) = if let Some(host) = self.host.as_mut() {
+            (host.take_addr_table_dirty(), host.take_rx_fc_dirty())
+        } else {
+            (false, false)
+        };
+        if addr_table_dirty {
+            self.prune_stale_assoc_and_groups();
+            self.snapshot_dirty = true;
+        }
+        if rx_fc_dirty {
+            if aps_sec_event {
                 self.snapshot_dirty = true;
-            }
-            if host.take_rx_fc_dirty() {
+            } else {
                 self.rx_fc_snapshot_dirty = true;
             }
         }
-        self.maybe_persist_host_fc();
+        self.maybe_persist_host_fc(now_us);
 
         Ok(Some(event))
     }
@@ -1234,7 +1395,24 @@ impl<N: NvStore> ZigbeeNcp<N> {
             self.push_zdo_permit_join_ind(0);
         }
 
-        if !self.check_or_retry_fc_persist_blocked() {
+        if let Some((new_ch, due_us)) = self.pending_channel_switch {
+            if now_us >= due_us {
+                self.pending_channel_switch = None;
+                if let Some(host) = self.host.as_mut() {
+                    host.set_channel(new_ch);
+                }
+                self.server.set_channel(new_ch);
+                self.snapshot_dirty = true;
+                if self.host.is_some() {
+                    self.save_snapshot_now(now_us);
+                }
+                if self.server.interpan_channel().is_none() {
+                    self.push_spinel_set(SpinelProp::PhyChan, &[new_ch]);
+                }
+            }
+        }
+
+        if !self.check_or_retry_fc_persist_blocked(now_us) {
             if let Some(due_us) = self.boot_mtorr_due_us {
                 if now_us >= due_us {
                     if let Some(host) = self.host.as_mut() {
@@ -1247,8 +1425,18 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
             }
             self.flush_host_spinel(now_us);
+            let addr_table_dirty = self
+                .host
+                .as_deref_mut()
+                .is_some_and(ZigbeeHost::take_addr_table_dirty);
+            if addr_table_dirty {
+                self.prune_stale_assoc_and_groups();
+                self.snapshot_dirty = true;
+            }
         }
-        self.maybe_persist_host_fc();
+        self.drain_canceled_aps_confirms_to_af_confirms();
+        self.expire_pending_af_confirms(now_us);
+        self.maybe_persist_host_fc(now_us);
 
         if self.host.is_some() {
             let elapsed = now_us.saturating_sub(self.last_snapshot_save_us);
@@ -1266,6 +1454,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
     pub fn on_host_disconnect(&mut self) {
         self.decoder.reset();
         self.znp_tx.clear();
+        self.pending_af_confirms.clear();
         if self.server.interpan_channel().is_some() {
             self.server.clear_interpan_channel();
             if let Some(ch) = self.host.as_ref().map(|h| h.config().channel) {
@@ -1315,7 +1504,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 );
             }
             DeferredServerAction::StartNetworkSteering => {
-                if self.check_or_retry_fc_persist_blocked() {
+                if self.check_or_retry_fc_persist_blocked(now_us) {
                     self.push_bdb_commissioning_notification(
                         ZnpStatus::Failure.as_u8(),
                         bdb_mode::NETWORK_STEERING,
@@ -1341,7 +1530,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 duration,
                 tc_significance,
             } => {
-                if self.check_or_retry_fc_persist_blocked() {
+                if self.check_or_retry_fc_persist_blocked(now_us) {
                     self.push_zdo_mgmt_permit_join_rsp(
                         COORD_SHORT_ADDR,
                         ZnpStatus::Failure.as_u8(),
@@ -1426,21 +1615,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 self.push_spinel_set(SpinelProp::PhyTxPower, &[dbm as u8]);
             }
             DeferredServerAction::InterPanCtl { cmd, channel } => {
-                match InterPanCtlCmd::from_u8(cmd) {
-                    Some(InterPanCtlCmd::Set) => {
-                        if self.host.is_some() {
-                            if let Some(ch) = channel {
-                                self.push_spinel_set(SpinelProp::PhyChan, &[ch]);
-                            }
-                        }
-                    }
-                    Some(InterPanCtlCmd::Clr) => {
-                        if let Some(ch) = self.host.as_ref().map(|h| h.config().channel) {
-                            self.push_spinel_set(SpinelProp::PhyChan, &[ch]);
-                        }
-                    }
-                    Some(InterPanCtlCmd::Reg | InterPanCtlCmd::Chk) | None => {}
-                }
+                self.handle_interpan_ctl(cmd, channel);
             }
             DeferredServerAction::SoftReset {
                 clear_config,
@@ -1456,38 +1631,68 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     self.rx_fc_snapshot_dirty = false;
                     self.gp_replay = None;
                     self.gp_keys.clear();
-                    if clear_state {
-                        self.group_members.clear();
+                    self.gp_commissioning_until_us = None;
+                    self.gp_commissioning_exit_on_pairing = false;
+                    self.gp_unverified_dedup.clear();
+                    self.group_members.clear();
+                    self.non_ep1_group_members.clear();
+                    self.non_ep1_overflowed = false;
+                    self.group_member_ieee.clear();
+                } else if self.host.is_some() {
+                    if let Some(host) = self.host.as_mut() {
+                        if host.take_addr_table_dirty() {
+                            self.snapshot_dirty = true;
+                        }
+                        if host.take_rx_fc_dirty() {
+                            self.rx_fc_snapshot_dirty = true;
+                        }
                     }
-                } else if self.host.is_some() && (self.snapshot_dirty || self.rx_fc_snapshot_dirty)
-                {
-                    self.save_snapshot_now(now_us);
+                    if self.snapshot_dirty || self.rx_fc_snapshot_dirty {
+                        self.save_snapshot_now(now_us);
+                    }
                 }
                 if self.host.is_some() {
-                    let _ = self.persist_host_fc_now(true);
+                    let _ = self.persist_host_fc_now(true, now_us);
                 }
                 self.host = None;
+                self.server.clear_assoc_devices();
+                self.assoc_device_ieee.clear();
                 self.boot_mtorr_due_us = None;
+                self.pending_channel_switch = None;
                 self.persisted_nwk_fc = 0;
                 self.persisted_aps_fc = 0;
+                self.last_saved_snapshot_hash = None;
+                self.snapshot_fail_until_us = None;
+                self.snapshot_write_blocked = false;
+                self.fc_fail_until_us = None;
+                self.fc_needs_reconcile = false;
                 self.permit_join_was_open = false;
                 self.pending_install_codes.clear();
                 self.gp_replay = None;
                 self.gp_keys.clear();
+                self.gp_commissioning_until_us = None;
+                self.gp_commissioning_exit_on_pairing = false;
+                self.gp_unverified_dedup.clear();
+                self.pending_af_confirms.clear();
                 self.push_spinel_soft_reset_iid();
             }
         }
     }
 
+    #[cold]
     #[inline(never)]
     fn handle_form_network(
         &mut self,
         channel_mask: u32,
         pan_id: u16,
         extended_pan_id: [u8; 8],
-        network_key: Option<[u8; 16]>,
+        network_key: Option<Zeroizing<[u8; 16]>>,
         now_us: u64,
     ) {
+        self.server.clear_assoc_devices();
+        self.assoc_device_ieee.clear();
+        self.pending_channel_switch = None;
+        self.pending_af_confirms.clear();
         let server_ch = self.server.channel();
         let channel = if (11..=26).contains(&server_ch) && (channel_mask & (1u32 << server_ch)) != 0
         {
@@ -1500,66 +1705,32 @@ impl<N: NvStore> ZigbeeNcp<N> {
         self.coordinator_ieee = coord_ieee;
 
         // Load any persisted CoordinatorSnapshot from internal NV storage (zeroizing raw key bytes).
-        let persisted_snap = self
-            .server
-            .nv()
-            .get(
+        let (persisted_snap, snapshot_io_err) = match self.server.nv().try_len(
+            NV_SYS_ID_INTERNAL,
+            NV_ITEM_HOST_SNAPSHOT,
+            NV_SUB_HOST_SNAPSHOT,
+        ) {
+            Err(()) => (None, true),
+            Ok(None) => (None, false),
+            Ok(Some(_)) => match self.server.nv().get(
                 NV_SYS_ID_INTERNAL,
                 NV_ITEM_HOST_SNAPSHOT,
                 NV_SUB_HOST_SNAPSHOT,
-            )
-            .and_then(|mut raw| {
-                let decoded = decode_snapshot(&raw).ok();
-                raw.zeroize();
-                decoded
-            });
-
-        // Load any persisted hot NWK/APS frame counters from NV_ITEM_HOST_FC.
-        let (fc_nwk, fc_aps) = {
-            let mut fc_buf = [0u8; 8];
-            if self.server.nv().get_into(
-                NV_SYS_ID_INTERNAL,
-                NV_ITEM_HOST_FC,
-                NV_SUB_HOST_FC,
-                &mut fc_buf,
-            ) == Some(8)
-            {
-                (
-                    u32::from_le_bytes([fc_buf[0], fc_buf[1], fc_buf[2], fc_buf[3]]),
-                    u32::from_le_bytes([fc_buf[4], fc_buf[5], fc_buf[6], fc_buf[7]]),
-                )
-            } else {
-                (0, 0)
-            }
-        };
-
-        // Also inspect Z-Stack EX_NWK_SEC_MATERIAL_TABLE (sys_id=1, item=7, sub=0)
-        // bytes [0..4] (u32 LE frame_counter) written by Zigbee2MQTT / zigpy-znp
-        // during coordinator backup restoration onto a fresh NCP, falling back to
-        // legacy NV_NWKKEY[17..21] when EX_NWK_SEC_MATERIAL_TABLE[0] is absent.
-        let sec_mat_fc = {
-            let mut sec_buf = [0u8; 12];
-            if self
-                .server
-                .nv()
-                .get_into(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0, &mut sec_buf)
-                .is_some_and(|n| n >= 4)
-            {
-                u32::from_le_bytes([sec_buf[0], sec_buf[1], sec_buf[2], sec_buf[3]])
-            } else {
-                let mut nwkkey = Zeroizing::new([0u8; 21]);
-                if self
-                    .server
-                    .nv()
-                    .get_into(NV_SYS_ID_OSAL, NV_NWKKEY, NV_OSAL_SUB_ID, &mut nwkkey[..])
-                    .is_some_and(|n| n >= 21)
-                {
-                    u32::from_le_bytes([nwkkey[17], nwkkey[18], nwkkey[19], nwkkey[20]])
-                } else {
-                    0
+            ) {
+                Some(mut raw) => {
+                    let decoded = decode_snapshot(&raw).ok();
+                    raw.zeroize();
+                    (decoded, false)
                 }
-            }
+                None => (None, true),
+            },
         };
+
+        // Load any persisted hot NWK/APS frame counters from NV_ITEM_HOST_FC,
+        // Z-Stack EX_NWK_SEC_MATERIAL_TABLE[0], and legacy NV_NWKKEY[17..21].
+        let (persisted_nwk_fc, fc_aps, fc_io_err) = self.read_persisted_fcs();
+        self.fc_needs_reconcile = fc_io_err;
+        self.snapshot_write_blocked = snapshot_io_err;
 
         // Load active network key sequence number from NV_NWK_ACTIVE_KEY_INFO[0]
         // (falling back to NV_NWKKEY[0]) and nwkUpdateId from NV_NIB[109].
@@ -1605,20 +1776,20 @@ impl<N: NvStore> ZigbeeNcp<N> {
             }
         };
 
-        let key = network_key.filter(|k| *k != [0u8; 16]).unwrap_or_else(|| {
-            if let Some(ref snap) = persisted_snap {
-                if snap.ext_addr == coord_ieee
-                    && snap.pan_id == pan_id
-                    && (ext_pan_u64 == 0 || snap.extended_pan_id == ext_pan_u64)
-                    && snap.network_key != [0u8; 16]
-                {
-                    return snap.network_key;
+        let key: Zeroizing<[u8; 16]> =
+            network_key.filter(|k| **k != [0u8; 16]).unwrap_or_else(|| {
+                if let Some(ref snap) = persisted_snap {
+                    if snap.ext_addr == coord_ieee
+                        && snap.pan_id == pan_id
+                        && (ext_pan_u64 == 0 || snap.extended_pan_id == ext_pan_u64)
+                        && snap.network_key != [0u8; 16]
+                    {
+                        return Zeroizing::new(snap.network_key);
+                    }
                 }
-            }
-            self.derive_default_network_key()
-        });
+                Zeroizing::new(self.derive_default_network_key())
+            });
 
-        let persisted_nwk_fc = fc_nwk.max(sec_mat_fc);
         let safe_persisted_nwk_fc = if persisted_nwk_fc > 0 {
             persisted_nwk_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP)
         } else {
@@ -1630,8 +1801,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
             0
         };
 
-        let mut cfg = ZigbeeHostConfig::new(pan_id, coord_ieee, key, channel);
-        cfg.extended_pan_id = ext_pan_u64;
+        let mut cfg = ZigbeeHostConfig::new(pan_id, coord_ieee, *key, channel);
+        if ext_pan_u64 != 0 {
+            cfg.extended_pan_id = ext_pan_u64;
+        }
         cfg.network_key_seq_num = network_key_seq_num;
         cfg.nwk_update_id = nwk_update_id;
         cfg.tclk_rng_seed = self.tclk_seed;
@@ -1640,8 +1813,16 @@ impl<N: NvStore> ZigbeeNcp<N> {
         cfg.compact_unicast_nonce = false;
         cfg.initial_nwk_frame_counter = self.init_nwk_fc.max(safe_persisted_nwk_fc).max(1);
         cfg.initial_aps_frame_counter = self.init_aps_fc.max(safe_persisted_aps_fc).max(1);
+        cfg.tc_require_key_exchange = self.server.tc_require_key_exchange();
+        cfg.allow_rejoins_with_well_known_key = !self.server.tc_require_key_exchange();
+        cfg.mtorr_period_us = Some(120_000_000);
+        cfg.passive_ack_retries = 2;
 
-        let mut host = Box::new(ZigbeeHost::new(cfg));
+        let mut host = ZigbeeHost::new_boxed(cfg);
+        // Disable StormShaper's cached On/Off state-dedup TTL in NCP mode so explicit Z2M
+        // `On`/`Off` commands are never silently suppressed by stale cached state.
+        host.set_state_ttl_us(0);
+        host.set_next_mtorr_due_us(now_us.saturating_add(120_000_000));
         host.set_periodic_link_status(true);
         host.set_link_status_jitter_us(LINK_STATUS_JITTER_US);
         host.set_join_uses_install_code_key(self.server.join_uses_install_code_key());
@@ -1655,7 +1836,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             if snap.ext_addr == coord_ieee
                 && snap.pan_id == pan_id
                 && (ext_pan_u64 == 0 || snap.extended_pan_id == ext_pan_u64)
-                && bool::from(snap.network_key.ct_eq(&key))
+                && bool::from(snap.network_key.ct_eq(&*key))
             {
                 channel_changed = snap.channel != channel;
                 snap.channel = channel;
@@ -1663,8 +1844,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 snap.network_key_seq_num = snap.network_key_seq_num.max(network_key_seq_num);
                 snap.outgoing_nwk_fc = snap
                     .outgoing_nwk_fc
-                    .max(fc_nwk)
-                    .max(sec_mat_fc)
+                    .max(persisted_nwk_fc)
                     .max(self.init_nwk_fc);
                 snap.outgoing_aps_fc = snap.outgoing_aps_fc.max(fc_aps).max(self.init_aps_fc);
                 host.restore_snapshot(&snap);
@@ -1672,37 +1852,77 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 let _ = host.take_rx_fc_dirty();
                 for dev in &snap.devices {
                     if dev.short_addr != COORD_SHORT_ADDR && dev.short_addr < 0xFFF8 {
+                        let before_first = self.server.assoc_devices().first().copied();
                         self.server
                             .register_device_addr(dev.ieee_addr.to_le_bytes(), dev.short_addr);
+                        self.assoc_device_ieee.insert(dev.short_addr, dev.ieee_addr);
+                        if let Some(evicted) = before_first {
+                            if evicted != dev.short_addr
+                                && !self.server.assoc_devices().contains(&evicted)
+                            {
+                                self.assoc_device_ieee.remove(&evicted);
+                            }
+                        }
+                        let rel = if !dev.is_end_device {
+                            0x05
+                        } else if dev.rx_on_when_idle {
+                            0x02
+                        } else {
+                            0x01
+                        };
+                        self.server.set_assoc_node_relation(dev.short_addr, rel);
                     }
                 }
                 self.gp_keys.clear();
                 self.gp_replay = None;
+                self.gp_commissioning_until_us = None;
+                self.gp_commissioning_exit_on_pairing = false;
+                self.gp_unverified_dedup.clear();
                 for entry in snap.gp_keys.iter().take(MAX_GP_KEYS) {
                     let key_id = match entry.app_id {
                         0x00 if entry.device_id != 0 && entry.device_id <= u64::from(u32::MAX) => {
                             Some(GpKeyId::SrcId(entry.device_id as u32))
                         }
-                        0x02 if entry.device_id != 0 => Some(GpKeyId::Ieee(entry.device_id)),
+                        0x02 if entry.device_id != 0 => Some(GpKeyId::Ieee {
+                            ieee: entry.device_id,
+                            endpoint: entry.endpoint,
+                        }),
                         _ => None,
                     };
                     if let Some(key_id) = key_id {
                         if entry.key != [0u8; 16] {
-                            if let Some((_, existing)) =
-                                self.gp_keys.iter_mut().find(|(id, _)| *id == key_id)
-                            {
-                                **existing = entry.key;
+                            let restored_key_type = if (entry.sec_key_type & 0x07) != 0 {
+                                entry.sec_key_type & 0x07
+                            } else if bool::from(entry.key.ct_eq(&key[..])) {
+                                1
                             } else {
-                                self.gp_keys.push((key_id, Zeroizing::new(entry.key)));
+                                4
+                            };
+                            if let Some(existing) = self.gp_keys.iter_mut().find(|e| e.id == key_id)
+                            {
+                                *existing.key = entry.key;
+                                existing.sec_key_type = restored_key_type;
+                            } else {
+                                self.gp_keys.push(GpKeyEntry {
+                                    id: key_id,
+                                    key: Zeroizing::new(entry.key),
+                                    sec_key_type: restored_key_type,
+                                });
                             }
                             if let Some(last_fc) = entry.last_fc {
-                                let gp_app_id = match key_id {
-                                    GpKeyId::SrcId(_) => GpAppId::SrcId,
-                                    GpKeyId::Ieee(_) => GpAppId::Ieee,
-                                };
+                                let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
+                                let is_individual = matches!(restored_key_type & 0x07, 4 | 7)
+                                    || (restored_key_type == 0
+                                        && !bool::from(entry.key.ct_eq(&key[..])));
                                 self.gp_replay
                                     .get_or_insert_with(|| Box::new(GpReplayTable::new()))
-                                    .seed_last_fc(gp_app_id, entry.device_id, last_fc);
+                                    .seed_last_fc_ep_with_key_type(
+                                        gp_app_id,
+                                        dev_id,
+                                        ep,
+                                        last_fc,
+                                        is_individual,
+                                    );
                             }
                         }
                     }
@@ -1716,9 +1936,34 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         _ => None,
                     };
                     if let Some(gp_app_id) = gp_app_id {
+                        let is_individual = self.gp_keys.iter().any(|k| {
+                            let key_is_individual = matches!(k.sec_key_type & 0x07, 4 | 7)
+                                || (k.sec_key_type == 0 && !bool::from(k.key.ct_eq(&key[..])));
+                            key_is_individual
+                                && match (&k.id, gp_app_id) {
+                                    (GpKeyId::SrcId(src_id), GpAppId::SrcId) => {
+                                        u64::from(*src_id) == entry.device_id
+                                    }
+                                    (GpKeyId::Ieee { ieee, endpoint }, GpAppId::Ieee) => {
+                                        *ieee == entry.device_id
+                                            && (*endpoint == entry.endpoint
+                                                || *endpoint == 0x00
+                                                || *endpoint == 0xFF
+                                                || entry.endpoint == 0x00
+                                                || entry.endpoint == 0xFF)
+                                    }
+                                    _ => false,
+                                }
+                        });
                         self.gp_replay
                             .get_or_insert_with(|| Box::new(GpReplayTable::new()))
-                            .seed_last_fc(gp_app_id, entry.device_id, entry.last_fc);
+                            .seed_last_fc_ep_with_key_type(
+                                gp_app_id,
+                                entry.device_id,
+                                entry.endpoint,
+                                entry.last_fc,
+                                is_individual,
+                            );
                     }
                 }
                 restored = true;
@@ -1729,9 +1974,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
         // from zigbee-herdsman / zigpy-znp), import paired devices from EX_ADDRMGR
         // (and any per-device APS link keys from EX_TCLK_TABLE / EX_APS_KEY_DATA_TABLE).
         if !restored {
-            if had_persisted_snap {
+            if had_persisted_snap || self.host.is_some() {
                 self.gp_replay = None;
                 self.gp_keys.clear();
+                self.gp_commissioning_until_us = None;
+                self.gp_commissioning_exit_on_pairing = false;
+                self.gp_unverified_dedup.clear();
             }
             for sub_id in 0u16..256 {
                 let mut buf = [0u8; 11];
@@ -1753,8 +2001,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         && short_addr < 0xFFF8
                     {
                         host.import_backup_device(short_addr, ext_addr, None);
+                        let before_first = self.server.assoc_devices().first().copied();
                         self.server
                             .register_device_addr(ext_addr.to_le_bytes(), short_addr);
+                        self.assoc_device_ieee.insert(short_addr, ext_addr);
+                        if let Some(evicted) = before_first {
+                            if evicted != short_addr
+                                && !self.server.assoc_devices().contains(&evicted)
+                            {
+                                self.assoc_device_ieee.remove(&evicted);
+                            }
+                        }
                     }
                 }
             }
@@ -1884,8 +2141,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         if *key != [0u8; 16] {
                             host.import_backup_device(short_addr, ext_addr, Some(*key));
                             if short_addr < 0xFFF8 {
+                                let before_first = self.server.assoc_devices().first().copied();
                                 self.server
                                     .register_device_addr(ext_addr.to_le_bytes(), short_addr);
+                                self.assoc_device_ieee.insert(short_addr, ext_addr);
+                                if let Some(evicted) = before_first {
+                                    if evicted != short_addr
+                                        && !self.server.assoc_devices().contains(&evicted)
+                                    {
+                                        self.assoc_device_ieee.remove(&evicted);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1900,7 +2166,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             // (`associated_devices_t`: shortAddr u16 LE [0..2], addrIdx u16 LE [2..4],
             // nodeRelation u8 [4] where CHILD_RFD = 1, CHILD_RFD_RX_IDLE = 2).
             for sub_id in 0u16..256 {
-                let mut dev_buf = [0u8; 5];
+                let mut dev_buf = [0u8; UtilAssocFindDeviceRsp::WIRE_LEN];
                 if self
                     .server
                     .nv()
@@ -1909,6 +2175,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 {
                     let short_addr = u16::from_le_bytes([dev_buf[0], dev_buf[1]]);
                     let node_relation = dev_buf[4];
+                    if node_relation <= 0x05 {
+                        self.server
+                            .set_assoc_node_relation(short_addr, node_relation);
+                    }
                     if short_addr != COORD_SHORT_ADDR && short_addr < 0xFFF8 {
                         if node_relation == 0x01 {
                             host.mark_backup_end_device(short_addr, false);
@@ -1949,10 +2219,47 @@ impl<N: NvStore> ZigbeeNcp<N> {
             }
         }
 
-        // Apply any previously registered StormShaper groups.
+        // Apply any previously registered StormShaper groups (excluding tainted non-EP1 groups),
+        // pruning members whose short address is unbound or reassigned to a different IEEE.
+        let group_member_ieee_prev = core::mem::take(&mut self.group_member_ieee);
+        let member_valid = |m: u16| -> Option<u64> {
+            let cur_ieee = host.short_to_ieee(m)?;
+            if group_member_ieee_prev
+                .get(&m)
+                .is_some_and(|&prev| prev != cur_ieee)
+            {
+                return None;
+            }
+            Some(cur_ieee)
+        };
+        self.group_members.retain(|_, members| {
+            members.retain(|&m| {
+                if let Some(ieee) = member_valid(m) {
+                    self.group_member_ieee.insert(m, ieee);
+                    true
+                } else {
+                    false
+                }
+            });
+            !members.is_empty()
+        });
+        self.non_ep1_group_members.retain(|_, members| {
+            members.retain(|&(m, _)| {
+                if let Some(ieee) = member_valid(m) {
+                    self.group_member_ieee.insert(m, ieee);
+                    true
+                } else {
+                    false
+                }
+            });
+            !members.is_empty()
+        });
+        if host.export_device_count() == 0 {
+            self.non_ep1_overflowed = false;
+        }
         for (&group_id, members) in &self.group_members {
-            if !members.is_empty() {
-                host.register_group(group_id, members.iter().copied());
+            if !members.is_empty() && !self.non_ep1_group_members.contains_key(&group_id) {
+                host.register_group(group_id, members.clone());
             }
         }
 
@@ -1970,9 +2277,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
         self.push_spinel_set(SpinelProp::MacRawStreamEnabled, &[1]);
 
         self.host = Some(host);
+        self.prune_stale_assoc_and_groups();
         self.boot_mtorr_due_us = Some(now_us.saturating_add(BOOT_MTORR_DELAY_US));
         self.permit_join_was_open = false;
-        if !restored || channel_changed {
+        if (!restored || channel_changed) && !snapshot_io_err {
             self.save_snapshot_now(now_us);
         }
 
@@ -1980,34 +2288,56 @@ impl<N: NvStore> ZigbeeNcp<N> {
         // nor NV_NWK_ACTIVE_KEY_INFO[1..17] has a non-zero key, so ZNP backup exports
         // (NV_NWK_ACTIVE_KEY_INFO / NV_NWKKEY) and subsequent boots always observe
         // the real active key rather than `[0u8; 16]`.
-        let has_precfg_key = {
-            let mut buf = Zeroizing::new([0u8; 16]);
-            self.server
-                .nv()
-                .get_into(NV_SYS_ID_OSAL, NV_PRECFGKEY, NV_OSAL_SUB_ID, &mut buf[..])
-                == Some(16)
-                && *buf != [0u8; 16]
+        let precfg_len = self
+            .server
+            .nv()
+            .try_len(NV_SYS_ID_OSAL, NV_PRECFGKEY, NV_OSAL_SUB_ID);
+        let active_len = self.server.nv().try_len(
+            NV_SYS_ID_OSAL,
+            NV_NWK_ACTIVE_KEY_INFO,
+            NV_OSAL_SUB_ID,
+        );
+        let (has_precfg_key, precfg_io_err) = match precfg_len {
+            Err(()) => (false, true),
+            Ok(None) => (false, false),
+            Ok(Some(_)) => {
+                let mut buf = Zeroizing::new([0u8; 16]);
+                match self.server.nv().get_into(
+                    NV_SYS_ID_OSAL,
+                    NV_PRECFGKEY,
+                    NV_OSAL_SUB_ID,
+                    &mut buf[..],
+                ) {
+                    Some(16) => (*buf != [0u8; 16], false),
+                    Some(_) => (false, false),
+                    None => (false, true),
+                }
+            }
         };
-        let has_active_key = {
-            let mut buf = Zeroizing::new([0u8; 17]);
-            self.server
-                .nv()
-                .get_into(
+        let (has_active_key, active_io_err) = match active_len {
+            Err(()) => (false, true),
+            Ok(None) => (false, false),
+            Ok(Some(_)) => {
+                let mut buf = Zeroizing::new([0u8; 17]);
+                match self.server.nv().get_into(
                     NV_SYS_ID_OSAL,
                     NV_NWK_ACTIVE_KEY_INFO,
                     NV_OSAL_SUB_ID,
                     &mut buf[..],
-                )
-                .is_some_and(|n| n >= 17)
-                && buf[1..17] != [0u8; 16]
+                ) {
+                    Some(n) if n >= 17 => (buf[1..17] != [0u8; 16], false),
+                    Some(_) => (false, false),
+                    None => (false, true),
+                }
+            }
         };
-        if !has_precfg_key && !has_active_key {
+        if !precfg_io_err && !active_io_err && !has_precfg_key && !has_active_key {
             let mut active_key_info = Zeroizing::new([0u8; 17]);
             active_key_info[0] = self
                 .host
                 .as_ref()
                 .map_or(network_key_seq_num, |h| h.config().network_key_seq_num);
-            active_key_info[1..17].copy_from_slice(&key);
+            active_key_info[1..17].copy_from_slice(&*key);
             self.server
                 .nv_mut()
                 .set_osal(NV_NWK_ACTIVE_KEY_INFO, &active_key_info[..]);
@@ -2016,61 +2346,26 @@ impl<N: NvStore> ZigbeeNcp<N> {
         // Notify ZnpServer -> emits ZDO_STATE_CHANGE_IND(0x09) +
         // APP_CNF_BDB_COMMISSIONING_NOTIFICATION(SUCCESS) and initializes
         // EX_NWK_SEC_MATERIAL_TABLE on first boot.
+        let effective_ext_pan_id = self.host.as_ref().map_or(extended_pan_id, |h| {
+            h.config().extended_pan_id.to_le_bytes()
+        });
         let formed_inds = self
             .server
-            .set_network_formed(pan_id, extended_pan_id, channel);
+            .set_network_formed(pan_id, effective_ext_pan_id, channel);
         for ind in formed_inds {
             self.push_znp_frame(&ind);
         }
 
         // Commit the restored (+1024) or initial frame counters immediately and mirror
         // into EX_NWK_SEC_MATERIAL_TABLE[0..4] after `set_network_formed`.
-        self.persist_host_fc_now(true);
+        if !fc_io_err {
+            self.persist_host_fc_now(true, now_us);
+        }
     }
 
     // -----------------------------------------------------------------------
     // HostEvent -> ZNP AREQ translation
     // -----------------------------------------------------------------------
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_af_incoming(
-        &mut self,
-        src_addr: u16,
-        src_ep: u8,
-        cluster_id: u16,
-        data: &[u8],
-        link_quality: u8,
-        now_us: u64,
-        aps_meta: Option<&RxApsMeta>,
-    ) {
-        let (dst_endpoint, group_id, was_broadcast) = match aps_meta {
-            Some(m) => (m.dst_endpoint, m.group_id, u8::from(m.was_broadcast)),
-            None => (1, 0x0000, 0),
-        };
-        let tsn = data.get(1).copied().unwrap_or(0);
-        let msg = AfIncomingMsgRef {
-            group_id,
-            cluster_id,
-            src_addr,
-            src_endpoint: src_ep,
-            dst_endpoint,
-            was_broadcast,
-            link_quality,
-            security_use: 1,
-            timestamp: (now_us / 1_000) as u32,
-            trans_seq_num: tsn,
-            data,
-            mac_src_addr: Some(src_addr),
-            msg_result_radius: Some(30),
-        };
-        self.push_znp_frame_with(
-            MtCmdType::Areq,
-            MtSubsys::Af,
-            af_cmd::INCOMING_MSG,
-            MAX_PAYLOAD_LEN,
-            |buf| msg.encode_payload_into(buf).ok(),
-        );
-    }
 
     fn handle_host_event(
         &mut self,
@@ -2096,20 +2391,21 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                     .ct_eq(&ZIGBEE_ALLIANCE_09_KEY),
                             )
                     });
-                    if !refused_missing_ic && !self.check_or_retry_fc_persist_blocked() {
+                    if !refused_missing_ic && !self.check_or_retry_fc_persist_blocked(now_us) {
                         // Send APS-encrypted Transport-Key using a synchronized APS frame counter
                         // allocated directly from ZigbeeHost so CCM* nonces never collide, and
                         // queue it behind Association Response in indirect_tx_queue.
                         if let Some(aps_fc) = self.alloc_host_aps_fc() {
                             if let Some(host) = self.host.as_mut() {
-                                let tc_key = Zeroizing::new(host.device_link_key(*device_ieee));
+                                let tc_key =
+                                    Zeroizing::new(host.initial_join_link_key(*device_ieee));
                                 if let Ok(tk) = host.build_transport_key_spinel(
                                     *assigned_short,
                                     *device_ieee,
                                     aps_fc,
                                     &tc_key,
                                 ) {
-                                    host.enqueue_indirect_or_immediate_for_ieee(
+                                    host.enqueue_assoc_transport_key_for_ieee(
                                         *device_ieee,
                                         *assigned_short,
                                         tk,
@@ -2127,15 +2423,16 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     if let Some(host) = self.host.as_mut() {
                         let _ = host.take_addr_table_dirty();
                     }
-                    self.save_snapshot_now(now_us);
+                    self.save_snapshot_ota(now_us);
                 }
             }
             HostEvent::RejoinResponded {
                 device_ieee,
                 assigned_short,
                 status,
+                secured,
             } => {
-                if *status == MAC_ASSOC_STATUS_SUCCESS {
+                if *status == MAC_ASSOC_STATUS_SUCCESS && *secured {
                     self.push_zdo_tc_dev_ind(
                         *assigned_short,
                         device_ieee.to_le_bytes(),
@@ -2146,117 +2443,112 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         .as_deref_mut()
                         .is_some_and(ZigbeeHost::take_addr_table_dirty)
                     {
-                        self.save_snapshot_now(now_us);
+                        self.prune_stale_assoc_and_groups();
+                        self.save_snapshot_ota(now_us);
                     }
+                } else if *status == MAC_ASSOC_STATUS_SUCCESS
+                    && self
+                        .host
+                        .as_ref()
+                        .is_some_and(|h| h.short_to_ieee(*assigned_short) == Some(*device_ieee))
+                {
+                    self.register_device_addr_synced(device_ieee.to_le_bytes(), *assigned_short);
                 }
             }
             HostEvent::UpdateDevice { parent_short, cmd } => {
                 if cmd.status != UpdateDeviceStatus::DeviceLeft {
-                    self.push_zdo_tc_dev_ind(
-                        cmd.device_short,
-                        cmd.device_ieee.to_le_bytes(),
-                        *parent_short,
-                    );
+                    if self
+                        .host
+                        .as_ref()
+                        .is_some_and(|h| h.short_to_ieee(cmd.device_short) == Some(cmd.device_ieee))
+                    {
+                        self.push_zdo_tc_dev_ind(
+                            cmd.device_short,
+                            cmd.device_ieee.to_le_bytes(),
+                            *parent_short,
+                        );
+                    }
                     if self
                         .host
                         .as_deref_mut()
                         .is_some_and(ZigbeeHost::take_addr_table_dirty)
                     {
-                        self.save_snapshot_now(now_us);
+                        self.prune_stale_assoc_and_groups();
+                        self.save_snapshot_ota(now_us);
                     }
+                } else {
+                    self.remove_device_on_leave(cmd.device_short, cmd.device_ieee);
+                }
+            }
+            HostEvent::ApsAck {
+                src_addr,
+                aps_counter,
+                matched_in_flight,
+            } => {
+                if *matched_in_flight {
+                    self.resolve_pending_af_confirms(
+                        *src_addr,
+                        *aps_counter,
+                        ZnpStatus::Success.as_u8(),
+                    );
                 }
             }
             HostEvent::DeviceAnnounced(annce) => {
-                self.push_zdo_end_device_annce_ind(
-                    annce.nwk_addr,
-                    annce.nwk_addr,
-                    annce.ieee_addr.to_le_bytes(),
-                    annce.capability,
-                );
-
-                // Also emit ZDO_MSG_CB_INCOMING if the host registered for 0x0013.
-                if self.server.has_zdo_callback(ZDO_DEVICE_ANNCE_CLUSTER) {
-                    let mut zdo_data = [0u8; 11];
-                    zdo_data[0..2].copy_from_slice(&annce.nwk_addr.to_le_bytes());
-                    zdo_data[2..10].copy_from_slice(&annce.ieee_addr.to_le_bytes());
-                    zdo_data[10] = annce.capability;
-                    let cb = ZdoMsgCbIncomingRef {
-                        src_addr: annce.nwk_addr,
-                        was_broadcast: 1,
-                        cluster_id: ZDO_DEVICE_ANNCE_CLUSTER,
-                        security_use: 1,
-                        seq_num: annce.tsn,
-                        mac_dst_addr: MAC_BROADCAST_ADDR,
-                        data: &zdo_data,
-                    };
-                    let mut buf = [0u8; 20];
-                    if let Ok(len) = cb.encode_payload_into(&mut buf) {
-                        self.push_znp_frame_ref(MtFrameRef::areq(
-                            MtSubsys::Zdo,
-                            zdo_cmd::MSG_CB_INCOMING,
-                            &buf[..len],
-                        ));
-                    }
-                }
                 if self
                     .host
-                    .as_deref_mut()
-                    .is_some_and(ZigbeeHost::take_addr_table_dirty)
+                    .as_ref()
+                    .is_some_and(|h| h.short_to_ieee(annce.nwk_addr) == Some(annce.ieee_addr))
                 {
-                    self.save_snapshot_now(now_us);
+                    self.emit_zdo_device_announced(annce, now_us);
                 }
+            }
+            HostEvent::ZdoRequestReplied {
+                src_addr,
+                cluster_id,
+                tsn,
+            } => {
+                self.emit_zdo_request_cb_incoming(*src_addr, *cluster_id, *tsn, aps_meta.as_ref());
             }
             HostEvent::DeviceLeft {
                 short_addr,
                 ieee,
                 rejoin,
             } => {
-                if !*rejoin {
-                    self.remove_from_all_groups(*short_addr);
-                }
-                let ind = self.server.build_zdo_leave_ind(&ZdoLeaveInd {
-                    src_addr: *short_addr,
-                    ext_addr: ieee.to_le_bytes(),
-                    request: 0,
-                    remove: 0,
-                    rejoin: u8::from(*rejoin),
-                });
-                self.push_znp_frame(&ind);
-                if let Some(host) = self.host.as_mut() {
-                    let _ = host.take_addr_table_dirty();
-                }
-                self.save_snapshot_now(now_us);
+                self.emit_zdo_leave_ind(*short_addr, *ieee, *rejoin, now_us);
             }
-            HostEvent::TclkVerified { .. } => {
-                self.save_snapshot_now(now_us);
+            HostEvent::TclkVerified { device_ieee } => {
+                if self
+                    .host
+                    .as_deref_mut()
+                    .is_some_and(ZigbeeHost::take_addr_table_dirty)
+                {
+                    self.prune_stale_assoc_and_groups();
+                    if let Some(new_short) =
+                        self.host.as_ref().and_then(|h| h.ieee_to_short(*device_ieee))
+                    {
+                        if !self.server.assoc_devices().contains(&new_short) {
+                            let parent_short = self
+                                .host
+                                .as_ref()
+                                .and_then(|h| {
+                                    h.source_routes()
+                                        .get_relays(new_short)
+                                        .and_then(|r| r.first().copied())
+                                })
+                                .unwrap_or(COORD_SHORT_ADDR);
+                            self.push_zdo_tc_dev_ind(
+                                new_short,
+                                device_ieee.to_le_bytes(),
+                                parent_short,
+                            );
+                        }
+                    }
+                    self.save_snapshot_ota(now_us);
+                }
             }
             HostEvent::NwkCommand { src_addr, cmd_id } => {
                 if *cmd_id == NWK_CMD_ROUTE_RECORD {
-                    if let Some(sub) = self
-                        .host
-                        .as_ref()
-                        .and_then(|h| h.source_routes().build_subframe(*src_addr))
-                    {
-                        let count = sub.relays.len().min((MAX_PAYLOAD_LEN - 3) / 2);
-                        let src = *src_addr;
-                        let relays = sub.relays;
-                        self.push_znp_frame_with(
-                            MtCmdType::Areq,
-                            MtSubsys::Zdo,
-                            zdo_cmd::SRC_RTG_IND,
-                            3 + count * 2,
-                            |buf| {
-                                buf[0..2].copy_from_slice(&src.to_le_bytes());
-                                buf[2] = count as u8;
-                                let mut pos = 3;
-                                for &hop in &relays[..count] {
-                                    buf[pos..pos + 2].copy_from_slice(&hop.to_le_bytes());
-                                    pos += 2;
-                                }
-                                Some(pos)
-                            },
-                        );
-                    }
+                    self.emit_zdo_src_rtg_ind(*src_addr);
                 }
             }
             HostEvent::ZclFrame {
@@ -2265,70 +2557,36 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 cluster_id,
                 payload,
             } => {
-                if *src_ep == 0 {
-                    // ZDO message on endpoint 0 -> ZDO_MSG_CB_INCOMING.
-                    if self.server.has_zdo_callback(*cluster_id) {
-                        let (seq_num, data): (u8, &[u8]) =
-                            if let Some((&seq, rest)) = payload.split_first() {
-                                (seq, rest)
-                            } else {
-                                (0, &[])
-                            };
-                        let was_broadcast =
-                            aps_meta.as_ref().map_or(0, |m| u8::from(m.was_broadcast));
-                        let cb = ZdoMsgCbIncomingRef {
-                            src_addr: *src_addr,
-                            was_broadcast,
-                            cluster_id: *cluster_id,
-                            security_use: 1,
-                            seq_num,
-                            mac_dst_addr: COORD_SHORT_ADDR,
-                            data,
-                        };
-                        self.push_znp_frame_with(
-                            MtCmdType::Areq,
-                            MtSubsys::Zdo,
-                            zdo_cmd::MSG_CB_INCOMING,
-                            MAX_PAYLOAD_LEN,
-                            |buf| cb.encode_payload_into(buf).ok(),
-                        );
+                let mut zcl_stack = [0u8; MAX_PSDU_LEN];
+                let payload_slice: &[u8] = if payload.is_empty() {
+                    if let Some(scratch) = self.host.as_deref().map(ZigbeeHost::last_rx_zcl_payload)
+                    {
+                        let n = scratch.len().min(zcl_stack.len());
+                        zcl_stack[..n].copy_from_slice(&scratch[..n]);
+                        &zcl_stack[..n]
+                    } else {
+                        payload.as_slice()
                     }
+                } else {
+                    payload.as_slice()
+                };
+                if *src_ep == 0 {
+                    self.emit_zdo_incoming_rsp(
+                        *src_addr,
+                        *cluster_id,
+                        payload_slice,
+                        aps_meta.as_ref(),
+                    );
                 } else {
                     self.emit_af_incoming(
                         *src_addr,
                         *src_ep,
                         *cluster_id,
-                        payload,
+                        payload_slice,
                         link_quality,
                         now_us,
                         aps_meta.as_ref(),
                     );
-                }
-            }
-            HostEvent::AttributeReports {
-                src_addr,
-                src_ep,
-                cluster_id,
-                ..
-            }
-            | HostEvent::ReadAttributesResponse {
-                src_addr,
-                src_ep,
-                cluster_id,
-                ..
-            } => {
-                if let Some(m) = aps_meta.as_ref() {
-                    if !m.raw_zcl.is_empty() {
-                        self.emit_af_incoming(
-                            *src_addr,
-                            *src_ep,
-                            *cluster_id,
-                            &m.raw_zcl,
-                            link_quality,
-                            now_us,
-                            Some(m),
-                        );
-                    }
                 }
             }
             HostEvent::InterPanFrame {
@@ -2341,37 +2599,16 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 was_broadcast,
                 payload,
             } => {
-                let (src_addr_mode, src_addr) = if let Some(ieee) = src_ieee {
-                    (0x03, ieee.to_le_bytes())
-                } else if let Some(short) = src_short {
-                    let mut buf = [0u8; 8];
-                    buf[..2].copy_from_slice(&short.to_le_bytes());
-                    (0x02, buf)
-                } else {
-                    (0x00, [0u8; 8])
-                };
-                let tsn = payload.get(1).copied().unwrap_or(0);
-                let msg = AfIncomingMsgExtRef {
-                    group_id: group_id.unwrap_or(0),
-                    cluster_id: *cluster_id,
-                    src_addr_mode,
-                    src_addr,
-                    src_endpoint: 0xFE,
-                    src_pan_id: *src_pan_id,
-                    dst_endpoint: self.server.interpan_endpoint().unwrap_or(12),
-                    was_broadcast: u8::from(*was_broadcast),
+                self.emit_af_interpan_incoming(
+                    *src_pan_id,
+                    *src_ieee,
+                    *src_short,
+                    *cluster_id,
+                    *group_id,
+                    *was_broadcast,
+                    payload,
                     link_quality,
-                    security_use: 0,
-                    timestamp: (now_us / 1_000) as u32,
-                    trans_seq_num: tsn,
-                    data: payload,
-                };
-                self.push_znp_frame_with(
-                    MtCmdType::Areq,
-                    MtSubsys::Af,
-                    af_cmd::INCOMING_MSG_EXT,
-                    MAX_PAYLOAD_LEN,
-                    |buf| msg.encode_payload_into(buf).ok(),
+                    now_us,
                 );
             }
             HostEvent::GreenPowerFrame {
@@ -2381,193 +2618,23 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 gp_mpdu,
                 ..
             } => {
-                let mac_src_ieee = if *src_addr_mode == 0x03 {
-                    Some(u64::from_le_bytes(*src_addr))
-                } else {
-                    None
-                };
-                let Ok(gp) = parse_gp_frame(gp_mpdu, mac_src_ieee) else {
-                    return;
-                };
-                if gp.direction != GpDirection::FromZgpd {
-                    return;
-                }
-
-                let mut plain_buf = Zeroizing::new([0u8; 128]);
-                let (effective_cmd_id, effective_payload, sec_processing_failed, append_mic): (
-                    u8,
-                    &[u8],
-                    bool,
-                    Option<[u8; 4]>,
-                ) = match gp.security_level {
-                    GpSecurityLevel::NoSecurity => (gp.command_id, gp.command_payload, false, None),
-                    GpSecurityLevel::Full4ByteFc4ByteMic
-                    | GpSecurityLevel::Encrypted4ByteFc4ByteMic => {
-                        let key_id = match gp.app_id {
-                            GpAppId::SrcId => gp.src_id.map(GpKeyId::SrcId),
-                            GpAppId::Ieee => gp.src_ieee.map(GpKeyId::Ieee),
-                        };
-                        let explicit_key = key_id.and_then(|kid| {
-                            self.gp_keys
-                                .iter()
-                                .find(|(id, _)| *id == kid)
-                                .map(|(_, k)| Zeroizing::new(**k))
-                        });
-                        let fallback_nwk_key = if explicit_key.is_none() && !gp.security_key {
-                            // ZGP 14-0563 §A.1.4.1.3: SecurityKey == 0 uses the shared
-                            // Zigbee NWK key when no explicit per-GPD key is provisioned.
-                            self.host
-                                .as_ref()
-                                .map(|h| Zeroizing::new(h.config().network_key))
-                        } else {
-                            None
-                        };
-                        if let Some(key) = explicit_key {
-                            let Ok(plain_len) =
-                                decrypt_gp_frame_into(gp_mpdu, &gp, &key, &mut plain_buf[..])
-                            else {
-                                // CCM* MIC verification failed against explicit key -> drop
-                                // frame without advancing replay state.
-                                return;
-                            };
-                            if plain_len == 0 {
-                                return;
-                            }
-                            let gp_replay = self
-                                .gp_replay
-                                .get_or_insert_with(|| Box::new(GpReplayTable::new()));
-                            if gp_replay.check_frame(&gp).is_err() {
-                                return;
-                            }
-                            self.rx_fc_snapshot_dirty = true;
-                            (plain_buf[0], &plain_buf[1..plain_len], false, None)
-                        } else if let Some(plain_len) = fallback_nwk_key.and_then(|key| {
-                            decrypt_gp_frame_into(gp_mpdu, &gp, &key, &mut plain_buf[..])
-                                .ok()
-                                .filter(|&len| len > 0)
-                        }) {
-                            let gp_replay = self
-                                .gp_replay
-                                .get_or_insert_with(|| Box::new(GpReplayTable::new()));
-                            if gp_replay.check_frame(&gp).is_err() {
-                                return;
-                            }
-                            self.rx_fc_snapshot_dirty = true;
-                            (plain_buf[0], &plain_buf[1..plain_len], false, None)
-                        } else {
-                            // No matching provisioned or shared NWK key: NEVER strip MIC or emit
-                            // GP Notification (0x00). Forward as GP Commissioning Notification
-                            // (0x04) with SecurityProcessingFailed = 1 (bit 9) + 4-byte
-                            // SecurityMIC so Z2M's GP sink can decrypt and verify it.
-                            (
-                                gp.command_id,
-                                gp.command_payload,
-                                true,
-                                Some(gp.mic.unwrap_or([0u8; 4])),
-                            )
-                        }
-                    }
-                };
-
-                let is_commissioning = sec_processing_failed
-                    || gp.auto_commissioning
-                    || gp.frame_type == GpFrameType::Maintenance
-                    || matches!(effective_cmd_id, 0xE0 | 0xE2 | 0xE3 | 0xE4);
-                let zcl_cmd = if is_commissioning { 0x04u8 } else { 0x00u8 };
-                let sec_level = (gp.security_level as u16) & 0x03;
-                let sec_key_type: u16 = match gp.security_level {
-                    GpSecurityLevel::NoSecurity => 0,
-                    GpSecurityLevel::Full4ByteFc4ByteMic
-                    | GpSecurityLevel::Encrypted4ByteFc4ByteMic => {
-                        if gp.security_key {
-                            4
-                        } else {
-                            1
-                        }
-                    }
-                };
-                // ZGP 14-0563 §A.3.3.4.1 (GP Notification 0x00, Table 23) &
-                // §A.3.3.4.3 (GP Commissioning Notification 0x04, Table 25).
-                let options: u16 = if is_commissioning {
-                    ((gp.app_id as u16) & 0x07)
-                        | (u16::from(gp.rx_after_tx) << 3)
-                        | (sec_level << 4)
-                        | (sec_key_type << 6)
-                        | (u16::from(sec_processing_failed) << 9) // SecurityProcessingFailed
-                        | (1u16 << 11) // ProxyInfoPresent
-                } else {
-                    ((gp.app_id as u16) & 0x07)
-                        | (sec_level << 6)
-                        | (sec_key_type << 8)
-                        | (u16::from(gp.rx_after_tx) << 11)
-                        | (1u16 << 14) // ProxyInfoPresent
-                };
-                let gpp_distance = if rx_rssi == 0 {
-                    0xFF
-                } else {
-                    let rssi_6bit = (((i16::from(rx_rssi)).clamp(-110, 16) + 110) / 2) as u8 & 0x3F;
-                    let lqi_2bit = (link_quality >> 6) & 0x03;
-                    (lqi_2bit << 6) | rssi_6bit
-                };
-                let sec_fc = gp.sec_frame_counter.unwrap_or(u32::from(*seq_num));
-
-                let mut zcl_buf = [0u8; 128];
-                zcl_buf[0] = 0x01; // ZCL cluster-specific, client-to-server
-                zcl_buf[1] = *seq_num;
-                zcl_buf[2] = zcl_cmd;
-                zcl_buf[3..5].copy_from_slice(&options.to_le_bytes());
-                let mut pos = 5;
-                match gp.app_id {
-                    GpAppId::SrcId => {
-                        zcl_buf[pos..pos + 4]
-                            .copy_from_slice(&gp.src_id.unwrap_or(0).to_le_bytes());
-                        pos += 4;
-                    }
-                    GpAppId::Ieee => {
-                        zcl_buf[pos..pos + 8]
-                            .copy_from_slice(&gp.src_ieee.unwrap_or(0).to_le_bytes());
-                        pos += 8;
-                        zcl_buf[pos] = gp.endpoint.unwrap_or(0);
-                        pos += 1;
-                    }
-                }
-                zcl_buf[pos..pos + 4].copy_from_slice(&sec_fc.to_le_bytes());
-                pos += 4;
-                zcl_buf[pos] = effective_cmd_id;
-                pos += 1;
-                let payload_len = effective_payload.len();
-                let mic_extra = if append_mic.is_some() { 4 } else { 0 };
-                if pos + 1 + payload_len + 3 + mic_extra > zcl_buf.len() {
-                    return;
-                }
-                zcl_buf[pos] = payload_len as u8;
-                pos += 1;
-                zcl_buf[pos..pos + payload_len].copy_from_slice(effective_payload);
-                pos += payload_len;
-                zcl_buf[pos..pos + 2].copy_from_slice(&COORD_SHORT_ADDR.to_le_bytes());
-                pos += 2;
-                zcl_buf[pos] = gpp_distance;
-                pos += 1;
-                if let Some(mic) = append_mic {
-                    zcl_buf[pos..pos + 4].copy_from_slice(&mic);
-                    pos += 4;
-                }
-
-                let gp_meta = RxApsMeta {
-                    dst_endpoint: ENDPOINT_GREEN_POWER,
-                    group_id: 0x0000,
-                    was_broadcast: false,
-                    raw_zcl: Vec::new(),
-                };
-                self.emit_af_incoming(
-                    COORD_SHORT_ADDR,
-                    ENDPOINT_GREEN_POWER,
-                    CLUSTER_GREEN_POWER,
-                    &zcl_buf[..pos],
+                self.handle_green_power_rx_event(
+                    *seq_num,
+                    *src_addr_mode,
+                    *src_addr,
+                    gp_mpdu,
                     link_quality,
+                    rx_rssi,
                     now_us,
-                    Some(&gp_meta),
                 );
+            }
+            HostEvent::Disassociated {
+                short_addr: Some(short),
+                ..
+            } => {
+                self.server.remove_assoc_short_addr(*short);
+                self.assoc_device_ieee.remove(short);
+                self.remove_from_all_groups(*short);
             }
             HostEvent::SpinelControl { .. } | HostEvent::IgnoredMacFrame(_) => {}
             _ => {}
@@ -2578,27 +2645,49 @@ impl<N: NvStore> ZigbeeNcp<N> {
     // Internal Spinel, Persistence & ZNP helpers
     // -----------------------------------------------------------------------
 
-    fn save_snapshot_now(&mut self, now_us: u64) {
+    pub(crate) fn save_snapshot_ota(&mut self, now_us: u64) {
+        if self.last_saved_snapshot_hash.is_some()
+            && now_us.saturating_sub(self.last_snapshot_save_us) < OTA_SNAPSHOT_COOLDOWN_US
+        {
+            self.snapshot_dirty = true;
+            return;
+        }
+        self.save_snapshot_now(now_us);
+    }
+
+    pub(crate) fn save_snapshot_now(&mut self, now_us: u64) {
+        if self.snapshot_write_blocked {
+            return;
+        }
+        if self
+            .snapshot_fail_until_us
+            .is_some_and(|until| now_us < until)
+        {
+            self.snapshot_dirty = true;
+            return;
+        }
         if let Some(host) = self.host.as_ref() {
             let mut snap = host.export_snapshot();
             snap.gp_keys = self
                 .gp_keys
                 .iter()
                 .take(MAX_GP_KEYS)
-                .map(|(id, key)| {
-                    let (app_id, device_id, gp_app_id) = match *id {
-                        GpKeyId::SrcId(src_id) => (0x00, u64::from(src_id), GpAppId::SrcId),
-                        GpKeyId::Ieee(ieee) => (0x02, ieee, GpAppId::Ieee),
+                .map(|entry| {
+                    let (app_id, device_id, endpoint, gp_app_id) = match entry.id {
+                        GpKeyId::SrcId(src_id) => (0x00, u64::from(src_id), 0u8, GpAppId::SrcId),
+                        GpKeyId::Ieee { ieee, endpoint } => (0x02, ieee, endpoint, GpAppId::Ieee),
                     };
                     let last_fc = self
                         .gp_replay
                         .as_ref()
-                        .and_then(|r| r.get_last_fc(gp_app_id, device_id));
+                        .and_then(|r| r.get_last_fc_ep(gp_app_id, device_id, endpoint));
                     GpKeySnapshotEntry {
                         app_id,
                         device_id,
-                        key: **key,
+                        endpoint,
+                        key: *entry.key,
                         last_fc,
+                        sec_key_type: entry.sec_key_type & 0x07,
                     }
                 })
                 .collect();
@@ -2607,19 +2696,30 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 .as_ref()
                 .map(|replay| {
                     replay
-                        .iter_entries()
-                        .map(|(gp_app_id, device_id, last_fc)| GpReplaySnapshotEntry {
-                            app_id: match gp_app_id {
-                                GpAppId::SrcId => 0x00,
-                                GpAppId::Ieee => 0x02,
+                        .iter_entries_with_ep()
+                        .map(
+                            |(gp_app_id, device_id, endpoint, last_fc)| GpReplaySnapshotEntry {
+                                app_id: match gp_app_id {
+                                    GpAppId::SrcId => 0x00,
+                                    GpAppId::Ieee => 0x02,
+                                },
+                                device_id,
+                                endpoint,
+                                last_fc,
                             },
-                            device_id,
-                            last_fc,
-                        })
+                        )
                         .collect()
                 })
                 .unwrap_or_default();
             let mut encoded = encode_snapshot(&snap);
+            let snap_hash = fxhash64(&encoded);
+            if self.last_saved_snapshot_hash == Some(snap_hash) {
+                encoded.zeroize();
+                self.snapshot_dirty = false;
+                self.rx_fc_snapshot_dirty = false;
+                self.last_snapshot_save_us = now_us;
+                return;
+            }
             let persisted = self.server.nv_mut().try_set(
                 NV_SYS_ID_INTERNAL,
                 NV_ITEM_HOST_SNAPSHOT,
@@ -2628,14 +2728,118 @@ impl<N: NvStore> ZigbeeNcp<N> {
             );
             encoded.zeroize();
             if persisted {
+                self.last_saved_snapshot_hash = Some(snap_hash);
+                self.snapshot_fail_until_us = None;
                 self.snapshot_dirty = false;
                 self.rx_fc_snapshot_dirty = false;
                 self.last_snapshot_save_us = now_us;
+            } else {
+                self.snapshot_dirty = true;
+                self.snapshot_fail_until_us = Some(now_us.saturating_add(NV_FAIL_BACKOFF_US));
             }
         }
     }
 
-    fn persist_host_fc_now(&mut self, mirror_sec_material: bool) -> bool {
+    fn read_persisted_fcs(&self) -> (u32, u32, bool) {
+        let nv = self.server.nv();
+        let (fc_nwk, fc_aps, host_fc_err) = match nv.try_len(
+            NV_SYS_ID_INTERNAL,
+            NV_ITEM_HOST_FC,
+            NV_SUB_HOST_FC,
+        ) {
+            Err(()) => (0, 0, true),
+            Ok(None) => (0, 0, false),
+            Ok(Some(8)) => {
+                let mut fc_buf = [0u8; 8];
+                if nv.get_into(
+                    NV_SYS_ID_INTERNAL,
+                    NV_ITEM_HOST_FC,
+                    NV_SUB_HOST_FC,
+                    &mut fc_buf,
+                ) == Some(8)
+                {
+                    (
+                        u32::from_le_bytes([fc_buf[0], fc_buf[1], fc_buf[2], fc_buf[3]]),
+                        u32::from_le_bytes([fc_buf[4], fc_buf[5], fc_buf[6], fc_buf[7]]),
+                        false,
+                    )
+                } else {
+                    (0, 0, true)
+                }
+            }
+            Ok(Some(_)) => (0, 0, false),
+        };
+        let (sec_mat_fc, sec_mat_err) =
+            match nv.try_len(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0) {
+                Err(()) => (0, true),
+                Ok(None) => (0, false),
+                Ok(Some(len)) if len >= 4 => {
+                    let mut sec_buf = [0u8; 12];
+                    if nv
+                        .get_into(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0, &mut sec_buf)
+                        .is_some_and(|n| n >= 4)
+                    {
+                        (
+                            u32::from_le_bytes([sec_buf[0], sec_buf[1], sec_buf[2], sec_buf[3]]),
+                            false,
+                        )
+                    } else {
+                        (0, true)
+                    }
+                }
+                Ok(Some(_)) => (0, false),
+            };
+        let (nwk_key_fc, nwk_key_err) =
+            match nv.try_len(NV_SYS_ID_OSAL, NV_NWKKEY, NV_OSAL_SUB_ID) {
+                Err(()) => (0, true),
+                Ok(None) => (0, false),
+                Ok(Some(len)) if len >= 21 => {
+                    let mut nwkkey = Zeroizing::new([0u8; 21]);
+                    if nv
+                        .get_into(NV_SYS_ID_OSAL, NV_NWKKEY, NV_OSAL_SUB_ID, &mut nwkkey[..])
+                        .is_some_and(|n| n >= 21)
+                    {
+                        (
+                            u32::from_le_bytes([nwkkey[17], nwkkey[18], nwkkey[19], nwkkey[20]]),
+                            false,
+                        )
+                    } else {
+                        (0, true)
+                    }
+                }
+                Ok(Some(_)) => (0, false),
+            };
+        (
+            fc_nwk.max(sec_mat_fc.max(nwk_key_fc)),
+            fc_aps,
+            host_fc_err || sec_mat_err || nwk_key_err,
+        )
+    }
+
+    fn persist_host_fc_now(&mut self, mirror_sec_material: bool, now_us: u64) -> bool {
+        if self.fc_fail_until_us.is_some_and(|until| now_us < until) {
+            return false;
+        }
+        if self.fc_needs_reconcile {
+            let (stored_nwk_fc, stored_aps_fc, io_err) = self.read_persisted_fcs();
+            if io_err {
+                self.fc_fail_until_us = Some(now_us.saturating_add(NV_FAIL_BACKOFF_US));
+                return false;
+            }
+            if let Some(host) = self.host.as_mut() {
+                if stored_nwk_fc > 0 {
+                    host.raise_nwk_frame_counter(
+                        stored_nwk_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP),
+                    );
+                }
+                if stored_aps_fc > 0 {
+                    host.raise_aps_frame_counter(
+                        stored_aps_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP),
+                    );
+                }
+            }
+            self.fc_needs_reconcile = false;
+        }
         let Some(host) = self.host.as_ref() else {
             return true;
         };
@@ -2649,8 +2853,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
             .nv_mut()
             .try_set(NV_SYS_ID_INTERNAL, NV_ITEM_HOST_FC, NV_SUB_HOST_FC, &buf)
         {
+            self.fc_fail_until_us = Some(now_us.saturating_add(NV_FAIL_BACKOFF_US));
             return false;
         }
+        self.fc_fail_until_us = None;
         if mirror_sec_material {
             // Mirror the live NWK frame counter into EX_NWK_SEC_MATERIAL_TABLE[0..4]
             // on FormNetwork / SoftReset; live SYS_NV_READ queries also overlay the
@@ -2683,7 +2889,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
     fn fc_exceeds_safety_jump(&self) -> bool {
         match self.host.as_ref() {
             Some(host) => {
-                self.persisted_nwk_fc == 0
+                self.fc_needs_reconcile
+                    || self.persisted_nwk_fc == 0
                     || self.persisted_aps_fc == 0
                     || host
                         .nwk_frame_counter()
@@ -2698,16 +2905,16 @@ impl<N: NvStore> ZigbeeNcp<N> {
         }
     }
 
-    fn check_or_retry_fc_persist_blocked(&mut self) -> bool {
+    fn check_or_retry_fc_persist_blocked(&mut self, now_us: u64) -> bool {
         if self.fc_exceeds_safety_jump() {
-            let _ = self.persist_host_fc_now(true);
+            let _ = self.persist_host_fc_now(true, now_us);
             self.fc_exceeds_safety_jump()
         } else {
             false
         }
     }
 
-    fn maybe_persist_host_fc(&mut self) {
+    fn maybe_persist_host_fc(&mut self, now_us: u64) {
         let needs_persist = match self.host.as_ref() {
             Some(host) => {
                 host.nwk_frame_counter()
@@ -2721,7 +2928,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             None => false,
         };
         if needs_persist {
-            let _ = self.persist_host_fc_now(false);
+            let _ = self.persist_host_fc_now(false, now_us);
         }
     }
 
@@ -2755,17 +2962,74 @@ impl<N: NvStore> ZigbeeNcp<N> {
             self.use_ot_stream_raw_meta,
             now_us,
         );
+        self.drain_aps_tx_failures_to_af_confirms();
     }
 
-    fn push_znp_frame(&mut self, frame: &MtFrame) {
+    fn resolve_pending_af_confirms(&mut self, dst_addr: u16, aps_counter: u8, status: u8) {
+        let mut i = 0;
+        while i < self.pending_af_confirms.len() {
+            let entry = self.pending_af_confirms[i];
+            if entry.dst_addr == dst_addr && entry.aps_counter == aps_counter {
+                self.pending_af_confirms.swap_remove(i);
+                self.push_af_data_confirm(status, entry.src_endpoint, entry.trans_id);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn drain_canceled_aps_confirms_to_af_confirms(&mut self) {
+        let canceled = match self.host.as_mut() {
+            Some(host) => host.take_canceled_aps_confirms(),
+            None => return,
+        };
+        for (dst_addr, aps_counter, is_superseded) in canceled {
+            let status = if is_superseded {
+                ZnpStatus::Success.as_u8()
+            } else {
+                ZnpStatus::Failure.as_u8()
+            };
+            self.resolve_pending_af_confirms(dst_addr, aps_counter, status);
+        }
+    }
+
+    fn expire_pending_af_confirms(&mut self, now_us: u64) {
+        let mut i = 0;
+        while i < self.pending_af_confirms.len() {
+            let entry = self.pending_af_confirms[i];
+            if now_us.saturating_sub(entry.enqueued_at_us) >= PENDING_AF_CONFIRM_TIMEOUT_US {
+                self.pending_af_confirms.swap_remove(i);
+                self.push_af_data_confirm(
+                    ZnpStatus::ApsNoAck.as_u8(),
+                    entry.src_endpoint,
+                    entry.trans_id,
+                );
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn drain_aps_tx_failures_to_af_confirms(&mut self) {
+        self.drain_canceled_aps_confirms_to_af_confirms();
+        let failures = match self.host.as_mut() {
+            Some(host) => host.drain_aps_tx_failures(),
+            None => return,
+        };
+        for (dst_addr, aps_counter) in failures {
+            self.resolve_pending_af_confirms(dst_addr, aps_counter, ZnpStatus::ApsNoAck.as_u8());
+        }
+    }
+
+    pub(crate) fn push_znp_frame(&mut self, frame: &MtFrame) {
         self.push_znp_frame_ref(frame.as_ref());
     }
 
-    fn push_znp_frame_ref(&mut self, frame: MtFrameRef<'_>) {
+    pub(crate) fn push_znp_frame_ref(&mut self, frame: MtFrameRef<'_>) {
         push_znp_frame_ref_into(&mut self.znp_tx, frame);
     }
 
-    fn push_znp_frame_with(
+    pub(crate) fn push_znp_frame_with(
         &mut self,
         cmd_type: MtCmdType,
         subsys: MtSubsys,
@@ -2793,34 +3057,6 @@ impl<N: NvStore> ZigbeeNcp<N> {
         });
     }
 
-    fn push_af_data_confirm(&mut self, status: u8, endpoint: u8, trans_id: u8) {
-        let payload = [status, endpoint, trans_id];
-        self.push_znp_frame_ref(MtFrameRef::areq(
-            MtSubsys::Af,
-            af_cmd::DATA_CONFIRM,
-            &payload,
-        ));
-    }
-
-    fn push_zdo_permit_join_ind(&mut self, duration: u8) {
-        let payload = [duration];
-        self.push_znp_frame_ref(MtFrameRef::areq(
-            MtSubsys::Zdo,
-            zdo_cmd::PERMIT_JOIN_IND,
-            &payload,
-        ));
-    }
-
-    fn push_zdo_mgmt_permit_join_rsp(&mut self, src_addr: u16, status: u8) {
-        let s = src_addr.to_le_bytes();
-        let payload = [s[0], s[1], status];
-        self.push_znp_frame_ref(MtFrameRef::areq(
-            MtSubsys::Zdo,
-            zdo_cmd::MGMT_PERMIT_JOIN_RSP,
-            &payload,
-        ));
-    }
-
     fn push_bdb_commissioning_notification(
         &mut self,
         status: u8,
@@ -2835,52 +3071,145 @@ impl<N: NvStore> ZigbeeNcp<N> {
         ));
     }
 
-    fn register_device_addr_synced(&mut self, ext_addr: [u8; 8], short_addr: u16) {
+    pub(crate) fn remove_device_on_leave(&mut self, short_addr: u16, ieee: u64) {
+        let matching_shorts: Vec<u16> = self
+            .group_member_ieee
+            .iter()
+            .filter_map(|(&s, &e)| (e == ieee).then_some(s))
+            .collect();
+        for old_short in matching_shorts {
+            self.remove_from_all_groups(old_short);
+            if self
+                .host
+                .as_ref()
+                .is_none_or(|h| h.short_to_ieee(old_short).is_none_or(|e| e == ieee))
+            {
+                self.server.remove_assoc_short_addr(old_short);
+                self.assoc_device_ieee.remove(&old_short);
+            }
+        }
+        let host_allows = self
+            .host
+            .as_ref()
+            .is_none_or(|h| h.short_to_ieee(short_addr).is_none_or(|e| e == ieee));
+        let group_allows = self
+            .group_member_ieee
+            .get(&short_addr)
+            .is_none_or(|&e| e == ieee);
+        if host_allows && group_allows {
+            self.remove_from_all_groups(short_addr);
+            self.server.remove_assoc_short_addr(short_addr);
+            self.assoc_device_ieee.remove(&short_addr);
+        }
+    }
+
+    pub(crate) fn prune_stale_assoc_and_groups(&mut self) {
+        let invalidated = self.collect_and_prune_stale_assoc(None);
+        for stale in invalidated {
+            self.remove_from_all_groups(stale);
+        }
+    }
+
+    fn collect_and_prune_stale_assoc(&mut self, keep_short: Option<u16>) -> Vec<u16> {
+        let mut invalidated: Vec<u16> = Vec::new();
         if let Some(host) = self.host.as_ref() {
             while let Some(stale) = self
                 .server
                 .assoc_devices()
                 .iter()
                 .copied()
-                .find(|&existing| existing != short_addr && host.short_to_ieee(existing).is_none())
+                .find(|&existing| {
+                    keep_short != Some(existing)
+                        && (host.short_to_ieee(existing).is_none()
+                            || self
+                                .assoc_device_ieee
+                                .get(&existing)
+                                .is_some_and(|&prev| host.short_to_ieee(existing) != Some(prev)))
+                })
             {
                 self.server.remove_assoc_short_addr(stale);
+                self.assoc_device_ieee.remove(&stale);
+                if !invalidated.contains(&stale) {
+                    invalidated.push(stale);
+                }
+            }
+            self.assoc_device_ieee
+                .retain(|s, _| self.server.assoc_devices().contains(s));
+            for members in self.group_members.values() {
+                for &m in members {
+                    let is_stale = host.short_to_ieee(m).is_none()
+                        || self
+                            .group_member_ieee
+                            .get(&m)
+                            .is_some_and(|&prev| host.short_to_ieee(m) != Some(prev));
+                    if keep_short != Some(m) && is_stale && !invalidated.contains(&m) {
+                        invalidated.push(m);
+                    }
+                }
+            }
+            for members in self.non_ep1_group_members.values() {
+                for &(m, _) in members {
+                    let is_stale = host.short_to_ieee(m).is_none()
+                        || self
+                            .group_member_ieee
+                            .get(&m)
+                            .is_some_and(|&prev| host.short_to_ieee(m) != Some(prev));
+                    if keep_short != Some(m) && is_stale && !invalidated.contains(&m) {
+                        invalidated.push(m);
+                    }
+                }
             }
         }
+        invalidated
+    }
+
+    pub(crate) fn register_device_addr_synced(&mut self, ext_addr: [u8; 8], short_addr: u16) {
+        if short_addr == COORD_SHORT_ADDR || short_addr >= 0xFFF8 {
+            return;
+        }
+        let ieee = u64::from_le_bytes(ext_addr);
+        let mut invalidated = self.collect_and_prune_stale_assoc(Some(short_addr));
+        if let Some((&old_short, _)) = self
+            .group_member_ieee
+            .iter()
+            .find(|&(&s, &e)| e == ieee && s != short_addr)
+        {
+            if !invalidated.contains(&old_short) {
+                invalidated.push(old_short);
+            }
+        }
+        if let Some(&prev_ieee) = self.group_member_ieee.get(&short_addr) {
+            if prev_ieee != ieee && !invalidated.contains(&short_addr) {
+                invalidated.push(short_addr);
+            }
+        }
+        if self
+            .assoc_device_ieee
+            .get(&short_addr)
+            .is_some_and(|&prev| prev != ieee)
+        {
+            self.server.remove_assoc_short_addr(short_addr);
+            self.assoc_device_ieee.remove(&short_addr);
+        }
+        let before_first = self.server.assoc_devices().first().copied();
         self.server.register_device_addr(ext_addr, short_addr);
-    }
-
-    fn push_zdo_tc_dev_ind(&mut self, src_nwk_addr: u16, ext_addr: [u8; 8], parent_addr: u16) {
-        self.register_device_addr_synced(ext_addr, src_nwk_addr);
-        let mut payload = [0u8; 12];
-        payload[0..2].copy_from_slice(&src_nwk_addr.to_le_bytes());
-        payload[2..10].copy_from_slice(&ext_addr);
-        payload[10..12].copy_from_slice(&parent_addr.to_le_bytes());
-        self.push_znp_frame_ref(MtFrameRef::areq(
-            MtSubsys::Zdo,
-            zdo_cmd::TC_DEV_IND,
-            &payload,
-        ));
-    }
-
-    fn push_zdo_end_device_annce_ind(
-        &mut self,
-        src_addr: u16,
-        nwk_addr: u16,
-        ieee_addr: [u8; 8],
-        capabilities: u8,
-    ) {
-        self.register_device_addr_synced(ieee_addr, nwk_addr);
-        let mut payload = [0u8; 13];
-        payload[0..2].copy_from_slice(&src_addr.to_le_bytes());
-        payload[2..4].copy_from_slice(&nwk_addr.to_le_bytes());
-        payload[4..12].copy_from_slice(&ieee_addr);
-        payload[12] = capabilities;
-        self.push_znp_frame_ref(MtFrameRef::areq(
-            MtSubsys::Zdo,
-            zdo_cmd::END_DEVICE_ANNCE_IND,
-            &payload,
-        ));
+        self.assoc_device_ieee.insert(short_addr, ieee);
+        if let Some(evicted) = before_first {
+            if evicted != short_addr && !self.server.assoc_devices().contains(&evicted) {
+                self.assoc_device_ieee.remove(&evicted);
+                if self
+                    .host
+                    .as_ref()
+                    .is_none_or(|h| h.short_to_ieee(evicted).is_none())
+                    && !invalidated.contains(&evicted)
+                {
+                    invalidated.push(evicted);
+                }
+            }
+        }
+        for stale in invalidated {
+            self.remove_from_all_groups(stale);
+        }
     }
 
     fn alloc_spinel_tid(&mut self) -> u8 {
@@ -2895,7 +3224,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         self.host.as_mut()?.next_aps_frame_counter().ok()
     }
 
-    fn push_spinel_set(&mut self, prop: SpinelProp, payload: &[u8]) {
+    pub(crate) fn push_spinel_set(&mut self, prop: SpinelProp, payload: &[u8]) {
         let tid = self.alloc_spinel_tid();
         let frame = SpinelFrame {
             header: SpinelHeader::new(Iid::Zigbee, tid),
@@ -2935,18 +3264,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
 // Free helpers (split-borrow friendly & stack-isolated)
 // ---------------------------------------------------------------------------
 
-fn push_znp_frame_ref_into(znp_tx: &mut FrameQueue, frame: MtFrameRef<'_>) {
-    let clamped = if frame.payload.len() > MAX_PAYLOAD_LEN {
-        MtFrameRef::new(
-            frame.cmd_type,
-            frame.subsys,
-            frame.cmd1,
-            &frame.payload[..MAX_PAYLOAD_LEN],
-        )
-    } else {
-        frame
-    };
-    znp_tx.push_with(clamped.encoded_len(), |buf| clamped.encode_into(buf).ok());
+pub(crate) fn push_znp_frame_ref_into(znp_tx: &mut FrameQueue, frame: MtFrameRef<'_>) {
+    if frame.payload.len() > MAX_PAYLOAD_LEN {
+        return;
+    }
+    znp_tx.push_with(frame.encoded_len(), |buf| frame.encode_into(buf).ok());
 }
 
 #[inline(never)]
@@ -2976,7 +3298,7 @@ fn push_spinel_tx_into(spinel_tx: &mut FrameQueue, use_ot_stream_raw_meta: bool,
     push_spinel_tx_with_channel_into(spinel_tx, use_ot_stream_raw_meta, 0, frame);
 }
 
-fn push_spinel_tx_with_channel_into(
+pub(crate) fn push_spinel_tx_with_channel_into(
     spinel_tx: &mut FrameQueue,
     use_ot_stream_raw_meta: bool,
     channel: u8,
@@ -3025,7 +3347,7 @@ fn push_spinel_tx_with_channel_into(
     spinel_tx.push_slice(frame);
 }
 
-fn flush_host_spinel_into(
+pub(crate) fn flush_host_spinel_into(
     host: Option<&mut ZigbeeHost>,
     spinel_tx: &mut FrameQueue,
     use_ot_stream_raw_meta: bool,
@@ -3039,50 +3361,180 @@ fn flush_host_spinel_into(
     });
 }
 
-fn register_group_in(
+fn sync_group_to_host(
+    group_members: &BTreeMap<u16, Vec<u16>>,
+    non_ep1_group_members: &BTreeMap<u16, Vec<(u16, u8)>>,
+    host: Option<&mut ZigbeeHost>,
+    group_id: u16,
+) {
+    let Some(host) = host else {
+        return;
+    };
+    if non_ep1_group_members
+        .get(&group_id)
+        .is_some_and(|v| v.iter().any(|&(m, _)| host.short_to_ieee(m).is_some()))
+    {
+        host.register_group(group_id, core::iter::empty());
+    } else {
+        let members = group_members
+            .get(&group_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let valid: Vec<u16> = members
+            .iter()
+            .copied()
+            .filter(|&m| host.short_to_ieee(m).is_some())
+            .collect();
+        host.register_group(group_id, valid);
+    }
+}
+
+pub(crate) fn register_group_in(
     group_members: &mut BTreeMap<u16, Vec<u16>>,
+    non_ep1_group_members: &BTreeMap<u16, Vec<(u16, u8)>>,
+    non_ep1_overflowed: bool,
     host: Option<&mut ZigbeeHost>,
     group_id: u16,
     members: impl IntoIterator<Item = u16>,
 ) {
-    if !group_members.contains_key(&group_id) && group_members.len() >= MAX_GROUPS {
+    if !group_members.contains_key(&group_id)
+        && (non_ep1_overflowed || group_members.len() >= MAX_GROUPS)
+    {
         return;
     }
     let entry = group_members.entry(group_id).or_default();
     for m in members {
-        if m != COORD_SHORT_ADDR && m < 0xFFF8 && !entry.contains(&m) {
+        if m != COORD_SHORT_ADDR
+            && m < 0xFFF8
+            && !entry.contains(&m)
+            && !host.as_deref().is_some_and(|h| h.short_to_ieee(m).is_none())
+        {
             entry.push(m);
         }
     }
-    if let Some(host) = host {
-        host.register_group(group_id, entry.iter().copied());
-    }
+    sync_group_to_host(group_members, non_ep1_group_members, host, group_id);
 }
 
-fn remove_from_group_in(
+pub(crate) fn register_group_member_ep_in(
     group_members: &mut BTreeMap<u16, Vec<u16>>,
+    non_ep1_group_members: &mut BTreeMap<u16, Vec<(u16, u8)>>,
+    non_ep1_overflowed: &mut bool,
     host: Option<&mut ZigbeeHost>,
     group_id: u16,
     member: u16,
+    dst_ep: u8,
 ) {
-    if let Some(entry) = group_members.get_mut(&group_id) {
-        let before = entry.len();
-        entry.retain(|&m| m != member);
-        if entry.len() != before {
-            let remaining = entry.clone();
-            if entry.is_empty() {
-                group_members.remove(&group_id);
+    if member == COORD_SHORT_ADDR || member >= 0xFFF8 {
+        return;
+    }
+    if host
+        .as_deref()
+        .is_some_and(|h| h.short_to_ieee(member).is_none())
+    {
+        return;
+    }
+    if dst_ep == 1 {
+        register_group_in(
+            group_members,
+            non_ep1_group_members,
+            *non_ep1_overflowed,
+            host,
+            group_id,
+            [member],
+        );
+        return;
+    }
+    if !non_ep1_group_members.contains_key(&group_id) && non_ep1_group_members.len() >= MAX_GROUPS {
+        *non_ep1_overflowed = true;
+        group_members.remove(&group_id);
+        if let Some(h) = host {
+            h.register_group(group_id, core::iter::empty());
+        }
+        return;
+    }
+    let entry = non_ep1_group_members.entry(group_id).or_default();
+    if !entry.contains(&(member, dst_ep)) {
+        entry.push((member, dst_ep));
+    }
+    sync_group_to_host(group_members, non_ep1_group_members, host, group_id);
+}
+
+pub(crate) fn remove_from_group_ep_in(
+    group_members: &mut BTreeMap<u16, Vec<u16>>,
+    non_ep1_group_members: &mut BTreeMap<u16, Vec<(u16, u8)>>,
+    host: Option<&mut ZigbeeHost>,
+    group_id: u16,
+    member: u16,
+    dst_ep: u8,
+) {
+    let mut changed = false;
+    if dst_ep == 1 {
+        if let Some(entry) = group_members.get_mut(&group_id) {
+            let before = entry.len();
+            entry.retain(|&m| m != member);
+            if entry.len() != before {
+                changed = true;
+                if entry.is_empty() {
+                    group_members.remove(&group_id);
+                }
             }
-            if let Some(host) = host {
-                host.register_group(group_id, remaining);
+        }
+    } else if let Some(entry) = non_ep1_group_members.get_mut(&group_id) {
+        let before = entry.len();
+        entry.retain(|&(m, ep)| !(m == member && ep == dst_ep));
+        if entry.len() != before {
+            changed = true;
+            if entry.is_empty() {
+                non_ep1_group_members.remove(&group_id);
             }
         }
     }
+    if changed {
+        sync_group_to_host(group_members, non_ep1_group_members, host, group_id);
+    }
 }
 
-fn remove_from_all_groups_in(
+pub(crate) fn remove_from_all_groups_ep_in(
     group_members: &mut BTreeMap<u16, Vec<u16>>,
-    host: Option<&mut ZigbeeHost>,
+    non_ep1_group_members: &mut BTreeMap<u16, Vec<(u16, u8)>>,
+    mut host: Option<&mut ZigbeeHost>,
+    member: u16,
+    dst_ep: u8,
+) {
+    let mut affected = Vec::new();
+    if dst_ep == 1 {
+        for (&group_id, entry) in group_members.iter_mut() {
+            let before = entry.len();
+            entry.retain(|&m| m != member);
+            if entry.len() != before {
+                affected.push(group_id);
+            }
+        }
+        group_members.retain(|_, v| !v.is_empty());
+    } else {
+        for (&group_id, entry) in non_ep1_group_members.iter_mut() {
+            let before = entry.len();
+            entry.retain(|&(m, ep)| !(m == member && ep == dst_ep));
+            if entry.len() != before {
+                affected.push(group_id);
+            }
+        }
+        non_ep1_group_members.retain(|_, v| !v.is_empty());
+    }
+    for group_id in affected {
+        sync_group_to_host(
+            group_members,
+            non_ep1_group_members,
+            host.as_deref_mut(),
+            group_id,
+        );
+    }
+}
+
+pub(crate) fn remove_from_all_groups_in(
+    group_members: &mut BTreeMap<u16, Vec<u16>>,
+    non_ep1_group_members: &mut BTreeMap<u16, Vec<(u16, u8)>>,
+    mut host: Option<&mut ZigbeeHost>,
     member: u16,
 ) {
     let mut affected = Vec::new();
@@ -3090,386 +3542,25 @@ fn remove_from_all_groups_in(
         let before = entry.len();
         entry.retain(|&m| m != member);
         if entry.len() != before {
-            affected.push((group_id, entry.clone()));
+            affected.push(group_id);
         }
     }
     group_members.retain(|_, v| !v.is_empty());
-    if let Some(host) = host {
-        for (group_id, remaining) in affected {
-            host.register_group(group_id, remaining);
+    for (&group_id, entry) in non_ep1_group_members.iter_mut() {
+        let before = entry.len();
+        entry.retain(|&(m, _)| m != member);
+        if entry.len() != before && !affected.contains(&group_id) {
+            affected.push(group_id);
         }
     }
-}
-
-fn is_in_registered_group(group_members: &BTreeMap<u16, Vec<u16>>, short_addr: u16) -> bool {
-    group_members
-        .values()
-        .any(|members| members.contains(&short_addr))
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn handle_send_af_data(
-    host: Option<&mut ZigbeeHost>,
-    group_members: &mut BTreeMap<u16, Vec<u16>>,
-    gp_keys: &mut Vec<(GpKeyId, Zeroizing<[u8; 16]>)>,
-    gp_replay: &mut Option<Box<GpReplayTable>>,
-    spinel_tx: &mut FrameQueue,
-    use_ot_stream_raw_meta: bool,
-    interpan_channel: Option<u8>,
-    fc_persist_blocked: bool,
-    last_tick_us: u64,
-    registered_profile_id: Option<u16>,
-    req: AfSendRequestRef<'_>,
-    now_us: u64,
-) -> (u8, bool) {
-    let interpan_active = interpan_channel.is_some();
-    let Some(host) = host else {
-        return (ZnpStatus::Failure.as_u8(), false);
-    };
-
-    // Inter-PAN / Touchlink TX (13-0402 §10.2.1): matches TI Z-Stack's
-    // `StubAPS_InterPan(panId, endPoint)` rule so normal intra-PAN ZLL traffic
-    // from an endpoint registered via `AF_INTER_PAN_CTL(Reg)` is never hijacked.
-    let is_interpan =
-        req.dst_endpoint == 0xFE || (req.dst_pan_id != 0 && req.dst_pan_id != host.config().pan_id);
-    if is_interpan {
-        let dst_pan_id = if req.dst_pan_id == 0 {
-            MAC_BROADCAST_ADDR
-        } else {
-            req.dst_pan_id
-        };
-        let profile_id = if req.cluster_id == CLUSTER_TOUCHLINK {
-            PROFILE_ZLL
-        } else {
-            registered_profile_id.unwrap_or(PROFILE_HA)
-        };
-        let mut spinel_buf = [0u8; MAX_PSDU_LEN + 3];
-        let status = match host.build_interpan_spinel_into(
-            dst_pan_id,
-            req.dst_addr_mode,
-            req.dst_addr,
-            req.cluster_id,
-            profile_id,
-            req.data,
-            &mut spinel_buf,
-        ) {
-            Ok(len) => {
-                push_spinel_tx_with_channel_into(
-                    spinel_tx,
-                    use_ot_stream_raw_meta,
-                    interpan_channel.unwrap_or(0),
-                    &spinel_buf[..len],
-                );
-                ZnpStatus::Success.as_u8()
-            }
-            Err(_) => ZnpStatus::BufferFull.as_u8(),
-        };
-        return (status, false);
-    }
-
-    if fc_persist_blocked {
-        return (ZnpStatus::Failure.as_u8(), false);
-    }
-
-    // Green Power (14-0563 §A.1.1): EP 242 / cluster 0x0021 frames MUST be sent
-    // with `profile_id = PROFILE_GP (0xA1E0)` and `src_endpoint = 242` even when
-    // the host (e.g. zigbee-herdsman) submits `AF_DATA_REQUEST` from EP 1
-    // (registered as `PROFILE_HA = 0x0104`). The caller still emits
-    // `AF_DATA_CONFIRM` with `req.src_endpoint` so Z2M matches its pending TX.
-    let is_green_power = req.dst_endpoint == ENDPOINT_GREEN_POWER
-        || req.src_endpoint == ENDPOINT_GREEN_POWER
-        || req.cluster_id == CLUSTER_GREEN_POWER;
-    let gp_keys_mutated = if is_green_power {
-        sniff_zcl_gp_pairing(gp_keys, gp_replay, req.data)
-    } else {
-        false
-    };
-    let (profile_id, effective_src_ep) = if is_green_power {
-        (PROFILE_GP, ENDPOINT_GREEN_POWER)
-    } else {
-        (
-            registered_profile_id.unwrap_or(PROFILE_HA),
-            req.src_endpoint,
-        )
-    };
-
-    let dst_short = if req.dst_addr_mode == 0x03 {
-        let dst_ieee = u64::from_le_bytes(req.dst_addr);
-        match host.ieee_to_short(dst_ieee) {
-            Some(short) => short,
-            None => return (ZnpStatus::Failure.as_u8(), gp_keys_mutated),
-        }
-    } else {
-        req.dst_short_addr()
-    };
-
-    let tx_ok = match req.dst_addr_mode {
-        // Groupcast
-        0x01 => {
-            let aps_counter = host.alloc_aps_counter();
-            let mut aps =
-                ApsHeader::groupcast_ha(dst_short, effective_src_ep, req.cluster_id, aps_counter);
-            aps.profile_id = Some(profile_id);
-            let mut aps_buf = [0u8; MAX_PSDU_LEN];
-            let hdr_len = aps.encode_into(&mut aps_buf);
-            let total = hdr_len + req.data.len();
-            if total <= MAX_PSDU_LEN {
-                aps_buf[hdr_len..total].copy_from_slice(req.data);
-                let ok = host.enqueue_aps_broadcast(
-                    NWK_BROADCAST_RX_ON_IDLE,
-                    req.radius,
-                    aps_buf[..total].to_vec(),
-                );
-                if !interpan_active {
-                    flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
-                }
-                ok
-            } else {
-                false
-            }
-        }
-        // Broadcast
-        0x0F => {
-            let nwk_dst = if dst_short >= 0xFFF8 {
-                dst_short
-            } else {
-                NWK_BROADCAST_RX_ON_IDLE
-            };
-            let aps_counter = host.alloc_aps_counter();
-            let aps = ApsHeader {
-                frame_type: ApsFrameType::Data,
-                delivery_mode: ApsDeliveryMode::Broadcast,
-                ack_format: false,
-                security: false,
-                ack_request: false,
-                extended_header: false,
-                dst_endpoint: Some(req.dst_endpoint),
-                group_id: None,
-                cluster_id: Some(req.cluster_id),
-                profile_id: Some(profile_id),
-                src_endpoint: Some(effective_src_ep),
-                aps_counter,
-            };
-            let mut aps_buf = [0u8; MAX_PSDU_LEN];
-            let hdr_len = aps.encode_into(&mut aps_buf);
-            let total = hdr_len + req.data.len();
-            if total <= MAX_PSDU_LEN {
-                aps_buf[hdr_len..total].copy_from_slice(req.data);
-                let ok = host.enqueue_aps_broadcast(nwk_dst, req.radius, aps_buf[..total].to_vec());
-                if !interpan_active {
-                    flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
-                }
-                ok
-            } else {
-                false
-            }
-        }
-        // Short unicast (or broadcast if dst_short >= 0xFFF8) or IEEE unicast (0x03)
-        _ => {
-            if dst_short >= 0xFFF8 && req.dst_addr_mode == 0x02 {
-                let aps_counter = host.alloc_aps_counter();
-                let aps = ApsHeader {
-                    frame_type: ApsFrameType::Data,
-                    delivery_mode: ApsDeliveryMode::Broadcast,
-                    ack_format: false,
-                    security: false,
-                    ack_request: false,
-                    extended_header: false,
-                    dst_endpoint: Some(req.dst_endpoint),
-                    group_id: None,
-                    cluster_id: Some(req.cluster_id),
-                    profile_id: Some(profile_id),
-                    src_endpoint: Some(effective_src_ep),
-                    aps_counter,
-                };
-                let mut aps_buf = [0u8; MAX_PSDU_LEN];
-                let hdr_len = aps.encode_into(&mut aps_buf);
-                let total = hdr_len + req.data.len();
-                if total <= MAX_PSDU_LEN {
-                    aps_buf[hdr_len..total].copy_from_slice(req.data);
-                    let ok = host.enqueue_aps_broadcast(
-                        dst_short,
-                        req.radius,
-                        aps_buf[..total].to_vec(),
-                    );
-                    if !interpan_active {
-                        flush_host_spinel_into(
-                            Some(host),
-                            spinel_tx,
-                            use_ot_stream_raw_meta,
-                            now_us,
-                        );
-                    }
-                    ok
-                } else {
-                    false
-                }
-            } else {
-                // Sniff ZCL Groups commands (cluster 0x0004: AddGroup 0x00, RemoveGroup 0x03,
-                // RemoveAllGroups 0x04) to keep group_members and StormShaper in sync.
-                if req.cluster_id == CLUSTER_GROUPS {
-                    if let Some(group_id) = parse_zcl_add_group_id(req.data) {
-                        register_group_in(group_members, Some(host), group_id, [dst_short]);
-                    } else if let Some(group_id) = parse_zcl_remove_group_id(req.data) {
-                        remove_from_group_in(group_members, Some(host), group_id, dst_short);
-                    } else if is_zcl_remove_all_groups(req.data) {
-                        remove_from_all_groups_in(group_members, Some(host), dst_short);
-                    }
-                }
-
-                // Seed any caller-provided source route (AF_DATA_REQUEST_SRC_RTG) into
-                // ZigbeeHost's source route cache and fall through into StormShaper so
-                // multi-hop devices get full coalescing and 20 ms MultiPAN pacing.
-                if !req.relay_list.is_empty() {
-                    host.seed_source_route(dst_short, req.relay_list, last_tick_us);
-                }
-
-                let ok = if req.dst_endpoint == 1
-                    && is_in_registered_group(group_members, dst_short)
-                {
-                    if req.cluster_id == CLUSTER_ON_OFF {
-                        if let Some(on) = parse_zcl_on_off_state(req.data) {
-                            // `false` from `command_light_on_off` means state-deduped (not full).
-                            let _ = host.command_light_on_off(dst_short, on, now_us);
-                            true
-                        } else {
-                            host.enqueue_unicast(
-                                dst_short,
-                                req.dst_endpoint,
-                                effective_src_ep,
-                                req.cluster_id,
-                                profile_id,
-                                req.data.to_vec(),
-                            )
-                        }
-                    } else if let Some(cmd) = parse_coalesced_light_zcl(req.cluster_id, req.data) {
-                        host.command_light_zcl(dst_short, effective_src_ep, cmd, now_us)
-                    } else {
-                        host.enqueue_unicast(
-                            dst_short,
-                            req.dst_endpoint,
-                            effective_src_ep,
-                            req.cluster_id,
-                            profile_id,
-                            req.data.to_vec(),
-                        )
-                    }
-                } else {
-                    host.enqueue_unicast(
-                        dst_short,
-                        req.dst_endpoint,
-                        effective_src_ep,
-                        req.cluster_id,
-                        profile_id,
-                        req.data.to_vec(),
-                    )
-                };
-                if !interpan_active {
-                    flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
-                }
-                ok
-            }
-        }
-    };
-
-    let status = if tx_ok {
-        ZnpStatus::Success.as_u8()
-    } else {
-        ZnpStatus::BufferFull.as_u8()
-    };
-    (status, gp_keys_mutated)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_send_zdo(
-    host: Option<&mut ZigbeeHost>,
-    spinel_tx: &mut FrameQueue,
-    use_ot_stream_raw_meta: bool,
-    interpan_active: bool,
-    fc_persist_blocked: bool,
-    zdo_tsn: &mut u8,
-    cluster_id: u16,
-    payload: &[u8],
-    now_us: u64,
-) {
-    let Some(host) = host else {
-        return;
-    };
-    if fc_persist_blocked {
-        return;
-    }
-    let mut leave_body = [0u8; 9];
-    let (dst_short, body): (u16, &[u8]) = match cluster_id {
-        // ZDO_NWK_ADDR_REQ (0x0000): MT payload is [IEEE(8), ReqType(1), StartIndex(1)]
-        // with no leading DstAddr; broadcast to all rx-on-when-idle devices (0xFFFD).
-        0x0000 => (NWK_BROADCAST_RX_ON_IDLE, payload),
-        // ZDO_IEEE_ADDR_REQ (0x0001): MT payload starts with ShortAddr(2) which is
-        // both the destination address and the first field of the OTA ZDO body.
-        0x0001 => {
-            if payload.len() < 2 {
-                return;
-            }
-            (u16::from_le_bytes([payload[0], payload[1]]), payload)
-        }
-        // ZDO_BIND_REQ (0x0021) / ZDO_UNBIND_REQ (0x0022): ZNP MT pads DstAddress to
-        // 8 B + DstEndpoint (1 B), whereas Zigbee PRO §2.4.3.2.2 group mode
-        // (DstAddrMode == 0x01 at body[11]) carries only 2-byte GroupId (14 B total).
-        0x0021 | 0x0022 => {
-            if payload.len() >= 2 {
-                let dst = u16::from_le_bytes([payload[0], payload[1]]);
-                let mut body = &payload[2..];
-                if body.len() >= 14 && body[11] == 0x01 {
-                    body = &body[..14];
-                }
-                (dst, body)
-            } else {
-                (NWK_BROADCAST_ROUTERS, &[][..])
-            }
-        }
-        // ZDO_MGMT_LEAVE_REQ (0x0034): TI ZNP payload is [DstAddr(2), DeviceAddress(8),
-        // RemoveChildren_Rejoin(1)] where bit 0 = Rejoin and bit 1 = RemoveChildren.
-        // Zigbee PRO §2.4.3.3.4 OTA flags place Rejoin in bit 7 and RemoveChildren in bit 6.
-        0x0034 => {
-            if payload.len() < 11 {
-                return;
-            }
-            let dst = u16::from_le_bytes([payload[0], payload[1]]);
-            leave_body[0..8].copy_from_slice(&payload[2..10]);
-            let raw = payload[10];
-            leave_body[8] = ((raw & 0x01) << 7) | ((raw & 0x02) << 5);
-            (dst, &leave_body[..])
-        }
-        _ => {
-            if payload.len() >= 2 {
-                (u16::from_le_bytes([payload[0], payload[1]]), &payload[2..])
-            } else {
-                (NWK_BROADCAST_ROUTERS, &[][..])
-            }
-        }
-    };
-    let tsn = *zdo_tsn;
-    *zdo_tsn = zdo_tsn.wrapping_add(1);
-
-    if dst_short >= 0xFFF8 {
-        let aps_counter = host.alloc_aps_counter();
-        let aps = ApsHeader::zdo(ApsDeliveryMode::Broadcast, cluster_id, aps_counter, false);
-        let mut aps_buf = [0u8; MAX_PSDU_LEN];
-        let hdr_len = aps.encode_into(&mut aps_buf);
-        let total = hdr_len + 1 + body.len();
-        if total <= MAX_PSDU_LEN {
-            aps_buf[hdr_len] = tsn;
-            aps_buf[hdr_len + 1..total].copy_from_slice(body);
-            let _ = host.enqueue_aps_broadcast(dst_short, 30, aps_buf[..total].to_vec());
-        }
-    } else {
-        let mut ota_zdo = Vec::with_capacity(1 + body.len());
-        ota_zdo.push(tsn);
-        ota_zdo.extend_from_slice(body);
-        let _ = host.enqueue_unicast(dst_short, 0, 0, cluster_id, PROFILE_ZDO, ota_zdo);
-    }
-    if !interpan_active {
-        flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
+    non_ep1_group_members.retain(|_, v| !v.is_empty());
+    for group_id in affected {
+        sync_group_to_host(
+            group_members,
+            non_ep1_group_members,
+            host.as_deref_mut(),
+            group_id,
+        );
     }
 }
 
@@ -3477,171 +3568,26 @@ fn handle_send_zdo(
 /// at least 64 slots (Z-Stack default), growing dynamically when >64 Zigbee 3.0 devices
 /// have custom Trust Center Link Keys so backup exports never drop keys.
 fn live_aps_link_key_cap(host: &ZigbeeHost) -> usize {
-    let link_key_count = host
-        .export_device_entries()
-        .filter(|(_, _, lk)| lk.is_some())
-        .count();
-    64usize.max(link_key_count).min(usize::from(u16::MAX))
-}
-
-/// Build the live Z-Stack `NV_APS_LINK_KEY_TABLE` (`OSAL 0x004C`) overlay
-/// linking each live device with a custom APS link key at its `EX_ADDRMGR` index `ami`
-/// to `EX_APS_KEY_DATA_TABLE[slot_idx]`.
-fn build_live_aps_link_key_table(host: &ZigbeeHost) -> Vec<u8> {
-    let cap = live_aps_link_key_cap(host);
-    let mut table = alloc::vec![0u8; 2 + cap * 5];
-    table[0..2].copy_from_slice(&(cap as u16).to_le_bytes());
-    for slot in 0..cap {
-        let base = 2 + slot * 5;
-        table[base..base + 2].copy_from_slice(&0xFFFEu16.to_le_bytes());
-        table[base + 2..base + 4].copy_from_slice(&0xFFFFu16.to_le_bytes());
-        table[base + 4] = 0x00;
-    }
-    let mut slot_idx = 0usize;
-    for (ami_idx, (_short, _ext, link_key)) in host.export_device_entries().enumerate() {
-        if link_key.is_some() && slot_idx < cap && ami_idx <= usize::from(u16::MAX) {
-            let base = 2 + slot_idx * 5;
-            table[base..base + 2].copy_from_slice(&(ami_idx as u16).to_le_bytes());
-            table[base + 2..base + 4].copy_from_slice(&(slot_idx as u16).to_le_bytes());
-            table[base + 4] = 0x00;
-            slot_idx += 1;
-        }
-    }
-    table
-}
-
-/// Sniff outbound ZCL Green Power `GP Pairing` (`cmd 0x01`, ZGP 14-0563 §A.3.3.5.2 Table 31)
-/// on EP 242 / cluster `0x0021` to keep `gp_keys` synchronized with the Z2M/ZHA GP sink.
-/// Returns `true` if `gp_keys` was mutated.
-fn sniff_zcl_gp_pairing(
-    gp_keys: &mut Vec<(GpKeyId, Zeroizing<[u8; 16]>)>,
-    gp_replay: &mut Option<Box<GpReplayTable>>,
-    data: &[u8],
-) -> bool {
-    // ZCL header: FCF(1), TSN(1), CmdId(1) + GP Pairing Options(3) = min 6 bytes.
-    if data.len() < 6 {
-        return false;
-    }
-    let fcf = data[0];
-    // Cluster-specific (bits 0..2 == 1), no manufacturer code (bit 2 == 0),
-    // server-to-client direction (bit 3 == 1), CmdId == 0x01 (GP Pairing).
-    if (fcf & 0x0F) != 0x09 || data[2] != 0x01 {
-        return false;
-    }
-    let p = &data[3..];
-    let opts = u32::from_le_bytes([p[0], p[1], p[2], 0]);
-    let app_id = (opts & 0x07) as u8;
-    let add_sink = (opts & (1 << 3)) != 0;
-    let remove_gpd = (opts & (1 << 4)) != 0;
-    let mut off = 3usize;
-    let key_id = match app_id {
-        0x00 => {
-            if p.len() < off + 4 {
-                return false;
-            }
-            let src_id = u32::from_le_bytes([p[off], p[off + 1], p[off + 2], p[off + 3]]);
-            if src_id == 0 || src_id == u32::MAX {
-                return false;
-            }
-            off += 4;
-            GpKeyId::SrcId(src_id)
-        }
-        0x02 => {
-            if p.len() < off + 9 {
-                return false;
-            }
-            let ieee = u64::from_le_bytes([
-                p[off],
-                p[off + 1],
-                p[off + 2],
-                p[off + 3],
-                p[off + 4],
-                p[off + 5],
-                p[off + 6],
-                p[off + 7],
-            ]);
-            if ieee == 0 || ieee == u64::MAX {
-                return false;
-            }
-            off += 9; // IEEE(8) + Endpoint(1)
-            GpKeyId::Ieee(ieee)
-        }
-        _ => return false,
-    };
-
-    if remove_gpd {
-        let removed_replay = gp_replay.as_deref_mut().is_some_and(|replay| {
-            let (gp_app_id, dev_id) = key_id.to_app_and_device_id();
-            replay.remove(gp_app_id, dev_id)
-        });
-        let removed_key = if let Some(pos) = gp_keys.iter().position(|(id, _)| *id == key_id) {
-            gp_keys.swap_remove(pos);
-            true
-        } else {
-            false
-        };
-        return removed_replay || removed_key;
-    }
-
-    // ZGP 14-0563 Table 31: bit 15 = GPDsecurityKeyPresent, bit 14 = GPDsecurityFrameCounterPresent.
-    let key_present = (opts & (1 << 15)) != 0;
-    if !add_sink || !key_present {
-        return false;
-    }
-
-    let comm_mode = ((opts >> 5) & 0x03) as u8;
-    let sink_addr_len = match comm_mode {
-        0 | 3 => 10, // SinkIEEE(8) + SinkNwkAddress(2)
-        1 | 2 => 2,  // SinkGroupID(2)
-        _ => return false,
-    };
-    off += sink_addr_len;
-    // DeviceID(1) is present whenever AddSink == 1.
-    off += 1;
-    // GPDsecurityFrameCounter(4) is present when bit 14 is set.
-    if (opts & (1 << 14)) != 0 {
-        off += 4;
-    }
-    if p.len() < off + 16 {
-        return false;
-    }
-    let mut key = Zeroizing::new([0u8; 16]);
-    key.copy_from_slice(&p[off..off + 16]);
-    if *key == [0u8; 16] {
-        return false;
-    }
-    if let Some((_, existing)) = gp_keys.iter_mut().find(|(id, _)| *id == key_id) {
-        if !bool::from(existing.ct_eq(&*key)) {
-            *existing = key;
-            if let Some(replay) = gp_replay.as_deref_mut() {
-                let (gp_app_id, dev_id) = key_id.to_app_and_device_id();
-                replay.remove(gp_app_id, dev_id);
-            }
-            return true;
-        }
-        false
-    } else {
-        if gp_keys.len() >= MAX_GP_KEYS {
-            gp_keys.remove(0);
-        }
-        gp_keys.push((key_id, key));
-        true
-    }
+    64usize
+        .max(host.verified_link_key_count())
+        .min(usize::from(u16::MAX))
 }
 
 /// Extract the lowest IEEE 802.15.4 channel (11..=26) set in `mask`.
-fn first_channel_from_mask(mask: u32) -> Option<u8> {
+pub(crate) fn first_channel_from_mask(mask: u32) -> Option<u8> {
     (11u8..=26u8).find(|&ch| (mask & (1u32 << ch)) != 0)
 }
 
-/// Parse a ZCL client-to-server cluster-specific On/Off command (`0x00` = Off, `0x01` = On).
-fn parse_zcl_on_off_state(data: &[u8]) -> Option<bool> {
+/// Parse a ZCL client-to-server cluster-specific On/Off command (`0x00` = Off, `0x01` = On)
+/// eligible for `StormShaper` coalescing (`disable_default_response == 1`).
+pub(crate) fn parse_zcl_on_off_state(data: &[u8]) -> Option<bool> {
     if data.len() < 3 {
         return None;
     }
     let fcf = data[0];
-    // Cluster-specific (bits 0..2 == 1), no manufacturer code (bit 2 == 0), client-to-server (bit 3 == 0).
-    if (fcf & 0x0F) != 0x01 {
+    // Cluster-specific (bits 0..2 == 1), no manufacturer code (bit 2 == 0),
+    // client-to-server (bit 3 == 0), disable_default_response == 1 (bit 4 == 1).
+    if (fcf & 0x1F) != 0x11 {
         return None;
     }
     match data[2] {
@@ -3652,9 +3598,10 @@ fn parse_zcl_on_off_state(data: &[u8]) -> Option<bool> {
 }
 
 /// Parse a ZCL client-to-server cluster-specific Level Control (`0x0008`) or Color Control
-/// (`0x0300`) command eligible for full-group `StormShaper` coalescing.
-fn parse_coalesced_light_zcl(cluster_id: u16, data: &[u8]) -> Option<CoalescedZclCmd> {
-    if data.len() < 3 || (data[0] & 0x0F) != 0x01 {
+/// (`0x0300`) command eligible for full-group `StormShaper` coalescing
+/// (`disable_default_response == 1`).
+pub(crate) fn parse_coalesced_light_zcl(cluster_id: u16, data: &[u8]) -> Option<CoalescedZclCmd> {
+    if data.len() < 3 || (data[0] & 0x1F) != 0x11 {
         return None;
     }
     let cmd_id = data[2];
@@ -3685,7 +3632,7 @@ fn parse_coalesced_light_zcl(cluster_id: u16, data: &[u8]) -> Option<CoalescedZc
 }
 
 /// Parse a ZCL client-to-server Groups::AddGroup (`0x00`) command and return its `group_id`.
-fn parse_zcl_add_group_id(data: &[u8]) -> Option<u16> {
+pub(crate) fn parse_zcl_add_group_id(data: &[u8]) -> Option<u16> {
     if data.len() < 5 {
         return None;
     }
@@ -3700,7 +3647,7 @@ fn parse_zcl_add_group_id(data: &[u8]) -> Option<u16> {
 }
 
 /// Parse a ZCL client-to-server Groups::RemoveGroup (`0x03`) command and return its `group_id`.
-fn parse_zcl_remove_group_id(data: &[u8]) -> Option<u16> {
+pub(crate) fn parse_zcl_remove_group_id(data: &[u8]) -> Option<u16> {
     if data.len() < 5 {
         return None;
     }
@@ -3715,6 +3662,24 @@ fn parse_zcl_remove_group_id(data: &[u8]) -> Option<u16> {
 }
 
 /// Return `true` if `data` is a ZCL client-to-server Groups::RemoveAllGroups (`0x04`) command.
-fn is_zcl_remove_all_groups(data: &[u8]) -> bool {
+pub(crate) fn is_zcl_remove_all_groups(data: &[u8]) -> bool {
     data.len() >= 3 && (data[0] & 0x0F) == 0x01 && data[2] == 0x04
+}
+
+/// Fast `#![no_std]` 64-bit FxHash for skipping identical NVS snapshot writes.
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+fn fxhash64(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut hash: u64 = 0;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    for &b in chunks.remainder() {
+        hash = (hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+    }
+    hash
 }

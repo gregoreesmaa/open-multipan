@@ -108,6 +108,21 @@ fn external_addr_mgr_lookup_delegates_to_host_without_duplicate_map() {
     let dev_short = 0x4444u16;
     let dev_ieee = 0x0015_8D00_0000_4444u64;
 
+    // Open Permit-Join so incoming Device_annce binds the new device (S11-1).
+    ncp.feed_znp_bytes(
+        &zigbee_znp::ZdoMgmtPermitJoinReq {
+            addr_mode: 0x0F,
+            dst_addr: 0xFFFC,
+            duration: 60,
+            tc_significance: 0x01,
+        }
+        .to_frame()
+        .encode(),
+        40_000,
+    );
+    let _ = ncp.drain_znp_tx();
+    let _ = ncp.drain_spinel_tx();
+
     // Simulate incoming encrypted ZDO Device_annce (0x0013) from 0x4444.
     let annce = DeviceAnnce {
         tsn: 1,
@@ -200,6 +215,11 @@ fn storm_shaper_coalesces_level_and_color_group_commands() {
 
     let group_id = 0x1010u16;
     let bulbs = [0x2001u16, 0x2002, 0x2003];
+    for (i, &bulb) in bulbs.iter().enumerate() {
+        ncp.host_mut()
+            .unwrap()
+            .import_backup_device(bulb, 0x0015_8D00_1010_0001 + i as u64, None);
+    }
     ncp.register_group(group_id, bulbs);
 
     // Test all 5 coalesced Level/Color command shapes:
@@ -208,18 +228,18 @@ fn storm_shaper_coalesces_level_and_color_group_commands() {
         // Level::MoveToLevelWithOnOff (0x04, len 6)
         (
             CLUSTER_LEVEL_CONTROL,
-            &[0x01, 1, ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, 128, 10, 0],
+            &[0x11, 1, ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, 128, 10, 0],
         ),
         // Level::MoveToLevel (0x00, len 8 with optionsMask/optionsOverride)
         (
             CLUSTER_LEVEL_CONTROL,
-            &[0x01, 2, ZCL_CMD_LEVEL_MOVE_TO_LEVEL, 200, 5, 0, 0, 0],
+            &[0x11, 2, ZCL_CMD_LEVEL_MOVE_TO_LEVEL, 200, 5, 0, 0, 0],
         ),
         // Color::MoveToColorTemperature (0x0A, len 7)
         (
             CLUSTER_COLOR_CONTROL,
             &[
-                0x01,
+                0x11,
                 3,
                 ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE,
                 0xFA,
@@ -232,7 +252,7 @@ fn storm_shaper_coalesces_level_and_color_group_commands() {
         (
             CLUSTER_COLOR_CONTROL,
             &[
-                0x01,
+                0x11,
                 4,
                 ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION,
                 100,
@@ -245,7 +265,7 @@ fn storm_shaper_coalesces_level_and_color_group_commands() {
         (
             CLUSTER_COLOR_CONTROL,
             &[
-                0x01,
+                0x11,
                 5,
                 ZCL_CMD_COLOR_MOVE_TO_COLOR,
                 0x00,
@@ -273,7 +293,7 @@ fn storm_shaper_coalesces_level_and_color_group_commands() {
                 src_endpoint: 1,
                 cluster_id,
                 trans_id: (cmd_idx * 10 + i + 1) as u8,
-                options: 0x30,
+                options: 0x20,
                 radius: 30,
                 data: zcl_bytes.to_vec(),
             };
@@ -295,6 +315,9 @@ fn storm_shaper_coalesces_level_and_color_group_commands() {
             }
             let mac = parse_frame(sp.payload).unwrap();
             let nwk = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
+            if nwk.header.frame_ctrl.frame_type != zigbee_host::NwkFrameType::Data {
+                continue;
+            }
             let (aps, _) = ApsHeader::parse(&nwk.payload).unwrap();
             if aps.delivery_mode == ApsDeliveryMode::Group && aps.group_id == Some(group_id) {
                 assert_eq!(aps.cluster_id, Some(cluster_id));
