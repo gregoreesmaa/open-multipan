@@ -54,7 +54,8 @@ cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 -Imain \
 idf.py set-target esp32s3
 idf.py build
 
-# Onboard Zigbee 3.0 NCP mode (adapter: zstack; requires prebuilt/libzigbee_ncp.a):
+# Onboard Zigbee 3.0 NCP mode (adapter: zstack; fetch prebuilt libzigbee_ncp.a + zigbee_ncp_ffi.h first):
+bash ../../../scripts/fetch_zigbee_ncp.sh
 idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" set-target esp32s3
 idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" build
 ```

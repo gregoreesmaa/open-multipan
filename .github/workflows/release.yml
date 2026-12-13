@@ -202,7 +202,6 @@ jobs:
               zbt2_multipan_bridge_merged.bin \
               zbt2_multipan_bridge.bin \
               esp-web-tools-manifest.json \
-              storm_shaper.mjs \
               70-open-multipan-zbt2.rules \
               THIRD_PARTY_LICENSES.md \
               > SHA256SUMS.txt
@@ -241,7 +240,6 @@ jobs:
           - `zbt2_multipan_bridge_merged.bin` — ESP32-S3 Dual-CDC Bridge merged factory image (flash at `0x0`)
           - `zbt2_multipan_bridge.bin` — ESP32-S3 app-only image (offset `0x10000`)
           - `esp-web-tools-manifest.json` — ESP Web Tools manifest for `zbt2_multipan_bridge_merged.bin`
-          - `storm_shaper.mjs` — Optional Zigbee2MQTT burst-shaping external extension
           - `70-open-multipan-zbt2.rules` — Linux / HAOS udev rules (`ID_MM_DEVICE_IGNORE=1` + stable symlinks)
           - `THIRD_PARTY_LICENSES.md` — Source vs. prebuilt binary licensing & attributions
           - `SHA256SUMS.txt` — SHA-256 checksums for all release assets
@@ -266,7 +264,6 @@ jobs:
             dist-release/zbt2_multipan_bridge_merged.bin
             dist-release/zbt2_multipan_bridge.bin
             dist-release/esp-web-tools-manifest.json
-            dist-release/storm_shaper.mjs
             dist-release/70-open-multipan-zbt2.rules
             dist-release/THIRD_PARTY_LICENSES.md
             dist-release/SHA256SUMS.txt

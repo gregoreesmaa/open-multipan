@@ -16,6 +16,8 @@ Thumbs.db
 
 # ESP-IDF build outputs
 firmware/zbt2-stock-multipan/esp32s3/build/
+firmware/zbt2-stock-multipan/esp32s3/build-*/
+firmware/zbt2-stock-multipan/esp32s3/prebuilt/
 firmware/zbt2-stock-multipan/esp32s3/managed_components/
 firmware/zbt2-stock-multipan/esp32s3/sdkconfig
 firmware/zbt2-stock-multipan/esp32s3/sdkconfig.old

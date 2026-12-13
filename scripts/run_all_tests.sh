@@ -78,10 +78,9 @@ tier1_rust() {
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy --manifest-path firmware/efr32mg24-rail-shim/Cargo.toml --tests -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-    cargo check -p ieee802154-core -p esp32s3-bridge -p multipan-rcp --no-default-features
+    cargo check -p esp32s3-bridge -p multipan-rcp --no-default-features
     cargo test --workspace
     cargo test --workspace --all-features
-    cargo test -p ieee802154-core --features small-crc
     cargo test --manifest-path firmware/efr32mg24-rail-shim/Cargo.toml
     cargo run --release -p virtual-rf-sim
 }

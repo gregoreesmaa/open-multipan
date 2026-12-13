@@ -13,7 +13,7 @@ categories = ["simulation", "network-programming"]
 description = "Deterministic microsecond-accurate 2.4 GHz IEEE 802.15.4 virtual RF simulator, stress-test harness, and hot-path benchmark suite for Open-MultiPAN"
 
 [dependencies]
-ieee802154-core = { version = "0.1.0", path = "../ieee802154-core", features = ["std"] }
+ieee802154-core = { workspace = true, features = ["std"] }
 esp32s3-bridge = { version = "0.1.0", path = "../esp32s3-bridge" }
 multipan-rcp = { version = "0.1.0", path = "../multipan-rcp" }
-zigbee-host = { version = "0.1.0", path = "../zigbee-host" }
+zigbee-host.workspace = true
