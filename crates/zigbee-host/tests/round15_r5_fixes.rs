@@ -433,11 +433,9 @@ fn r5_e1_e2_e3_core_protocol_guards() {
 
 #[test]
 fn r5_e4_1_e4_2_e4_3_e4_4_storm_shaper_fixes() {
-    let cfg = StormShaperConfig {
-        coalesce_window_us: 100_000,
-        unicast_pacing_us: 10_000,
-        ..Default::default()
-    };
+    let mut cfg = StormShaperConfig::default();
+    cfg.coalesce_window_us = 100_000;
+    cfg.unicast_pacing_us = 10_000;
     let mut shaper = StormShaper::new(cfg);
     shaper.register_group(0x0001, [0x1001, 0x1002]);
 

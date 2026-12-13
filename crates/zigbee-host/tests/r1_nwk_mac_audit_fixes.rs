@@ -603,6 +603,7 @@ fn route_reply_and_mtorr_populate_ieee_and_path_cost() {
     let rrep = parse_route_reply_cmd(&dec.payload).unwrap();
     assert_eq!(rrep.originator_ieee, Some(orig_ieee));
     assert_eq!(rrep.responder_ieee, Some(COORD_IEEE));
+    // NN4-2 (`05-3474-23` §3.6.4.5.1.5): responder enters hop link cost into Route Reply path_cost.
     assert!(rrep.path_cost >= 1);
 
     // MTORR sets NWK src_ieee = Some(COORD_IEEE).

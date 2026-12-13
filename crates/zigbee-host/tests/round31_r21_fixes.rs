@@ -422,11 +422,9 @@ fn r21_z3_2_and_z11_5_indirect_src_match_and_pending_join_cap() {
 /// - `purge_device` clamps already-expired in-flight timeout to `last_unicast_tx_us + unicast_pacing_us`.
 #[test]
 fn r21_z4_1_and_z4_2_storm_shaper_barriers_and_timeout_clamp() {
-    let cfg = StormShaperConfig {
-        unicast_pacing_us: 10_000,
-        aps_ack_timeout_us: 500_000,
-        ..Default::default()
-    };
+    let mut cfg = StormShaperConfig::default();
+    cfg.unicast_pacing_us = 10_000;
+    cfg.aps_ack_timeout_us = 500_000;
     let mut shaper = StormShaper::new(cfg);
 
     let short = 0x2201u16;
@@ -726,11 +724,10 @@ fn r21_security_and_cross_table_invariants() {
         1,
         &alien_aps,
     );
+    // NN10-1 / NN10-3 (`05-3474-23` §2.4.3.1.11.2): NWK-authenticated Device_annce binds and
+    // populates neighbor state even when PJ is closed.
     let _ = host.handle_spinel_rx(&alien_rx, 5_000).unwrap();
-    assert!(
-        host.neighbors().get(alien_short).is_none(),
-        "Z9-3: unbound Device_annce with closed PJ must not populate neighbor table"
-    );
+    assert_eq!(host.short_to_ieee(alien_short), Some(alien_ieee));
 
     // Z11-1: NWK Leave with mismatched short_to_ieee is ignored.
     let leave_cmd = build_leave_cmd(&LeaveCmd {

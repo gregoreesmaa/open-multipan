@@ -23,8 +23,9 @@ use crate::host::{
     MAC_CMD_BEACON_REQUEST, MAC_CMD_COORDINATOR_REALIGNMENT, MAC_CMD_DATA_REQUEST,
     MAC_CMD_DISASSOCIATION_NOTIFICATION, MAC_CMD_ORPHAN_NOTIFICATION,
     MAC_TRANSACTION_PERSISTENCE_TIME_US, MAX_DENIED_ASSOC_INDIRECT_DEVICES,
-    MAX_DENIED_INDIRECT_TX_PER_DEVICE, MAX_INDIRECT_BROADCAST_PER_DEVICE, MAX_INDIRECT_TX_DEVICES,
-    MAX_INDIRECT_TX_PER_DEVICE, MAX_REJOIN_POLL_ALIASES, PENDING_REJOIN_SLEEPY_TTL_US,
+    MAX_DENIED_INDIRECT_TX_PER_DEVICE, MAX_INDIRECT_BROADCAST_PER_DEVICE,
+    MAX_INDIRECT_FORWARDED_PER_DEVICE, MAX_INDIRECT_TX_DEVICES, MAX_INDIRECT_TX_PER_DEVICE,
+    MAX_REJOIN_POLL_ALIASES, PENDING_REJOIN_SLEEPY_TTL_US,
 };
 use crate::nwk::{encode_zigbee_beacon_payload, DeviceType, NeighborEntry, ZigbeeBeaconPayload};
 
@@ -34,6 +35,7 @@ pub(in crate::host) struct IndirectTxEntry {
     pub(in crate::host) aps_counter: Option<u8>,
     pub(in crate::host) is_denied: bool,
     pub(in crate::host) is_broadcast: bool,
+    pub(in crate::host) is_forwarded: bool,
     pub(in crate::host) psdu: Vec<u8>,
 }
 
@@ -167,10 +169,10 @@ impl ZigbeeHost {
                                 }
                             }
                             if let Some(q) = self.indirect_tx_queue.get(&device_ieee) {
-                                let denied_count = q.iter().filter(|e| e.is_denied).count();
-                                if denied_count >= MAX_DENIED_INDIRECT_TX_PER_DEVICE
-                                    || q.len() >= MAX_INDIRECT_TX_PER_DEVICE
-                                {
+                                // LL1-2: Stale `is_denied` entries are evicted on accepted retry,
+                                // so only non-denied entries count against queue capacity.
+                                let non_denied_count = q.iter().filter(|e| !e.is_denied).count();
+                                if non_denied_count >= MAX_INDIRECT_TX_PER_DEVICE {
                                     has_indirect_slot = false;
                                 }
                             }
@@ -353,10 +355,14 @@ impl ZigbeeHost {
                     false
                 } else {
                     self.indirect_tx_queue.get(&device_ieee).is_some_and(|q| {
-                        (!is_denied || q.iter().all(|e| e.is_denied))
-                            && q.iter().filter(|e| e.is_denied).count()
-                                < MAX_DENIED_INDIRECT_TX_PER_DEVICE
-                            && q.len() < MAX_INDIRECT_TX_PER_DEVICE
+                        if !is_denied && preserve_verified_existing {
+                            q.iter().filter(|e| !e.is_denied).count() < MAX_INDIRECT_TX_PER_DEVICE
+                        } else {
+                            (!is_denied || q.iter().all(|e| e.is_denied))
+                                && q.iter().filter(|e| e.is_denied).count()
+                                    < MAX_DENIED_INDIRECT_TX_PER_DEVICE
+                                && q.len() < MAX_INDIRECT_TX_PER_DEVICE
+                        }
                     }) || (!self.indirect_tx_queue.contains_key(&device_ieee)
                         && self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
                         && self
@@ -379,8 +385,19 @@ impl ZigbeeHost {
                                 self.next_indirect_tx_expiry_us = u64::MAX;
                             }
                         }
-                        for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
-                            self.push_immediate_tx(frame);
+                        self.push_remove_rejoin_poll_aliases_immediate(device_ieee);
+                    } else if !is_denied && preserve_verified_existing {
+                        // LL1-2: Evict stale `is_denied` entries on accepted retry while
+                        // preserving all `!is_denied` entries so retries don't fail or reorder.
+                        if let Some(q) = self.indirect_tx_queue.get_mut(&device_ieee) {
+                            q.retain(|e| !e.is_denied);
+                            if q.is_empty() {
+                                self.indirect_tx_queue.remove(&device_ieee);
+                                removed_indirect = true;
+                                if self.indirect_tx_queue.is_empty() {
+                                    self.next_indirect_tx_expiry_us = u64::MAX;
+                                }
+                            }
                         }
                     }
                     let was_empty = self.indirect_tx_len(device_ieee) == 0;
@@ -674,13 +691,9 @@ impl ZigbeeHost {
                         if self.indirect_tx_queue.is_empty() {
                             self.next_indirect_tx_expiry_us = u64::MAX;
                         }
-                        for frame in self.build_src_match_remove_frames(device_ieee) {
-                            self.push_immediate_tx(frame);
-                        }
+                        self.push_src_match_remove_immediate(device_ieee);
                     }
-                    for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
-                        self.push_immediate_tx(frame);
-                    }
+                    self.push_remove_rejoin_poll_aliases_immediate(device_ieee);
                     if let Some(s) = short_addr {
                         self.neighbors.remove(s);
                         self.neighbor_link_costs.remove(&s);
@@ -807,6 +820,28 @@ impl ZigbeeHost {
         is_denied: bool,
         is_broadcast: bool,
     ) -> bool {
+        self.enqueue_indirect_tx_with_all_flags(
+            dst_ieee,
+            psdu,
+            now_us,
+            aps_counter,
+            is_denied,
+            is_broadcast,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::host) fn enqueue_indirect_tx_with_all_flags(
+        &mut self,
+        dst_ieee: u64,
+        psdu: Vec<u8>,
+        now_us: u64,
+        aps_counter: Option<u8>,
+        is_denied: bool,
+        is_broadcast: bool,
+        is_forwarded: bool,
+    ) -> bool {
         if psdu.len() > MAX_PSDU_LEN {
             return false;
         }
@@ -826,7 +861,7 @@ impl ZigbeeHost {
                 }
             }
             if self.indirect_tx_queue.len() >= MAX_INDIRECT_TX_DEVICES {
-                if !dst_is_unverified_pending && !is_denied && !is_broadcast {
+                if !dst_is_unverified_pending && !is_denied && !is_broadcast && !is_forwarded {
                     let evict_ieee = self
                         .indirect_tx_queue
                         .iter()
@@ -856,7 +891,8 @@ impl ZigbeeHost {
         let queue = self.indirect_tx_queue.entry(dst_ieee).or_default();
         // EDGE-CASE: Cap dead sleepy child indirect queue at MAX_INDIRECT_TX_PER_DEVICE (16)
         // with oldest-entry eviction so an offline SED cannot cause unbounded memory growth.
-        // Never allow a denied frame or broadcast frame to evict a non-denied unicast frame.
+        // Never allow a denied, broadcast, or third-party forwarded frame to evict a
+        // coordinator-originated non-denied unicast frame.
         if is_broadcast {
             let bcast_count = queue.iter().filter(|e| e.is_broadcast).count();
             if bcast_count >= MAX_INDIRECT_BROADCAST_PER_DEVICE {
@@ -867,7 +903,26 @@ impl ZigbeeHost {
                 }
             }
             if queue.len() >= MAX_INDIRECT_TX_PER_DEVICE {
-                if let Some(pos) = queue.iter().position(|e| e.is_broadcast || e.is_denied) {
+                if let Some(pos) = queue
+                    .iter()
+                    .position(|e| e.is_broadcast || e.is_forwarded || e.is_denied)
+                {
+                    queue.remove(pos);
+                } else {
+                    return false;
+                }
+            }
+        } else if is_forwarded {
+            let fwd_count = queue.iter().filter(|e| e.is_forwarded).count();
+            if fwd_count >= MAX_INDIRECT_FORWARDED_PER_DEVICE {
+                if let Some(pos) = queue.iter().position(|e| e.is_forwarded) {
+                    queue.remove(pos);
+                } else {
+                    return false;
+                }
+            }
+            if queue.len() >= MAX_INDIRECT_TX_PER_DEVICE {
+                if let Some(pos) = queue.iter().position(|e| e.is_forwarded || e.is_denied) {
                     queue.remove(pos);
                 } else {
                     return false;
@@ -886,6 +941,7 @@ impl ZigbeeHost {
             aps_counter,
             is_denied,
             is_broadcast,
+            is_forwarded,
             psdu,
         });
         let expiry = now_us.saturating_add(MAC_TRANSACTION_PERSISTENCE_TIME_US);
@@ -1094,6 +1150,36 @@ impl ZigbeeHost {
         self.push_immediate_tx_slice(spinel_frame);
     }
 
+    /// Variant of [`Self::enqueue_reply_spinel_slice`] for third-party forwarded unicast frames:
+    /// caps sleepy child indirect entries at [`MAX_INDIRECT_FORWARDED_PER_DEVICE`] without
+    /// evicting coordinator-originated frames (`KK11-3`).
+    pub(in crate::host) fn enqueue_forwarded_spinel_slice(
+        &mut self,
+        dst_short: u16,
+        spinel_frame: &[u8],
+        now_us: u64,
+    ) {
+        if self.is_sleepy_reply_target(dst_short, now_us) && spinel_frame.len() > 3 {
+            if let Some(dst_ieee) = self.short_to_ieee.get(&dst_short).copied() {
+                let was_empty = self.indirect_tx_len(dst_ieee) == 0;
+                if self.enqueue_indirect_tx_with_all_flags(
+                    dst_ieee,
+                    spinel_frame[3..].to_vec(),
+                    now_us,
+                    None,
+                    false,
+                    false,
+                    true,
+                ) && was_empty
+                {
+                    self.push_src_match_insert_immediate(dst_ieee);
+                }
+                return;
+            }
+        }
+        self.push_immediate_tx_slice(spinel_frame);
+    }
+
     /// Queue a Spinel `StreamRaw` frame behind any pending indirect TX (e.g. an unpolled MAC
     /// `Association Response`) or for a sleepy direct neighbor, falling back to `immediate_tx`
     /// for awake devices with an empty indirect queue.
@@ -1120,11 +1206,10 @@ impl ZigbeeHost {
         } else {
             false
         };
-        if !has_pending
-            && self.indirect_tx_queue.remove(&device_ieee).is_some()
-            && self.indirect_tx_queue.is_empty()
-        {
-            self.next_indirect_tx_expiry_us = u64::MAX;
+        if !has_pending && self.indirect_tx_queue.remove(&device_ieee).is_some() {
+            if self.indirect_tx_queue.is_empty() {
+                self.next_indirect_tx_expiry_us = u64::MAX;
+            }
         }
         if (has_pending || is_sleepy) && spinel_frame.len() > 3 {
             self.enqueue_indirect_spinel_for_ieee(device_ieee, spinel_frame, now_us);

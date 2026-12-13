@@ -79,7 +79,6 @@ fn wrap_mac_data_spinel(
     sp_buf[..sp_len].to_vec()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_device_nwk_frame_spinel(
     src_short: u16,
     src_ieee: u64,
@@ -213,7 +212,7 @@ fn spec_p2_aps_fragmentation_rx_reassembly_and_extended_ack() {
     );
 
     // Out-of-window Block 2 before Block 1 -> dropped WITHOUT ACK per §2.2.8.4.5.4 p. 105
-    let mut frag2_hdr = frag0_hdr;
+    let mut frag2_hdr = frag0_hdr.clone();
     frag2_hdr.ext_hdr = Some(ApsExtendedHeader {
         fragmentation: 0x02,
         block_number: Some(2),
@@ -238,7 +237,7 @@ fn spec_p2_aps_fragmentation_rx_reassembly_and_extended_ack() {
     );
 
     // Block 1 (frag=2, block_number=1)
-    let mut frag1_hdr = frag0_hdr;
+    let mut frag1_hdr = frag0_hdr.clone();
     frag1_hdr.ext_hdr = Some(ApsExtendedHeader {
         fragmentation: 0x02,
         block_number: Some(1),

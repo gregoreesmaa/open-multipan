@@ -63,7 +63,7 @@ impl ZigbeeHost {
                 aps.delivery_mode,
                 ApsDeliveryMode::Broadcast | ApsDeliveryMode::Group
             );
-        Ok((
+        return Ok((
             HostEvent::InterPanFrame {
                 src_pan_id,
                 src_ieee,
@@ -75,7 +75,7 @@ impl ZigbeeHost {
                 payload: mac.payload[2 + aps_len..].to_vec(),
             },
             None,
-        ))
+        ));
     }
 
     /// Encode an IEEE 802.15.4 Inter-PAN / Touchlink (`13-0402` §10.2.1) Data frame directly

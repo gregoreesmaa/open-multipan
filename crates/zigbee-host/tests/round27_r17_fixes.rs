@@ -26,12 +26,10 @@ fn make_host() -> ZigbeeHost {
 
 #[test]
 fn r17_q4_1_queued_on_before_read_barrier_not_deduped_by_cached_off() {
-    let cfg = StormShaperConfig {
-        coalesce_window_us: 100_000,
-        unicast_pacing_us: 10_000,
-        state_ttl_us: 60_000_000,
-        ..Default::default()
-    };
+    let mut cfg = StormShaperConfig::default();
+    cfg.coalesce_window_us = 100_000;
+    cfg.unicast_pacing_us = 10_000;
+    cfg.state_ttl_us = 60_000_000;
     let mut shaper = StormShaper::new(cfg);
 
     let short = 0x1001;
@@ -96,12 +94,10 @@ fn r17_q4_1_queued_on_before_read_barrier_not_deduped_by_cached_off() {
 
 #[test]
 fn r17_q4_1_in_flight_on_with_queued_read_barrier_not_deduped_by_cached_off() {
-    let cfg = StormShaperConfig {
-        coalesce_window_us: 100_000,
-        unicast_pacing_us: 10_000,
-        state_ttl_us: 60_000_000,
-        ..Default::default()
-    };
+    let mut cfg = StormShaperConfig::default();
+    cfg.coalesce_window_us = 100_000;
+    cfg.unicast_pacing_us = 10_000;
+    cfg.state_ttl_us = 60_000_000;
     let mut shaper = StormShaper::new(cfg);
 
     let short = 0x1002;
@@ -234,7 +230,7 @@ fn r17_s12_3_cached_export_direct_end_device_entry_tracks_add_remove_and_short_u
 
     // Removal: rebase restored children at t=1s, then advance past default 15,360s timeout
     // so child aging calls `remove_end_device_child` -> cache invalidates and returns None.
-    host.tick_with(1_000_000, |_| {});
-    host.tick_with(20_000_000_000, |_| {});
+    let _ = host.tick_with(1_000_000, |_| {});
+    let _ = host.tick_with(20_000_000_000, |_| {});
     assert_eq!(host.export_direct_end_device_entry(0), None);
 }

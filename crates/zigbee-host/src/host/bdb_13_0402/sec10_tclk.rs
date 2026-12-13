@@ -140,6 +140,15 @@ impl ZigbeeHost {
     /// Register a pre-derived 16-byte install-code Trust Center Link Key directly for `device_ieee`
     /// (e.g. ZNP `APP_CNF_BDB_ADD_INSTALLCODE` with `format == 0x02`).
     pub fn register_install_code_key(&mut self, device_ieee: u64, mut key: [u8; 16]) {
+        const MAX_INSTALL_CODE_KEYS: usize = 32;
+        if !self.install_code_keys.contains_key(&device_ieee)
+            && self.install_code_keys.len() >= MAX_INSTALL_CODE_KEYS
+        {
+            if let Some(&evict_ieee) = self.install_code_keys.keys().next() {
+                self.install_code_keys.remove(&evict_ieee);
+                self.invalidate_tclk_cipher_cache(evict_ieee);
+            }
+        }
         self.install_code_keys
             .insert(device_ieee, Zeroizing::new(key));
         key.zeroize();
@@ -172,15 +181,18 @@ impl ZigbeeHost {
         if self.pending_join_timeouts.len() >= MAX_PENDING_TCLK {
             return false;
         }
-        if parent_short == COORDINATOR_SHORT_ADDR {
-            let direct_count = self
-                .pending_join_timeouts
-                .values()
-                .filter(|p| p.parent_short == COORDINATOR_SHORT_ADDR && now_us < p.deadline_us)
-                .count();
-            if direct_count >= crate::host::MAX_DIRECT_MAC_PENDING_JOINS {
-                return false;
-            }
+        let parent_count = self
+            .pending_join_timeouts
+            .values()
+            .filter(|p| p.parent_short == parent_short && now_us < p.deadline_us)
+            .count();
+        let cap = if parent_short == COORDINATOR_SHORT_ADDR {
+            crate::host::MAX_DIRECT_MAC_PENDING_JOINS
+        } else {
+            crate::host::MAX_PENDING_JOINS_PER_PARENT
+        };
+        if parent_count >= cap {
+            return false;
         }
         true
     }
@@ -273,25 +285,30 @@ impl ZigbeeHost {
                 continue;
             }
             if entry.parent_short != COORDINATOR_SHORT_ADDR {
-                if let Some(parent_ieee) = self.short_to_ieee.get(&entry.parent_short).copied() {
-                    if let Ok(frame) = self.build_remove_device_spinel(
-                        entry.parent_short,
-                        parent_ieee,
-                        device_ieee,
-                    ) {
-                        self.push_immediate_tx(frame);
+                if self.immediate_tx.len() < crate::host::MAX_IMMEDIATE_TX.saturating_sub(8) {
+                    if let Some(parent_ieee) = self.short_to_ieee.get(&entry.parent_short).copied()
+                    {
+                        if let Ok(frame) = self.build_remove_device_spinel(
+                            entry.parent_short,
+                            parent_ieee,
+                            device_ieee,
+                        ) {
+                            self.push_immediate_tx(frame);
+                        }
                     }
                 }
                 self.purge_device_state(entry.device_short, device_ieee);
             } else if entry.device_short != COORDINATOR_SHORT_ADDR && entry.device_short < 0xFFF8 {
                 let is_sleepy = self.is_sleepy_direct_neighbor(entry.device_short);
-                let leave_bytes = build_leave_cmd(&LeaveCmd {
-                    remove_children: false,
-                    request: true,
-                    rejoin: false,
-                });
-                let leave_frame = self
-                    .build_encrypted_nwk_command_spinel_with_options(
+                let leave_frame = if is_sleepy
+                    || self.immediate_tx.len() < crate::host::MAX_IMMEDIATE_TX.saturating_sub(8)
+                {
+                    let leave_bytes = build_leave_cmd(&LeaveCmd {
+                        remove_children: false,
+                        request: true,
+                        rejoin: false,
+                    });
+                    self.build_encrypted_nwk_command_spinel_with_options(
                         entry.device_short,
                         entry.device_short,
                         Some(device_ieee),
@@ -299,7 +316,10 @@ impl ZigbeeHost {
                         1,
                         &leave_bytes,
                     )
-                    .ok();
+                    .ok()
+                } else {
+                    None
+                };
                 self.purge_device_state(entry.device_short, device_ieee);
                 if let Some(frame) = leave_frame {
                     if is_sleepy {
@@ -322,12 +342,25 @@ impl ZigbeeHost {
         }
     }
 
+    #[inline]
+    fn is_prioritized_tclk_device(&self, device_ieee: u64, now_us: u64) -> bool {
+        self.pending_join_timeouts
+            .get(&device_ieee)
+            .is_some_and(|p| now_us < p.deadline_us)
+            || self.install_code_keys.contains_key(&device_ieee)
+            || self
+                .devices
+                .get(&device_ieee)
+                .and_then(|r| r.link_key)
+                .is_some()
+    }
+
     pub(in crate::host) fn stage_pending_tclk(
         &mut self,
         device_ieee: u64,
         new_tclk: &[u8; 16],
         now_us: u64,
-    ) {
+    ) -> bool {
         let new_tclk_z = Zeroizing::new(*new_tclk);
         self.pending_tclk_seq = self.pending_tclk_seq.wrapping_add(1);
         let seq = self.pending_tclk_seq;
@@ -340,20 +373,37 @@ impl ZigbeeHost {
             *slot_seq = seq;
             *slot_exp = expires_at_us;
             *old_key = new_tclk_z;
-            return;
+            return true;
         }
         if self.pending_tclk_keys.len() >= MAX_PENDING_TCLK {
-            if let Some(oldest_ieee) = self
+            self.pending_tclk_keys
+                .retain(|_, (_, exp, _)| *exp == 0 || now_us < *exp);
+        }
+        if self.pending_tclk_keys.len() >= MAX_PENDING_TCLK {
+            let evict_unprioritized = self
                 .pending_tclk_keys
                 .iter()
+                .filter(|(&k, _)| !self.is_prioritized_tclk_device(k, now_us))
                 .min_by_key(|(_, (s, _, _))| *s)
-                .map(|(&k, _)| k)
-            {
+                .map(|(&k, _)| k);
+            if let Some(oldest_ieee) = evict_unprioritized {
                 self.pending_tclk_keys.remove(&oldest_ieee);
+            } else if self.is_prioritized_tclk_device(device_ieee, now_us) {
+                if let Some(oldest_ieee) = self
+                    .pending_tclk_keys
+                    .iter()
+                    .min_by_key(|(_, (s, _, _))| *s)
+                    .map(|(&k, _)| k)
+                {
+                    self.pending_tclk_keys.remove(&oldest_ieee);
+                }
+            } else {
+                return false;
             }
         }
         self.pending_tclk_keys
             .insert(device_ieee, (seq, expires_at_us, new_tclk_z));
+        true
     }
 
     /// Stage a caller-supplied unique CSPRNG Trust Center Link Key for `device_ieee`.
@@ -589,12 +639,23 @@ impl ZigbeeHost {
         aps_counter: u8,
         aps_bytes: Vec<u8>,
         relay_override: Option<&[u16]>,
+        prioritized: bool,
         now_us: u64,
     ) {
         self.pending_tclk_cmd_retries
             .retain(|r| r.src_short != src_short);
         if self.pending_tclk_cmd_retries.len() >= MAX_PENDING_TCLK_CMD_RETRIES {
-            self.pending_tclk_cmd_retries.remove(0);
+            if let Some(idx) = self
+                .pending_tclk_cmd_retries
+                .iter()
+                .position(|r| !r.prioritized)
+            {
+                self.pending_tclk_cmd_retries.remove(idx);
+            } else if prioritized {
+                self.pending_tclk_cmd_retries.remove(0);
+            } else {
+                return;
+            }
         }
         let mut relays_buf = [0u16; crate::nwk::MAX_SOURCE_ROUTE_HOPS];
         let mut relays_len = 0u8;
@@ -611,6 +672,7 @@ impl ZigbeeHost {
             retries_left: TCLK_CMD_MAX_RETRIES,
             relay_override: relays_buf,
             relay_override_len: relays_len,
+            prioritized,
         });
     }
 
@@ -628,8 +690,8 @@ impl ZigbeeHost {
     ) -> Result<(bool, Vec<u8>), HostError> {
         let now_us = self.last_tick_us;
         let (verified, _, _, frame) =
-            self.handle_tclk_verify_key_inner(src_short, cmd, true, false, now_us)?;
-        Ok((verified, frame))
+            self.handle_tclk_verify_key_inner(src_short, cmd, true, false, false, now_us)?;
+        Ok((verified, frame.unwrap_or_default()))
     }
 
     #[inline(never)]
@@ -639,8 +701,9 @@ impl ZigbeeHost {
         cmd: &VerifyKeyCommand,
         aps_secured: bool,
         was_relayed: bool,
+        gate_failure_tx: bool,
         now_us: u64,
-    ) -> Result<(bool, u8, Vec<u8>, Vec<u8>), HostError> {
+    ) -> Result<(bool, u8, Vec<u8>, Option<Vec<u8>>), HostError> {
         // 05-3474-23 §4.4.7.2.3 steps 2–3 (p. 448) & Table 4-9 (p. 431):
         // - StandardKeyType == 0x03 (Application Link Key) on Trust Center -> 0xA3 ILLEGAL_REQUEST
         // - StandardKeyType not in {0x04, 0x03} -> 0xAA NOT_SUPPORTED
@@ -720,14 +783,17 @@ impl ZigbeeHost {
                             .short_to_ieee
                             .get(&src_short)
                             .is_some_and(|&e| e != cmd.src_ieee);
+                        let route_matches_parent =
+                            self.source_routes.get_relays(src_short).is_some_and(|r| {
+                                if displaced_other {
+                                    r.first() == Some(&pjt.parent_short)
+                                } else {
+                                    r.contains(&pjt.parent_short)
+                                }
+                            });
                         let preserved_route = (pjt.parent_short != COORDINATOR_SHORT_ADDR
                             && was_relayed
-                            && (!displaced_other
-                                || self
-                                    .source_routes
-                                    .get_relays(src_short)
-                                    .and_then(|r| r.first())
-                                    == Some(&pjt.parent_short)))
+                            && route_matches_parent)
                         .then(|| self.source_routes.get_relays(src_short).map(<[u16]>::to_vec))
                         .flatten();
                         self.handle_direct_child_roamed(pjt.parent_short, src_short, cmd.src_ieee);
@@ -738,8 +804,7 @@ impl ZigbeeHost {
                             }
                         } else if let Some(relays) = preserved_route {
                             self.source_routes.insert(src_short, relays, now_us);
-                        } else if was_relayed && self.source_routes.get_relays(src_short).is_none()
-                        {
+                        } else if was_relayed {
                             self.seed_fallback_source_route_from_parent(
                                 pjt.parent_short,
                                 src_short,
@@ -749,11 +814,27 @@ impl ZigbeeHost {
                     }
                 }
             }
+            self.promote_pending_tc_rejoin_new_short(cmd.src_ieee, src_short, now_us);
             let is_known_router = self
                 .neighbors
                 .get(src_short)
                 .is_some_and(|n| n.device_type == DeviceType::Router);
-            if let Some(hint_us) = self.pending_rejoin_sleepy.remove(&cmd.src_ieee) {
+            let direct_sleepy_tc_rejoin = !was_relayed
+                && !is_known_router
+                && self
+                    .pending_tc_rejoin_fc_reset
+                    .get(&cmd.src_ieee)
+                    .is_some_and(|e| {
+                        e.is_direct_rejoin
+                            && e.is_sleepy_direct_rejoin
+                            && now_us.saturating_sub(e.ts_us)
+                                <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
+                    });
+            let sleepy_hint_us = self
+                .pending_rejoin_sleepy
+                .remove(&cmd.src_ieee)
+                .or_else(|| direct_sleepy_tc_rejoin.then_some(now_us));
+            if let Some(hint_us) = sleepy_hint_us {
                 if !was_relayed
                     && !is_known_router
                     && now_us.saturating_sub(hint_us) <= PENDING_REJOIN_SLEEPY_TTL_US
@@ -762,8 +843,11 @@ impl ZigbeeHost {
                     && src_short < 0xFFF8
                     && self.short_to_ieee.get(&src_short) == Some(&cmd.src_ieee)
                     && self.ieee_to_short(cmd.src_ieee) == Some(src_short)
-                    && self.source_routes.get_relays(src_short).is_none()
+                    && (direct_sleepy_tc_rejoin || self.source_routes.get_relays(src_short).is_none())
                 {
+                    if direct_sleepy_tc_rejoin {
+                        self.source_routes.remove(src_short);
+                    }
                     let mut child_state_changed = false;
                     if self.config.max_end_device_children > 0
                         && (self.end_device_children.contains(&cmd.src_ieee)
@@ -831,6 +915,13 @@ impl ZigbeeHost {
             }
         }
 
+        if !verified && gate_failure_tx {
+            let has_headroom = self.is_sleepy_reply_target(src_short, now_us)
+                || self.immediate_tx.len() < crate::host::MAX_IMMEDIATE_TX.saturating_sub(8);
+            if !has_headroom || !self.allow_verify_key_fail_reply(cmd.src_ieee, now_us) {
+                return Ok((false, 0, Vec::new(), None));
+            }
+        }
         let confirm = ConfirmKeyCommand {
             status: confirm_status,
             key_type: cmd.key_type,
@@ -873,7 +964,7 @@ impl ZigbeeHost {
             aps_buf[..hdr_len + confirm_bytes.len()].to_vec()
         };
         let frame = self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)?;
-        Ok((verified, aps_cnt, aps_bytes, frame))
+        Ok((verified, aps_cnt, aps_bytes, Some(frame)))
     }
 
     /// Dispatch an incoming APS `Request-Key` (`0x08`) command for BDB TCLK exchange
@@ -913,16 +1004,16 @@ impl ZigbeeHost {
         }
         self.clear_pending_tunnel_retry(aps_originator_ieee);
         if req.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY {
-            if use_initial_join_key
-                && !self.install_code_keys.contains_key(&aps_originator_ieee)
-                && (self.join_uses_install_code_key
+            if use_initial_join_key && !self.install_code_keys.contains_key(&aps_originator_ieee) {
+                if self.join_uses_install_code_key
                     || (!self.is_permit_join_open(now_us)
                         && !self
                             .pending_join_timeouts
                             .get(&aps_originator_ieee)
-                            .is_some_and(|p| now_us < p.deadline_us)))
-            {
-                return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
+                            .is_some_and(|p| now_us < p.deadline_us))
+                {
+                    return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
+                }
             }
             if self
                 .device_custom_link_key_ref(aps_originator_ieee)
@@ -940,10 +1031,73 @@ impl ZigbeeHost {
                     return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                 }
             }
+            const REQ_KEY_PER_IEEE_COOLDOWN_US: u64 = 500_000;
+            const MAX_REQ_KEY_TRACKED: usize = 32;
+            if self
+                .req_key_last_us
+                .get(&aps_originator_ieee)
+                .is_some_and(|&prev| now_us.saturating_sub(prev) < REQ_KEY_PER_IEEE_COOLDOWN_US)
+            {
+                return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+            }
+            let will_reply_sleepy = !was_relayed
+                && (self.is_sleepy_direct_neighbor(src_addr)
+                    || self.pending_rejoin_sleepy.contains_key(&aps_originator_ieee)
+                    || self
+                        .pending_join_timeouts
+                        .get(&aps_originator_ieee)
+                        .is_some_and(|pjt| {
+                            pjt.device_short == src_addr
+                                && pjt.parent_short == COORDINATOR_SHORT_ADDR
+                                && pjt.is_direct_end_device
+                                && !pjt.rx_on_when_idle
+                                && now_us < pjt.deadline_us
+                        }));
+            if !will_reply_sleepy
+                && self.immediate_tx.len() >= crate::host::MAX_IMMEDIATE_TX.saturating_sub(8)
+            {
+                return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+            }
             let was_staged = self.pending_tclk_keys.contains_key(&aps_originator_ieee);
             let has_custom = self
                 .device_custom_link_key_ref(aps_originator_ieee)
                 .is_some();
+            let has_pending_join_timeout = self
+                .pending_join_timeouts
+                .get(&aps_originator_ieee)
+                .is_some_and(|p| now_us < p.deadline_us);
+            let is_unassoc = !has_custom && !has_pending_join_timeout;
+            if is_unassoc {
+                if !was_staged {
+                    self.pending_tclk_keys
+                        .retain(|_, (_, exp, _)| *exp == 0 || now_us < *exp);
+                    if self.pending_tclk_keys.len() >= MAX_PENDING_TCLK
+                        && self
+                            .pending_tclk_keys
+                            .keys()
+                            .all(|&k| self.is_prioritized_tclk_device(k, now_us))
+                    {
+                        return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                    }
+                }
+                if self.immediate_tx.len() >= crate::host::MAX_IMMEDIATE_TX.saturating_sub(8) {
+                    return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                }
+                if self.unassoc_req_key_window_count > 0
+                    && now_us.saturating_sub(self.unassoc_req_key_window_start_us) < 1_000_000
+                {
+                    if self.unassoc_req_key_window_count
+                        >= crate::host::UNASSOC_REQ_KEY_MAX_PER_SEC
+                    {
+                        return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                    }
+                    self.unassoc_req_key_window_count =
+                        self.unassoc_req_key_window_count.saturating_add(1);
+                } else {
+                    self.unassoc_req_key_window_start_us = now_us;
+                    self.unassoc_req_key_window_count = 1;
+                }
+            }
             let new_tclk = Zeroizing::new(
                 if let Some((_, _, staged)) = self.pending_tclk_keys.get(&aps_originator_ieee) {
                     **staged
@@ -983,7 +1137,11 @@ impl ZigbeeHost {
                                 .short_to_ieee
                                 .get(&src_addr)
                                 .is_some_and(|&e| e != aps_originator_ieee);
-                            if displaced_other {
+                            let stale_parent_route = self
+                                .source_routes
+                                .get_relays(src_addr)
+                                .is_some_and(|r| !r.contains(&pjt.parent_short));
+                            if displaced_other || stale_parent_route {
                                 relay_override_len = self.fill_fallback_source_route_from_parent(
                                     pjt.parent_short,
                                     src_addr,
@@ -1011,11 +1169,28 @@ impl ZigbeeHost {
                     use_initial_join_key,
                     relay_override,
                 )?;
+            if self.req_key_last_us.len() >= MAX_REQ_KEY_TRACKED {
+                self.req_key_last_us.retain(|_, &mut ts| {
+                    now_us.saturating_sub(ts) < REQ_KEY_PER_IEEE_COOLDOWN_US
+                });
+                if self.req_key_last_us.len() >= MAX_REQ_KEY_TRACKED {
+                    if let Some(oldest) = self
+                        .req_key_last_us
+                        .iter()
+                        .min_by_key(|(_, &ts)| ts)
+                        .map(|(&k, _)| k)
+                    {
+                        self.req_key_last_us.remove(&oldest);
+                    }
+                }
+            }
+            self.req_key_last_us.insert(aps_originator_ieee, now_us);
             self.enqueue_pending_tclk_cmd_retry(
                 src_addr,
                 tk_aps_cnt,
                 tk_aps_bytes,
                 relay_override,
+                !is_unassoc,
                 now_us,
             );
             self.record_tclk_diag(
@@ -1050,6 +1225,68 @@ impl ZigbeeHost {
             ));
         }
         Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None))
+    }
+
+    fn allow_verify_key_fail_reply(&mut self, ieee: u64, now_us: u64) -> bool {
+        if !self.current_rx_mac_src_ok {
+            return false;
+        }
+        if self.verify_key_fail_last_us.get(&ieee).is_some_and(|&last| {
+            now_us.saturating_sub(last) < crate::host::VERIFY_KEY_FAIL_PER_IEEE_COOLDOWN_US
+        }) {
+            return false;
+        }
+        if self.verify_key_fail_window_count > 0
+            && now_us.saturating_sub(self.verify_key_fail_window_start_us) < 1_000_000
+        {
+            if self.verify_key_fail_window_count >= crate::host::VERIFY_KEY_FAIL_MAX_PER_SEC {
+                return false;
+            }
+            self.verify_key_fail_window_count =
+                self.verify_key_fail_window_count.saturating_add(1);
+        } else {
+            self.verify_key_fail_window_start_us = now_us;
+            self.verify_key_fail_window_count = 1;
+        }
+        if self.verify_key_fail_last_us.len() >= crate::host::MAX_VERIFY_KEY_FAIL_TRACKED {
+            self.verify_key_fail_last_us.retain(|_, &mut ts| {
+                now_us.saturating_sub(ts) < crate::host::VERIFY_KEY_FAIL_PER_IEEE_COOLDOWN_US
+            });
+            if self.verify_key_fail_last_us.len() >= crate::host::MAX_VERIFY_KEY_FAIL_TRACKED {
+                if let Some(oldest) = self
+                    .verify_key_fail_last_us
+                    .iter()
+                    .min_by_key(|(_, &ts)| ts)
+                    .map(|(&k, _)| k)
+                {
+                    self.verify_key_fail_last_us.remove(&oldest);
+                }
+            }
+        }
+        self.verify_key_fail_last_us.insert(ieee, now_us);
+        true
+    }
+
+    fn enqueue_failed_confirm_key_reply(
+        &mut self,
+        src_addr: u16,
+        confirm_frame: Vec<u8>,
+        now_us: u64,
+    ) {
+        if self.is_sleepy_reply_target(src_addr, now_us) {
+            if let Some(dst_ieee) = self.short_to_ieee.get(&src_addr).copied() {
+                let _ = self.enqueue_direct_pjt_indirect_spinel(
+                    dst_ieee,
+                    confirm_frame,
+                    now_us,
+                    true,
+                );
+                return;
+            }
+        }
+        if self.immediate_tx.len() < crate::host::MAX_IMMEDIATE_TX.saturating_sub(8) {
+            self.push_immediate_tx(confirm_frame);
+        }
     }
 
     /// Dispatch an incoming APS `Verify-Key` (`0x0F`) command for BDB TCLK verification
@@ -1106,23 +1343,29 @@ impl ZigbeeHost {
                 u16::from(aps.aps_counter),
                 now_us,
             );
-            let confirm = ConfirmKeyCommand {
-                status: APS_STATUS_SECURITY_FAIL,
-                key_type: verify.key_type,
-                dst_ieee: verify.src_ieee,
-            };
-            let aps_cnt = self.shaper.alloc_aps_counter();
-            let mut aps_buf = [0u8; 16];
-            let hdr_len = ApsHeader::command(aps_cnt, false, true).try_encode_into(&mut aps_buf)?;
-            let confirm_bytes = confirm.encode();
-            aps_buf[hdr_len..hdr_len + confirm_bytes.len()].copy_from_slice(&confirm_bytes);
-            let confirm_frame = self.build_encrypted_nwk_data_spinel(
-                src_addr,
-                true,
-                &aps_buf[..hdr_len + confirm_bytes.len()],
-            )?;
             self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
-            self.enqueue_reply_spinel(src_addr, confirm_frame, now_us);
+            if (self.is_sleepy_reply_target(src_addr, now_us)
+                || self.immediate_tx.len() < crate::host::MAX_IMMEDIATE_TX.saturating_sub(8))
+                && self.allow_verify_key_fail_reply(aps_originator_ieee, now_us)
+            {
+                let confirm = ConfirmKeyCommand {
+                    status: APS_STATUS_SECURITY_FAIL,
+                    key_type: verify.key_type,
+                    dst_ieee: verify.src_ieee,
+                };
+                let aps_cnt = self.shaper.alloc_aps_counter();
+                let mut aps_buf = [0u8; 16];
+                let hdr_len =
+                    ApsHeader::command(aps_cnt, false, true).try_encode_into(&mut aps_buf)?;
+                let confirm_bytes = confirm.encode();
+                aps_buf[hdr_len..hdr_len + confirm_bytes.len()].copy_from_slice(&confirm_bytes);
+                let confirm_frame = self.build_encrypted_nwk_data_spinel(
+                    src_addr,
+                    true,
+                    &aps_buf[..hdr_len + confirm_bytes.len()],
+                )?;
+                self.enqueue_failed_confirm_key_reply(src_addr, confirm_frame, now_us);
+            }
             return Ok((
                 HostEvent::TclkVerifyFailed {
                     device_ieee: verify.src_ieee,
@@ -1135,6 +1378,7 @@ impl ZigbeeHost {
             &verify,
             aps.security,
             was_relayed,
+            true,
             now_us,
         )?;
         if verified {
@@ -1215,16 +1459,25 @@ impl ZigbeeHost {
                     .iter()
                     .any(|r| r.src_short == src_addr)
             {
-                self.enqueue_pending_tclk_cmd_retry(src_addr, aps_counter, aps_bytes, None, now_us);
+                self.enqueue_pending_tclk_cmd_retry(
+                    src_addr,
+                    aps_counter,
+                    aps_bytes,
+                    None,
+                    true,
+                    now_us,
+                );
             }
-            self.enqueue_reply_spinel_with_aps_counter(
-                src_addr,
-                confirm_frame,
-                now_us,
-                Some(aps_counter),
-            );
-        } else {
-            self.enqueue_reply_spinel(src_addr, confirm_frame, now_us);
+            if let Some(confirm_frame) = confirm_frame {
+                self.enqueue_reply_spinel_with_aps_counter(
+                    src_addr,
+                    confirm_frame,
+                    now_us,
+                    Some(aps_counter),
+                );
+            }
+        } else if let Some(confirm_frame) = confirm_frame {
+            self.enqueue_failed_confirm_key_reply(src_addr, confirm_frame, now_us);
         }
         if verified {
             Ok((

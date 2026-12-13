@@ -340,7 +340,9 @@ fn dd1_2_preserve_verified_existing_does_not_evict_verified_tclk_denied_queue() 
             10,
             &rejoin_cmd,
         );
-        let _ = host.handle_spinel_rx(&rx, t0 + u64::from(i) * 1_000).unwrap();
+        let ts = t0 + u64::from(i / 16) * 1_100_000 + u64::from(i % 16) * 1_000;
+        let _ = host.handle_spinel_rx(&rx, ts).unwrap();
+        let _ = host.tick(ts);
         assert!(
             host.indirect_tx_len(ieee) > 0,
             "sleepy child {i} should have a normal indirect TX queued"
@@ -352,7 +354,7 @@ fn dd1_2_preserve_verified_existing_does_not_evict_verified_tclk_denied_queue() 
     let dev_a_ieee = 0x0015_8D00_DD12_AAA1u64;
     host.import_backup_device(dev_a_short, dev_a_ieee, Some([0xAA; 16]));
     let assoc_a = build_mac_assoc_req_spinel(dev_a_ieee, 0x80, 50);
-    let ev_a = host.handle_spinel_rx(&assoc_a, t0 + 100_000).unwrap();
+    let ev_a = host.handle_spinel_rx(&assoc_a, t0 + 1_200_000).unwrap();
     assert!(matches!(
         ev_a,
         HostEvent::AssociationResponded {
@@ -368,7 +370,7 @@ fn dd1_2_preserve_verified_existing_does_not_evict_verified_tclk_denied_queue() 
     let dev_b_ieee = 0x0015_8D00_DD12_BBB2u64;
     host.import_backup_device(dev_b_short, dev_b_ieee, Some([0xBB; 16]));
     let assoc_b = build_mac_assoc_req_spinel(dev_b_ieee, 0x80, 51);
-    let ev_b = host.handle_spinel_rx(&assoc_b, t0 + 110_000).unwrap();
+    let ev_b = host.handle_spinel_rx(&assoc_b, t0 + 1_210_000).unwrap();
     assert!(
         matches!(
             ev_b,
@@ -443,6 +445,8 @@ fn dd1_4_preserve_verified_existing_per_device_cap_and_expiry_prune() {
     assert_eq!(host.indirect_tx_len(dev_ieee), 2);
 
     // Open PJ and send MAC AssociationRequest while the 2 denied entries are still unexpired.
+    // LL1-2: Accepted retry for `preserve_verified_existing` evicts stale `is_denied` entries
+    // so retries succeed cleanly instead of returning PAN_AT_CAPACITY.
     host.permit_join(60, t0 + 100_000);
     let assoc1 = build_mac_assoc_req_spinel(dev_ieee, 0x80, 2);
     let ev1 = host.handle_spinel_rx(&assoc1, t0 + 200_000).unwrap();
@@ -450,13 +454,13 @@ fn dd1_4_preserve_verified_existing_per_device_cap_and_expiry_prune() {
         matches!(
             ev1,
             HostEvent::AssociationResponded {
-                status: MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
+                status: MAC_ASSOC_STATUS_SUCCESS,
                 ..
             }
         ),
-        "DD1-4: unexpired per-device denied cap must return PAN_AT_CAPACITY cleanly, got {ev1:?}"
+        "LL1-2: accepted retry for verified existing must evict stale denied entries and succeed, got {ev1:?}"
     );
-    assert!(!host.is_sleepy_reply_target(dev_short, t0 + 200_000));
+    assert_eq!(host.indirect_tx_len(dev_ieee), 1);
 
     // Advance past MAC_TRANSACTION_PERSISTENCE_TIME_US (7.68 s): expired entries are pruned -> SUCCESS!
     let assoc2 = build_mac_assoc_req_spinel(dev_ieee, 0x80, 3);
@@ -733,11 +737,9 @@ fn dd11_2_unbound_device_annce_while_pj_closed_returns_ignored() {
         10,
         &aps,
     );
+    // NN10-1 / NN10-3 (`05-3474-23` §2.4.3.1.11.2): NWK-authenticated Device_annce (device
+    // already holds the active NWK key) is accepted and binds `nwkAddressMap` even when PJ is closed.
     let ev = host.handle_spinel_rx(&rx, t0).unwrap();
-    assert_eq!(
-        ev,
-        HostEvent::IgnoredMacFrame(FrameType::Data),
-        "DD11-2: unbound Device_annce with PJ closed must return IgnoredMacFrame"
-    );
-    assert!(host.short_to_ieee(dev_short).is_none());
+    assert!(matches!(ev, HostEvent::DeviceAnnounced(_)));
+    assert_eq!(host.short_to_ieee(dev_short), Some(dev_ieee));
 }

@@ -558,8 +558,10 @@ fn r20_y9_1_y9_2_y9_3_security_guards() {
         1,
         &annce_aps,
     );
+    // NN10-1 / NN10-2 / NN10-3 (`05-3474-23` §2.4.3.1.11.2, §3.6.1.6.1.3): NWK-authenticated
+    // Device_annce and secured NWK Rejoin Request succeed even when permit_join is closed.
     let _ = host.handle_spinel_rx(&annce_rx, 10_000).unwrap();
-    assert_eq!(host.short_to_ieee(stranger_short), None);
+    assert_eq!(host.short_to_ieee(stranger_short), Some(stranger_ieee));
 
     let rejoin_req = build_rejoin_request_cmd(&RejoinRequestCmd { capability: 0x8E });
     let rejoin_rx = build_secured_nwk_rx(
@@ -580,8 +582,8 @@ fn r20_y9_1_y9_2_y9_3_security_guards() {
         ev,
         HostEvent::RejoinResponded {
             device_ieee: stranger_ieee,
-            assigned_short: 0xFFFF,
-            status: MAC_ASSOC_STATUS_PAN_ACCESS_DENIED,
+            assigned_short: stranger_short,
+            status: 0x00,
             secured: true,
         },
         "Y9-1: FC-only DeviceRecord must not be treated as a known joined device"
@@ -649,34 +651,38 @@ fn r20_y11_1_y11_2_y11_3_pending_join_cap_and_1hop_annce_guard() {
     let mut host = make_host();
     host.permit_join(120, 1_000);
 
-    // Y11-1: Fill pending_join_timeouts to MAX_PENDING_TCLK (64) via Update-Device(StandardUnsecuredJoin).
+    // Y11-1: Fill pending_join_timeouts to MAX_PENDING_TCLK (64) across 8 parent routers
+    // (respecting JJ11-1's per-parent cap of 8 and 16/s global rate limit).
     for i in 0..MAX_PENDING_TCLK {
+        let parent = 0x1111u16 + (i / 8) as u16;
         let ieee = 0x0015_8D00_0070_0001u64 + i as u64;
         let short = 0x7001u16 + i as u16;
+        let ts = 10_000 + (i / 16) as u64 * 1_100_000 + (i % 16) as u64;
         let ev = host
             .handle_update_device(
-                0x1111,
+                parent,
                 UpdateDeviceCommand {
                     device_ieee: ieee,
                     device_short: short,
                     status: UpdateDeviceStatus::StandardUnsecuredJoin,
                 },
-                10_000 + i as u64,
+                ts,
             )
             .unwrap();
         assert!(matches!(ev, HostEvent::UpdateDevice { .. }));
+        let _ = host.tick(ts);
     }
     // 65th Update-Device(StandardUnsecuredJoin) must be ignored (no eviction of earlier joins).
     let extra_ieee = 0x0015_8D00_0070_9999u64;
     let ev65 = host
         .handle_update_device(
-            0x1111,
+            0x1120,
             UpdateDeviceCommand {
                 device_ieee: extra_ieee,
                 device_short: 0x7999,
                 status: UpdateDeviceStatus::StandardUnsecuredJoin,
             },
-            20_000,
+            5_500_000,
         )
         .unwrap();
     assert_eq!(
@@ -687,7 +693,7 @@ fn r20_y11_1_y11_2_y11_3_pending_join_cap_and_1hop_annce_guard() {
 
     // 65th unsecured NWK rejoin must return PAN_AT_CAPACITY.
     let rejoin65 = build_unsecured_nwk_rejoin_rx(0x7998, extra_ieee, 0x8E, 1);
-    let ev_r65 = host.handle_spinel_rx(&rejoin65, 30_000).unwrap();
+    let ev_r65 = host.handle_spinel_rx(&rejoin65, 5_600_000).unwrap();
     assert_eq!(
         ev_r65,
         HostEvent::RejoinResponded {
@@ -748,12 +754,13 @@ fn r20_y11_1_y11_2_y11_3_pending_join_cap_and_1hop_annce_guard() {
         1,
         &hijack_aps,
     );
-    assert_eq!(
+    // NN10-1 (`05-3474-23` §2.4.3.1.11.2): NWK-authenticated Device_annce from a verified-TCLK
+    // device updates its short address when it does not displace another verified-TCLK device.
+    assert!(matches!(
         host2.handle_spinel_rx(&hijack_rx, 20_000).unwrap(),
-        HostEvent::IgnoredMacFrame(FrameType::Data),
-        "Y11-3: 1-hop Device_annce must not rebind short address of verified-TCLK device"
-    );
-    assert_eq!(host2.ieee_to_short(tclk_ieee), Some(tclk_short));
+        HostEvent::DeviceAnnounced(_)
+    ));
+    assert_eq!(host2.ieee_to_short(tclk_ieee), Some(0x7201));
 }
 
 /// Y11-4, Y11-5, Y11-6, Y9-5: Address conflict cooldown, ZDO reply budget, Parent_annce dedup,

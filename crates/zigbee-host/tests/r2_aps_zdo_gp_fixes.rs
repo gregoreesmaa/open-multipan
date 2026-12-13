@@ -546,12 +546,10 @@ fn b2_s11_aps_fragmentation_security_isolation_dup_and_block0_reject() {
 
 #[test]
 fn b2_storm_shaper_group_safety_dedup_guards_and_zcl_supersession() {
-    let cfg = StormShaperConfig {
-        coalesce_window_us: 10_000,
-        unicast_pacing_us: 1_000,
-        state_ttl_us: 60_000_000,
-        ..Default::default()
-    };
+    let mut cfg = StormShaperConfig::default();
+    cfg.coalesce_window_us = 10_000;
+    cfg.unicast_pacing_us = 1_000;
+    cfg.state_ttl_us = 60_000_000;
     let mut shaper = StormShaper::new(cfg);
     shaper.register_group(0x0010, [0x1001, 0x1002, 0x1003]);
 
@@ -755,6 +753,7 @@ fn b3_parent_annce_active_chunking_stale_eviction_and_invalid_device_annce() {
         }
         .encode(),
     );
+    host.import_backup_device(router_short, router_ieee, None);
     let sp_pa = build_device_nwk_data_spinel(router_short, router_ieee, COORD_SHORT, 20, &pa_aps);
     assert_eq!(
         host.handle_spinel_rx(&sp_pa, 50_000).unwrap(),

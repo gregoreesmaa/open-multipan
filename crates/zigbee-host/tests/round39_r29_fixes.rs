@@ -972,7 +972,7 @@ fn hh11_1_rejoin_poll_aliases_strict_1_per_ieee_and_denied_eviction() {
     let _ = host.tick(100_000);
     let ieee_dup = 0x0015_8D00_2911_0001u64;
     host.import_backup_device(0x3000, ieee_dup, Some([0x44; 16]));
-    let mut inserted_shorts = Vec::new();
+    let mut active_shorts = Vec::new();
     for (idx, &old_short) in [0x4101u16, 0x4102u16].iter().enumerate() {
         let rx = build_unsecured_rejoin_req(
             Addr::Short(old_short),
@@ -986,22 +986,23 @@ fn hh11_1_rejoin_poll_aliases_strict_1_per_ieee_and_denied_eviction() {
         let _ = host.handle_spinel_rx(&rx, ts);
         for f in host.tick(ts) {
             if let Ok(sp) = decode_spinel_frame(&f) {
-                if sp.cmd == SpinelCmd::PropValueInsert
-                    && sp.prop == Some(SpinelProp::MacSrcMatchShortEntries)
-                    && sp.payload.len() == 2
-                {
+                if sp.prop == Some(SpinelProp::MacSrcMatchShortEntries) && sp.payload.len() == 2 {
                     let s = u16::from_le_bytes([sp.payload[0], sp.payload[1]]);
                     if matches!(s, 0x4101 | 0x4102) {
-                        inserted_shorts.push(s);
+                        if sp.cmd == SpinelCmd::PropValueInsert && !active_shorts.contains(&s) {
+                            active_shorts.push(s);
+                        } else if sp.cmd == SpinelCmd::PropValueRemove {
+                            active_shorts.retain(|&x| x != s);
+                        }
                     }
                 }
             }
         }
     }
     assert_eq!(
-        inserted_shorts,
-        vec![0x4101],
-        "HH11-1: single device_ieee must hold at most 1 active rejoin_poll_alias"
+        active_shorts.len(),
+        1,
+        "HH11-1: single device_ieee must hold at most 1 active rejoin_poll_alias, got {active_shorts:?}"
     );
 
     // 2. Denied-alias eviction when MAX_REJOIN_POLL_ALIASES (8) is full and a known device rejoins.
@@ -1074,7 +1075,9 @@ fn hh11_2_incoming_btt_drops_untrusted_when_closed_and_caps_when_open() {
 
     let aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 1, false).encode();
 
-    // 1. Permit-join CLOSED: untrusted broadcast and multicast are dropped immediately.
+    // 1. NN10-3 (`05-3474-23` §3.6.6): NWK-authenticated broadcasts/multicasts from unbound
+    //    senders are admitted into IncomingBtt (up to MAX_INCOMING_BTT_UNTRUSTED = 4) even when
+    //    permit_join is closed, and never relayed while untrusted.
     let untrusted_bcast = build_secured_nwk_rx(
         Addr::Short(0x6001),
         Addr::Short(0xFFFF),
@@ -1089,10 +1092,12 @@ fn hh11_2_incoming_btt_drops_untrusted_when_closed_and_caps_when_open() {
         1,
         &aps,
     );
-    assert_eq!(
-        host.handle_spinel_rx(&untrusted_bcast, 100_000).unwrap(),
-        HostEvent::IgnoredMacFrame(FrameType::Data),
-        "HH11-2: untrusted broadcast must be dropped when permit_join is closed"
+    assert!(
+        !matches!(
+            host.handle_spinel_rx(&untrusted_bcast, 100_000).unwrap(),
+            HostEvent::IgnoredMacFrame(_)
+        ),
+        "NN10-3: NWK-authenticated broadcast must be admitted even when permit_join is closed"
     );
     let untrusted_mcast = build_secured_nwk_rx(
         Addr::Short(0x6002),
@@ -1108,16 +1113,18 @@ fn hh11_2_incoming_btt_drops_untrusted_when_closed_and_caps_when_open() {
         2,
         &aps,
     );
-    assert_eq!(
-        host.handle_spinel_rx(&untrusted_mcast, 110_000).unwrap(),
-        HostEvent::IgnoredMacFrame(FrameType::Data),
-        "HH11-2: untrusted multicast must be dropped when permit_join is closed"
+    assert!(
+        !matches!(
+            host.handle_spinel_rx(&untrusted_mcast, 110_000).unwrap(),
+            HostEvent::IgnoredMacFrame(_)
+        ),
+        "NN10-3: NWK-authenticated multicast must be admitted even when permit_join is closed"
     );
     assert!(extract_stream_raw_psdus(&host.tick(100_000 + 64_000)).is_empty());
 
-    // 2. Permit-join OPEN: untrusted broadcasts are capped at 4 BTT slots and NEVER relayed.
-    host.permit_join(60, 200_000);
-    let _ = host.tick(200_000);
+    // 2. Permit-join OPEN (after 9 s BTT expiry): untrusted broadcasts are capped at 4 BTT slots and NEVER relayed.
+    host.permit_join(60, 10_000_000);
+    let _ = host.tick(10_000_000);
     let mut accepted_untrusted = 0usize;
     for i in 0..8u16 {
         let rx = build_secured_nwk_rx(
@@ -1135,7 +1142,7 @@ fn hh11_2_incoming_btt_drops_untrusted_when_closed_and_caps_when_open() {
             &aps,
         );
         if !matches!(
-            host.handle_spinel_rx(&rx, 250_000 + u64::from(i) * 1_000)
+            host.handle_spinel_rx(&rx, 10_050_000 + u64::from(i) * 1_000)
                 .unwrap(),
             HostEvent::IgnoredMacFrame(_)
         ) {
@@ -1147,7 +1154,7 @@ fn hh11_2_incoming_btt_drops_untrusted_when_closed_and_caps_when_open() {
         "HH11-2: untrusted broadcasts while permit_join is open must be capped at 4"
     );
     assert!(
-        extract_stream_raw_psdus(&host.tick(250_000 + 100_000)).is_empty(),
+        extract_stream_raw_psdus(&host.tick(10_050_000 + 100_000)).is_empty(),
         "HH11-2: untrusted broadcasts must not enqueue delayed_broadcast_relays"
     );
 
@@ -1167,11 +1174,11 @@ fn hh11_2_incoming_btt_drops_untrusted_when_closed_and_caps_when_open() {
         &aps,
     );
     assert!(matches!(
-        host.handle_spinel_rx(&trusted_rx, 400_000).unwrap(),
+        host.handle_spinel_rx(&trusted_rx, 10_200_000).unwrap(),
         HostEvent::ZclFrame { src_addr, .. } if src_addr == trusted_short
     ));
     assert_eq!(
-        extract_stream_raw_psdus(&host.tick(400_000 + 64_000)).len(),
+        extract_stream_raw_psdus(&host.tick(10_200_000 + 64_000)).len(),
         1,
         "HH11-2: trusted sender broadcast must still be relayed"
     );

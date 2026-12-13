@@ -38,7 +38,6 @@ pub(in crate::host) const MAX_INCOMING_BTT_UNTRUSTED: usize = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IncomingBttEntry {
     src_addr: u16,
-    auth_src_ieee: u64,
     seq_num: u8,
     inserted_at_us: u64,
     trusted: bool,
@@ -65,7 +64,7 @@ impl IncomingBtt {
     pub(in crate::host) fn record(
         &mut self,
         src_addr: u16,
-        auth_src_ieee: u64,
+        _auth_src_ieee: u64,
         seq_num: u8,
         trusted: bool,
         now_us: u64,
@@ -79,18 +78,29 @@ impl IncomingBtt {
         {
             return false;
         }
+        // NN4-1 (`05-3474-23` §3.6.6 Table 3-81): Cap per-originator `src_addr` (NOT per
+        // 1-hop relayer `auth_src_ieee`, which caused a single mesh router relaying broadcasts
+        // from >6 distinct originators to drop legitimate multi-hop broadcasts).
         let src_count = self
             .entries
             .iter()
             .filter(|e| e.src_addr == src_addr)
             .count();
-        let ieee_count = self
-            .entries
-            .iter()
-            .filter(|e| e.auth_src_ieee == auth_src_ieee)
-            .count();
-        if src_count >= MAX_INCOMING_BTT_PER_SRC || ieee_count >= MAX_INCOMING_BTT_PER_SRC {
-            return false;
+        if src_count >= MAX_INCOMING_BTT_PER_SRC {
+            if !trusted {
+                return false;
+            }
+            let Some(idx) = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.trusted && e.src_addr == src_addr)
+                .min_by_key(|(_, e)| e.inserted_at_us)
+                .map(|(idx, _)| idx)
+            else {
+                return false;
+            };
+            self.entries.remove(idx);
         }
         if !trusted {
             let untrusted_count = self.entries.iter().filter(|e| !e.trusted).count();
@@ -115,7 +125,6 @@ impl IncomingBtt {
         }
         self.entries.push(IncomingBttEntry {
             src_addr,
-            auth_src_ieee,
             seq_num,
             inserted_at_us: now_us,
             trusted,
@@ -351,7 +360,6 @@ impl ZigbeeHost {
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::host) fn build_broadcast_parts_spinel_into(
         &mut self,
         dst_addr: u16,

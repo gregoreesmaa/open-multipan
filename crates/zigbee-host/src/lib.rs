@@ -185,7 +185,7 @@ pub use green_power::{
     GP_NWK_FCF_PROTO_VER_MASK, GP_REPLAY_CAP, PROFILE_GP,
 };
 pub use host::{
-    HostError, HostEvent, LocalEndpointDesc, RxApsMeta, ZigbeeHost, ZigbeeHostConfig,
+    HostError, HostEvent, LocalEndpointDesc, RxApsMeta, SpinelTxMeta, ZigbeeHost, ZigbeeHostConfig,
     BEACON_COOLDOWN_CLOSED_US, BEACON_COOLDOWN_OPEN_US, LINK_STATUS_JITTER_US,
     MAC_ASSOC_STATUS_PAN_ACCESS_DENIED, MAC_ASSOC_STATUS_PAN_AT_CAPACITY, MAC_ASSOC_STATUS_SUCCESS,
     MAC_CMD_ASSOCIATION_REQUEST, MAC_CMD_ASSOCIATION_RESPONSE, MAC_CMD_COORDINATOR_REALIGNMENT,
@@ -2842,6 +2842,7 @@ mod tests {
     fn zdo_coordinator_server_auto_responses_node_desc_active_ep_match_desc() {
         let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
         let mut host = ZigbeeHost::new(cfg);
+        host.import_backup_device(0x5555, DEVICE_IEEE, None);
 
         // 1. Node_Desc_req (0x0002) -> auto-replied with Node_Desc_rsp (0x8002, Z3.0 rev 22).
         let mut nd_aps =
@@ -5064,21 +5065,21 @@ mod tests {
             &valid_aps,
         );
         assert_eq!(
-            host.handle_spinel_rx(&retry_frame, 4_000).unwrap(),
+            host.handle_spinel_rx(&retry_frame, 600_000).unwrap(),
             HostEvent::TclkRequested {
                 src_addr: dev_short,
                 device_ieee: dev_ieee,
             }
         );
-        let retry_tx = host.tick(4_000);
+        let retry_tx = host.tick(600_000);
         assert_eq!(
             retry_tx.len(),
             2,
             "cached-FC Request-Key retry must emit APS ACK and re-send Transport-Key(TCLK)"
         );
         // Drain bounded S12-1 Transport-Key(TCLK) APS retries before step 4b.
-        let _ = host.tick(4_000 + 800_000);
-        let _ = host.tick(4_000 + 1_600_000);
+        let _ = host.tick(600_000 + 800_000);
+        let _ = host.tick(600_000 + 1_600_000);
         // 4b. True replay after dup TTL expires (same aps_fc=20) -> Err(ReplayDetected) and NO APS ACK.
         let replayed_frame = wrap_device_spinel_data(
             pan_id,
@@ -5090,7 +5091,7 @@ mod tests {
             &valid_aps,
         );
         assert_eq!(
-            host.handle_spinel_rx(&replayed_frame, 4_000 + APS_DUP_TTL_US + 1),
+            host.handle_spinel_rx(&replayed_frame, 600_000 + APS_DUP_TTL_US + 1),
             Err(HostError::ApsZcl(ApsZclError::ReplayDetected))
         );
         assert!(
@@ -6844,7 +6845,7 @@ mod tests {
         // 3. Device is factory-reset and rejoins via StandardUnsecuredJoin while permit_join is open.
         // Its stale unique device_link_key must be cleared so it can run TCLK Request-Key under
         // ZIGBEE_ALLIANCE_09_KEY instead of being permanently locked out.
-        host.permit_join(60, 5_000);
+        host.permit_join(60, 1_500_000);
         host.handle_update_device(
             0x2222,
             UpdateDeviceCommand {
@@ -6852,7 +6853,7 @@ mod tests {
                 device_short: 0x3334,
                 status: UpdateDeviceStatus::StandardUnsecuredJoin,
             },
-            5_100,
+            1_500_100,
         )
         .unwrap();
 
@@ -6868,7 +6869,7 @@ mod tests {
             &req_aps_after_reset,
         );
         assert_eq!(
-            host.handle_spinel_rx(&req_rx_after_reset, 5_200).unwrap(),
+            host.handle_spinel_rx(&req_rx_after_reset, 1_500_200).unwrap(),
             HostEvent::TclkRequested {
                 src_addr: 0x3334,
                 device_ieee: dev_ieee,
@@ -8940,6 +8941,8 @@ mod tests {
         );
         let event = host.handle_spinel_rx(&rx, 1_000).unwrap();
         assert_eq!(event, HostEvent::IgnoredMacFrame(FrameType::Data));
+        // NN3-1 (`05-3474-23` §4.4.1.2 Steps 4 & 9): Under a custom/unique link key, once CCM*
+        // succeeds, `incoming_aps_fc` MUST remain advanced even when dispatch returns IgnoredMacFrame.
         assert!(host
             .export_incoming_aps_frame_counters()
             .contains(&(DEVICE_IEEE, 10)));
@@ -10326,6 +10329,7 @@ mod tests {
             });
         }
         let _ = host.tick(2_000);
+        host.import_backup_device(requester_short, requester_ieee, None);
 
         let mut send_zdo = |cluster: u16, aps_cnt: u8, nwk_fc: u32, payload: &[u8]| -> Vec<u8> {
             let mut zdo_aps =
@@ -11091,10 +11095,11 @@ mod tests {
         assert_eq!(host.tick(3_000_000).len(), 1); // retry #2 -> fails over to backup 0x2001!
         assert_eq!(host.source_routes().get_relays(0x5100), Some(&[0x2001][..]));
 
-        // 3. Bounded 64-entry ApsDupTable caps memory on overflow
+        // 3. Bounded 64-entry ApsDupTable caps memory on overflow (with LL7-3 per-src cap = 8)
         let mut dup = ApsDupTable::new(APS_DUP_TTL_US);
         for i in 0..80u8 {
-            assert!(!dup.check_and_insert(0x6000, i, 1_000 + u64::from(i)));
+            let src = 0x6000 + u16::from(i / 8);
+            assert!(!dup.check_and_insert(src, i, 1_000 + u64::from(i)));
         }
         assert_eq!(dup.len(), crate::aps_zcl::APS_DUP_CAP);
     }
@@ -12110,6 +12115,7 @@ mod tests {
         assert_eq!(host.local_endpoints().len(), 2);
         assert_eq!(host.local_endpoints()[0].endpoint, 11);
         assert_eq!(host.local_endpoints()[1].endpoint, 242);
+        host.import_backup_device(0x3333, DEVICE_IEEE, None);
 
         // 1. Active_EP_req returns [11, 242]
         let mut aep_aps =
@@ -13181,6 +13187,7 @@ mod tests {
 
         let req_short = 0x1234u16;
         let req_ieee = 0x0015_8D00_9988_7766u64;
+        host.import_backup_device(req_short, req_ieee, None);
         let mut zdo_aps =
             ApsHeader::zdo(ApsDeliveryMode::Unicast, ZDO_SIMPLE_DESC_REQ, 7, false).encode();
         zdo_aps.extend_from_slice(&build_simple_desc_req(0x55, COORDINATOR_SHORT_ADDR, 2));
@@ -14099,6 +14106,7 @@ mod tests {
         let src_short = 0x2222u16;
         let src_ieee = 0x0015_8D00_4402_0001u64;
         let third_party_dst = 0x5555u16;
+        host.import_backup_device(src_short, src_ieee, None);
 
         let aps_data = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 7, true).encode();
         let nwk_hdr = NwkHeader {
@@ -14660,6 +14668,7 @@ mod tests {
         });
 
         // 1. ZDO Match_Desc_req with wildcard profile_id=0xFFFF and nwk_addr=0xFFFF matches ep 1!
+        host.import_backup_device(req_short, req_ieee, None);
         let mut match_aps =
             ApsHeader::zdo(ApsDeliveryMode::Broadcast, ZDO_MATCH_DESC_REQ, 1, false).encode();
         // tsn=0x22, nwk_addr=0xFFFF, profile=0xFFFF, num_in=1 (0x0000), num_out=0
@@ -16972,6 +16981,7 @@ mod tests {
         let src_ieee = 0x0015_8D00_8004_0001u64;
         let dst_short = 0x4109u16;
         let dst_ieee = 0x0015_8D00_8004_0009u64;
+        host.import_backup_device(src_short, src_ieee, None);
 
         // Install source route for dst_short via [0x2101, 0x2102].
         let _ = dst_ieee;
@@ -17350,6 +17360,7 @@ mod tests {
 
         // 1. Source route with relay_index == 0 and non-empty relays -> forward directly to dst_addr
         //    with source_route stripped.
+        host.import_backup_device(0x2001, 0x0015_8D00_0900_0001, None);
         let rx1 = build_rx(
             0x2001,
             0x3001,
@@ -18330,7 +18341,7 @@ mod tests {
                 device_short: child_short,
                 status: UpdateDeviceStatus::StandardUnsecuredJoin,
             },
-            4_000,
+            1_500_000,
         )
         .unwrap();
         assert_eq!(
@@ -18965,6 +18976,7 @@ mod tests {
         };
 
         // 1. NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE triggers MTORR even when a backup route exists.
+        host.import_backup_device(router_short, router_ieee, None);
         let ns_mtorr = build_network_status_cmd(&NetworkStatusCmd {
             status_code: NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE,
             target_addr: Some(dst),
@@ -20157,6 +20169,7 @@ mod tests {
     #[test]
     fn r1_a2_5_mgmt_lqi_unknown_ieee_encodes_u64_max() {
         let mut host = ZigbeeHost::new(ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15));
+        host.import_backup_device(0x4444, DEVICE_IEEE, None);
         host.neighbors_mut().upsert(NeighborEntry {
             short_addr: 0x5555,
             ext_addr: None,

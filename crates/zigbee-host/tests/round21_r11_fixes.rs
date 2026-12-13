@@ -635,10 +635,8 @@ fn k6_1_and_k6_2_assoc_dev_and_mgmt_lqi_pagination_strictly_ascending() {
     let num_assoc = body[12] as usize;
     assert_eq!(num_assoc, 5);
     let assoc_addrs: Vec<u16> = body[14..14 + num_assoc * 2]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     assert_eq!(
         assoc_addrs,

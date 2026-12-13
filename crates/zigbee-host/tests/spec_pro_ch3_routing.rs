@@ -165,6 +165,7 @@ fn network_status_handles_link_failure_legacy_link_failure_and_address_conflict(
     );
 
     // 1a. LINK_FAILURE (0x02) per §3.4.3 Table 3-56 (PDF p. 300): promotes backup route [0x2002].
+    host.import_backup_device(reporter_short, reporter_ieee, None);
     let lf = build_network_status_cmd(&NetworkStatusCmd {
         status_code: NWK_STATUS_LINK_FAILURE,
         target_addr: Some(target_a),
@@ -370,6 +371,7 @@ fn forwarding_failure_emits_source_route_failure_or_link_failure() {
         TEST_CHANNEL,
     ));
     let src_ieee = 0x0015_8D00_DD01_0001u64;
+    host.import_backup_device(0x2001, src_ieee, None);
 
     // 1. Source-routed frame with invalid/unroutable next hop (0xFFFF) -> 0x0B SOURCE_ROUTE_FAILURE.
     let sr_rx = build_secured_nwk_spinel(
@@ -556,9 +558,12 @@ fn incoming_route_reply_is_parsed_and_handled() {
     );
 
     // 2. Valid Route Reply for coordinator-originated discovery caches the source route to responder.
+    // NN4-3 (`05-3474-23` §3.6.4.5.2): Originate matching coordinator Route Request first.
+    assert!(host.enqueue_route_request(responder_short, 0, 30));
+    let _ = host.tick(15_000);
     let rrep = build_route_reply_cmd(&RouteReplyCmd {
         options: 0,
-        route_req_id: 7,
+        route_req_id: 1,
         originator_addr: COORD_SHORT,
         responder_addr: responder_short,
         path_cost: 2,

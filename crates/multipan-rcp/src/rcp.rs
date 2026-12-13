@@ -3341,6 +3341,9 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         let tid = frame.header.tid;
 
         match frame.cmd {
+            SpinelCmd::Noop => self
+                .reply_status(iid, tid, SPINEL_STATUS_OK)
+                .map(|p| SpinelDispatchOutcome::Immediate(Some(p))),
             SpinelCmd::SoftResetIid => {
                 if !frame.payload.is_empty() && frame.payload[0] != iid as u8 {
                     return self

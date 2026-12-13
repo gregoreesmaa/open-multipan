@@ -319,10 +319,8 @@ fn decode_tx_nwk(spinel_frame: &[u8]) -> Option<(NwkHeader, Vec<u8>)> {
 /// `pending_groupcasts` (and must respect `min_cancel_pg_seq` in the `max_broadcast_queue` precheck).
 #[test]
 fn l4_1_post_barrier_coalesced_groupcast_preserves_pre_barrier_pending_groupcast() {
-    let cfg = StormShaperConfig {
-        max_broadcast_queue: 2,
-        ..Default::default()
-    };
+    let mut cfg = StormShaperConfig::default();
+    cfg.max_broadcast_queue = 2;
     let mut shaper = StormShaper::new(cfg);
 
     let group_id = 0x0010u16;

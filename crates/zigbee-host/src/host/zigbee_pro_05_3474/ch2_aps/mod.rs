@@ -207,8 +207,31 @@ impl ZigbeeHost {
                 }
             }
         }
+        let pending_tc_rejoin_ieee = {
+            let short_has_verified_tclk = self.short_to_ieee.get(&src_addr).is_some_and(|ieee| {
+                self.devices
+                    .get(ieee)
+                    .and_then(|r| r.link_key)
+                    .is_some()
+            });
+            if !short_has_verified_tclk {
+                self.pending_tc_rejoin_fc_reset
+                    .iter()
+                    .find(|(_, entry)| {
+                        entry
+                            .tc_rejoin_new_short
+                            .is_some_and(|(new_short, _)| new_short == src_addr)
+                            && now_us.saturating_sub(entry.ts_us)
+                                <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
+                    })
+                    .map(|(&ieee, _)| ieee)
+            } else {
+                None
+            }
+        };
         let aps_originator_ieee = pending_cmd_joiner_ieee
             .or(nwk_header.src_ieee)
+            .or(pending_tc_rejoin_ieee)
             .or_else(|| self.short_to_ieee.get(&src_addr).copied())
             .or(aps_aux_source_ieee)
             .or_else(|| {
@@ -305,10 +328,19 @@ impl ZigbeeHost {
         } else {
             None
         };
-        if self
-            .aps_dup_table
-            .check_and_insert(src_addr, aps.aps_counter, now_us)
-        {
+        let allow_dup_insert = self.current_rx_mac_src_ok
+            && (self.is_permit_join_open(now_us)
+                || self.short_to_ieee.contains_key(&src_addr)
+                || (mac_src == Addr::Short(src_addr)
+                    && self.ieee_to_short(auth_src_ieee).is_none_or(|s| s == src_addr)));
+        let is_dup = if allow_dup_insert {
+            self.aps_dup_table
+                .check_and_insert_with_security(src_addr, aps.aps_counter, false, now_us)
+        } else {
+            self.aps_dup_table
+                .contains_with_security(src_addr, aps.aps_counter, false, now_us)
+        };
+        if is_dup {
             if nwk_header.dst_addr < 0xFFF8 {
                 self.maybe_enqueue_aps_ack_with_direct_pjt(
                     src_addr,
@@ -392,6 +424,34 @@ impl ZigbeeHost {
         )
     }
 
+    /// Enqueue an APS unicast frame with explicit `ack_request`, `skip_routing`
+    /// (`AF_SKIP_ROUTING = 0x80`), and NWK `radius` options (`LL9-2` / `LL10-1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_unicast_with_skip_routing(
+        &mut self,
+        dst_addr: u16,
+        dst_ep: u8,
+        src_ep: u8,
+        cluster_id: u16,
+        profile_id: u16,
+        ack_request: bool,
+        skip_routing: bool,
+        radius: u8,
+        payload: Vec<u8>,
+    ) -> Option<u8> {
+        self.shaper.enqueue_unicast_with_skip_routing(
+            dst_addr,
+            dst_ep,
+            src_ep,
+            cluster_id,
+            profile_id,
+            ack_request,
+            skip_routing,
+            radius,
+            payload,
+        )
+    }
+
     /// Enqueue an arbitrary ZCL unicast command through the paced unicast queue.
     pub fn command_unicast_zcl(
         &mut self,
@@ -449,10 +509,12 @@ impl ZigbeeHost {
                             } else {
                                 eh.block_number.unwrap_or(0)
                             };
-                            if self
-                                .aps_dup_table
-                                .contains(src_addr, aps.aps_counter, now_us)
-                            {
+                            if self.aps_dup_table.contains_with_security(
+                                src_addr,
+                                aps.aps_counter,
+                                true,
+                                now_us,
+                            ) {
                                 self.enqueue_aps_frag_ack(src_addr, aps, ack_blk, 0xFF, now_us);
                                 return Ok((
                                     HostEvent::DuplicateApsFrame {
@@ -494,10 +556,12 @@ impl ZigbeeHost {
                         }
                     }
                 }
-                if self
-                    .aps_dup_table
-                    .contains(src_addr, aps.aps_counter, now_us)
-                {
+                if self.aps_dup_table.contains_with_security(
+                    src_addr,
+                    aps.aps_counter,
+                    true,
+                    now_us,
+                ) {
                     if nwk_header.dst_addr < 0xFFF8 {
                         self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
                     }
@@ -512,9 +576,13 @@ impl ZigbeeHost {
             }
             return Err(HostError::ApsZcl(ApsZclError::ReplayDetected));
         }
+        let strictly_increased_aps_fc = rec.has_aps_fc() && aps_fc > rec.incoming_aps_fc;
         rec.incoming_aps_fc = aps_fc;
         rec.flags |= DEV_FLAG_HAS_APS_FC;
         self.rx_fc_dirty = true;
+        if self.device_custom_link_key_ref(aps_originator_ieee).is_some() {
+            self.promote_pending_tc_rejoin_new_short(aps_originator_ieee, src_addr, now_us);
+        }
         if aps.extended_header
             && matches!(aps.ext_hdr, Some(eh) if eh.fragmentation == 0x01 || eh.fragmentation == 0x02)
         {
@@ -532,10 +600,16 @@ impl ZigbeeHost {
                 raw_zcl_only,
             );
         }
-        if self
-            .aps_dup_table
-            .check_and_insert(src_addr, aps.aps_counter, now_us)
-        {
+        let is_aps_dup = self.aps_dup_table.check_and_insert_with_security(
+            src_addr,
+            aps.aps_counter,
+            true,
+            now_us,
+        );
+        // LL2-1: For APS-secured frames authenticated under a unique link key with strictly
+        // increasing `aps_fc > prev_incoming_aps_fc`, do NOT suppress via `aps_dup_table`
+        // (APS retries preserve identical `aps_fc` per 05-3474-23 §2.2.8.4.2).
+        if !strictly_increased_aps_fc && is_aps_dup {
             if nwk_header.dst_addr < 0xFFF8 {
                 self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
             }
@@ -581,6 +655,7 @@ impl ZigbeeHost {
         RxApsMeta {
             dst_endpoint: aps.dst_endpoint.unwrap_or(1),
             group_id: aps.group_id.unwrap_or(0x0000),
+            was_groupcast: aps.delivery_mode == ApsDeliveryMode::Group,
             was_broadcast: nwk_header.dst_addr >= 0xFFF8
                 || aps.delivery_mode == ApsDeliveryMode::Broadcast,
             aps_counter: aps.aps_counter,
@@ -984,10 +1059,12 @@ impl ZigbeeHost {
         }
 
         // Reject duplicates of already-completed fragmented transactions (§2.2.8.4.5.4 p. 105).
-        if self
-            .aps_dup_table
-            .contains(src_addr, aps.aps_counter, now_us)
-        {
+        if self.aps_dup_table.contains_with_security(
+            src_addr,
+            aps.aps_counter,
+            aps.security,
+            now_us,
+        ) {
             let ack_blk = if eh.fragmentation == 0x01 {
                 0
             } else {
@@ -1003,6 +1080,12 @@ impl ZigbeeHost {
             ));
         }
 
+        let allow_dup_insert = self.current_rx_mac_src_ok
+            && (self.is_permit_join_open(now_us)
+                || self.short_to_ieee.contains_key(&src_addr)
+                || (mac_src == Addr::Short(src_addr)
+                    && self.ieee_to_short(auth_src_ieee).is_none_or(|s| s == src_addr)));
+
         if eh.fragmentation == 0x01 {
             // First fragment: block_number carries total_blocks (1..=APS_FRAG_MAX_BLOCKS).
             let total_blocks = blk_field;
@@ -1015,8 +1098,14 @@ impl ZigbeeHost {
             if total_blocks == 1 {
                 // Fast path: single-block fragmented payload needs no reassembly slot or copy.
                 self.enqueue_aps_frag_ack(src_addr, aps, 0, 0xFF, now_us);
-                self.aps_dup_table
-                    .check_and_insert(src_addr, aps.aps_counter, now_us);
+                if aps.security || allow_dup_insert {
+                    self.aps_dup_table.check_and_insert_with_security(
+                        src_addr,
+                        aps.aps_counter,
+                        aps.security,
+                        now_us,
+                    );
+                }
                 return self.dispatch_aps_data_payload(
                     nwk_header,
                     mac_src,
@@ -1177,8 +1266,14 @@ impl ZigbeeHost {
             reassembled[..total_len]
                 .copy_from_slice(&self.aps_frag_slots[slot_idx].buf[..total_len]);
             self.aps_frag_slots[slot_idx].clear();
-            self.aps_dup_table
-                .check_and_insert(src_addr, aps.aps_counter, now_us);
+            if aps.security || allow_dup_insert {
+                self.aps_dup_table.check_and_insert_with_security(
+                    src_addr,
+                    aps.aps_counter,
+                    aps.security,
+                    now_us,
+                );
+            }
             return self.dispatch_aps_data_payload(
                 nwk_header,
                 mac_src,
@@ -1277,12 +1372,18 @@ impl ZigbeeHost {
     /// relay subframe (`2 + 2 * relays.len()` if routed), NWK AuxSec (6 B or 14 B), NWK MIC-32
     /// (4 B), and APS unicast header (8 B).
     pub fn max_unicast_payload_len(&self, dst_addr: u16) -> usize {
+        self.max_unicast_payload_len_with_options(dst_addr, false)
+    }
+
+    /// Variant of [`Self::max_unicast_payload_len`] that accounts for `skip_routing`
+    /// (`AF_SKIP_ROUTING = 0x80`), which suppresses any cached source-route relay subframe.
+    pub fn max_unicast_payload_len_with_options(&self, dst_addr: u16, skip_routing: bool) -> usize {
         const MAC_AND_FCS_LEN: usize = 11;
         const NWK_BASE_LEN: usize = 8;
         const NWK_MIC_LEN: usize = 4;
         const APS_UNICAST_HDR_LEN: usize = 8;
 
-        let sr_relays = if self.should_skip_source_route(dst_addr) {
+        let sr_relays = if skip_routing || self.should_skip_source_route(dst_addr) {
             None
         } else {
             self.source_routes.get_relays(dst_addr)
@@ -1307,7 +1408,7 @@ impl ZigbeeHost {
         out: &mut [u8],
     ) -> Result<usize, HostError> {
         let mut payload_buf = [0u8; MAX_PSDU_LEN];
-        let (dst_ep, src_ep, cluster_id, profile_id, ack_request, radius, payload_len) = {
+        let (dst_ep, src_ep, cluster_id, profile_id, ack_request, skip_routing, radius, payload_len) = {
             let Some(tx) = self.shaper.get_in_flight(dst_addr, aps_counter) else {
                 return Err(HostError::Frame(FrameError::TooShort));
             };
@@ -1322,6 +1423,7 @@ impl ZigbeeHost {
                 tx.cluster_id,
                 tx.profile_id,
                 tx.ack_request,
+                tx.skip_routing,
                 tx.radius,
                 len,
             )
@@ -1334,6 +1436,7 @@ impl ZigbeeHost {
             profile_id,
             aps_counter,
             ack_request,
+            skip_routing,
             radius,
             &payload_buf[..payload_len],
             out,
@@ -1354,6 +1457,7 @@ impl ZigbeeHost {
             tx.profile_id,
             tx.aps_counter,
             tx.ack_request,
+            tx.skip_routing,
             tx.radius,
             tx.payload.as_slice(),
             out,
@@ -1371,6 +1475,7 @@ impl ZigbeeHost {
         profile_id: u16,
         aps_counter: u8,
         ack_request: bool,
+        skip_routing: bool,
         radius: u8,
         payload: &[u8],
         out: &mut [u8],
@@ -1389,7 +1494,7 @@ impl ZigbeeHost {
             .checked_add(1)
             .ok_or(NwkError::FrameCounterExhausted)?;
 
-        let sr_relays = if self.should_skip_source_route(dst_addr) {
+        let sr_relays = if skip_routing || self.should_skip_source_route(dst_addr) {
             None
         } else {
             self.source_routes.get_relays(dst_addr)
@@ -1397,6 +1502,8 @@ impl ZigbeeHost {
         let mut nwk_fcf = NwkFrameControl::data_secured();
         if sr_relays.is_some() {
             nwk_fcf.source_route = true;
+            nwk_fcf.discover_route = NwkDiscoverRoute::Suppress;
+        } else if skip_routing {
             nwk_fcf.discover_route = NwkDiscoverRoute::Suppress;
         }
 

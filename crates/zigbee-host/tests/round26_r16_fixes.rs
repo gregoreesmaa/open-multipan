@@ -172,11 +172,9 @@ fn make_groupcast_off_tx(group_id: u16, aps_counter: u8, tsn: u8) -> BroadcastTx
 
 #[test]
 fn r16_p4_1_explicit_groupcast_off_prunes_member_coalescer_and_unicasts() {
-    let cfg = StormShaperConfig {
-        coalesce_window_us: 100_000,
-        unicast_pacing_us: 10_000,
-        ..Default::default()
-    };
+    let mut cfg = StormShaperConfig::default();
+    cfg.coalesce_window_us = 100_000;
+    cfg.unicast_pacing_us = 10_000;
     let mut shaper = StormShaper::new(cfg);
     shaper.register_group(0x0010, [0x1001, 0x1002]);
 
@@ -263,11 +261,9 @@ fn r16_p4_1_explicit_groupcast_off_prunes_member_coalescer_and_unicasts() {
 
 #[test]
 fn r16_p4_2_light_coalescer_cancellation_respects_per_endpoint_barriers() {
-    let cfg = StormShaperConfig {
-        unicast_pacing_us: 10_000,
-        coalesce_window_us: 100_000,
-        ..Default::default()
-    };
+    let mut cfg = StormShaperConfig::default();
+    cfg.unicast_pacing_us = 10_000;
+    cfg.coalesce_window_us = 100_000;
     let mut shaper = StormShaper::new(cfg);
 
     let act_on = build_zcl_on_off(1, OnOffCmd::On);
@@ -317,10 +313,8 @@ fn r16_p4_2_light_coalescer_cancellation_respects_per_endpoint_barriers() {
     // Part B: Cross-cluster barrier: [act_level, toggle_on_off] -> enqueue_light_on_off(Off)
     // MUST preserve pre-barrier act_level (and when queue is full, has_slot must return false
     // instead of falsely claiming a slot from pre-barrier act_level).
-    let small_cfg = StormShaperConfig {
-        max_unicast_queue: 2,
-        ..Default::default()
-    };
+    let mut small_cfg = StormShaperConfig::default();
+    small_cfg.max_unicast_queue = 2;
     let mut small = StormShaper::new(small_cfg);
     assert!(small.enqueue_unicast(0x2002, 1, 1, CLUSTER_LEVEL_CONTROL, PROFILE_HA, act_level));
     assert!(small.enqueue_unicast(0x2002, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, toggle_on_off));
@@ -349,10 +343,10 @@ fn r16_p6_1_parent_annce_rsp_splits_under_12_hop_source_route() {
 
     // Register 7 active direct End Device children with keepalives received (via MAC Data Request).
     let mut child_ieees = [0u64; 7];
-    for (i, slot) in child_ieees.iter_mut().enumerate() {
+    for i in 0..7usize {
         let s = 0x4001u16 + i as u16;
         let ieee = 0x0015_8D00_4000_0001u64 + i as u64;
-        *slot = ieee;
+        child_ieees[i] = ieee;
         host.import_backup_device(s, ieee, None);
         assert!(host.mark_backup_end_device(s, false));
         let poll_builder = FrameBuilder {

@@ -157,7 +157,6 @@ fn build_assoc_req(ext_addr: u64, capability: u8, seq: u8) -> Vec<u8> {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_secured_nwk_rx(
     mac_src: u16,
     nwk_src: u16,
@@ -317,9 +316,9 @@ fn join_direct_sed(host: &mut ZigbeeHost, sed_ieee: u64, now_us: u64) -> u16 {
 }
 
 /// 1. `05-3474-23` R23.1 §3.6.10.4 & §3.6.10.4.1 (pp. 402, 405–407; R21/R22 §3.6.11.2):
-///    When an aged-out direct SED (removed on timeout) later polls via MAC `Data Request`,
-///    coordinator enqueues an NWK `Leave (request=1, rejoin=1, remove_children=0, dst_ieee=None)`
-///    in `indirect_tx_queue` so it triggers a fast rejoin instead of sitting in a downlink blackhole.
+/// When an aged-out direct SED (removed on timeout) later polls via MAC `Data Request`,
+/// coordinator enqueues an NWK `Leave (request=1, rejoin=1, remove_children=0, dst_ieee=None)`
+/// in `indirect_tx_queue` so it triggers a fast rejoin instead of sitting in a downlink blackhole.
 #[test]
 fn aged_out_direct_sed_poll_enqueues_nwk_leave_rejoin() {
     let mut host = new_host(8);
@@ -421,9 +420,9 @@ fn aged_out_direct_sed_poll_enqueues_nwk_leave_rejoin() {
 }
 
 /// 2. `05-3474-23` R23.1 §3.6.1.6.1.2 (p. 347) & §3.6.1.6.1.3 (pp. 349–350; R21/R22 §3.6.1.4.2):
-///    When a sleepy end device (`(capability & (1 << 3)) == 0`) sends a secured or unsecured
-///    `Rejoin Request` that is denied (`PAN_AT_CAPACITY` / `PAN_ACCESS_DENIED`), the
-///    `Rejoin Response` MUST be queued in `indirect_tx_queue` (not pushed to `immediate_tx`).
+/// When a sleepy end device (`(capability & (1 << 3)) == 0`) sends a secured or unsecured
+/// `Rejoin Request` that is denied (`PAN_AT_CAPACITY` / `PAN_ACCESS_DENIED`), the
+/// `Rejoin Response` MUST be queued in `indirect_tx_queue` (not pushed to `immediate_tx`).
 #[test]
 fn denied_rejoin_response_to_sed_queued_in_indirect_tx() {
     // Part A: Unsecured Rejoin Request from unknown SED with Permit-Join closed -> PAN_ACCESS_DENIED.
@@ -532,9 +531,9 @@ fn denied_rejoin_response_to_sed_queued_in_indirect_tx() {
 }
 
 /// 3. Unsecured TC Rejoin SED child-state restore on direct-hop NWK-secured `Device_annce`:
-///    When a known SED performs unsecured TC Rejoin and then sends a direct-hop NWK-secured
-///    `Device_annce` (e.g., ZHA 1.2 SEDs without `0x0B`), `pending_rejoin_sleepy` is consumed to
-///    restore `end_device_children` + `sleepy_neighbors`.
+/// When a known SED performs unsecured TC Rejoin and then sends a direct-hop NWK-secured
+/// `Device_annce` (e.g., ZHA 1.2 SEDs without `0x0B`), `pending_rejoin_sleepy` is consumed to
+/// restore `end_device_children` + `sleepy_neighbors`.
 #[test]
 fn unsecured_tc_rejoin_sed_restores_child_state_on_device_annce() {
     let mut host = new_host(8);
@@ -629,10 +628,10 @@ fn unsecured_tc_rejoin_sed_restores_child_state_on_device_annce() {
 }
 
 /// 4. `05-3474-23` R23.1 §3.4.11–§3.4.12, Table 3-61 (pp. 313–316) & §3.6.10.2 (pp. 400–401;
-///    R21/R22 §3.6.11 / Table 3-57):
-///    Re-admitting an untracked direct SED on `0x0B` inserts it into `sleepy_neighbors` so
-///    `End_Device_Timeout_Rsp` and future downlinks go via `indirect_tx_queue`; rejecting `0x0B`
-///    for non-children/capacity-full returns `0x02` (`UNSUPPORTED_FEATURE`) instead of `0x01`.
+/// R21/R22 §3.6.11 / Table 3-57):
+/// Re-admitting an untracked direct SED on `0x0B` inserts it into `sleepy_neighbors` so
+/// `End_Device_Timeout_Rsp` and future downlinks go via `indirect_tx_queue`; rejecting `0x0B`
+/// for non-children/capacity-full returns `0x02` (`UNSUPPORTED_FEATURE`) instead of `0x01`.
 #[test]
 fn end_device_timeout_req_readmits_untracked_sed_as_sleepy_and_rejects_with_0x02() {
     let mut host = new_host(1);
@@ -791,9 +790,9 @@ fn end_device_timeout_req_readmits_untracked_sed_as_sleepy_and_rejects_with_0x02
 }
 
 /// 5. `05-3474-23` R23.1 Annex D.6 (p. 562) & §3.2.2.13 (pp. 257–258) / IEEE 802.15.4:
-///    Known direct child sending `Orphan Notification` (`0x06`) receives `Coordinator Realignment`
-///    (`0x08`, Frame Version 0) with its short addr, PAN ID, and channel;
-///    `Disassociation Notification` (`0x03`) removes the direct child.
+/// Known direct child sending `Orphan Notification` (`0x06`) receives `Coordinator Realignment`
+/// (`0x08`, Frame Version 0) with its short addr, PAN ID, and channel;
+/// `Disassociation Notification` (`0x03`) removes the direct child.
 #[test]
 fn annex_d_orphan_notification_realignment_and_disassociation_notification() {
     let mut cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
@@ -899,7 +898,7 @@ fn annex_d_orphan_notification_realignment_and_disassociation_notification() {
 }
 
 /// 6. S10 #2: Unauthenticated MAC `Disassociation Notification` (`0x03`) is ignored by default
-///    (`allow_unauthenticated_mac_disassoc == false`) so zero-key attackers cannot wipe child state.
+/// (`allow_unauthenticated_mac_disassoc == false`) so zero-key attackers cannot wipe child state.
 #[test]
 fn mac_disassociation_notification_ignored_by_default() {
     let mut host = new_host(8);
