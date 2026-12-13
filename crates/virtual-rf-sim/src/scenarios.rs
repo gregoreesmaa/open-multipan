@@ -1454,11 +1454,17 @@ pub fn scenario_multihop_router_relay_and_hidden_node() -> ScenarioMetrics {
     assert_eq!(rep_attrs[0].value, ZclValue::Bool(true));
     assert_eq!(h.medium.borrow().collision_count(), 0);
 
-    // Verify `short_to_ieee` preserved BOTH hop-accurate mappings without clobbering:
-    // - `router_short -> router_ieee` (from router's authenticated 1-hop frame)
-    // - `sensor_short -> sensor_ieee` (from end-to-end `nwk.src_addr` + `nwk.src_ieee`)
-    // Prove this cryptographically by feeding compact-aux (`extended_nonce = false`) frames
-    // that rely on `short_to_ieee[mac.src]` fallback for CCM* nonce reconstruction!
+    // Verify `short_to_ieee` preserved `router_short -> router_ieee` without clobbering AND
+    // honored NN10-3 by NOT passively binding `sensor_short` from a multi-hop relayed `nwk.src_ieee`.
+    // Then establish `sensor_short -> sensor_ieee` via an authenticated 1-hop frame (`mac.src == nwk.src_addr`)
+    // and prove cryptographically via compact-aux (`extended_nonce = false`) frames that BOTH
+    // `router_short -> router_ieee` and `sensor_short -> sensor_ieee` coexist without clobbering!
+    assert_eq!(h.zigbee_host.short_to_ieee(router_short), Some(router_ieee));
+    assert_eq!(
+        h.zigbee_host.short_to_ieee(sensor_short),
+        None,
+        "NN10-3: multi-hop relayed nwk.src_ieee must not passively bind short_to_ieee"
+    );
 
     let compact_nwk_hdr = NwkHeader {
         frame_ctrl: NwkFrameControl::data_secured(),
@@ -1473,7 +1479,7 @@ pub fn scenario_multihop_router_relay_and_hidden_node() -> ScenarioMetrics {
     };
 
     // Compact frame from router_short -> must resolve router_ieee from short_to_ieee[router_short].
-    // Use distinct APS counters (2 and 3) so APS duplicate-rejection doesn't drop them as replays of counter 1.
+    // Use distinct APS counters (2, 3, 4) so APS duplicate-rejection doesn't drop them as replays.
     let mut router_compact_aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 2, false).encode();
     router_compact_aps.extend_from_slice(&zcl_report);
     let router_compact_aux = NwkAuxSecHeader::network_key_compact(2, router_ieee, 0);
@@ -1494,8 +1500,27 @@ pub fn scenario_multihop_router_relay_and_hidden_node() -> ScenarioMetrics {
         "router_compact_sp failed: {router_compact_res:?}"
     );
 
-    // Compact frame from sensor_short -> must resolve sensor_ieee (NOT router_ieee!) from short_to_ieee[sensor_short].
-    let mut sensor_compact_aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 3, false).encode();
+    // Establish `sensor_short -> sensor_ieee` via an authenticated 1-hop frame (`extended_nonce = true`),
+    // then verify a subsequent compact-aux frame from `sensor_short` resolves `sensor_ieee` (NOT `router_ieee`).
+    let mut sensor_bind_aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 3, false).encode();
+    sensor_bind_aps.extend_from_slice(&zcl_report);
+    let sensor_bind_aux = NwkAuxSecHeader::network_key(1, sensor_ieee, 0);
+    let sensor_bind_nwk = encrypt_nwk_frame(
+        &compact_nwk_hdr,
+        &sensor_bind_aux,
+        &sensor_bind_aps,
+        &ZIGBEE_NWK_KEY,
+    )
+    .unwrap();
+    let sensor_bind_sp = wrap_spinel(&build_mac(0x0000, sensor_short, 3, &sensor_bind_nwk));
+    assert!(matches!(
+        h.zigbee_host.handle_spinel_rx(&sensor_bind_sp, 31_500),
+        Ok(HostEvent::AttributeReports { src_addr, .. }) if src_addr == sensor_short
+    ));
+    assert_eq!(h.zigbee_host.short_to_ieee(sensor_short), Some(sensor_ieee));
+    assert_eq!(h.zigbee_host.short_to_ieee(router_short), Some(router_ieee));
+
+    let mut sensor_compact_aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 4, false).encode();
     sensor_compact_aps.extend_from_slice(&zcl_report);
     let sensor_compact_aux = NwkAuxSecHeader::network_key_compact(2, sensor_ieee, 0);
     let sensor_compact_nwk = encrypt_nwk_frame(
@@ -1505,7 +1530,7 @@ pub fn scenario_multihop_router_relay_and_hidden_node() -> ScenarioMetrics {
         &ZIGBEE_NWK_KEY,
     )
     .unwrap();
-    let sensor_compact_sp = wrap_spinel(&build_mac(0x0000, sensor_short, 3, &sensor_compact_nwk));
+    let sensor_compact_sp = wrap_spinel(&build_mac(0x0000, sensor_short, 4, &sensor_compact_nwk));
     assert!(matches!(
         h.zigbee_host.handle_spinel_rx(&sensor_compact_sp, 32_000),
         Ok(HostEvent::AttributeReports { src_addr, .. }) if src_addr == sensor_short

@@ -1,6 +1,9 @@
 //! Zigbee PRO Security Services (`05-3474-23` §4.3–4.7, `specs/INDEX.md` #1):
 //! - APS command security (`Update-Device`, `Tunnel-Data`, `Transport-Key` NWK).
 //! - Delegates BDB §10 TCLK (`Request-Key`, `Verify-Key`) commands to `bdb_13_0402::sec10_tclk`.
+//! - Submodule: `update_device` (`Update-Device` Trust Center state machine).
+
+mod update_device;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -12,22 +15,83 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::aps_zcl::{
     build_remove_device_aps, build_switch_key_aps, build_transport_key_aps,
-    build_transport_key_aps_with_cipher, decrypt_aps_command_payload_with_cipher_into,
-    ApsDeliveryMode, ApsHeader, ApsZclError, RemoveDeviceCommand, SwitchKeyCommand,
-    TransportKeyCommand, UpdateDeviceCommand, UpdateDeviceStatus, APS_CMD_REQUEST_KEY,
-    APS_CMD_TUNNEL_DATA, APS_CMD_UPDATE_DEVICE, APS_CMD_VERIFY_KEY,
+    decrypt_aps_command_payload_with_cipher_into, ApsDeliveryMode, ApsHeader, ApsZclError,
+    RemoveDeviceCommand, SwitchKeyCommand, TransportKeyCommand, UpdateDeviceCommand,
+    UpdateDeviceStatus, APS_CMD_REQUEST_KEY, APS_CMD_TUNNEL_DATA, APS_CMD_UPDATE_DEVICE,
+    APS_CMD_VERIFY_KEY,
 };
-use crate::host::bdb_13_0402::sec10_tclk::{
-    DIAG_APS_CMD_DUP, DIAG_APS_CMD_ERR, DIAG_ASSOC_JOIN, DIAG_DEV_LEAVE,
-};
+use crate::host::bdb_13_0402::sec10_tclk::{DIAG_APS_CMD_DUP, DIAG_APS_CMD_ERR};
 use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC,
-    DEV_FLAG_HAS_NWK_FC, DEV_FLAG_SENT_EXT_NONCE, SHORT_ADDR_UNKNOWN,
+    DEV_FLAG_HAS_NWK_FC,
 };
 use crate::nwk::{NwkError, NwkFrameControl, NwkHeader, ZigbeeKeyType, NWK_BROADCAST_RX_ON_IDLE};
 use crate::storm_shaper::BroadcastTx;
 
+/// Post-dispatch action for an APS-secured command's `incoming_aps_fc` (`05-3474-23` §4.4.1.2 Steps 4 & 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApsFcPostAction {
+    /// Keep the advanced `incoming_aps_fc` (normal dispatch success or custom-key error).
+    Keep,
+    /// Keep the advanced `incoming_aps_fc` AND insert into `aps_dup_table` so replays
+    /// of an ignored custom-key command cannot re-enter dispatch.
+    KeepAndInsertDup,
+    /// Roll back `incoming_aps_fc` (and remove newly created device record if `!was_in_devices`).
+    /// Strictly gated on global/well-known key frames (`!has_custom_link_key`).
+    Rollback,
+}
+
+/// Pure decision function encoding `05-3474-23` §4.4.1.2 Steps 4 & 9 (`NN3-1`):
+/// - Never roll back `incoming_aps_fc` after CCM* succeeded under a custom/unique link key.
+/// - On `IgnoredMacFrame` under a custom link key, also record in `aps_dup_table`.
+/// - On `IgnoredMacFrame` or `Err` under a well-known/global key, roll back `incoming_aps_fc`.
+#[inline]
+pub(crate) const fn decide_aps_fc_rollback(
+    has_custom_link_key: bool,
+    is_ignored: bool,
+    is_err: bool,
+) -> ApsFcPostAction {
+    if is_ignored {
+        if has_custom_link_key {
+            ApsFcPostAction::KeepAndInsertDup
+        } else {
+            ApsFcPostAction::Rollback
+        }
+    } else if is_err {
+        if has_custom_link_key {
+            ApsFcPostAction::Keep
+        } else {
+            ApsFcPostAction::Rollback
+        }
+    } else {
+        ApsFcPostAction::Keep
+    }
+}
+
 impl ZigbeeHost {
+    #[inline]
+    fn rollback_aps_fc(
+        &mut self,
+        aps_originator_ieee: u64,
+        was_in_devices: bool,
+        prev_rx_fc_dirty_before_entry: bool,
+        aps_fc_rollback: Option<(u32, bool, bool)>,
+    ) {
+        if !was_in_devices {
+            self.devices.remove(&aps_originator_ieee);
+            self.rx_fc_dirty = prev_rx_fc_dirty_before_entry;
+        } else if let Some((prev_aps_fc, prev_has_aps_fc, prev_rx_fc_dirty)) = aps_fc_rollback {
+            if let Some(rec) = self.devices.get_mut(&aps_originator_ieee) {
+                rec.incoming_aps_fc = prev_aps_fc;
+                if prev_has_aps_fc {
+                    rec.flags |= DEV_FLAG_HAS_APS_FC;
+                } else {
+                    rec.flags &= !DEV_FLAG_HAS_APS_FC;
+                }
+            }
+            self.rx_fc_dirty = prev_rx_fc_dirty;
+        }
+    }
     #[inline(never)]
     pub(in crate::host) fn build_tunnel_data_outer_aps(
         &mut self,
@@ -164,6 +228,7 @@ impl ZigbeeHost {
         nwk_src_was_known: bool,
         aps_originator_ieee: u64,
         deferred_nwk_fc: Option<(u64, u32)>,
+        rx_ctx: crate::host::RxContext,
         now_us: u64,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
         let src_addr = nwk_header.src_addr;
@@ -315,7 +380,7 @@ impl ZigbeeHost {
                                 (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
                                 now_us,
                             );
-                            self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+                            self.maybe_enqueue_aps_ack(src_addr, aps, rx_ctx, now_us);
                             return Ok((
                                 HostEvent::DuplicateApsFrame {
                                     src_addr,
@@ -353,22 +418,12 @@ impl ZigbeeHost {
                     .aps_dup_table
                     .contains_with_security(src_addr, aps.aps_counter, true, now_us)
             {
-                if !was_in_devices {
-                    self.devices.remove(&aps_originator_ieee);
-                    self.rx_fc_dirty = prev_rx_fc_dirty_before_entry;
-                } else if let Some((prev_aps_fc, prev_has_aps_fc, prev_rx_fc_dirty)) =
-                    aps_fc_rollback
-                {
-                    if let Some(rec) = self.devices.get_mut(&aps_originator_ieee) {
-                        rec.incoming_aps_fc = prev_aps_fc;
-                        if prev_has_aps_fc {
-                            rec.flags |= DEV_FLAG_HAS_APS_FC;
-                        } else {
-                            rec.flags &= !DEV_FLAG_HAS_APS_FC;
-                        }
-                    }
-                    self.rx_fc_dirty = prev_rx_fc_dirty;
-                }
+                self.rollback_aps_fc(
+                    aps_originator_ieee,
+                    was_in_devices,
+                    prev_rx_fc_dirty_before_entry,
+                    aps_fc_rollback,
+                );
                 self.record_tclk_diag(
                     DIAG_APS_CMD_DUP,
                     0x01,
@@ -376,7 +431,7 @@ impl ZigbeeHost {
                     (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
                     now_us,
                 );
-                self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+                self.maybe_enqueue_aps_ack(src_addr, aps, rx_ctx, now_us);
                 return Ok((
                     HostEvent::DuplicateApsFrame {
                         src_addr,
@@ -407,41 +462,32 @@ impl ZigbeeHost {
                 used_initial_join_key,
                 verified_pending_aps_fc,
                 deferred_nwk_fc,
+                rx_ctx,
                 now_us,
             ) {
                 Ok(res) => {
-                    if matches!(res.0, HostEvent::IgnoredMacFrame(_)) {
-                        // NN3-1 (`05-3474-23` §4.4.1.2 Steps 4 & 9): Never roll back
-                        // `incoming_aps_fc` after CCM* succeeded under a custom/unique link key;
-                        // record `(src_addr, aps_counter, true)` in `aps_dup_table` so replays
-                        // cannot re-enter dispatch. Rollback is strictly gated on global/well-known
-                        // key frames (`!has_custom_link_key`).
-                        if has_custom_link_key {
+                    let is_ignored = matches!(res.0, HostEvent::IgnoredMacFrame(_));
+                    match decide_aps_fc_rollback(has_custom_link_key, is_ignored, false) {
+                        ApsFcPostAction::KeepAndInsertDup => {
                             self.aps_dup_table.check_and_insert_with_security(
                                 src_addr,
                                 aps.aps_counter,
                                 true,
                                 now_us,
                             );
-                        } else if !was_in_devices {
-                            self.devices.remove(&aps_originator_ieee);
-                            self.rx_fc_dirty = prev_rx_fc_dirty_before_entry;
-                        } else if let Some((prev_aps_fc, prev_has_aps_fc, prev_rx_fc_dirty)) =
-                            aps_fc_rollback
-                        {
-                            if let Some(rec) = self.devices.get_mut(&aps_originator_ieee) {
-                                rec.incoming_aps_fc = prev_aps_fc;
-                                if prev_has_aps_fc {
-                                    rec.flags |= DEV_FLAG_HAS_APS_FC;
-                                } else {
-                                    rec.flags &= !DEV_FLAG_HAS_APS_FC;
-                                }
-                            }
-                            self.rx_fc_dirty = prev_rx_fc_dirty;
+                            return Ok(res);
                         }
-                        return Ok(res);
+                        ApsFcPostAction::Rollback => {
+                            self.rollback_aps_fc(
+                                aps_originator_ieee,
+                                was_in_devices,
+                                prev_rx_fc_dirty_before_entry,
+                                aps_fc_rollback,
+                            );
+                            return Ok(res);
+                        }
+                        ApsFcPostAction::Keep => res,
                     }
-                    res
                 }
                 Err(err @ HostError::MissingPendingTclk(_)) => {
                     self.record_tclk_diag(
@@ -451,44 +497,28 @@ impl ZigbeeHost {
                         (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
                         now_us,
                     );
-                    if !has_custom_link_key {
-                        if !was_in_devices {
-                            self.devices.remove(&aps_originator_ieee);
-                            self.rx_fc_dirty = prev_rx_fc_dirty_before_entry;
-                        } else if let Some((prev_aps_fc, prev_has_aps_fc, prev_rx_fc_dirty)) =
-                            aps_fc_rollback
-                        {
-                            if let Some(rec) = self.devices.get_mut(&aps_originator_ieee) {
-                                rec.incoming_aps_fc = prev_aps_fc;
-                                if prev_has_aps_fc {
-                                    rec.flags |= DEV_FLAG_HAS_APS_FC;
-                                } else {
-                                    rec.flags &= !DEV_FLAG_HAS_APS_FC;
-                                }
-                            }
-                            self.rx_fc_dirty = prev_rx_fc_dirty;
-                        }
+                    if decide_aps_fc_rollback(has_custom_link_key, false, true)
+                        == ApsFcPostAction::Rollback
+                    {
+                        self.rollback_aps_fc(
+                            aps_originator_ieee,
+                            was_in_devices,
+                            prev_rx_fc_dirty_before_entry,
+                            aps_fc_rollback,
+                        );
                     }
                     return Err(err);
                 }
                 Err(err) => {
-                    if !has_custom_link_key {
-                        if !was_in_devices {
-                            self.devices.remove(&aps_originator_ieee);
-                            self.rx_fc_dirty = prev_rx_fc_dirty_before_entry;
-                        } else if let Some((prev_aps_fc, prev_has_aps_fc, prev_rx_fc_dirty)) =
-                            aps_fc_rollback
-                        {
-                            if let Some(rec) = self.devices.get_mut(&aps_originator_ieee) {
-                                rec.incoming_aps_fc = prev_aps_fc;
-                                if prev_has_aps_fc {
-                                    rec.flags |= DEV_FLAG_HAS_APS_FC;
-                                } else {
-                                    rec.flags &= !DEV_FLAG_HAS_APS_FC;
-                                }
-                            }
-                            self.rx_fc_dirty = prev_rx_fc_dirty;
-                        }
+                    if decide_aps_fc_rollback(has_custom_link_key, false, true)
+                        == ApsFcPostAction::Rollback
+                    {
+                        self.rollback_aps_fc(
+                            aps_originator_ieee,
+                            was_in_devices,
+                            prev_rx_fc_dirty_before_entry,
+                            aps_fc_rollback,
+                        );
                     }
                     if cmd_id != APS_CMD_UPDATE_DEVICE {
                         let code = Self::aps_cmd_err_code(&err);
@@ -585,7 +615,7 @@ impl ZigbeeHost {
                     (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
                     now_us,
                 );
-                self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+                self.maybe_enqueue_aps_ack(src_addr, aps, rx_ctx, now_us);
                 return Ok((
                     HostEvent::DuplicateApsFrame {
                         src_addr,
@@ -613,6 +643,7 @@ impl ZigbeeHost {
                 false,
                 verified_pending_aps_fc,
                 deferred_nwk_fc,
+                rx_ctx,
                 now_us,
             ) {
                 Ok(res) => res,
@@ -669,6 +700,7 @@ impl ZigbeeHost {
         used_initial_join_key: bool,
         verified_pending_aps_fc: Option<u32>,
         deferred_nwk_fc: Option<(u64, u32)>,
+        rx_ctx: crate::host::RxContext,
         now_us: u64,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
         let src_addr = nwk_header.src_addr;
@@ -732,9 +764,9 @@ impl ZigbeeHost {
                     && is_critical_update
                     && !matches!(event, HostEvent::IgnoredMacFrame(_))
                 {
-                    self.maybe_enqueue_aps_ack_critical(src_addr, aps, now_us);
+                    self.maybe_enqueue_aps_ack_critical(src_addr, aps, rx_ctx, now_us);
                 } else {
-                    self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+                    self.maybe_enqueue_aps_ack(src_addr, aps, rx_ctx, now_us);
                 }
                 return Ok((event, None));
             }
@@ -746,6 +778,7 @@ impl ZigbeeHost {
                     aps_originator_ieee,
                     used_initial_join_key,
                     was_relayed,
+                    rx_ctx,
                     now_us,
                 );
             }
@@ -758,6 +791,7 @@ impl ZigbeeHost {
                     verified_pending_aps_fc,
                     deferred_nwk_fc,
                     was_relayed,
+                    rx_ctx,
                     now_us,
                 );
             }
@@ -765,578 +799,6 @@ impl ZigbeeHost {
         }
 
         Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None))
-    }
-
-    pub fn handle_update_device(
-        &mut self,
-        parent_short: u16,
-        upd: UpdateDeviceCommand,
-        now_us: u64,
-    ) -> Result<HostEvent, HostError> {
-        self.handle_update_device_inner(parent_short, upd, true, false, now_us)
-    }
-
-    fn handle_update_device_inner(
-        &mut self,
-        parent_short: u16,
-        upd: UpdateDeviceCommand,
-        originator_has_unique_key: bool,
-        was_relayed: bool,
-        now_us: u64,
-    ) -> Result<HostEvent, HostError> {
-        if upd.device_ieee == self.config.ext_addr
-            || upd.device_ieee == 0
-            || upd.device_ieee == u64::MAX
-            || upd.device_short == COORDINATOR_SHORT_ADDR
-            || upd.device_short >= 0xFFF8
-        {
-            return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-        }
-        match upd.status {
-            UpdateDeviceStatus::DeviceLeft => {
-                if self.end_device_children.contains(&upd.device_ieee) {
-                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                }
-                let known_short = self.ieee_to_short(upd.device_ieee);
-                if known_short
-                    .into_iter()
-                    .chain(core::iter::once(upd.device_short))
-                    .any(|s| {
-                        self.neighbors.get(s).is_some_and(|n| {
-                            n.device_type == crate::nwk::DeviceType::Router
-                                && n.ext_addr.is_none_or(|e| e == upd.device_ieee)
-                        })
-                    })
-                {
-                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                }
-                let child_has_verified_tclk = self
-                    .devices
-                    .get(&upd.device_ieee)
-                    .and_then(|r| r.link_key)
-                    .is_some();
-                if child_has_verified_tclk {
-                    let wrong_short = known_short.is_some_and(|ks| ks != upd.device_short);
-                    let route_short = known_short.or_else(|| {
-                        self.short_to_ieee
-                            .get(&upd.device_short)
-                            .is_none_or(|&e| e == upd.device_ieee)
-                            .then_some(upd.device_short)
-                    });
-                    let wrong_parent = route_short.is_some_and(|s| {
-                        self.source_routes
-                            .get_relays(s)
-                            .is_some_and(|r| r.first() != Some(&parent_short))
-                    });
-                    if wrong_short || wrong_parent {
-                        return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                    }
-                    // Z11-3: Preserve verified TCLK on third-party Update-Device(DeviceLeft),
-                    // clearing only transient routing/neighbor/indirect state (matching NWK Leave),
-                    // without clobbering a reassigned short address owned by another IEEE.
-                    let owns_short = self
-                        .short_to_ieee
-                        .get(&upd.device_short)
-                        .is_none_or(|&e| e == upd.device_ieee);
-                    let mut child_state_changed = self.remove_end_device_child(upd.device_ieee);
-                    self.clear_aged_out_child(upd.device_ieee);
-                    self.pending_rejoin_sleepy.remove(&upd.device_ieee);
-                    if self.indirect_tx_queue.remove(&upd.device_ieee).is_some() {
-                        if self.indirect_tx_queue.is_empty() {
-                            self.next_indirect_tx_expiry_us = u64::MAX;
-                        }
-                        self.push_src_match_remove_immediate(upd.device_ieee);
-                    }
-                    self.push_remove_rejoin_poll_aliases_immediate(upd.device_ieee);
-                    if owns_short {
-                        self.source_routes.invalidate_addr(upd.device_short);
-                        self.neighbors.remove(upd.device_short);
-                        self.neighbor_link_costs.remove(&upd.device_short);
-                        child_state_changed |= self.sleepy_neighbors.remove(&upd.device_short);
-                        child_state_changed |=
-                            self.end_device_timeouts.remove(&upd.device_short).is_some();
-                        self.shaper.purge_device(upd.device_short);
-                        self.clear_aps_frag_slots_for(upd.device_short, Some(upd.device_ieee));
-                        self.pending_tclk_cmd_retries
-                            .retain(|r| r.src_short != upd.device_short);
-                        self.last_confirm_keys
-                            .retain(|&(s, _, _)| s != upd.device_short);
-                    } else {
-                        self.clear_aps_frag_slots_for(SHORT_ADDR_UNKNOWN, Some(upd.device_ieee));
-                    }
-                    self.clear_pending_tunnel_retry(upd.device_ieee);
-                    self.pending_join_timeouts.remove(&upd.device_ieee);
-                    if child_state_changed {
-                        self.addr_table_dirty = true;
-                    }
-                } else {
-                    self.purge_device_state(upd.device_short, upd.device_ieee);
-                }
-                self.last_device_left_flags = (false, false);
-                self.record_tclk_diag(
-                    DIAG_DEV_LEAVE,
-                    0x02,
-                    upd.device_short,
-                    (upd.device_ieee & 0xFFFF) as u16,
-                    now_us,
-                );
-                Ok(HostEvent::DeviceLeft {
-                    short_addr: upd.device_short,
-                    ieee: upd.device_ieee,
-                    rejoin: false,
-                })
-            }
-            UpdateDeviceStatus::StandardUnsecuredJoin => {
-                self.record_tclk_diag(
-                    DIAG_ASSOC_JOIN,
-                    0x02,
-                    upd.device_short,
-                    (upd.device_ieee & 0xFFFF) as u16,
-                    now_us,
-                );
-                if !(self.is_permit_join_open(now_us)
-                    && (!self.join_uses_install_code_key
-                        || self.install_code_keys.contains_key(&upd.device_ieee)))
-                {
-                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                }
-                if !self.has_pending_join_capacity_for_parent(
-                    upd.device_ieee,
-                    parent_short,
-                    now_us,
-                ) {
-                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                }
-                if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
-                    if let Some(&existing_ieee) = self.short_to_ieee.get(&upd.device_short) {
-                        if existing_ieee != upd.device_ieee {
-                            let existing_has_verified_tclk = self
-                                .devices
-                                .get(&existing_ieee)
-                                .and_then(|r| r.link_key)
-                                .is_some();
-                            if existing_has_verified_tclk || !self.is_permit_join_open(now_us) {
-                                return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                            }
-                        }
-                    }
-                }
-                const UPDATE_DEVICE_JOIN_PER_IEEE_COOLDOWN_US: u64 = 1_000_000;
-                const MAX_UPDATE_DEVICE_JOIN_TRACKED: usize = 32;
-                if parent_short != COORDINATOR_SHORT_ADDR
-                    && self.immediate_tx.len() >= crate::host::MAX_IMMEDIATE_TX.saturating_sub(8)
-                {
-                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                }
-                if self
-                    .update_device_join_last_us
-                    .get(&upd.device_ieee)
-                    .is_some_and(|&prev| {
-                        now_us.saturating_sub(prev) < UPDATE_DEVICE_JOIN_PER_IEEE_COOLDOWN_US
-                    })
-                {
-                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                }
-                if self.update_device_join_window_count > 0
-                    && now_us.saturating_sub(self.update_device_join_window_start_us) < 1_000_000
-                {
-                    if self.update_device_join_window_count
-                        >= crate::host::UPDATE_DEVICE_JOIN_MAX_PER_SEC
-                    {
-                        return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                    }
-                    self.update_device_join_window_count =
-                        self.update_device_join_window_count.saturating_add(1);
-                } else {
-                    self.update_device_join_window_start_us = now_us;
-                    self.update_device_join_window_count = 1;
-                }
-                if self.update_device_join_last_us.len() >= MAX_UPDATE_DEVICE_JOIN_TRACKED {
-                    self.update_device_join_last_us.retain(|_, &mut ts| {
-                        now_us.saturating_sub(ts) < UPDATE_DEVICE_JOIN_PER_IEEE_COOLDOWN_US
-                    });
-                    if self.update_device_join_last_us.len() >= MAX_UPDATE_DEVICE_JOIN_TRACKED {
-                        if let Some(oldest) = self
-                            .update_device_join_last_us
-                            .iter()
-                            .min_by_key(|(_, &ts)| ts)
-                            .map(|(&k, _)| k)
-                        {
-                            self.update_device_join_last_us.remove(&oldest);
-                        }
-                    }
-                }
-                self.update_device_join_last_us
-                    .insert(upd.device_ieee, now_us);
-                let child_has_verified_tclk = self
-                    .devices
-                    .get(&upd.device_ieee)
-                    .and_then(|r| r.link_key)
-                    .is_some();
-                if child_has_verified_tclk {
-                    // X11-1/X11-2: Never allow a third-party router's `Update-Device`
-                    // (even one with a unique link key) to wipe an existing verified TCLK
-                    // or reset its frame counters before `Verify-Key` succeeds; arm pending
-                    // FC reset so a legitimate factory-reset device can re-pair via S12-1.
-                    self.record_pending_tc_rejoin_fc_reset_full(
-                        upd.device_ieee,
-                        now_us,
-                        true,
-                        None,
-                        parent_short == COORDINATOR_SHORT_ADDR,
-                    );
-                    if upd.device_short != COORDINATOR_SHORT_ADDR
-                        && upd.device_short < 0xFFF8
-                        && !self.short_to_ieee.contains_key(&upd.device_short)
-                    {
-                        self.seed_fallback_source_route_from_parent(
-                            parent_short,
-                            upd.device_short,
-                            now_us,
-                        );
-                    }
-                } else {
-                    self.handle_direct_child_roamed(
-                        parent_short,
-                        upd.device_short,
-                        upd.device_ieee,
-                    );
-                    if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
-                        if !self.bind_short_to_ieee_with_eviction(
-                            upd.device_short,
-                            upd.device_ieee,
-                            true,
-                        ) {
-                            return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                        }
-                        self.seed_fallback_source_route_from_parent(
-                            parent_short,
-                            upd.device_short,
-                            now_us,
-                        );
-                    }
-                    let mut remove_rec = false;
-                    if let Some(rec) = self.devices.get_mut(&upd.device_ieee) {
-                        if let Some(ref mut k) = rec.link_key {
-                            k.zeroize();
-                            self.addr_table_dirty = true;
-                        }
-                        rec.link_key = None;
-                        rec.incoming_nwk_fc = 0;
-                        rec.incoming_aps_fc = 0;
-                        rec.flags = 0;
-                        self.rx_fc_dirty = true;
-                        remove_rec = rec.is_empty();
-                    }
-                    if remove_rec {
-                        self.devices.remove(&upd.device_ieee);
-                        self.addr_table_dirty = true;
-                    }
-                    self.invalidate_export_order();
-                    self.prev_nwk_incoming_fc.remove(&upd.device_ieee);
-                    self.invalidate_tclk_cipher_cache(upd.device_ieee);
-                    self.pending_tclk_keys.remove(&upd.device_ieee);
-                    self.aps_dup_table.remove_src(upd.device_short);
-                    self.shaper.purge_device(upd.device_short);
-                }
-                self.record_pending_join_timeout(
-                    upd.device_ieee,
-                    parent_short,
-                    upd.device_short,
-                    now_us,
-                );
-                let aps_fc = self.alloc_aps_frame_counter()?;
-                let cmd = TransportKeyCommand {
-                    network_key: self.config.network_key,
-                    key_seq_num: self.config.network_key_seq_num,
-                    dst_ieee: upd.device_ieee,
-                    src_ieee: self.config.ext_addr,
-                };
-                let aps_cnt = self.shaper.alloc_aps_counter();
-                let aps_res = if let Some(ic_key) = self.install_code_keys.get(&upd.device_ieee) {
-                    build_transport_key_aps(&cmd, aps_cnt, aps_fc, ic_key)
-                } else {
-                    let ktk_cipher =
-                        Aes128::new(&crate::aps_zcl::ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY);
-                    build_transport_key_aps_with_cipher(&cmd, aps_cnt, aps_fc, &ktk_cipher)
-                };
-                let aps_bytes = aps_res.map_err(HostError::from)?;
-                if parent_short == COORDINATOR_SHORT_ADDR {
-                    let frame = self.wrap_transport_key_spinel(
-                        upd.device_short,
-                        upd.device_ieee,
-                        &aps_bytes,
-                    )?;
-                    self.enqueue_indirect_or_immediate_for_ieee(
-                        upd.device_ieee,
-                        upd.device_short,
-                        frame,
-                        now_us,
-                    );
-                } else {
-                    let outer_aps_bytes =
-                        self.build_tunnel_data_outer_aps(upd.device_ieee, &aps_bytes)?;
-                    let frame =
-                        self.build_encrypted_nwk_data_spinel(parent_short, true, &outer_aps_bytes)?;
-                    self.push_immediate_tx(frame);
-                    self.enqueue_pending_tunnel_retry(
-                        upd.device_ieee,
-                        parent_short,
-                        outer_aps_bytes,
-                        true,
-                        now_us,
-                    );
-                    if was_relayed {
-                        self.maybe_enqueue_failover_mtorr(now_us);
-                    }
-                }
-                Ok(HostEvent::UpdateDevice {
-                    parent_short,
-                    cmd: upd,
-                })
-            }
-            UpdateDeviceStatus::StandardSecuredRejoin => {
-                // Zigbee PRO r22 §4.6.3.2.2: the device already possesses the active network key
-                // and completed a NWK-secured rejoin. Update topology/parent state only without
-                // queuing a Transport-Key (Network Key) frame.
-                if !self.is_known_joined_device(upd.device_ieee)
-                    && !self.install_code_keys.contains_key(&upd.device_ieee)
-                    && (!self.is_permit_join_open(now_us) || self.join_uses_install_code_key)
-                {
-                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                }
-                let known_short = self.ieee_to_short(upd.device_ieee);
-                if known_short.is_some_and(|s| {
-                    self.neighbors
-                        .get(s)
-                        .is_some_and(|n| n.device_type == crate::nwk::DeviceType::Router)
-                }) {
-                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                }
-                // NN10-1 (`05-3474-23` §4.7.3.2): Allow StandardSecuredRejoin to update
-                // `short_to_ieee` and seed fallback source routes even when `old != device_short`
-                // or from legacy HA 1.2 routers (`!originator_has_unique_key`), while preserving
-                // verified `link_key`/FCs and never displacing another verified-TCLK device.
-                if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
-                    if let Some(&existing_ieee) = self.short_to_ieee.get(&upd.device_short) {
-                        if existing_ieee != upd.device_ieee {
-                            let existing_has_verified_tclk = self
-                                .devices
-                                .get(&existing_ieee)
-                                .and_then(|r| r.link_key)
-                                .is_some();
-                            if existing_has_verified_tclk {
-                                return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                            }
-                        }
-                    }
-                }
-                self.handle_direct_child_roamed(parent_short, upd.device_short, upd.device_ieee);
-                if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
-                    if !self.bind_short_to_ieee_with_eviction(
-                        upd.device_short,
-                        upd.device_ieee,
-                        true,
-                    ) {
-                        return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                    }
-                    self.seed_fallback_source_route_from_parent(
-                        parent_short,
-                        upd.device_short,
-                        now_us,
-                    );
-                }
-                Ok(HostEvent::UpdateDevice {
-                    parent_short,
-                    cmd: upd,
-                })
-            }
-            UpdateDeviceStatus::TrustCenterRejoin => {
-                // Zigbee PRO `05-3474-23` §4.7.3 Table 4-42 (pp. 511–512) & §4.7.3.2 (p. 516):
-                // Allow TC Rejoin for devices with a unique/install-code key, or for already-joined
-                // HA 1.2 / non-TCLK devices in `self.devices` when `allow_rejoins_with_well_known_key`
-                // is enabled (default `true`, matching EmberZNet/Z-Stack/`zigbee-on-host`).
-                let has_unique_key = self.device_custom_link_key_ref(upd.device_ieee).is_some();
-                let is_known_well_known = self.config.allow_rejoins_with_well_known_key
-                    && !self.join_uses_install_code_key
-                    && self.is_known_joined_device(upd.device_ieee);
-                if !(has_unique_key
-                    || is_known_well_known
-                    || (self.is_permit_join_open(now_us) && !self.join_uses_install_code_key))
-                {
-                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                }
-                if !has_unique_key
-                    && !is_known_well_known
-                    && !self.has_pending_join_capacity_for_parent(
-                        upd.device_ieee,
-                        parent_short,
-                        now_us,
-                    )
-                {
-                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                }
-                let rate_ok = if originator_has_unique_key {
-                    self.check_and_record_router_tc_rejoin_rate_limit(upd.device_ieee, now_us)
-                } else {
-                    self.check_and_record_unsecured_rejoin_rate_limit(upd.device_ieee, now_us)
-                };
-                if !rate_ok {
-                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                }
-                let child_has_verified_tclk = self
-                    .devices
-                    .get(&upd.device_ieee)
-                    .and_then(|r| r.link_key)
-                    .is_some();
-                if child_has_verified_tclk {
-                    // X11-1/X11-2: Never allow any router's `Update-Device(TrustCenterRejoin)`
-                    // to immediately reset a verified-TCLK device's incoming NWK FC, rebind
-                    // `short_to_ieee`, or evict a direct child; always defer via
-                    // `pending_tc_rejoin_fc_reset` until the device proves possession of its TCLK.
-                    let tc_rejoin_new_short = if originator_has_unique_key
-                        && upd.device_short != COORDINATOR_SHORT_ADDR
-                        && upd.device_short < 0xFFF8
-                        && (parent_short != COORDINATOR_SHORT_ADDR
-                            || self
-                                .ieee_to_short(upd.device_ieee)
-                                .is_some_and(|old_short| old_short != upd.device_short))
-                        && self
-                            .short_to_ieee
-                            .get(&upd.device_short)
-                            .is_none_or(|&existing_ieee| {
-                                existing_ieee == upd.device_ieee
-                                    || self
-                                        .devices
-                                        .get(&existing_ieee)
-                                        .and_then(|r| r.link_key.as_ref())
-                                        .is_none()
-                            }) {
-                        Some((upd.device_short, parent_short))
-                    } else {
-                        None
-                    };
-                    self.record_pending_tc_rejoin_fc_reset_full(
-                        upd.device_ieee,
-                        now_us,
-                        true,
-                        tc_rejoin_new_short,
-                        parent_short == COORDINATOR_SHORT_ADDR,
-                    );
-                    if let Some((new_short, route_parent)) = tc_rejoin_new_short {
-                        if !self.short_to_ieee.contains_key(&new_short) {
-                            self.seed_fallback_source_route_from_parent(
-                                route_parent,
-                                new_short,
-                                now_us,
-                            );
-                        }
-                    }
-                } else {
-                    if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
-                        if let Some(&existing_ieee) = self.short_to_ieee.get(&upd.device_short) {
-                            if existing_ieee != upd.device_ieee {
-                                let existing_has_verified_tclk = self
-                                    .devices
-                                    .get(&existing_ieee)
-                                    .and_then(|r| r.link_key)
-                                    .is_some();
-                                if existing_has_verified_tclk || !self.is_permit_join_open(now_us) {
-                                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                                }
-                            }
-                        }
-                    }
-                    self.handle_direct_child_roamed(
-                        parent_short,
-                        upd.device_short,
-                        upd.device_ieee,
-                    );
-                    if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
-                        if !self.bind_short_to_ieee_with_eviction(
-                            upd.device_short,
-                            upd.device_ieee,
-                            true,
-                        ) {
-                            return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                        }
-                        self.seed_fallback_source_route_from_parent(
-                            parent_short,
-                            upd.device_short,
-                            now_us,
-                        );
-                    }
-                    if let Some(rec) = self.devices.get_mut(&upd.device_ieee) {
-                        // Authenticated router-mediated Trust Center Rejoin: reset incoming
-                        // NWK frame counter so the rejoined device is not locked out by replay checks.
-                        rec.incoming_nwk_fc = 0;
-                        rec.flags &= !(DEV_FLAG_HAS_NWK_FC | DEV_FLAG_SENT_EXT_NONCE);
-                        self.rx_fc_dirty = true;
-                    }
-                    self.prev_nwk_incoming_fc.remove(&upd.device_ieee);
-                    self.aps_dup_table.remove_src(upd.device_short);
-                    self.shaper.purge_device(upd.device_short);
-                }
-                if !has_unique_key && !is_known_well_known {
-                    self.record_pending_join_timeout(
-                        upd.device_ieee,
-                        parent_short,
-                        upd.device_short,
-                        now_us,
-                    );
-                }
-                let aps_fc = self.alloc_aps_frame_counter()?;
-                let cmd = TransportKeyCommand {
-                    network_key: self.config.network_key,
-                    key_seq_num: self.config.network_key_seq_num,
-                    dst_ieee: upd.device_ieee,
-                    src_ieee: self.config.ext_addr,
-                };
-                let aps_cnt = self.shaper.alloc_aps_counter();
-                let aps_res =
-                    if let Some(custom_key) = self.device_custom_link_key_ref(upd.device_ieee) {
-                        build_transport_key_aps(&cmd, aps_cnt, aps_fc, custom_key)
-                    } else {
-                        let ktk_cipher =
-                            Aes128::new(&crate::aps_zcl::ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY);
-                        build_transport_key_aps_with_cipher(&cmd, aps_cnt, aps_fc, &ktk_cipher)
-                    };
-                let aps_bytes = aps_res.map_err(HostError::from)?;
-                if parent_short == COORDINATOR_SHORT_ADDR {
-                    let frame = self.wrap_transport_key_spinel(
-                        upd.device_short,
-                        upd.device_ieee,
-                        &aps_bytes,
-                    )?;
-                    self.enqueue_indirect_or_immediate_for_ieee(
-                        upd.device_ieee,
-                        upd.device_short,
-                        frame,
-                        now_us,
-                    );
-                } else {
-                    let outer_aps_bytes =
-                        self.build_tunnel_data_outer_aps(upd.device_ieee, &aps_bytes)?;
-                    let frame =
-                        self.build_encrypted_nwk_data_spinel(parent_short, true, &outer_aps_bytes)?;
-                    self.push_immediate_tx(frame);
-                    self.enqueue_pending_tunnel_retry(
-                        upd.device_ieee,
-                        parent_short,
-                        outer_aps_bytes,
-                        false,
-                        now_us,
-                    );
-                    if was_relayed {
-                        self.maybe_enqueue_failover_mtorr(now_us);
-                    }
-                }
-                Ok(HostEvent::UpdateDevice {
-                    parent_short,
-                    cmd: upd,
-                })
-            }
-        }
     }
 
     /// Build a Spinel `IID 1` `StreamRaw` frame carrying an NWK+APS-encrypted APS `Remove-Device`
@@ -1479,56 +941,6 @@ impl ZigbeeHost {
     pub fn set_allow_rejoins_with_well_known_key(&mut self, allow: bool) {
         self.config.allow_rejoins_with_well_known_key = allow;
     }
-
-    /// NN3-2: Promote a deferred multi-hop TC-rejoin short address (`tc_rejoin_new_short`)
-    /// once the device proves TCLK possession from `src_addr` (after CCM* or Verify-Key succeeds).
-    pub(in crate::host) fn promote_pending_tc_rejoin_new_short(
-        &mut self,
-        ieee: u64,
-        src_addr: u16,
-        now_us: u64,
-    ) {
-        if src_addr == COORDINATOR_SHORT_ADDR || src_addr >= 0xFFF8 {
-            return;
-        }
-        let parent_short = match self.pending_tc_rejoin_fc_reset.get(&ieee) {
-            Some(entry)
-                if now_us.saturating_sub(entry.ts_us)
-                    <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US =>
-            {
-                match entry.tc_rejoin_new_short {
-                    Some((new_short, parent)) if new_short == src_addr => parent,
-                    _ => return,
-                }
-            }
-            _ => return,
-        };
-        let blocked_by_tclk_collision = self
-            .short_to_ieee
-            .get(&src_addr)
-            .copied()
-            .is_some_and(|existing_ieee| {
-                existing_ieee != ieee
-                    && self
-                        .devices
-                        .get(&existing_ieee)
-                        .and_then(|r| r.link_key)
-                        .is_some()
-            });
-        if blocked_by_tclk_collision {
-            return;
-        }
-        self.handle_direct_child_roamed(parent_short, src_addr, ieee);
-        if self.bind_short_to_ieee_with_eviction(src_addr, ieee, true) {
-            self.seed_fallback_source_route_from_parent(parent_short, src_addr, now_us);
-            if let Some(entry) = self.pending_tc_rejoin_fc_reset.get_mut(&ieee) {
-                entry.tc_rejoin_new_short = None;
-                if !entry.allow_fc_reset && !entry.is_direct_rejoin {
-                    self.pending_tc_rejoin_fc_reset.remove(&ieee);
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1574,6 +986,10 @@ mod tests {
                 false,
                 None,
                 None,
+                crate::host::RxContext {
+                    mac_src_ok: true,
+                    auth_known_or_bound: false,
+                },
                 1_000,
             ),
             Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)))
@@ -1593,9 +1009,28 @@ mod tests {
                 false,
                 None,
                 None,
+                crate::host::RxContext {
+                    mac_src_ok: true,
+                    auth_known_or_bound: true,
+                },
                 2_000,
             ),
             Ok((HostEvent::UpdateDevice { parent_short, .. }, None)) if parent_short == router_short
         ));
+    }
+
+    #[test]
+    fn decide_aps_fc_rollback_matrix() {
+        // Custom/unique link key: NEVER roll back incoming_aps_fc (05-3474-23 §4.4.1.2).
+        assert_eq!(decide_aps_fc_rollback(true, false, false), ApsFcPostAction::Keep);
+        assert_eq!(decide_aps_fc_rollback(true, false, true), ApsFcPostAction::Keep);
+        assert_eq!(
+            decide_aps_fc_rollback(true, true, false),
+            ApsFcPostAction::KeepAndInsertDup
+        );
+        // Well-known/global key: roll back on IgnoredMacFrame or Err, keep on Ok.
+        assert_eq!(decide_aps_fc_rollback(false, false, false), ApsFcPostAction::Keep);
+        assert_eq!(decide_aps_fc_rollback(false, false, true), ApsFcPostAction::Rollback);
+        assert_eq!(decide_aps_fc_rollback(false, true, false), ApsFcPostAction::Rollback);
     }
 }
