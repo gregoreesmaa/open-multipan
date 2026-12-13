@@ -881,6 +881,13 @@ impl Drop for TxSecurityWork {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MicroHopAction {
+    None,
+    Start,
+    Continue,
+}
+
 /// Validated, frame-counter-stamped `PROP_STREAM_RAW` TX frame ready for lock-free
 /// AES-128-CCM* encryption outside a `PRIMASK` critical section, followed by
 /// [`MultipanRcp::commit_prepared_stream_raw_tx`].
@@ -889,7 +896,7 @@ pub struct PreparedStreamRawTx {
     tid: u8,
     priority: TxPriority,
     channel: u8,
-    micro_hop: bool,
+    micro_hop: MicroHopAction,
     scheduled: Option<u64>,
     csma_ca_enabled: bool,
     max_csma_backoffs: u8,
@@ -1219,28 +1226,71 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
 
     #[inline]
     fn micro_hop_worst_case_tx_ack_us(&self, req: &TxRequest) -> u64 {
-        let csma_us = if req.csma_ca_enabled {
-            let tries = u64::from(req.max_csma_retries.min(1)) + 1;
+        self.micro_hop_worst_case_tx_ack_us_raw(
+            req.len as usize,
+            req.csma_ca_enabled,
+            req.max_csma_retries,
+            req.ack_requested(),
+            req.is_2015_frame(),
+        )
+    }
+
+    #[inline]
+    fn micro_hop_worst_case_tx_ack_us_raw(
+        &self,
+        len: usize,
+        csma_ca_enabled: bool,
+        max_csma_retries: u8,
+        ack_requested: bool,
+        is_2015_frame: bool,
+    ) -> u64 {
+        let csma_us = if csma_ca_enabled {
+            let tries = u64::from(max_csma_retries.min(1)) + 1;
             tries * (7 * 320 + 128)
         } else {
             0
         };
-        let tx_airtime_us = 192u64 + (req.len as u64) * 32;
-        let ack_us = if req.ack_requested() {
-            self.effective_ack_timeout_us(req.is_2015_frame())
+        let tx_airtime_us = 192u64 + (len as u64) * 32;
+        let ack_us = if ack_requested {
+            self.effective_ack_timeout_us(is_2015_frame)
         } else {
             0
         };
         let tx_ack_us = tx_airtime_us.saturating_add(ack_us).max(
-            TxArbiter::<DEFAULT_QUEUE_CAP>::airtime_us_for_frame(
-                req.len as usize,
-                req.ack_requested(),
-                req.is_2015_frame(),
-            ),
+            TxArbiter::<DEFAULT_QUEUE_CAP>::airtime_us_for_frame(len, ack_requested, is_2015_frame),
         );
         csma_us
             .saturating_add(tx_ack_us)
             .saturating_add(MICRO_HOP_TX_HW_OVERHEAD_US)
+    }
+
+    #[inline]
+    fn can_continue_micro_hop(
+        &self,
+        requester_iid: Iid,
+        channel: u8,
+        now_us: u64,
+        worst_case_tx_ack_us: u64,
+    ) -> bool {
+        if !self.micro_hop.active
+            || self.micro_hop.snap_back_requested
+            || self.micro_hop.requester_iid != requester_iid
+            || self.micro_hop.target_channel != channel
+        {
+            return false;
+        }
+        let max_end = self
+            .micro_hop
+            .start_us
+            .saturating_add(MICRO_HOP_MAX_TOTAL_US);
+        let tx_end = now_us.saturating_add(worst_case_tx_ack_us);
+        let tx_guard_end = tx_end.saturating_add(2_000);
+        tx_end <= max_end
+            && !self
+                .arbiter
+                .has_csl_window_overlapping(now_us, tx_guard_end)
+            && !self.has_periodic_csl_overlap(now_us, tx_guard_end)
+            && !self.arbiter.has_scheduled_thread_tx_before(tx_guard_end)
     }
 
     #[inline]
@@ -3389,60 +3439,93 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         &mut self,
         prepared: PreparedStreamRawTx,
     ) -> Result<Option<SpinelPacket>, SpinelError> {
-        let micro_hop_start_us = if prepared.micro_hop {
-            let now_us = self.hal.now_us();
-            if self.micro_hop.active {
-                self.maybe_finish_micro_hop(now_us);
+        let mut followup_deadline_us: Option<u64> = None;
+        let micro_hop_start_us = match prepared.micro_hop {
+            MicroHopAction::Start => {
+                let now_us = self.hal.now_us();
+                if self.micro_hop.active {
+                    self.maybe_finish_micro_hop(now_us);
+                }
+                if !self.can_start_micro_hop(prepared.iid, now_us) {
+                    return self
+                        .reply_stream_raw_tx_error(
+                            prepared.iid,
+                            prepared.tid,
+                            SPINEL_STATUS_CCA_FAILURE,
+                        )
+                        .map(Some);
+                }
+                Some(now_us)
             }
-            if !self.can_start_micro_hop(prepared.iid, now_us) {
-                return self
-                    .reply_stream_raw_tx_error(
-                        prepared.iid,
-                        prepared.tid,
-                        SPINEL_STATUS_CCA_FAILURE,
-                    )
-                    .map(Some);
+            MicroHopAction::Continue => {
+                let now_us = self.hal.now_us();
+                if self.micro_hop.active {
+                    self.maybe_finish_micro_hop(now_us);
+                }
+                let worst_case_us = self.micro_hop_worst_case_tx_ack_us_raw(
+                    prepared.len,
+                    prepared.csma_ca_enabled,
+                    prepared.max_csma_backoffs,
+                    prepared.len >= 2 && (prepared.tx_buf[0] & 0x20) != 0,
+                    prepared.len >= 2 && ((prepared.tx_buf[1] >> 4) & 0x03) == 2,
+                );
+                if !self.can_continue_micro_hop(
+                    prepared.iid,
+                    prepared.channel,
+                    now_us,
+                    worst_case_us,
+                ) {
+                    return self
+                        .reply_stream_raw_tx_error(
+                            prepared.iid,
+                            prepared.tid,
+                            SPINEL_STATUS_CCA_FAILURE,
+                        )
+                        .map(Some);
+                }
+                let max_end = self
+                    .micro_hop
+                    .start_us
+                    .saturating_add(MICRO_HOP_MAX_TOTAL_US);
+                followup_deadline_us = Some(now_us.saturating_add(worst_case_us).min(max_end));
+                None
             }
-            Some(now_us)
-        } else if prepared.channel != 0 && prepared.channel != self.channel {
-            let now_us = self.hal.now_us();
-            if self.micro_hop.active {
-                self.maybe_finish_micro_hop(now_us);
+            MicroHopAction::None if prepared.channel != 0 && prepared.channel != self.channel => {
+                let now_us = self.hal.now_us();
+                if self.micro_hop.active {
+                    self.maybe_finish_micro_hop(now_us);
+                }
+                let sibling_active = match prepared.iid {
+                    Iid::Thread => self.pans[1].enabled && self.pans[1].phy_enabled,
+                    Iid::Zigbee => self.pans[0].enabled && self.pans[0].phy_enabled,
+                    _ => false,
+                } || (self.micro_hop.active
+                    && self.micro_hop.requester_iid != prepared.iid);
+                if sibling_active
+                    || self.hal.is_tx_in_flight()
+                    || self.pending_ack_wait.is_some()
+                    || self.arbiter.is_busy(now_us)
+                    || self.pending_ack_valid
+                    || now_us < self.rx_in_progress_until_us
+                    || (H::ASYNC_TX && self.active_tx_req.is_some())
+                    || self.arbiter.total_pending() > 0
+                {
+                    return self
+                        .reply_stream_raw_tx_error(
+                            prepared.iid,
+                            prepared.tid,
+                            SPINEL_STATUS_CCA_FAILURE,
+                        )
+                        .map(Some);
+                }
+                None
             }
-            let sibling_active = match prepared.iid {
-                Iid::Thread => self.pans[1].enabled && self.pans[1].phy_enabled,
-                Iid::Zigbee => self.pans[0].enabled && self.pans[0].phy_enabled,
-                _ => false,
-            } || (self.micro_hop.active
-                && self.micro_hop.requester_iid != prepared.iid);
-            if sibling_active
-                || self.hal.is_tx_in_flight()
-                || self.pending_ack_wait.is_some()
-                || self.arbiter.is_busy(now_us)
-                || self.pending_ack_valid
-                || now_us < self.rx_in_progress_until_us
-                || (H::ASYNC_TX && self.active_tx_req.is_some())
-                || self.arbiter.total_pending() > 0
-            {
-                return self
-                    .reply_stream_raw_tx_error(
-                        prepared.iid,
-                        prepared.tid,
-                        SPINEL_STATUS_CCA_FAILURE,
-                    )
-                    .map(Some);
-            }
-            None
-        } else {
-            None
+            MicroHopAction::None => None,
         };
 
-        let tx_channel = if prepared.micro_hop {
-            prepared.channel
-        } else {
-            0
-        };
-        let max_frame_retries = if prepared.micro_hop {
+        let is_micro_hop = prepared.micro_hop != MicroHopAction::None;
+        let tx_channel = if is_micro_hop { prepared.channel } else { 0 };
+        let max_frame_retries = if is_micro_hop {
             0
         } else {
             prepared.max_frame_retries
@@ -3475,6 +3558,10 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         deadline_us: now_us.saturating_add(MICRO_HOP_LISTEN_US),
                         snap_back_requested: false,
                     };
+                } else if let Some(required_deadline) = followup_deadline_us {
+                    if required_deadline > self.micro_hop.deadline_us {
+                        self.micro_hop.deadline_us = required_deadline;
+                    }
                 } else if prepared.channel != 0 && prepared.channel != self.channel {
                     self.micro_hop.active = false;
                     self.micro_hop.snap_back_requested = false;
@@ -4640,7 +4727,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
         }
 
-        let mut start_micro_hop = false;
+        let mut micro_hop_action = MicroHopAction::None;
+        let mut followup_worst_case_us = 0u64;
         if meta.channel != 0 {
             if !(11..=26).contains(&meta.channel) {
                 return self
@@ -4659,8 +4747,27 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 } || (self.micro_hop.active
                     && self.micro_hop.requester_iid != iid);
                 if sibling_active {
-                    if self.can_start_micro_hop(iid, now_us) {
-                        start_micro_hop = true;
+                    if self.micro_hop.active
+                        && self.micro_hop.requester_iid == iid
+                        && self.micro_hop.target_channel == meta.channel
+                    {
+                        let worst_case_us = self.micro_hop_worst_case_tx_ack_us_raw(
+                            len,
+                            meta.csma_ca_enabled,
+                            meta.max_csma_backoffs,
+                            len >= 2 && (frame[0] & 0x20) != 0,
+                            len >= 2 && ((frame[1] >> 4) & 0x03) == 2,
+                        );
+                        if self.can_continue_micro_hop(iid, meta.channel, now_us, worst_case_us) {
+                            micro_hop_action = MicroHopAction::Continue;
+                            followup_worst_case_us = worst_case_us;
+                        } else {
+                            return self
+                                .reply_stream_raw_tx_error(iid, tid, SPINEL_STATUS_CCA_FAILURE)
+                                .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
+                        }
+                    } else if self.can_start_micro_hop(iid, now_us) {
+                        micro_hop_action = MicroHopAction::Start;
                     } else {
                         return self
                             .reply_stream_raw_tx_error(iid, tid, SPINEL_STATUS_CCA_FAILURE)
@@ -4690,7 +4797,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         } else {
             None
         };
-        if start_micro_hop && scheduled.is_some() {
+        if micro_hop_action != MicroHopAction::None && scheduled.is_some() {
             return self
                 .reply_stream_raw_tx_error(iid, tid, SPINEL_STATUS_CCA_FAILURE)
                 .map(|p| SpinelDispatchOutcome::Immediate(Some(p)));
@@ -4841,7 +4948,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     tid,
                     priority,
                     channel: meta.channel,
-                    micro_hop: start_micro_hop,
+                    micro_hop: micro_hop_action,
                     scheduled,
                     csma_ca_enabled: meta.csma_ca_enabled,
                     max_csma_backoffs: meta.max_csma_backoffs,
@@ -4865,8 +4972,9 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             tx_buf[len - 2..len].copy_from_slice(&fcs.to_le_bytes());
         }
 
-        let tx_channel = if start_micro_hop { meta.channel } else { 0 };
-        let max_frame_retries = if start_micro_hop {
+        let is_micro_hop = micro_hop_action != MicroHopAction::None;
+        let tx_channel = if is_micro_hop { meta.channel } else { 0 };
+        let max_frame_retries = if is_micro_hop {
             0
         } else {
             meta.max_frame_retries
@@ -4887,7 +4995,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             tx_channel,
         ) {
             Ok(()) => {
-                if start_micro_hop {
+                if micro_hop_action == MicroHopAction::Start {
                     let now_us = self.hal.now_us();
                     self.hal.set_channel(meta.channel);
                     self.clear_pending_ack();
@@ -4900,6 +5008,19 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         deadline_us: now_us.saturating_add(MICRO_HOP_LISTEN_US),
                         snap_back_requested: false,
                     };
+                } else if micro_hop_action == MicroHopAction::Continue {
+                    let max_end = self
+                        .micro_hop
+                        .start_us
+                        .saturating_add(MICRO_HOP_MAX_TOTAL_US);
+                    let required_deadline = self
+                        .hal
+                        .now_us()
+                        .saturating_add(followup_worst_case_us)
+                        .min(max_end);
+                    if required_deadline > self.micro_hop.deadline_us {
+                        self.micro_hop.deadline_us = required_deadline;
+                    }
                 } else if meta.channel != 0 && meta.channel != self.channel {
                     self.micro_hop.active = false;
                     self.micro_hop.snap_back_requested = false;
@@ -11245,5 +11366,95 @@ mod tests {
         ]);
         let _ = rcp.on_frame_received_with_rssi(&enh_ack_ext_dst, 100_200, -50, 200);
         assert!(!rcp.has_pending_ack_wait());
+    }
+
+    #[test]
+    fn micro_hop_allows_same_channel_followup_tx_within_budget() {
+        let mut rcp = MultipanRcp::new(MicroHopTestHal::new(100_000, 15));
+        rcp.pan_config_mut(Iid::Thread).unwrap().enabled = true;
+        rcp.pan_config_mut(Iid::Thread).unwrap().pan_id = 0x1234;
+        rcp.pan_config_mut(Iid::Thread)
+            .unwrap()
+            .stream_raw_ot_metadata = true;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().enabled = true;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().pan_id = 0x5678;
+        rcp.pan_config_mut(Iid::Zigbee)
+            .unwrap()
+            .stream_raw_ot_metadata = true;
+
+        // Inter-PAN Touchlink frame (AckReq=0, broadcast) on off-channel 20.
+        let psdu = [
+            0x41u8, 0x88, 0x05, 0x78, 0x56, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut out = [0u8; MAX_SPINEL_PACKET_LEN];
+
+        // 1. Start micro-hop on channel 20 at t = 100_000 and transmit first frame.
+        let t0 = 100_000u64;
+        rcp.hal_mut().now_us = t0;
+        let cmd1 = encode_ot_stream_raw_cmd(Iid::Zigbee, 1, 20, &psdu);
+        assert!(rcp.handle_spinel_frame(&cmd1).unwrap().is_none());
+        assert!(rcp.micro_hop_state().active);
+        assert_eq!(rcp.micro_hop_state().start_us, t0);
+        assert_eq!(rcp.hal().channel, 20);
+        let (o1, s1) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(
+            o1,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Zigbee,
+                tid: 1
+            }
+        ));
+        assert!(s1.is_some());
+
+        // 2. Follow-up TX on the SAME off-channel (20) at t0 + 3_000 fits well within
+        //    MICRO_HOP_MAX_TOTAL_US (20_000 us) -> accepted and transmitted on channel 20,
+        //    preserving home channel 15 and original micro_hop.start_us.
+        rcp.hal_mut().now_us = t0 + 3_000;
+        let cmd2 = encode_ot_stream_raw_cmd(Iid::Zigbee, 2, 20, &psdu);
+        assert!(rcp.handle_spinel_frame(&cmd2).unwrap().is_none());
+        assert!(rcp.micro_hop_state().active);
+        assert_eq!(rcp.micro_hop_state().start_us, t0);
+        assert_eq!(rcp.channel(), 15);
+        assert_eq!(rcp.hal().channel, 20);
+        let (o2, s2) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(
+            o2,
+            TxPollOutcome::Transmitted {
+                iid: Iid::Zigbee,
+                tid: 2
+            }
+        ));
+        assert!(s2.is_some());
+
+        // 3. Follow-up TX on a DIFFERENT off-channel (25) during the active hop is rejected.
+        rcp.hal_mut().now_us = t0 + 4_000;
+        let other_ch_cmd = encode_ot_stream_raw_cmd(Iid::Zigbee, 3, 25, &psdu);
+        let reply = rcp.handle_spinel_frame(&other_ch_cmd).unwrap().unwrap();
+        assert_eq!(reply.as_bytes()[3], SPINEL_STATUS_CCA_FAILURE);
+
+        // 4. Follow-up TX on the SAME channel (20) is rejected when a Thread CSL window
+        //    overlaps [now, now + worst_case + 2_000].
+        rcp.hal_mut().now_us = t0 + 5_000;
+        rcp.arbiter_mut()
+            .reserve_csl_window(t0 + 9_000, t0 + 11_000)
+            .unwrap();
+        let csl_cmd = encode_ot_stream_raw_cmd(Iid::Zigbee, 4, 20, &psdu);
+        let reply = rcp.handle_spinel_frame(&csl_cmd).unwrap().unwrap();
+        assert_eq!(reply.as_bytes()[3], SPINEL_STATUS_CCA_FAILURE);
+        rcp.arbiter_mut().clear_csl_windows();
+
+        // 5. Follow-up TX on the SAME channel (20) while micro-hop is still active
+        //    (t0 + 14_000 < deadline_us = t0 + 15_000) is rejected because remaining budget
+        //    before start_us + MICRO_HOP_MAX_TOTAL_US (6_000 us) < micro_hop_worst_case_tx_ack_us.
+        rcp.hal_mut().now_us = t0 + 14_000;
+        let late_cmd = encode_ot_stream_raw_cmd(Iid::Zigbee, 5, 20, &psdu);
+        let reply = rcp.handle_spinel_frame(&late_cmd).unwrap().unwrap();
+        assert_eq!(reply.as_bytes()[3], SPINEL_STATUS_CCA_FAILURE);
+        assert!(rcp.micro_hop_state().active);
+
+        // 6. Micro-hop still snaps back to home channel 15 once MICRO_HOP_MAX_TOTAL_US elapses.
+        assert!(rcp.maybe_finish_micro_hop(t0 + MICRO_HOP_MAX_TOTAL_US));
+        assert!(!rcp.micro_hop_state().active);
+        assert_eq!(rcp.hal().channel, 15);
     }
 }

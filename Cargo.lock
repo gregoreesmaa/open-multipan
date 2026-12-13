@@ -66,7 +66,7 @@ dependencies = [
 [[package]]
 name = "ieee802154-core"
 version = "0.1.1"
-source = "git+https://github.com/gregoreesmaa/zigbee-host.git?rev=f62529a0a13b2f063a611994e7870aa0b865d2f2#f62529a0a13b2f063a611994e7870aa0b865d2f2"
+source = "git+https://github.com/gregoreesmaa/zigbee-host.git?rev=acdbb31f880f1b43cac4381b4a74c47afd2a2256#acdbb31f880f1b43cac4381b4a74c47afd2a2256"
 dependencies = [
  "aes",
  "subtle",
@@ -134,7 +134,7 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 [[package]]
 name = "zigbee-host"
 version = "0.1.1"
-source = "git+https://github.com/gregoreesmaa/zigbee-host.git?rev=f62529a0a13b2f063a611994e7870aa0b865d2f2#f62529a0a13b2f063a611994e7870aa0b865d2f2"
+source = "git+https://github.com/gregoreesmaa/zigbee-host.git?rev=acdbb31f880f1b43cac4381b4a74c47afd2a2256#acdbb31f880f1b43cac4381b4a74c47afd2a2256"
 dependencies = [
  "ieee802154-core",
  "subtle",

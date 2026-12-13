@@ -375,13 +375,41 @@ static void zigbee_ncp_task(void *arg)
 
     while (1) {
         if (atomic_exchange_explicit(&s_host_disconnect_pending, false, memory_order_acq_rel)) {
-            size_t rx_len = 0U;
-            void *item = NULL;
-            while ((item = xRingbufferReceiveUpTo(
-                        s_znp_rx_ringbuf, &rx_len, 0, ZIGBEE_NCP_ZNP_RX_CHUNK_SIZE)) != NULL) {
-                vRingbufferReturnItem(s_znp_rx_ringbuf, item);
+            /* Drain already-buffered ZNP bytes (one bounded pass) before resetting
+             * the decoder so a clean disconnect (`SYS.ResetReq(Soft)` immediately
+             * followed by DTR 1->0) still runs its NVS snapshot + FC flush. */
+            uint64_t disc_now_us = (uint64_t)esp_timer_get_time();
+            uint32_t disc_chunks = 0U;
+            size_t disc_bytes = 0U;
+            while ((disc_chunks < ZIGBEE_NCP_MAX_DRAIN_PER_ITER) &&
+                   (disc_bytes < ZIGBEE_NCP_ZNP_RX_RINGBUF_SIZE)) {
+                size_t rx_len = 0U;
+                size_t max_chunk = ZIGBEE_NCP_ZNP_RX_RINGBUF_SIZE - disc_bytes;
+                if (max_chunk > ZIGBEE_NCP_ZNP_RX_CHUNK_SIZE) {
+                    max_chunk = ZIGBEE_NCP_ZNP_RX_CHUNK_SIZE;
+                }
+                uint8_t *chunk = (uint8_t *)xRingbufferReceiveUpTo(
+                    s_znp_rx_ringbuf, &rx_len, 0, max_chunk
+                );
+                if (chunk == NULL) {
+                    break;
+                }
+                if (rx_len > 0U) {
+                    zigbee_ncp_feed_znp_bytes(handle, chunk, rx_len, disc_now_us);
+                    disc_bytes += rx_len;
+                }
+                vRingbufferReturnItem(s_znp_rx_ringbuf, (void *)chunk);
+                disc_chunks++;
             }
             zigbee_ncp_on_host_disconnect(handle);
+            if (s_nvs_dirty) {
+                esp_err_t commit_err = nvs_commit(s_nvs_handle);
+                if (commit_err == ESP_OK) {
+                    s_nvs_dirty = false;
+                } else {
+                    ESP_LOGW(TAG, "Disconnect NVS commit failed: %s", esp_err_to_name(commit_err));
+                }
+            }
         }
 
         bool more_pending = false;
