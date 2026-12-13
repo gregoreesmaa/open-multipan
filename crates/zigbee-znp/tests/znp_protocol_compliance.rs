@@ -426,10 +426,10 @@ fn sys_ping_version_extaddr_txpower_and_reset_roundtrip() {
         vec![ZnpStatus::InvalidParam.as_u8()]
     );
 
-    // SYS_SET_TX_POWER (positive and negative dBm) -> returns ZnpStatus::Success (0x00)
+    // SYS_SET_TX_POWER (positive and negative dBm) -> returns actual clamped signed TX power (SWRA198 §3.9.1.14)
     for dbm in [20i8, 0i8, -12i8] {
         let out = wire_dispatch(&mut server, SysSetTxPowerReq { tx_power: dbm }.to_frame());
-        assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+        assert_eq!(out.responses[0].payload, vec![dbm as u8]);
         assert_eq!(out.actions, vec![ZnpAction::SetTxPower { dbm }]);
         assert_eq!(server.tx_power(), dbm);
     }
@@ -1371,8 +1371,18 @@ fn app_cnf_bdb_channel_commissioning_installcode_and_tc_key_exchange_roundtrip()
     );
     assert!(out.actions.is_empty());
 
-    // APP_CNF_BDB_SET_TC_REQUIRE_KEY_EXCHANGE
+    // APP_CNF_BDB_SET_TC_REQUIRE_KEY_EXCHANGE (UU2-1: default false for stock Z2M/Herdsman)
+    assert!(!server.tc_require_key_exchange());
+    let out = wire_dispatch(
+        &mut server,
+        AppCnfBdbSetTcRequireKeyExchangeReq {
+            require_key_exchange: true,
+        }
+        .to_frame(),
+    );
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
     assert!(server.tc_require_key_exchange());
+
     let out = wire_dispatch(
         &mut server,
         AppCnfBdbSetTcRequireKeyExchangeReq {
@@ -2463,11 +2473,9 @@ fn af_inter_pan_ctl_set_reg_chk_clr_and_validation() {
         assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
         assert_eq!(
             out.actions,
-            vec![ZnpAction::InterPanCtl {
-                cmd: InterPanCtlCmd::Set.as_u8(),
-                channel: Some(ch),
-                endpoint: None,
-            }]
+            vec![ZnpAction::InterPanCtl(
+                zigbee_znp::InterPanCtlAction::Set { channel: ch }
+            )]
         );
         assert_eq!(server.interpan_channel(), Some(ch));
     }
@@ -2509,11 +2517,9 @@ fn af_inter_pan_ctl_set_reg_chk_clr_and_validation() {
     assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
     assert_eq!(
         out.actions,
-        vec![ZnpAction::InterPanCtl {
-            cmd: InterPanCtlCmd::Reg.as_u8(),
-            channel: None,
-            endpoint: Some(13),
-        }]
+        vec![ZnpAction::InterPanCtl(
+            zigbee_znp::InterPanCtlAction::Reg { endpoint: 13 }
+        )]
     );
     assert_eq!(server.interpan_endpoint(), Some(13));
 
@@ -2537,11 +2543,7 @@ fn af_inter_pan_ctl_set_reg_chk_clr_and_validation() {
     assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
     assert_eq!(
         out.actions,
-        vec![ZnpAction::InterPanCtl {
-            cmd: InterPanCtlCmd::Clr.as_u8(),
-            channel: None,
-            endpoint: None,
-        }]
+        vec![ZnpAction::InterPanCtl(zigbee_znp::InterPanCtlAction::Clr)]
     );
     assert_eq!(server.interpan_channel(), None);
     assert_eq!(server.interpan_endpoint(), Some(13));
@@ -4032,11 +4034,11 @@ fn r1_s11_a8_assoc_relation_guard_leave_cleanup_and_sys_reset_flags() {
     assert_eq!(rsp2.short_addr, 0x4444);
     assert_eq!(rsp2.node_relation, 0x02);
 
-    // A8 #5: SYS_RESET_REQ resets tc_require_key_exchange = true and join_uses_install_code_key = false.
+    // A8 #5 / UU2-1: SYS_RESET_REQ resets tc_require_key_exchange = false and join_uses_install_code_key = false.
     let _ = wire_dispatch(
         &mut server,
         AppCnfBdbSetTcRequireKeyExchangeReq {
-            require_key_exchange: false,
+            require_key_exchange: true,
         }
         .to_frame(),
     );
@@ -4047,11 +4049,11 @@ fn r1_s11_a8_assoc_relation_guard_leave_cleanup_and_sys_reset_flags() {
         }
         .to_frame(),
     );
-    assert!(!server.tc_require_key_exchange());
+    assert!(server.tc_require_key_exchange());
     assert!(server.join_uses_install_code_key());
 
     let _ = wire_dispatch(&mut server, SysResetReq { reset_type: 0x01 }.to_frame());
-    assert!(server.tc_require_key_exchange());
+    assert!(!server.tc_require_key_exchange());
     assert!(!server.join_uses_install_code_key());
 }
 

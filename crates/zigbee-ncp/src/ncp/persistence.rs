@@ -1,8 +1,10 @@
 //! Coordinator snapshot persistence and hot NWK/APS frame counter persistence guards.
 
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 use zigbee_host::{
-    encode_snapshot, GpAppId, GpKeySnapshotEntry, GpReplaySnapshotEntry, SNAPSHOT_FC_SAFETY_JUMP,
+    decode_snapshot, encode_snapshot, GpAppId, GpKeySnapshotEntry, GpReplaySnapshotEntry,
+    SNAPSHOT_FC_SAFETY_JUMP,
 };
 use zigbee_znp::nv::{
     EX_NWK_SEC_MATERIAL_TABLE, NV_NWKKEY, NV_OSAL_SUB_ID, NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK,
@@ -210,6 +212,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         )
     }
 
+    #[must_use]
     pub(super) fn persist_host_fc_now(&mut self, mirror_sec_material: bool, now_us: u64) -> bool {
         if self.fc_fail_until_us.is_some_and(|until| now_us < until) {
             return false;
@@ -232,19 +235,67 @@ impl<N: NvStore> ZigbeeNcp<N> {
             } else {
                 0
             };
+            let (snap_nwk_fc, snap_aps_fc) = if self.snapshot_fc_needs_reconcile {
+                match self.server.nv().try_len(
+                    NV_SYS_ID_INTERNAL,
+                    NV_ITEM_HOST_SNAPSHOT,
+                    NV_SUB_HOST_SNAPSHOT,
+                ) {
+                    Err(()) => {
+                        self.fc_fail_until_us = Some(now_us.saturating_add(NV_FAIL_BACKOFF_US));
+                        return false;
+                    }
+                    Ok(None) => (0u32, 0u32),
+                    Ok(Some(_)) => match self.server.nv().get(
+                        NV_SYS_ID_INTERNAL,
+                        NV_ITEM_HOST_SNAPSHOT,
+                        NV_SUB_HOST_SNAPSHOT,
+                    ) {
+                        None => {
+                            self.fc_fail_until_us =
+                                Some(now_us.saturating_add(NV_FAIL_BACKOFF_US));
+                            return false;
+                        }
+                        Some(mut raw) => {
+                            let decoded = decode_snapshot(&raw).ok();
+                            raw.zeroize();
+                            if let (Some(snap), Some(host)) = (decoded, self.host.as_ref()) {
+                                let cfg = host.config();
+                                if snap.ext_addr == cfg.ext_addr {
+                                    let snap_nwk_fc =
+                                        if bool::from(snap.network_key.ct_eq(&cfg.network_key)) {
+                                            snap.outgoing_nwk_fc
+                                        } else {
+                                            0
+                                        };
+                                    (snap_nwk_fc, snap.outgoing_aps_fc)
+                                } else {
+                                    (0, 0)
+                                }
+                            } else {
+                                (0, 0)
+                            }
+                        }
+                    },
+                }
+            } else {
+                (0u32, 0u32)
+            };
             if let Some(host) = self.host.as_mut() {
-                if stored_nwk_fc > 0 {
+                let max_nwk_fc = stored_nwk_fc.max(snap_nwk_fc);
+                if max_nwk_fc > 0 {
                     host.raise_nwk_frame_counter(
-                        stored_nwk_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP),
+                        max_nwk_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP),
                     );
                 }
-                let max_aps_fc = stored_aps_fc.max(backup_aps_fc);
+                let max_aps_fc = stored_aps_fc.max(backup_aps_fc).max(snap_aps_fc);
                 if max_aps_fc > 0 {
                     host.raise_aps_frame_counter(
                         max_aps_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP),
                     );
                 }
             }
+            self.snapshot_fc_needs_reconcile = false;
             self.aps_backup_fc_needs_reconcile = false;
             self.fc_needs_reconcile = false;
         }
@@ -280,12 +331,14 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 let prev = u32::from_le_bytes([sec_buf[0], sec_buf[1], sec_buf[2], sec_buf[3]]);
                 if nwk_fc > prev {
                     sec_buf[0..4].copy_from_slice(&nwk_fc.to_le_bytes());
-                    let _ = self.server.nv_mut().try_set(
+                    if !self.server.nv_mut().try_set(
                         NV_SYS_ID_ZSTACK,
                         EX_NWK_SEC_MATERIAL_TABLE,
                         0,
                         &sec_buf,
-                    );
+                    ) {
+                        self.fc_needs_reconcile = true;
+                    }
                 }
             }
         }
@@ -300,6 +353,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 self.fc_needs_reconcile
                     || self.persisted_nwk_fc == 0
                     || self.persisted_aps_fc == 0
+                    || host.nwk_frame_counter() < self.persisted_nwk_fc
                     || host
                         .nwk_frame_counter()
                         .saturating_sub(self.persisted_nwk_fc)
@@ -323,11 +377,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
     }
 
     pub(super) fn maybe_persist_host_fc(&mut self, now_us: u64) {
+        let key_rotated = self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.nwk_frame_counter() < self.persisted_nwk_fc);
         let needs_persist = match self.host.as_ref() {
             Some(host) => {
-                host.nwk_frame_counter()
-                    .saturating_sub(self.persisted_nwk_fc)
-                    >= FC_PERSIST_STEP
+                key_rotated
+                    || host
+                        .nwk_frame_counter()
+                        .saturating_sub(self.persisted_nwk_fc)
+                        >= FC_PERSIST_STEP
                     || host
                         .aps_frame_counter()
                         .saturating_sub(self.persisted_aps_fc)
@@ -336,7 +396,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             None => false,
         };
         if needs_persist {
-            let _ = self.persist_host_fc_now(false, now_us);
+            let _ = self.persist_host_fc_now(key_rotated, now_us);
         }
     }
 }

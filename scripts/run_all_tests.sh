@@ -151,7 +151,6 @@ tier3_tooling() {
     if python3 -c 'import sys' >/dev/null 2>&1; then
         py_bin="python3"
     fi
-    node --test extensions/z2m-storm-shaper/storm_shaper.test.mjs
     "${py_bin}" scripts/zbt2_canary_check.py --self-test
     "${py_bin}" scripts/analyze_mg24_elf.py --self-test
     bash scripts/verify_backups.sh --self-test

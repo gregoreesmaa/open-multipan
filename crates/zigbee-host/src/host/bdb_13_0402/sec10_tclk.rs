@@ -127,13 +127,14 @@ impl ZigbeeHost {
 
     /// Validate a Zigbee 3.0 Install Code (with 2-byte CRC-16) and register its derived
     /// 16-byte preconfigured Trust Center Link Key for `device_ieee` (`13-0402-13` §10.1).
+    #[must_use]
     pub fn register_install_code(
         &mut self,
         device_ieee: u64,
         install_code_with_crc: &[u8],
-    ) -> Result<[u8; 16], ApsZclError> {
-        let link_key = derive_install_code_link_key(install_code_with_crc)?;
-        self.register_install_code_key(device_ieee, link_key);
+    ) -> Result<Zeroizing<[u8; 16]>, ApsZclError> {
+        let link_key = Zeroizing::new(derive_install_code_link_key(install_code_with_crc)?);
+        self.register_install_code_key(device_ieee, *link_key);
         Ok(link_key)
     }
 
@@ -491,14 +492,12 @@ impl ZigbeeHost {
         }
         if let Some(custom_key) = self.device_custom_link_key_ref(device_ieee).copied() {
             let custom_key = Zeroizing::new(custom_key);
-            let cipher: &Aes128 = if let Some(pos) = self
+            let cipher: &Aes128 = if let Some((_, cipher)) = self
                 .tclk_cipher_cache
-                .iter()
-                .position(|slot| slot.as_ref().is_some_and(|(ieee, _)| *ieee == device_ieee))
+                .iter_mut()
+                .flatten()
+                .find(|(ieee, _)| *ieee == device_ieee)
             {
-                let (_, ref mut cipher) = self.tclk_cipher_cache[pos]
-                    .as_mut()
-                    .expect("matched cache slot is Some");
                 if !cipher.matches_key(&custom_key) {
                     *cipher = Aes128::new(&custom_key);
                 }
@@ -545,6 +544,14 @@ impl ZigbeeHost {
     /// `Verify-Key` succeeds.
     pub fn device_link_key(&self, device_ieee: u64) -> [u8; 16] {
         *self.device_link_key_ref(device_ieee)
+    }
+
+    /// Return `true` if `device_ieee` has a verified unique Trust Center Link Key in `devices`.
+    pub fn has_verified_tclk(&self, device_ieee: u64) -> bool {
+        self.devices
+            .get(&device_ieee)
+            .and_then(|r| r.link_key)
+            .is_some()
     }
 
     /// Return the initial join link key for `device_ieee`: its registered install-code key
@@ -623,13 +630,13 @@ impl ZigbeeHost {
             let klk_cipher = Aes128::new(&crate::aps_zcl::ZIGBEE_ALLIANCE_09_KEY_LOAD_KEY);
             build_transport_link_key_aps_with_cipher(&cmd, aps_cnt, aps_fc, &klk_cipher)?
         };
-        self.stage_pending_tclk(device_ieee, new_tclk, now_us);
         let frame = self.build_encrypted_nwk_data_spinel_with_relays(
             src_short,
             true,
             relay_override,
             &aps_bytes,
         )?;
+        self.stage_pending_tclk(device_ieee, new_tclk, now_us);
         Ok((aps_cnt, aps_bytes, frame))
     }
 
@@ -764,7 +771,7 @@ impl ZigbeeHost {
                 }
             }
         }
-        if verified {
+        if verified && (promote_pending || aps_secured) {
             self.clear_aged_out_child(cmd.src_ieee);
             let pending_join = self.pending_join_timeouts.remove(&cmd.src_ieee);
             if let Some(pjt) = pending_join {
@@ -934,12 +941,9 @@ impl ZigbeeHost {
             dst_ieee: cmd.src_ieee,
         };
         let aps_cnt = self.shaper.alloc_aps_counter();
-        let has_pending_key = self.has_active_pending_tclk(cmd.src_ieee, now_us);
-        let encrypt_confirm = verified
-            || has_pending_key
-            || (aps_secured
-                && (self.devices.contains_key(&cmd.src_ieee)
-                    || self.install_code_keys.contains_key(&cmd.src_ieee)));
+        let has_key_entry = self.device_custom_link_key_ref(cmd.src_ieee).is_some()
+            || self.has_active_pending_tclk(cmd.src_ieee, now_us);
+        let encrypt_confirm = cmd.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY && has_key_entry;
         let aps_bytes = if encrypt_confirm {
             if verified {
                 let prev_ts = self
@@ -1065,7 +1069,17 @@ impl ZigbeeHost {
             {
                 return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
             }
-            let was_staged = self.pending_tclk_keys.contains_key(&aps_originator_ieee);
+            if self
+                .pending_tclk_keys
+                .get(&aps_originator_ieee)
+                .is_some_and(|&(_, exp, _)| exp != 0 && now_us >= exp)
+            {
+                self.pending_tclk_keys.remove(&aps_originator_ieee);
+            }
+            let was_staged = self
+                .pending_tclk_keys
+                .get(&aps_originator_ieee)
+                .is_some_and(|&(_, exp, _)| exp == 0 || now_us < exp);
             let has_custom = self
                 .device_custom_link_key_ref(aps_originator_ieee)
                 .is_some();
@@ -1106,7 +1120,11 @@ impl ZigbeeHost {
                 }
             }
             let new_tclk = Zeroizing::new(
-                if let Some((_, _, staged)) = self.pending_tclk_keys.get(&aps_originator_ieee) {
+                if let Some((_, _, staged)) = self
+                    .pending_tclk_keys
+                    .get(&aps_originator_ieee)
+                    .filter(|(_, exp, _)| *exp == 0 || now_us < *exp)
+                {
                     **staged
                 } else if let Some(generated) = self.generate_tclk(aps_originator_ieee) {
                     generated
@@ -1340,35 +1358,6 @@ impl ZigbeeHost {
         // possession via HMAC-AES-MMO(TCLK, 0x03).
         let verify = VerifyKeyCommand::parse(cmd_payload)?;
         let had_pending = self.has_active_pending_tclk(verify.src_ieee, now_us);
-        let in_grace_window = self.last_confirm_keys.iter().any(|&(s, _, ts)| {
-            s == src_addr && now_us.saturating_sub(ts) <= crate::host::VERIFY_KEY_RETRY_GRACE_US
-        });
-        if !aps.security && !had_pending && !in_grace_window {
-            // 05-3474-23 Table 4-7 & §4.4.7.2.3 Steps 6–10: Verify-Key is sent with NWK
-            // security only (`aps.security == false`), including by already-verified
-            // devices re-verifying their TCLK after the retry grace window has expired.
-            // Allow processing when the payload authenticates possession of the device's
-            // active link key (or install-code key) in constant time; reject unsolicited
-            // or invalid-hash frames before allocating any APS frame counter.
-            let valid_existing_key_hash = verify.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY
-                && verify.src_ieee == aps_originator_ieee
-                && self
-                    .device_custom_link_key_ref(verify.src_ieee)
-                    .is_some_and(|key| {
-                        let expected = Zeroizing::new(derive_key_verify_hash(key));
-                        bool::from(expected.ct_eq(&verify.initiator_hash))
-                    });
-            if !valid_existing_key_hash {
-                self.record_tclk_diag(
-                    DIAG_VERIFY_KEY_FAIL,
-                    3,
-                    src_addr,
-                    u16::from(aps.aps_counter),
-                    now_us,
-                );
-                return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
-            }
-        }
         self.clear_pending_tunnel_retry(aps_originator_ieee);
         if verify.src_ieee != aps_originator_ieee {
             self.record_tclk_diag(

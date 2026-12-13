@@ -23,9 +23,10 @@ pub const NWK_PROTOCOL_VERSION_PRO: u8 = 2;
 pub const NWK_INTERPAN_FCF: [u8; 2] = [0x0B, 0x00];
 
 /// Return `true` if `bytes` begins with a Zigbee PRO Inter-PAN Stub NWK Frame Control
-/// (`frame_type = 3`, 4-bit `protocol_version = 2` -> `(bytes[0] & 0x3F) == 0x0B`).
+/// (`frame_type = 3`, `protocol_version = 2`, all other bits `0` -> `[0x0B, 0x00]` per
+/// `05-3474-23` §3.3.1 / `13-0402-13` §8).
 pub const fn is_interpan_nwk_fcf(bytes: &[u8]) -> bool {
-    bytes.len() >= 2 && (bytes[0] & 0x3F) == 0x0B
+    bytes.len() >= 2 && bytes[0] == 0x0B && bytes[1] == 0x00
 }
 
 /// Return `true` if `bytes` begins with a Zigbee Green Power Stub NWK Frame Control
@@ -626,10 +627,20 @@ impl NwkAuxSecHeader {
     /// Encode this Auxiliary Security Header with the specified `sec_ctrl` byte into a
     /// stack buffer, returning the number of bytes written (`5..=14`).
     pub fn encode_into(&self, sec_ctrl: u8, buf: &mut [u8; 14]) -> usize {
-        let Ok(n) = self.try_encode_into(sec_ctrl, buf) else {
-            panic!("NwkAuxSecHeader::encode_into: 14-byte buffer always sufficient");
-        };
-        n
+        buf[0] = sec_ctrl;
+        buf[1..5].copy_from_slice(&self.frame_counter.to_le_bytes());
+        let mut pos = 5;
+        if self.extended_nonce {
+            if let Some(ieee) = self.source_ieee {
+                buf[pos..pos + 8].copy_from_slice(&ieee.to_le_bytes());
+                pos += 8;
+            }
+        }
+        if self.key_type == ZigbeeKeyType::NetworkKey {
+            buf[pos] = self.key_seq_num.unwrap_or(0);
+            pos += 1;
+        }
+        pos
     }
 
     /// Encode this Auxiliary Security Header with the specified `sec_ctrl` byte.
@@ -1524,13 +1535,14 @@ impl SourceRouteCache {
     }
 
     /// Insert `relays` for `dst_addr` as a backup route without displacing an existing working
-    /// primary route (or as primary only if `dst_addr` currently has no cached route) (LL11-2).
+    /// primary route. If `dst_addr` has no cached primary route, the asymmetric route is dropped
+    /// so we never install a 1-way (`outgoing_cost == 0`) link as the sole/primary route
+    /// (`05-3474-23` §3.6.4.4, LL11-2).
     pub fn insert_slice_backup_only(&mut self, dst_addr: u16, relays: &[u16], now_us: u64) {
         if relays.is_empty() {
             return;
         }
         if !self.routes.contains_key(&dst_addr) {
-            self.insert_slice(dst_addr, relays, now_us);
             return;
         }
         if relays.len() > MAX_SOURCE_ROUTE_HOPS {
@@ -1611,6 +1623,25 @@ impl SourceRouteCache {
         }
     }
 
+    /// Remove the failed primary route for `dst_addr`, strip any empty (`relays.is_empty()`)
+    /// backup entries (for non-symmetric-neighbor destinations), and promote the next non-empty
+    /// backup route if one exists. Returns `true` iff a non-empty backup route remains.
+    pub fn failover_non_empty(&mut self, dst_addr: u16) -> bool {
+        let Some(list) = self.routes.get_mut(&dst_addr) else {
+            return false;
+        };
+        if !list.is_empty() {
+            list.remove(0);
+        }
+        list.retain(|e| !e.relays.is_empty());
+        if list.is_empty() {
+            self.routes.remove(&dst_addr);
+            false
+        } else {
+            true
+        }
+    }
+
     /// Remove the failed primary route for `dst_addr` and promote the next backup route ONLY
     /// when a backup route exists (`list.len() > 1`). If `dst_addr` has only a single route
     /// (e.g., a parent-seeded fallback route for a multi-hop child), leaves it intact and
@@ -1624,6 +1655,23 @@ impl SourceRouteCache {
             true
         } else {
             false
+        }
+    }
+
+    /// Strip backup routes (index `>= 1`) for `dst_addr` that fail `keep(relays)`.
+    /// The primary route (index `0`) is left untouched.
+    pub fn retain_backups(&mut self, dst_addr: u16, mut keep: impl FnMut(&[u16]) -> bool) {
+        if let Some(list) = self.routes.get_mut(&dst_addr) {
+            if list.len() > 1 {
+                let mut i = 1;
+                while i < list.len() {
+                    if keep(list[i].relays.as_slice()) {
+                        i += 1;
+                    } else {
+                        list.remove(i);
+                    }
+                }
+            }
         }
     }
 
@@ -2296,6 +2344,9 @@ pub fn parse_network_update_cmd(bytes: &[u8]) -> Result<NetworkUpdateCmd, NwkErr
     let update_type = (opts >> 5) & 0x07;
     if count == 0 {
         return Err(NwkError::TooShort);
+    }
+    if update_type == NWK_UPDATE_TYPE_PAN_ID_UPDATE && count != 1 {
+        return Err(NwkError::InvalidCommand(bytes[0]));
     }
     let epid = u64::from_le_bytes([
         bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9],

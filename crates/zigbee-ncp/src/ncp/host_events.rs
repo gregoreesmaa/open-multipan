@@ -57,7 +57,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         event: &HostEvent,
         now_us: u64,
         link_quality: u8,
-        rx_rssi: i8,
+        rx_rssi: Option<i8>,
         aps_meta: Option<RxApsMeta>,
     ) {
         match event {
@@ -67,6 +67,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 status,
             } => {
                 if *status == MAC_ASSOC_STATUS_SUCCESS {
+                    self.remove_from_all_groups(*assigned_short);
                     // Defense-in-depth: never send Transport-Key encrypted with the default
                     // ZigBeeAlliance09 key when bdbJoinUsesInstallCodeKey is active.
                     let refused_missing_ic = self.host.as_ref().is_some_and(|host| {
@@ -142,6 +143,14 @@ impl<N: NvStore> ZigbeeNcp<N> {
             }
             HostEvent::UpdateDevice { parent_short, cmd } => {
                 if cmd.status != UpdateDeviceStatus::DeviceLeft {
+                    if cmd.status == UpdateDeviceStatus::StandardUnsecuredJoin
+                        && !self
+                            .host
+                            .as_ref()
+                            .is_some_and(|h| h.has_verified_tclk(cmd.device_ieee))
+                    {
+                        self.remove_from_all_groups(cmd.device_short);
+                    }
                     if self
                         .host
                         .as_ref()
@@ -228,7 +237,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             );
                         }
                     }
-                    self.save_snapshot_ota(now_us);
+                    self.save_snapshot_now(now_us);
                 }
             }
             HostEvent::NwkCommand { src_addr, cmd_id } => {
@@ -320,8 +329,19 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     self.remove_from_all_groups(short);
                 }
             }
-            HostEvent::SpinelControl { .. } | HostEvent::IgnoredMacFrame(_) => {}
-            _ => {}
+            HostEvent::SpinelControl { .. }
+            | HostEvent::BeaconRequestReplied { .. }
+            | HostEvent::BeaconRequestThrottled
+            | HostEvent::IndirectPoll { .. }
+            | HostEvent::OrphanRealigned { .. }
+            | HostEvent::DuplicateApsFrame { .. }
+            | HostEvent::TclkRequested { .. }
+            | HostEvent::TclkVerifyFailed { .. }
+            | HostEvent::AttributeReports { .. }
+            | HostEvent::ReadAttributesResponse { .. }
+            | HostEvent::ApsFragmentReceived { .. }
+            | HostEvent::PanIdConflictReported { .. }
+            | HostEvent::IgnoredMacFrame(_) => {}
         }
     }
 

@@ -141,7 +141,10 @@ impl ZigbeeHost {
             Addr::Extended(e) => e == device_ieee,
             Addr::None => false,
         };
-        if nwk_header.dst_addr != COORDINATOR_SHORT_ADDR || !is_direct_hop {
+        if nwk_header.dst_addr != COORDINATOR_SHORT_ADDR
+            || nwk_header.frame_ctrl.multicast
+            || !is_direct_hop
+        {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
         // Per-IEEE cooldown (5 s open, 15 s closed) and global rate limit (4/s open, 2/s closed)
@@ -383,10 +386,6 @@ impl ZigbeeHost {
                     }
                     let should_enqueue = if !use_denied_slot {
                         true
-                    } else if status == MAC_ASSOC_STATUS_PAN_ACCESS_DENIED
-                        && self.ieee_to_short(device_ieee).is_some()
-                    {
-                        false
                     } else {
                         self.indirect_tx_queue.get(&device_ieee).is_some_and(|q| {
                             (!is_denied || q.iter().all(|e| e.is_denied))
@@ -559,7 +558,11 @@ impl ZigbeeHost {
             Addr::Extended(e) => e == device_ieee,
             Addr::None => false,
         };
-        if !is_direct_hop || device_ieee != auth_src_ieee {
+        if nwk_header.dst_addr != COORDINATOR_SHORT_ADDR
+            || nwk_header.frame_ctrl.multicast
+            || !is_direct_hop
+            || device_ieee != auth_src_ieee
+        {
             return Ok((HostEvent::NwkCommand { src_addr, cmd_id }, None));
         }
         let is_ffd = req.is_ffd();

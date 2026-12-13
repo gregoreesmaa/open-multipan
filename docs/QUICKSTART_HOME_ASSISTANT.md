@@ -191,9 +191,9 @@ Create `/config/zigbee2mqtt/zoh_config.json` (the filename read by `zigbee-herds
 }
 ```
 
-### 4.3 Optional: Install `storm_shaper.mjs` (Recommended for Multi-Bulb Scenes)
+### 4.3 Whole-Home Burst Protection (`StormShaper`)
 
-If you control room light groups (e.g., via Apple Home / Siri or HA scenes), copy `storm_shaper.mjs` into `/config/zigbee2mqtt/external_extensions/storm_shaper.mjs` and ensure `advanced.enable_external_js: true` is set above. It coalesces multi-bulb `ON`/`OFF` bursts into a single APS Groupcast followed by a staggered verification sweep. See [extensions/z2m-storm-shaper/README.md](../extensions/z2m-storm-shaper/README.md) for optional tuning keys.
+Onboard `zigbee-ncp` (`adapter: zstack`) includes the on-chip Rust **`StormShaper`** (Two-Gear 9 s BTT governor + unicast/groupcast coalescing) built directly into `zigbee-host` — no external Zigbee2MQTT JS extension is required. (For external adapters such as `zoh`, the standalone [z2m-storm-shaper](https://github.com/gregoreesmaa/z2m-storm-shaper) repository remains available.)
 
 Start the **Zigbee2MQTT** add-on.
 

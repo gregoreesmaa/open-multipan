@@ -93,7 +93,7 @@ Nabu Casa made a rational product decision to deprecate the original Silicon Lab
 | **Crash & Restart Isolation** | A `cpcd` or `zigbeed` hang takes down both Thread and Zigbee | Per-IID `SoftResetIid` + 250 ms DTR debounce: restarting Z2M never drops a single Thread packet; MG24 crash recovers both IIDs in **`< 50 ms`** |
 | **Radio Firmware & Source Match** | ~275+ KiB C++ RCP + NVM3 flash stalls + heap + 16–32 entry HW source-match table | **`148,172 B` (`~145 KiB`) `#![no_std]` Rust RCP `.gbl`** (zero heap, zero NVM3) + hardware `RADIOAES` DMA + 2-stage `BCMATCH` + 256-slot O(1) Robin Hood `SourceMatchTable` |
 | **RF Coexistence, Fairness & Regulatory** | Unbounded host TX contention | Standard Mode 1 RSSI LBT/CCA (`-75 dBm`), `STORE_CRC`-only RX, `2:1` Thread/Zigbee arbiter with CSL priority, per-IID TX power & region-aware ceiling (`<= 6 dBm` EU/default, `<= 8 dBm` US, `<= 0 dBm` Ch 26) |
-| **Whole-Home Burst Protection** | None (Siri/Apple Home unicast storms saturate the shared radio) | Standalone **[StormShaper](https://github.com/gregoreesmaa/z2m-storm-shaper)** Z2M extension (also bundled at `extensions/z2m-storm-shaper/storm_shaper.mjs`): collapses N individual bulb commands into 1-packet Zigbee Groupcasts + auto-heals any straggler |
+| **Whole-Home Burst Protection** | None (Siri/Apple Home unicast storms saturate the shared radio) | On-chip Rust **`StormShaper`** in `zigbee-host` (Two-Gear 9 s BTT governor + unicast/groupcast coalescer; optional standalone **[z2m-storm-shaper](https://github.com/gregoreesmaa/z2m-storm-shaper)** JS extension for external adapters) |
 
 ### Why `StormShaper` Is Needed (Real-World *"Hey Siri, turn off all the lights"* Proof)
 

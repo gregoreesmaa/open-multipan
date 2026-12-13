@@ -70,17 +70,14 @@ pub(crate) const fn decide_aps_fc_rollback(
 
 impl ZigbeeHost {
     #[inline]
-    fn rollback_aps_fc(
+    pub(in crate::host) fn rollback_aps_fc(
         &mut self,
         aps_originator_ieee: u64,
         was_in_devices: bool,
         prev_rx_fc_dirty_before_entry: bool,
         aps_fc_rollback: Option<(u32, bool, bool)>,
     ) {
-        if !was_in_devices {
-            self.devices.remove(&aps_originator_ieee);
-            self.rx_fc_dirty = prev_rx_fc_dirty_before_entry;
-        } else if let Some((prev_aps_fc, prev_has_aps_fc, prev_rx_fc_dirty)) = aps_fc_rollback {
+        if let Some((prev_aps_fc, prev_has_aps_fc, prev_rx_fc_dirty)) = aps_fc_rollback {
             if let Some(rec) = self.devices.get_mut(&aps_originator_ieee) {
                 rec.incoming_aps_fc = prev_aps_fc;
                 if prev_has_aps_fc {
@@ -90,6 +87,19 @@ impl ZigbeeHost {
                 }
             }
             self.rx_fc_dirty = prev_rx_fc_dirty;
+        }
+        if !was_in_devices {
+            if self
+                .devices
+                .get(&aps_originator_ieee)
+                .is_some_and(crate::host::DeviceRecord::is_empty)
+            {
+                self.devices.remove(&aps_originator_ieee);
+                self.invalidate_export_order();
+            }
+            if aps_fc_rollback.is_none() {
+                self.rx_fc_dirty = prev_rx_fc_dirty_before_entry;
+            }
         }
     }
     #[inline(never)]
@@ -233,16 +243,22 @@ impl ZigbeeHost {
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
         let src_addr = nwk_header.src_addr;
         let mut verified_pending_aps_fc: Option<u32> = None;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ApsKeySource {
+            DeviceKey,
+            PendingTclk,
+            InitialJoinKey,
+        }
         if aps.security {
             let mut aps_dec_buf = Zeroizing::new([0u8; MAX_PSDU_LEN]);
-            let (aps_fc, dec_len, used_pending_key, used_initial_join_key) = match self
+            let (aps_fc, dec_len, key_source) = match self
                 .decrypt_aps_with_device_key(
                     nwk_payload,
                     aps_len,
                     aps_originator_ieee,
                     aps_dec_buf.as_mut_slice(),
                 ) {
-                Ok((fc, len)) => (fc, len, false, false),
+                Ok((fc, len)) => (fc, len, ApsKeySource::DeviceKey),
                 Err(err) => {
                     let pending_res = if let Some((_, _, pending_key)) =
                         self.pending_tclk_keys.get(&aps_originator_ieee).filter(
@@ -261,7 +277,7 @@ impl ZigbeeHost {
                         None
                     };
                     if let Some(Ok((fc, len))) = pending_res {
-                        (fc, len, true, false)
+                        (fc, len, ApsKeySource::PendingTclk)
                     } else {
                         // S11-2: Allow a factory-reset Zigbee 3.0 device whose verified TCLK is
                         // preserved in `self.devices` to re-pair ONLY on explicit unsecured join
@@ -319,7 +335,7 @@ impl ZigbeeHost {
                             None
                         };
                         if let Some((fc, len)) = initial_fallback {
-                            (fc, len, false, true)
+                            (fc, len, ApsKeySource::InitialJoinKey)
                         } else {
                             let has_custom = self
                                 .device_custom_link_key_ref(aps_originator_ieee)
@@ -348,9 +364,9 @@ impl ZigbeeHost {
             let prev_rx_fc_dirty_before_entry = self.rx_fc_dirty;
             let mut aps_fc_rollback: Option<(u32, bool, bool)> = None;
             let mut unique_key_strictly_fresh = false;
-            if used_pending_key {
+            if key_source == ApsKeySource::PendingTclk {
                 verified_pending_aps_fc = Some(aps_fc);
-            } else if !used_initial_join_key {
+            } else if key_source == ApsKeySource::DeviceKey {
                 let prev_rx_fc_dirty = self.rx_fc_dirty;
                 let Some(rec) = self.ensure_device_entry_mut(aps_originator_ieee) else {
                     self.record_tclk_diag(
@@ -459,7 +475,7 @@ impl ZigbeeHost {
                 &aps_dec_buf[..dec_len],
                 aps_originator_ieee,
                 originator_was_known,
-                used_initial_join_key,
+                key_source == ApsKeySource::InitialJoinKey,
                 verified_pending_aps_fc,
                 deferred_nwk_fc,
                 rx_ctx,
@@ -579,7 +595,7 @@ impl ZigbeeHost {
                     self.prev_nwk_incoming_fc.remove(&aps_originator_ieee);
                 }
             }
-            if has_custom_link_key {
+            if has_custom_link_key && key_source == ApsKeySource::DeviceKey {
                 self.promote_pending_tc_rejoin_new_short(aps_originator_ieee, src_addr, now_us);
             }
             self.aps_dup_table.check_and_insert_with_security(
@@ -728,25 +744,9 @@ impl ZigbeeHost {
                 }
                 let upd = UpdateDeviceCommand::parse(cmd_payload)?;
                 // Zigbee PRO `05-3474-23` §4.4.1.3 Table 4-7 (p. 429) & §4.4.1.4 (p. 430):
-                // Accept APS-encrypted Update-Device from routers using either a unique TCLK
-                // or the well-known `ZigBeeAlliance09` key in mixed Zigbee 3.0 + HA 1.2 meshes;
-                // still require `aps.security == true` for DeviceLeft or children with custom keys.
-                if (upd.status == UpdateDeviceStatus::DeviceLeft
-                    || self.device_custom_link_key_ref(upd.device_ieee).is_some())
-                    && !aps.security
-                {
-                    return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
-                }
-                if upd.status == UpdateDeviceStatus::DeviceLeft
-                    && self
-                        .devices
-                        .get(&upd.device_ieee)
-                        .and_then(|r| r.link_key)
-                        .is_some()
-                    && !originator_has_unique_key
-                {
-                    return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
-                }
+                // Accept APS-encrypted or NWK-secured Update-Device from Global Link Key
+                // (HA 1.2) routers even for Z3.0 children; `originator_has_unique_key => aps.security`
+                // is enforced above and `update_device.rs` preserves verified TCLKs/FCs.
                 let upd_status = upd.status;
                 let event = self.handle_update_device_inner(
                     src_addr,

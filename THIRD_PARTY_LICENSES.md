@@ -54,4 +54,4 @@ Open-MultiPAN is an **unofficial community project** and is **not affiliated wit
 - **OpenThread (`openthread/ot-br-posix` & `openthread/openthread`):**
   - BSD-3-Clause; Spinel protocol specification and stock `otbr-agent` running on CDC 0 (`IID 0`).
 - **Koenkk — Zigbee2MQTT:**
-  - [`Koenkk/zigbee2mqtt`](https://github.com/Koenkk/zigbee2mqtt) (GPL-3.0); external extension API used by `extensions/z2m-storm-shaper/storm_shaper.mjs`.
+  - [`Koenkk/zigbee2mqtt`](https://github.com/Koenkk/zigbee2mqtt) (GPL-3.0); host Zigbee coordinator consumer (`adapter: zstack` / `adapter: zoh`).

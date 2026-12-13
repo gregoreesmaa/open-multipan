@@ -172,7 +172,6 @@ jobs:
           cp release-stage/open_multipan_zbt2.gbl dist-release/
           cp release-stage/zbt2_multipan_bridge_merged.bin dist-release/
           cp release-stage/zbt2_multipan_bridge.bin dist-release/
-          cp extensions/z2m-storm-shaper/storm_shaper.mjs dist-release/
           cp udev/70-open-multipan-zbt2.rules dist-release/
           cp THIRD_PARTY_LICENSES.md dist-release/
 

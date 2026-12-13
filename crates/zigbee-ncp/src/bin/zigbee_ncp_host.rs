@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ieee802154_core::spinel::{decode_spinel_frame, encode_hdlc, HdlcDecoder, Iid, SpinelError};
 use zeroize::Zeroize;
 use zigbee_host::HostError;
-use zigbee_ncp::ZigbeeNcp;
+use zigbee_ncp::{ZigbeeNcp, NV_ITEM_HOST_FC};
 use zigbee_znp::NvStore;
 
 const NV_FILE_MAGIC_V1: [u8; 8] = *b"ZNPNV1\0\0";
@@ -343,7 +343,9 @@ impl FileNvStore {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let mut encoded = encode_nv_file(&self.entries);
+        let Some(mut encoded) = encode_nv_file(&self.entries) else {
+            return false;
+        };
         let mut tmp_os = self.path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
         let tmp_path = PathBuf::from(tmp_os);
@@ -424,6 +426,40 @@ impl NvStore for FileNvStore {
         self.mark_dirty();
     }
 
+    fn try_set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) -> bool {
+        let key = (sys_id, item_id, sub_id);
+        if self.entries.get(&key).map(Vec::as_slice) == Some(value) {
+            return true;
+        }
+        if sys_id == NV_SYS_ID_INTERNAL && item_id == NV_ITEM_HOST_FC && sub_id == 0 {
+            let prev = self.entries.insert(key, value.to_vec());
+            if self.persist() {
+                if let Some(mut old) = prev {
+                    old.zeroize();
+                }
+                self.dirty = false;
+                self.dirty_since = None;
+                self.retry_after = None;
+                true
+            } else {
+                let removed = match prev {
+                    Some(old) => self.entries.insert(key, old),
+                    None => self.entries.remove(&key),
+                };
+                if let Some(mut v) = removed {
+                    v.zeroize();
+                }
+                false
+            }
+        } else {
+            if let Some(mut old) = self.entries.insert(key, value.to_vec()) {
+                old.zeroize();
+            }
+            self.mark_dirty();
+            true
+        }
+    }
+
     fn delete(&mut self, sys_id: u8, item_id: u16, sub_id: u16) -> bool {
         if let Some(mut old) = self.entries.remove(&(sys_id, item_id, sub_id)) {
             old.zeroize();
@@ -451,21 +487,23 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-fn encode_nv_file(entries: &BTreeMap<(u8, u16, u16), Vec<u8>>) -> Vec<u8> {
+fn encode_nv_file(entries: &BTreeMap<(u8, u16, u16), Vec<u8>>) -> Option<Vec<u8>> {
+    let count = u32::try_from(entries.len()).ok()?;
     let body_entries_len: usize = entries.values().map(|v| 9 + v.len()).sum();
     let mut out = Vec::with_capacity(12 + body_entries_len + 4);
     out.extend_from_slice(&NV_FILE_MAGIC_V2);
-    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
     for (&(sys_id, item_id, sub_id), val) in entries {
+        let val_len = u32::try_from(val.len()).ok()?;
         out.push(sys_id);
         out.extend_from_slice(&item_id.to_le_bytes());
         out.extend_from_slice(&sub_id.to_le_bytes());
-        out.extend_from_slice(&(val.len() as u32).to_le_bytes());
+        out.extend_from_slice(&val_len.to_le_bytes());
         out.extend_from_slice(val);
     }
     let crc = crc32_ieee(&out);
     out.extend_from_slice(&crc.to_le_bytes());
-    out
+    Some(out)
 }
 
 fn decode_nv_entries(body: &[u8]) -> Option<BTreeMap<(u8, u16, u16), Vec<u8>>> {
@@ -1252,5 +1290,42 @@ mod tests {
         store.flush_if_due(t3, NV_FLUSH_DEBOUNCE);
         assert!(store.dirty);
         assert_eq!(store.retry_after, Some(t3 + NV_FLUSH_RETRY_BACKOFF));
+    }
+
+    #[test]
+    fn pp12_1_try_set_host_fc_flushes_synchronously_and_rolls_back_on_io_error() {
+        // 1. Writable path: NV_ITEM_HOST_FC write flushes synchronously to disk (`dirty == false`).
+        let mut path = std::env::temp_dir();
+        path.push(format!("zigbee_ncp_pp12_1_{}.bin", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let mut store = FileNvStore::load_or_new(path.clone());
+        let fc_bytes = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        assert!(store.try_set(NV_SYS_ID_INTERNAL, NV_ITEM_HOST_FC, 0, &fc_bytes));
+        assert!(!store.dirty);
+        let reloaded = FileNvStore::load_or_new(path.clone());
+        assert_eq!(
+            reloaded.get(NV_SYS_ID_INTERNAL, NV_ITEM_HOST_FC, 0).as_deref(),
+            Some(&fc_bytes[..])
+        );
+        let _ = fs::remove_file(&path);
+
+        // 2. Unwritable path (directory): try_set returns false and rolls back in-memory entry.
+        let mut bad_store = FileNvStore {
+            path: std::env::temp_dir(),
+            entries: BTreeMap::new(),
+            dirty: false,
+            dirty_since: None,
+            retry_after: None,
+        };
+        let old_fc = [0xAAu8; 8];
+        bad_store
+            .entries
+            .insert((NV_SYS_ID_INTERNAL, NV_ITEM_HOST_FC, 0), old_fc.to_vec());
+        let new_fc = [0xBBu8; 8];
+        assert!(!bad_store.try_set(NV_SYS_ID_INTERNAL, NV_ITEM_HOST_FC, 0, &new_fc));
+        assert_eq!(
+            bad_store.get(NV_SYS_ID_INTERNAL, NV_ITEM_HOST_FC, 0).as_deref(),
+            Some(&old_fc[..])
+        );
     }
 }

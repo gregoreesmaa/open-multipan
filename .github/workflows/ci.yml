@@ -101,10 +101,9 @@ jobs:
             -o /tmp/test_uart_460800_saturation
           /tmp/test_uart_460800_saturation
 
-      - name: Tier 3 — Host tooling, Z2M extension, udev, shell syntax & LF hygiene
+      - name: Tier 3 — Host tooling, udev, shell syntax & LF hygiene
         if: matrix.os == 'ubuntu-latest'
         run: |
-          node --test extensions/z2m-storm-shaper/storm_shaper.test.mjs
           python3 scripts/zbt2_canary_check.py --self-test
           python3 scripts/analyze_mg24_elf.py --self-test
           bash scripts/verify_backups.sh --self-test

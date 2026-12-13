@@ -116,7 +116,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         prop: sp.prop,
                     }));
                 }
-                if sp.header.tid != 0 && (!self.use_ot_stream_raw_meta || sp.payload.len() >= 3) {
+                if sp.header.tid != 0
+                    && (!self.use_ot_stream_raw_meta
+                        || sp.payload.len() >= 3
+                        || status != SPINEL_STATUS_OK)
+                {
                     self.handle_spinel_tx_status(sp.header.tid, status, now_us);
                 }
             }
@@ -140,7 +144,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
 
         // Auto-detect OpenThread StreamRaw RX framing (`u16 LE len || psdu || meta`)
         // vs bare PSDU without copying or re-encoding.
-        let (psdu, rx_lqi_opt, rx_rssi): (&[u8], Option<u8>, i8) =
+        let (psdu, rx_lqi_opt, rx_rssi): (&[u8], Option<u8>, Option<i8>) =
             if sp.cmd == SpinelCmd::PropValueIs {
                 match decode_stream_raw_rx(sp.payload) {
                     Ok((p, meta)) if p.len() >= 3 && p.len() <= MAX_PSDU_LEN => {
@@ -150,12 +154,13 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             return Ok(None);
                         }
                         let derived_lqi = rssi_to_zigbee_lqi(meta.rssi, meta.lqi);
-                        (p, Some(derived_lqi), meta.rssi)
+                        let rssi_opt = (!matches!(meta.rssi, i8::MIN | 127)).then_some(meta.rssi);
+                        (p, Some(derived_lqi), rssi_opt)
                     }
-                    _ => (sp.payload, None, 0),
+                    _ => (sp.payload, None, None),
                 }
             } else {
-                (sp.payload, None, 0)
+                (sp.payload, None, None)
             };
 
         // LL5-1: Reconcile/gate FC persistence BEFORE feeding RX to `ZigbeeHost` so no
@@ -263,6 +268,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             );
         }
         self.server.clear_interpan_channel();
+        self.interpan_set_at_us = None;
         for f in init_frames {
             self.push_spinel_tx(&f);
         }
@@ -329,24 +335,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
             self.push_af_data_confirm(znp_status.as_u8(), ep, trans_id);
         }
         if status == SPINEL_STATUS_NO_ACK {
-            if let Some((dst_addr, aps_cnt_opt)) = entry.unicast_dst {
-                let mut fast_fail_aps_cnt = None;
+            if let Some((dst_addr, _aps_cnt_opt)) = entry.unicast_dst {
                 if let Some(host) = self.host.as_deref_mut() {
-                    let had_source_route = host.source_routes().get_relays(dst_addr).is_some();
                     host.handle_mac_no_ack_for_dst(dst_addr, now_us);
-                    if let Some(aps_cnt) = aps_cnt_opt {
-                        if !had_source_route && !host.is_sleepy_reply_target(dst_addr, now_us) {
-                            host.cancel_in_flight_unicast(dst_addr, aps_cnt);
-                            fast_fail_aps_cnt = Some(aps_cnt);
-                        }
-                    }
-                }
-                if let Some(aps_cnt) = fast_fail_aps_cnt {
-                    self.resolve_pending_af_confirms(
-                        dst_addr,
-                        aps_cnt,
-                        ZnpStatus::MacNoAck.as_u8(),
-                    );
                 }
             }
         }
@@ -430,6 +421,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
             let entry = self.pending_af_confirms[i];
             if now_us.saturating_sub(entry.enqueued_at_us) >= PENDING_AF_CONFIRM_TIMEOUT_US {
                 self.pending_af_confirms.swap_remove(i);
+                if let Some(host) = self.host.as_mut() {
+                    host.cancel_in_flight_unicast(entry.dst_addr, entry.aps_counter);
+                }
                 self.push_af_data_confirm(
                     ZnpStatus::ApsNoAck.as_u8(),
                     entry.src_endpoint,
@@ -623,7 +617,13 @@ pub(crate) fn push_spinel_tx_with_channel_into(
             }
         }
     }
-    spinel_tx.push_slice(frame);
+    if !frame.is_empty() {
+        spinel_tx.push_with(frame.len(), |out| {
+            out[0] = frame[0] & 0xF0;
+            out[1..].copy_from_slice(&frame[1..]);
+            Some(frame.len())
+        });
+    }
     None
 }
 

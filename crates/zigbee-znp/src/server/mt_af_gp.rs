@@ -5,7 +5,8 @@ use crate::frame::{MtCmdType, MtFrameRef, MtSubsys};
 use crate::nv::NvStore;
 
 use super::{
-    emit_rpc_error, emit_status_srsp, AfEndpoint, AfSendRequestRef, ZnpActionRef, ZnpServer,
+    emit_rpc_error, emit_status_srsp, AfEndpoint, AfSendRequestRef, InterPanCtlAction,
+    ZnpActionRef, ZnpServer,
 };
 
 impl<N: NvStore> ZnpServer<N> {
@@ -19,7 +20,9 @@ impl<N: NvStore> ZnpServer<N> {
         match frame.cmd1 {
             af_cmd::REGISTER => match AfRegisterReq::decode(frame.payload) {
                 Ok(req) => {
-                    let status = if let alloc::collections::btree_map::Entry::Vacant(e) =
+                    let status = if req.endpoint == 0 || req.endpoint == 0xFF {
+                        ZnpStatus::InvalidParam.as_u8()
+                    } else if let alloc::collections::btree_map::Entry::Vacant(e) =
                         self.endpoints.entry(req.endpoint)
                     {
                         e.insert(AfEndpoint {
@@ -51,6 +54,7 @@ impl<N: NvStore> ZnpServer<N> {
                     if self.interpan_endpoint == Some(req.endpoint) {
                         self.interpan_endpoint = None;
                     }
+                    self.groups.retain(|(ep, _, _)| *ep != req.endpoint);
                     let status = if self.endpoints.remove(&req.endpoint).is_some() {
                         ZnpStatus::Success.as_u8()
                     } else {
@@ -101,7 +105,7 @@ impl<N: NvStore> ZnpServer<N> {
                 }
             },
             af_cmd::DATA_REQUEST_EXT => match AfDataRequestExtRef::decode(frame.payload) {
-                Ok(req) => {
+                Ok(req) if matches!(req.dst_addr_mode, 0x00 | 0x01 | 0x02 | 0x03 | 0x0F) => {
                     emit_status_srsp(
                         MtSubsys::Af,
                         af_cmd::DATA_REQUEST_EXT,
@@ -122,7 +126,7 @@ impl<N: NvStore> ZnpServer<N> {
                         data: req.data,
                     }));
                 }
-                Err(_) => {
+                Ok(_) | Err(_) => {
                     emit_status_srsp(
                         MtSubsys::Af,
                         af_cmd::DATA_REQUEST_EXT,
@@ -132,7 +136,7 @@ impl<N: NvStore> ZnpServer<N> {
                 }
             },
             af_cmd::DATA_REQUEST_SRC_RTG => match AfDataRequestSrcRtgRef::decode(frame.payload) {
-                Ok(req) => {
+                Ok(req) if req.relays().len() <= 12 => {
                     let mut dst_addr = [0u8; 8];
                     dst_addr[0..2].copy_from_slice(&req.dst_addr.to_le_bytes());
                     emit_status_srsp(
@@ -155,7 +159,7 @@ impl<N: NvStore> ZnpServer<N> {
                         data: req.data,
                     }));
                 }
-                Err(_) => {
+                Ok(_) | Err(_) => {
                     emit_status_srsp(
                         MtSubsys::Af,
                         af_cmd::DATA_REQUEST_SRC_RTG,
@@ -174,11 +178,7 @@ impl<N: NvStore> ZnpServer<N> {
                             ZnpStatus::Success.as_u8(),
                             on_response,
                         );
-                        on_action(ZnpActionRef::InterPanCtl {
-                            cmd: InterPanCtlCmd::Clr.as_u8(),
-                            channel: None,
-                            endpoint: None,
-                        });
+                        on_action(ZnpActionRef::InterPanCtl(InterPanCtlAction::Clr));
                     }
                     Some(InterPanCtlCmd::Set)
                         if req.data_len >= 1 && (11..=26).contains(&req.data[0]) =>
@@ -191,11 +191,9 @@ impl<N: NvStore> ZnpServer<N> {
                             ZnpStatus::Success.as_u8(),
                             on_response,
                         );
-                        on_action(ZnpActionRef::InterPanCtl {
-                            cmd: InterPanCtlCmd::Set.as_u8(),
-                            channel: Some(ch),
-                            endpoint: None,
-                        });
+                        on_action(ZnpActionRef::InterPanCtl(InterPanCtlAction::Set {
+                            channel: ch,
+                        }));
                     }
                     Some(InterPanCtlCmd::Reg)
                         if req.data_len >= 1 && self.endpoints.contains_key(&req.data[0]) =>
@@ -208,11 +206,9 @@ impl<N: NvStore> ZnpServer<N> {
                             ZnpStatus::Success.as_u8(),
                             on_response,
                         );
-                        on_action(ZnpActionRef::InterPanCtl {
-                            cmd: InterPanCtlCmd::Reg.as_u8(),
-                            channel: None,
-                            endpoint: Some(ep),
-                        });
+                        on_action(ZnpActionRef::InterPanCtl(InterPanCtlAction::Reg {
+                            endpoint: ep,
+                        }));
                     }
                     Some(InterPanCtlCmd::Chk) if req.data_len >= 3 => {
                         let pan_id = u16::from_le_bytes([req.data[0], req.data[1]]);

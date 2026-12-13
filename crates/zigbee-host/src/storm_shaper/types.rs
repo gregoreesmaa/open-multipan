@@ -108,6 +108,30 @@ pub struct UnicastTx {
     pub last_tx_us: u64,
 }
 
+/// Internal wrapper pairing a queued [`UnicastTx`] with its monotonic `bcast_seq`
+/// so newer unicasts never overtake older BTT-delayed APS groupcasts for the same bulb.
+#[derive(Clone, Debug)]
+pub(super) struct QueuedUnicast {
+    pub(super) tx: UnicastTx,
+    pub(super) seq: u64,
+}
+
+impl core::ops::Deref for QueuedUnicast {
+    type Target = UnicastTx;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+
+impl core::ops::DerefMut for QueuedUnicast {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tx
+    }
+}
+
 /// A queued NWK broadcast payload (e.g., MTORR, Device_annce, or APS broadcast).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BroadcastTx {
@@ -456,6 +480,13 @@ impl QueuedBroadcast {
         self.group_state_mutation
             .is_some_and(|(gid, _)| gid == target_gid)
             || self.non_coalesceable_group_id == Some(target_gid)
+    }
+
+    #[inline]
+    pub(super) fn target_group_id(&self) -> Option<u16> {
+        self.groupcast
+            .map(|sem| sem.group_id)
+            .or_else(|| self.group_barrier_id())
     }
 }
 
@@ -1011,6 +1042,22 @@ impl StormShaper {
             _ => return None,
         };
         Some(GroupcastSemantics { group_id, kind })
+    }
+
+    /// Return `true` iff `tx` is an APS Groupcast whose ZCL Frame Control has
+    /// `Disable Default Response` (`0x10`) set (`07-5123-08` §2.4.1.1.4).
+    /// Groupcasts with `DDR == 0` expect a Default Response and must not be coalesced.
+    #[inline]
+    pub(super) fn zcl_groupcast_ddr_set(tx: &BroadcastTx) -> bool {
+        if tx.is_nwk_command {
+            return false;
+        }
+        let Ok((_, aps_len)) = ApsHeader::parse(&tx.payload) else {
+            return false;
+        };
+        tx.payload
+            .get(aps_len)
+            .is_some_and(|&fcf| (fcf & 0x10) != 0)
     }
 
 

@@ -31,7 +31,7 @@ pub(crate) use types::{HostScheduledTx, PendingOnOffMap, SmallGroupList};
 use types::{
     record_canceled_tx_confirm, remove_in_flight_for_addr, BroadcastClass,
     CoalescedGroupcastPayload, GroupcastKind, PendingVerification, QueuedBroadcast,
-    QueuedGroupcast, ScheduledSink,
+    QueuedGroupcast, QueuedUnicast, ScheduledSink,
 };
 
 /// Zigbee Burst & Storm Shaper.
@@ -65,8 +65,9 @@ pub struct StormShaper {
     pending_zcl: Vec<(u16, u8, CoalescedZclCmd)>,
     coalesce_window_start_us: Option<u64>,
     /// Paced unicast queue awaiting initial TX.
-    unicast_queue: VecDeque<UnicastTx>,
+    unicast_queue: VecDeque<QueuedUnicast>,
     last_unicast_tx_us: Option<u64>,
+    prev_last_unicast_tx_us: Option<u64>,
     /// In-flight unicasts awaiting APS ACK, keyed by `(dst_addr, aps_counter)`.
     in_flight: FxHashMap<(u16, u8), UnicastTx>,
     /// Earliest timeout timestamp across `in_flight` (`u64::MAX` when empty) for O(1) idle ticks.
@@ -114,6 +115,7 @@ impl StormShaper {
             coalesce_window_start_us: None,
             unicast_queue: VecDeque::new(),
             last_unicast_tx_us: None,
+            prev_last_unicast_tx_us: None,
             in_flight: FxHashMap::default(),
             next_in_flight_timeout_us: u64::MAX,
             pending_verifications: Vec::new(),
@@ -170,7 +172,8 @@ impl StormShaper {
 
 
     /// Purge all buffered, in-flight, coalescing, verification, and cached-state entries
-    /// associated with `short_addr` (e.g., when a device leaves or its short address is reassigned).
+    /// associated with `short_addr` (e.g., when a device leaves or its short address is reassigned),
+    /// including removing `short_addr` from all registered groups.
     pub fn purge_device(&mut self, short_addr: u16) {
         if let Some(gids) = self.member_to_groups.remove(&short_addr) {
             for &gid in gids.as_slice() {
@@ -186,6 +189,14 @@ impl StormShaper {
                 }
             }
         }
+        self.purge_device_queues_keep_groups(short_addr);
+    }
+
+    /// Purge all buffered, in-flight, coalescing, verification, and cached-state entries
+    /// associated with `short_addr` while preserving `groups`/`member_to_groups` membership
+    /// (e.g., on Trust Center Rejoin so `ZigbeeNcp::group_members` and `StormShaper::groups`
+    /// stay in sync).
+    pub fn purge_device_queues_keep_groups(&mut self, short_addr: u16) {
         self.known_light_states.remove(&short_addr);
         self.pending_on_off.remove(short_addr);
         if !self.pending_zcl.is_empty() {
@@ -233,6 +244,50 @@ impl StormShaper {
     }
 
 
+    /// Return `true` if `dst_addr` belongs to any registered group that has an older queued
+    /// APS groupcast in `broadcast_queue` or `pending_groupcasts` (`gc.seq < unicast_seq`).
+    fn unicast_blocked_by_older_groupcast(&self, dst_addr: u16, unicast_seq: u64) -> bool {
+        if self.broadcast_queue.is_empty() && self.pending_groupcasts.is_empty() {
+            return false;
+        }
+        let Some(gids) = self.member_to_groups.get(&dst_addr) else {
+            return false;
+        };
+        let gids = gids.as_slice();
+        if gids.is_empty() {
+            return false;
+        }
+        self.pending_groupcasts
+            .iter()
+            .any(|pg| pg.seq < unicast_seq && gids.contains(&pg.group_id))
+            || self.broadcast_queue.iter().any(|qb| {
+                qb.seq < unicast_seq
+                    && qb
+                        .target_group_id()
+                        .is_some_and(|gid| gids.contains(&gid))
+            })
+    }
+
+    /// Return the index of the first unicast in `unicast_queue` that is not blocked by either
+    /// an older pending APS groupcast for one of its groups or an earlier queued unicast to the
+    /// same destination address.
+    fn next_eligible_unicast_index(&self) -> Option<usize> {
+        for (idx, u) in self.unicast_queue.iter().enumerate() {
+            if self
+                .unicast_queue
+                .iter()
+                .take(idx)
+                .any(|prev| prev.dst_addr == u.dst_addr)
+            {
+                continue;
+            }
+            if !self.unicast_blocked_by_older_groupcast(u.dst_addr, u.seq) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
     /// Return the exact next timestamp (in microseconds) when [`Self::tick`] will have
     /// scheduled work to perform (broadcast eligibility, coalescing flush, unicast pacing,
     /// in-flight retry timeout, or verification probe/expiry), or `None` when completely idle.
@@ -276,7 +331,7 @@ impl StormShaper {
                 consider(self.broadcast_item_eligible_at_us(item, now_us));
             }
         }
-        if !self.unicast_queue.is_empty() {
+        if self.next_eligible_unicast_index().is_some() {
             let unicast_at = self.last_unicast_tx_us.map_or(now_us, |last| {
                 last.saturating_add(self.config.unicast_pacing_us)
             });
@@ -357,6 +412,7 @@ impl StormShaper {
             let stats = &mut self.stats;
             let pending_verifications = &mut self.pending_verifications;
             let last_unicast_tx_us = &mut self.last_unicast_tx_us;
+            let prev_last_unicast_tx_us = &mut self.prev_last_unicast_tx_us;
             let mut next_timeout = u64::MAX;
             self.in_flight.retain(|_, tx| {
                 if now_us.saturating_sub(tx.last_tx_us) >= ack_timeout_us {
@@ -364,6 +420,7 @@ impl StormShaper {
                         if can_send_unicast {
                             tx.retries += 1;
                             tx.last_tx_us = now_us;
+                            *prev_last_unicast_tx_us = *last_unicast_tx_us;
                             *last_unicast_tx_us = Some(now_us);
                             can_send_unicast = false;
                             next_timeout = next_timeout.min(now_us.saturating_add(ack_timeout_us));
@@ -599,8 +656,16 @@ impl StormShaper {
         // 4. Drain paced unicast queue (or emit a due post-Groupcast verification probe).
         let has_due_verification =
             self.unsent_verifications > 0 && now_us >= self.next_verification_due_us;
-        if can_send_unicast && (!self.unicast_queue.is_empty() || has_due_verification) {
-            if let Some(mut tx) = self.unicast_queue.pop_front() {
+        let eligible_unicast_idx = if can_send_unicast {
+            self.next_eligible_unicast_index()
+        } else {
+            None
+        };
+        if can_send_unicast && (eligible_unicast_idx.is_some() || has_due_verification) {
+            if let Some(mut tx) = eligible_unicast_idx
+                .and_then(|idx| self.unicast_queue.remove(idx))
+                .map(|q| q.tx)
+            {
                 if tx.dst_ep == 1 && tx.payload.len() >= 3 && (tx.payload[0] & 0x0F) == 0x01 {
                     let cmd_id = tx.payload[2];
                     let invalidate = match tx.cluster_id {

@@ -1479,6 +1479,12 @@ impl ZigbeeHost {
         self.shaper.stats()
     }
 
+    /// Purge queued/in-flight unicasts and cached state for `short_addr` while preserving
+    /// registered group membership (e.g., on `Mgmt_Leave_req(rejoin=true)`).
+    pub fn purge_device_queues_keep_groups(&mut self, short_addr: u16) {
+        self.shaper.purge_device_queues_keep_groups(short_addr);
+    }
+
     pub fn neighbors(&self) -> &NeighborTable {
         &self.neighbors
     }
@@ -1517,6 +1523,13 @@ impl ZigbeeHost {
 
     /// Allocate the next monotonic 8-bit APS counter from the single unified coordinator APS counter
     /// (shared across unicast, broadcast, groupcast, and command frames per Zigbee PRO §2.2.8.4.2).
+    /// Advance the host's internal clock to at least `now_us` and rebase any
+    /// snapshot-restored direct end-device children onto `now_us`.
+    pub fn sync_clock(&mut self, now_us: u64) {
+        self.last_tick_us = self.last_tick_us.max(now_us);
+        self.rebase_restored_children(now_us);
+    }
+
     pub fn alloc_aps_counter(&mut self) -> u8 {
         self.shaper.alloc_aps_counter()
     }
@@ -1689,9 +1702,23 @@ impl ZigbeeHost {
         self.shaper.in_flight_count()
     }
 
-    /// Cancel an in-flight APS-ACK-requested unicast (e.g., on direct 1-hop `MAC_NO_ACK`, LL11-5).
+    /// Cancel an in-flight APS-ACK-requested unicast (e.g., on direct 1-hop `MAC_NO_ACK`, LL11-5,
+    /// or NCP 15 s `PendingAfConfirm` timeout) and purge any matching buffered indirect TX entry
+    /// so no phantom command is delivered after `ApsNoAck`.
     pub fn cancel_in_flight_unicast(&mut self, dst_addr: u16, aps_counter: u8) {
         self.shaper.abort_in_flight(dst_addr, aps_counter);
+        if let Some(&dst_ieee) = self.short_to_ieee.get(&dst_addr) {
+            let mut emptied = false;
+            if let Some(q) = self.indirect_tx_queue.get_mut(&dst_ieee) {
+                q.retain(|entry| entry.aps_counter != Some(aps_counter));
+                if q.is_empty() {
+                    emptied = true;
+                }
+            }
+            if emptied {
+                self.remove_indirect_tx_entry(dst_ieee);
+            }
+        }
     }
 
     /// Return the last recorded incoming NWK frame counter for `short_addr` (0 if unknown, LL9-3).
@@ -2021,13 +2048,13 @@ impl ZigbeeHost {
                             if let Some(dst_ieee) = sleepy_ieee {
                                 if len > 3 {
                                     let was_empty = self.indirect_tx_len(dst_ieee) == 0;
-                                    if self.enqueue_indirect_tx_inner(
+                                    let enqueued = self.enqueue_indirect_tx_inner(
                                         dst_ieee,
                                         spinel_buf[3..len].to_vec(),
                                         now_us,
                                         Some(aps_counter),
-                                    ) && was_empty
-                                    {
+                                    );
+                                    if enqueued && was_empty {
                                         self.push_src_match_insert_immediate(dst_ieee);
                                     }
                                     self.shaper.record_canceled_tx_confirm(
@@ -2036,7 +2063,7 @@ impl ZigbeeHost {
                                             is_broadcast: false,
                                             dst_addr,
                                             aps_counter,
-                                            is_superseded: true,
+                                            is_superseded: enqueued,
                                         },
                                     );
                                     continue;
@@ -2092,11 +2119,13 @@ impl ZigbeeHost {
                 }
             }
         }
-        self.immediate_tx
+        let drained_second = self
+            .immediate_tx
             .drain_up_to(remaining_budget, |f| emit(f, SpinelTxMeta::Other));
+        let mut remaining_budget = remaining_budget.saturating_sub(drained_second);
         // Drain jittered NWK broadcast relays (`05-3474-23` §3.6.6 `nwkcMaxBroadcastJitter` = 64 ms).
         let mut r_idx = 0usize;
-        while r_idx < self.delayed_broadcast_relays.len() {
+        while r_idx < self.delayed_broadcast_relays.len() && remaining_budget > 0 {
             if now_us >= self.delayed_broadcast_relays[r_idx].due_us {
                 let relay = self.delayed_broadcast_relays.remove(r_idx);
                 if let Ok(len) = self.encrypt_and_wrap_broadcast_spinel_into(
@@ -2105,6 +2134,7 @@ impl ZigbeeHost {
                     &mut spinel_buf,
                 ) {
                     emit(&spinel_buf[..len], SpinelTxMeta::Other);
+                    remaining_budget = remaining_budget.saturating_sub(1);
                     if relay.passive_ack {
                         self.register_pending_passive_ack(
                             relay.nwk_hdr,
@@ -2120,7 +2150,7 @@ impl ZigbeeHost {
         }
         // Drain NWK broadcast passive-ACK retries (`05-3474-23` §3.6.6, `nwkPassiveAckTimeout` = 500 ms).
         let mut idx = 0usize;
-        while idx < self.pending_passive_acks.len() {
+        while idx < self.pending_passive_acks.len() && remaining_budget > 0 {
             if now_us >= self.pending_passive_acks[idx].next_retry_us {
                 let nwk_hdr = self.pending_passive_acks[idx].nwk_hdr.clone();
                 let mut payload_buf = [0u8; MAX_PSDU_LEN];
@@ -2136,6 +2166,7 @@ impl ZigbeeHost {
                     &mut spinel_buf,
                 ) {
                     emit(&spinel_buf[..len], SpinelTxMeta::Other);
+                    remaining_budget = remaining_budget.saturating_sub(1);
                 }
                 self.pending_passive_acks[idx].retries_left = self.pending_passive_acks[idx]
                     .retries_left
@@ -2310,7 +2341,7 @@ impl ZigbeeHost {
     }
 
     #[inline(never)]
-    fn purge_device_state(&mut self, short_addr: u16, device_ieee: u64) {
+    pub fn purge_device_state(&mut self, short_addr: u16, device_ieee: u64) {
         self.clear_indirect_tx_and_aliases(device_ieee);
         self.pending_rejoin_sleepy.remove(&device_ieee);
         self.pending_tc_rejoin_fc_reset.remove(&device_ieee);

@@ -199,15 +199,6 @@ impl ZigbeeHost {
         } else {
             None
         };
-        if !is_unencrypted_device_annce && pending_cmd_joiner_ieee.is_none() {
-            if let (Some(&bound_ieee), Some(hdr_ieee)) =
-                (self.short_to_ieee.get(&src_addr), nwk_header.src_ieee)
-            {
-                if hdr_ieee != bound_ieee {
-                    return Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)));
-                }
-            }
-        }
         let pending_tc_rejoin_ieee = {
             let short_has_verified_tclk = self.short_to_ieee.get(&src_addr).is_some_and(|ieee| {
                 self.devices
@@ -216,20 +207,46 @@ impl ZigbeeHost {
                     .is_some()
             });
             if !short_has_verified_tclk {
-                self.pending_tc_rejoin_fc_reset
-                    .iter()
-                    .find(|(_, entry)| {
-                        entry
-                            .tc_rejoin_new_short
-                            .is_some_and(|(new_short, _)| new_short == src_addr)
-                            && now_us.saturating_sub(entry.ts_us)
-                                <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
-                    })
-                    .map(|(&ieee, _)| ieee)
+                let explicit_ieee = nwk_header
+                    .src_ieee
+                    .or(aps_aux_source_ieee)
+                    .or(verify_key_cmd_ieee);
+                if let Some(ieee) = explicit_ieee {
+                    self.pending_tc_rejoin_fc_reset
+                        .get(&ieee)
+                        .is_some_and(|entry| {
+                            entry
+                                .tc_rejoin_new_short
+                                .is_some_and(|(new_short, _)| new_short == src_addr)
+                                && now_us.saturating_sub(entry.ts_us)
+                                    <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
+                        })
+                        .then_some(ieee)
+                } else {
+                    self.pending_tc_rejoin_fc_reset
+                        .iter()
+                        .find(|(_, entry)| {
+                            entry
+                                .tc_rejoin_new_short
+                                .is_some_and(|(new_short, _)| new_short == src_addr)
+                                && now_us.saturating_sub(entry.ts_us)
+                                    <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
+                        })
+                        .map(|(&ieee, _)| ieee)
+                }
             } else {
                 None
             }
         };
+        if !is_unencrypted_device_annce && pending_cmd_joiner_ieee.is_none() {
+            if let (Some(&bound_ieee), Some(hdr_ieee)) =
+                (self.short_to_ieee.get(&src_addr), nwk_header.src_ieee)
+            {
+                if hdr_ieee != bound_ieee && pending_tc_rejoin_ieee != Some(hdr_ieee) {
+                    return Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)));
+                }
+            }
+        }
         let aps_originator_ieee = pending_cmd_joiner_ieee
             .or(nwk_header.src_ieee)
             .or(pending_tc_rejoin_ieee)
@@ -497,7 +514,20 @@ impl ZigbeeHost {
             aps_originator_ieee,
             aps_dec_buf.as_mut_slice(),
         )?;
-        let Some(rec) = self.ensure_device_entry_mut(aps_originator_ieee) else {
+        let has_custom_link_key = self
+            .device_custom_link_key_ref(aps_originator_ieee)
+            .is_some();
+        let was_in_devices = self.devices.contains_key(&aps_originator_ieee);
+        let permit_join_open = self
+            .permit_join_until_us
+            .is_some_and(|until| now_us < until);
+        if !was_in_devices && !permit_join_open {
+            return Err(HostError::ApsZcl(ApsZclError::ReplayDetected));
+        }
+        let prev_rx_fc_dirty_before_entry = self.rx_fc_dirty;
+        let Some(rec) =
+            self.ensure_device_entry_mut_with_policy(aps_originator_ieee, permit_join_open)
+        else {
             return Err(HostError::ApsZcl(ApsZclError::ReplayDetected));
         };
         if rec.has_aps_fc() && aps_fc <= rec.incoming_aps_fc {
@@ -589,16 +619,21 @@ impl ZigbeeHost {
             return Err(HostError::ApsZcl(ApsZclError::ReplayDetected));
         }
         let strictly_increased_aps_fc = rec.has_aps_fc() && aps_fc > rec.incoming_aps_fc;
+        let aps_fc_rollback = Some((
+            rec.incoming_aps_fc,
+            rec.has_aps_fc(),
+            prev_rx_fc_dirty_before_entry,
+        ));
         rec.incoming_aps_fc = aps_fc;
         rec.flags |= DEV_FLAG_HAS_APS_FC;
         self.rx_fc_dirty = true;
-        if self.device_custom_link_key_ref(aps_originator_ieee).is_some() {
+        if has_custom_link_key {
             self.promote_pending_tc_rejoin_new_short(aps_originator_ieee, src_addr, now_us);
         }
         if aps.extended_header
             && matches!(aps.ext_hdr, Some(eh) if eh.fragmentation == 0x01 || eh.fragmentation == 0x02)
         {
-            return self.handle_aps_fragmented_data_rx(
+            let res = self.handle_aps_fragmented_data_rx(
                 nwk_header,
                 mac_src,
                 auth_src_ieee,
@@ -612,6 +647,17 @@ impl ZigbeeHost {
                 capture_meta,
                 raw_zcl_only,
             );
+            if !has_custom_link_key
+                && matches!(res, Err(_) | Ok((HostEvent::IgnoredMacFrame(_), _)))
+            {
+                self.rollback_aps_fc(
+                    aps_originator_ieee,
+                    was_in_devices,
+                    prev_rx_fc_dirty_before_entry,
+                    aps_fc_rollback,
+                );
+            }
+            return res;
         }
         let is_aps_dup = self.aps_dup_table.check_and_insert_with_security(
             src_addr,
@@ -637,7 +683,7 @@ impl ZigbeeHost {
         if nwk_header.dst_addr < 0xFFF8 {
             self.maybe_enqueue_aps_ack(src_addr, aps, rx_ctx, now_us);
         }
-        self.dispatch_aps_data_payload(
+        let res = self.dispatch_aps_data_payload(
             nwk_header,
             mac_src,
             auth_src_ieee,
@@ -650,7 +696,16 @@ impl ZigbeeHost {
             lqi,
             capture_meta,
             raw_zcl_only,
-        )
+        );
+        if !has_custom_link_key && matches!(res, Err(_) | Ok((HostEvent::IgnoredMacFrame(_), _))) {
+            self.rollback_aps_fc(
+                aps_originator_ieee,
+                was_in_devices,
+                prev_rx_fc_dirty_before_entry,
+                aps_fc_rollback,
+            );
+        }
+        res
     }
 
     #[inline]
@@ -1566,7 +1621,7 @@ impl ZigbeeHost {
                 self.config.network_key_seq_num,
             )
         };
-        let sr_arg = sr_relays.map(|relays| ((relays.len() - 1) as u8, relays));
+        let sr_arg = sr_relays.and_then(|r| Some((u8::try_from(r.len().checked_sub(1)?).ok()?, r)));
 
         let mut nwk_buf = [0u8; MAX_PSDU_LEN];
         let nwk_len = encrypt_nwk_frame_with_relays_parts_into(

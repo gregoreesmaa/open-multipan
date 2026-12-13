@@ -212,7 +212,7 @@ pub use nwk::{
     DEFAULT_MTORR_PERIOD_US, ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
     ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE, ED_TIMEOUT_STATUS_INCORRECT_VALUE,
     ED_TIMEOUT_STATUS_SUCCESS, ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE, LINK_STATUS_MAX_ENTRIES,
-    LINK_STATUS_MAX_MISSED, LINK_STATUS_PERIOD_US, MAX_END_DEVICE_CHILDREN,
+    LINK_STATUS_MAX_MISSED, LINK_STATUS_PERIOD_US, MAX_END_DEVICE_CHILDREN, MAX_NEIGHBORS,
     MAX_SOURCE_ROUTES_PER_DEST, MAX_SOURCE_ROUTE_DESTS, MAX_SOURCE_ROUTE_HOPS,
     NWK_BROADCAST_ROUTERS, NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_END_DEVICE_TIMEOUT_RSP,
     NWK_CMD_LEAVE, NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST,
@@ -2526,7 +2526,7 @@ mod tests {
             0x83, 0xFE, 0xD3, 0x40, 0x7A, 0x93, 0x97, 0x23, 0xA5, 0xC6, 0x39, 0xB2, 0x69, 0x16,
             0xD5, 0x05, 0xC3, 0xB5,
         ];
-        let preconfigured_key = host
+        let preconfigured_key = *host
             .register_install_code(DEVICE_IEEE, &install_code)
             .unwrap();
         assert_eq!(host.device_link_key(DEVICE_IEEE), preconfigured_key);
@@ -5960,9 +5960,12 @@ mod tests {
             NwkFrameType::Data,
             &plain_left_aps,
         );
+        // 1. PP7-3 (`05-3474-23` Table 4-7): NWK-only Update-Device(DeviceLeft) from a Global
+        //    Link Key (HA 1.2) router is dispatched to `update_device.rs`, which protects the
+        //    victim (returns IgnoredMacFrame) and preserves its TCLK and incoming frame counters!
         assert_eq!(
-            host.handle_spinel_rx(&plain_left_rx, 2_000),
-            Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled))
+            host.handle_spinel_rx(&plain_left_rx, 2_000).unwrap(),
+            HostEvent::IgnoredMacFrame(FrameType::Data)
         );
         assert_eq!(host.device_link_key(victim_ieee), victim_tclk);
         assert!(host
@@ -7196,16 +7199,24 @@ mod tests {
             NwkFrameType::Data,
             &plain_left_aps,
         );
+        // 1. PP7-3 (`05-3474-23` Table 4-7): Global Link Key (HA 1.2) router's NWK-only
+        //    Update-Device(DeviceLeft) is accepted while preserving victim's TCLK and FCs.
         assert_eq!(
-            host.handle_spinel_rx(&left_rx, 1_000),
-            Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled))
+            host.handle_spinel_rx(&left_rx, 1_000).unwrap(),
+            HostEvent::DeviceLeft {
+                short_addr: victim_short,
+                ieee: victim_ieee,
+                rejoin: false,
+            }
         );
         assert_eq!(host.device_link_key(victim_ieee), victim_tclk);
         assert!(host
             .export_incoming_frame_counters()
             .contains(&(victim_ieee, 42)));
 
-        // 2. Unencrypted Update-Device(TrustCenterRejoin) for a provisioned target MUST also be rejected.
+        // 2. PP7-3: Global Link Key (HA 1.2) router's NWK-only Update-Device(TrustCenterRejoin)
+        //    for a Z3.0 child is accepted per Table 4-7 while preserving victim's TCLK and FCs
+        //    (deferring FC reset until the child proves TCLK possession).
         let fake_tcr = UpdateDeviceCommand {
             device_ieee: victim_ieee,
             device_short: victim_short,
@@ -7223,10 +7234,17 @@ mod tests {
             &plain_tcr_aps,
         );
         assert_eq!(
-            host.handle_spinel_rx(&tcr_rx, 2_000),
-            Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled))
+            host.handle_spinel_rx(&tcr_rx, 2_000).unwrap(),
+            HostEvent::UpdateDevice {
+                parent_short: attacker_short,
+                cmd: fake_tcr,
+            }
         );
-        assert!(host.tick(2_000).is_empty());
+        assert_eq!(host.device_link_key(victim_ieee), victim_tclk);
+        assert!(host
+            .export_incoming_frame_counters()
+            .contains(&(victim_ieee, 42)));
+        let _ = host.tick(2_000);
 
         // 3. Provisioned router encrypting Update-Device(DeviceLeft) with its unique link key succeeds.
         let router_short = 0x2201u16;
@@ -8339,7 +8357,7 @@ mod tests {
                 0x0015_8D00_AAAA_0001u64
             };
             let initial_key = if use_install_code {
-                host.register_install_code(dev_ieee, &install_code).unwrap()
+                *host.register_install_code(dev_ieee, &install_code).unwrap()
             } else {
                 ZIGBEE_ALLIANCE_09_KEY
             };
