@@ -219,7 +219,7 @@ Live silicon bring-up on a production ZBT-2 surfaced six hardware/ecosystem deta
 | Live `Living room` Group 4 Rapid Slider | **`696 ms`** end-to-end (Two-Gear 9 s BTT `StormShaper`) |
 | Workspace & RAIL Verification Gates | **`815/815`** Rust workspace + **`10/10`** RAIL Rust + **`35/35`** C99 RAIL tests, **`0` clippy warnings** |
 
-#### Live Production ZBT-2 Scale & Coexistence Telemetry (`2026-12-13`, OTBR + Onboard `zigbee-ncp` / ZHA on Channel 15)
+#### Live Production ZBT-2 Scale & Coexistence Telemetry (`2026-12-13`, OTBR + Onboard `zigbee-ncp` / Z2M on Channel 15)
 
 | Metric | Live Measured Result |
 | :--- | :---: |
