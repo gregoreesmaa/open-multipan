@@ -7,8 +7,8 @@ members = [
 ]
 
 [workspace.dependencies]
-ieee802154-core = { git = "https://github.com/gregoreesmaa/zigbee-host.git", tag = "v0.1.1" }
-zigbee-host = { git = "https://github.com/gregoreesmaa/zigbee-host.git", tag = "v0.1.1" }
+ieee802154-core = { git = "https://github.com/gregoreesmaa/zigbee-host.git", rev = "4bbedda865763d574842a3479eb38b1c551f5935" }
+zigbee-host = { git = "https://github.com/gregoreesmaa/zigbee-host.git", rev = "4bbedda865763d574842a3479eb38b1c551f5935" }
 
 [workspace.package]
 version = "0.1.0"
