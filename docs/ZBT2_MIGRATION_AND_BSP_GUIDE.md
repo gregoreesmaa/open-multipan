@@ -9,7 +9,7 @@ This runbook covers bare-metal bring-up of **Open-MultiPAN** on the **Nabu Casa 
 ```text
 Host (Pi 5 / Linux / HAOS)
   ├── /dev/open-multipan-thread  (USB CDC-ACM 0, iface 00 -> otbr-agent, IID 0)
-  └── /dev/open-multipan-zigbee  (USB CDC-ACM 1, iface 02 -> zigbee-herdsman zoh / ZHA, IID 1)
+  └── /dev/open-multipan-zigbee  (USB CDC-ACM 1, iface 02 -> Z2M zstack / ZHA znp via onboard NCP, or zoh, IID 1)
             │
      [ESP32-S3 Bridge]  firmware/zbt2-stock-multipan/esp32s3 (ESP-IDF v5.4.1 C, TinyUSB dual CDC-ACM)
             │  UART1 (460,800 bps internal PCB link, 8N1, FLOW_CTRL_NONE — 16 B MG24 EUSART0 RX FIFO without hardware RTS/CTS requires <=460,800 bps so the 347 us FIFO fill time stays well above ~150 us RAIL ISR latency; matches host USB CDC 460800)
@@ -102,7 +102,7 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
    - Multiplexes both host ports over HDLC-Lite Multi-IID Spinel onto `UART1` (`GPIO14` TX / `GPIO13` RX, **`460,800 bps`** internal PCB baud, 8N1, `FLOW_CTRL_NONE` / `UART_HW_FLOWCTRL_DISABLE`, matching stock ZBT-2 pinout — see [`ZBT2_HARDWARE_REFERENCE.md`](ZBT2_HARDWARE_REFERENCE.md)). The EFR32MG24 EUSART0 has a 16-byte RX FIFO without hardware RTS/CTS, which requires **`<= 460,800 bps`** so the `347 us` FIFO fill time (`16 B × 10 bits / 460,800 bps`) remains safely above `~150 us` RAIL ISR latency and prevents RX FIFO overruns during concurrent 802.15.4 Enh-Ack interrupts. Host USB CDC baud is also **`460800`**.
    - **Dual-Core Low-Latency Pipeline:** Core 0 services `UART1`/Spinel (`UART_TX_BUF_SIZE=512`, `rx_full=32`, `rx_tout=2`, `UART_ISR_IN_IRAM`) while Core 1 services TinyUSB (`CFG_TUD_CDC_TX_EPSIZE=512`), eliminating ~44 ms UART TX bufferbloat.
    - **Stack-Isolated Crash Recovery (`bridge_ctrl_fsm.c`):** Watches CDC control-line `DTR`/`RTS` transitions so a disconnect of the Zigbee host (`IID 1`) injects `SPINEL_CMD_RESET` (`SPINEL_RESET_STACK = 0x02`) for `IID 1` only, leaving Thread (`IID 0`) uninterrupted. On MG24 reset/crash, the bridge proactively injects dual-IID `LAST_STATUS(RESET_*)` for `< 50 ms` recovery (vs. 10–30 s host timeouts).
-   - **Onboard Zigbee 3.0 NCP Mode (`-DZBT2_ZIGBEE_NCP=1` / `sdkconfig.ncp.defaults`):** Links `libzigbee_ncp.a` (`zigbee-ncp` + `zigbee-znp` + `zigbee-host` @ `c2b76f7`) onto Core 1 so CDC 1 (`if02`) exposes standard TI Z-Stack ZNP to stock Zigbee2MQTT (`adapter: zstack`), with `partitions_ncp.csv` (`nvs` at `0x9000` / `128 KB`, `factory` app at `0x30000` / `1.81 MB`; `zbt2_multipan_bridge.bin` = `597,856 B`, 69% app partition free, `280,352 B` DIRAM free) and 30× NOR flash wear reduction.
+   - **Onboard Zigbee 3.0 NCP Mode (`-DZBT2_ZIGBEE_NCP=1` / `sdkconfig.ncp.defaults`):** Links `libzigbee_ncp.a` (`zigbee-ncp` + `zigbee-znp` + `zigbee-host` @ `4bbedda`) onto Core 1 so CDC 1 (`if02`) exposes dual-client TI Z-Stack 3.30 ZNP to both stock **Zigbee2MQTT (`adapter: zstack`)** and stock **Home Assistant ZHA (`zigpy-znp`, `radio_type: znp`)**, with `partitions_ncp.csv` (`nvs` at `0x9000` / `128 KB`, `factory` app at `0x30000` / `1.81 MB`) and 30× NOR flash wear reduction.
 2. **Build (`espressif/idf:v5.4.1`):**
    ```bash
    # Spinel passthrough mode (adapter: zoh):
@@ -144,7 +144,7 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
 
 ---
 
-## 3.1 Home Assistant OS (HAOS) Device Paths & Zigbee2MQTT (`zoh`) Config
+## 3.1 Home Assistant OS (HAOS) Device Paths & Zigbee Config (ZHA / Zigbee2MQTT)
 
 On Home Assistant OS (and standard Linux), install the mandatory [`udev/70-open-multipan-zbt2.rules`](../udev/70-open-multipan-zbt2.rules) rule from Section 1 (`ID_MM_DEVICE_IGNORE=1` + persistent `/dev/open-multipan-thread` and `/dev/open-multipan-zigbee` symlinks), or bind directly to the `/dev/serial/by-id/` paths exported by the ESP32-S3 composite CDC-ACM descriptor:
 
@@ -154,6 +154,20 @@ On Home Assistant OS (and standard Linux), install the mandatory [`udev/70-open-
   baudrate: "460800"
   flow_control: false
   ```
+- **Home Assistant ZHA — CDC 1 (`if02`, onboard `zigbee-ncp` `radio_type: znp`):**
+  - Recommended `/config/configuration.yaml` settings (match OTBR channel):
+    ```yaml
+    zha:
+      zigpy_config:
+        network:
+          channel: 15
+          channels: [15]
+        max_concurrent_requests: 8
+        znp_config:
+          skip_bootloader: false
+    ```
+  - **ZBT-2 VID/PID note (`0x303A:0x831A`):** HA's `homeassistant_connect_zbt2` discovery matches `if00` (OTBR Spinel). Ignore any auto-discovered ZBT-2 ZHA prompt on `if00` and manually configure **`...-if02`** (`460800`, flow control `None`, radio type **ZNP**).
+  - **Zero-re-pair Z2M → ZHA migration (`reuse_settings`):** Stop Z2M, add ZHA on `...-if02`, and pick **Keep radio network settings** (`reuse_settings`). ZBT-2 NVS (`0x9000`) is preserved intact for `< 2 min` rollback back to Z2M if needed.
 - **Zigbee2MQTT — CDC 1 (`if02`, `configuration.yaml`):**
   - Use **`adapter: zstack`** for onboard ESP32-S3 `zigbee-ncp` (`-DZBT2_ZIGBEE_NCP=1`, works directly in the HAOS Z2M add-on UI), or **`adapter: zoh`** for Spinel passthrough:
   ```yaml

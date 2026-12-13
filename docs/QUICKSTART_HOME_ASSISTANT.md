@@ -1,6 +1,6 @@
 # Home Assistant Quickstart (Connect ZBT-2 — 5-Minute Setup)
 
-This guide walks you through flashing **Open-MultiPAN** onto a **Home Assistant Connect ZBT-2** and running stock **OpenThread Border Router (OTBR)** alongside stock **Zigbee2MQTT** (`adapter: zstack` via the onboard ESP32-S3 `zigbee-ncp`, or `adapter: zoh` Spinel passthrough) on a shared IEEE 802.15.4 home channel.
+This guide walks you through flashing **Open-MultiPAN** onto a **Home Assistant Connect ZBT-2** and running stock **OpenThread Border Router (OTBR)** alongside either stock **Home Assistant ZHA (`radio_type: znp`)** or stock **Zigbee2MQTT** (`adapter: zstack` via the onboard ESP32-S3 `zigbee-ncp`, or `adapter: zoh` Spinel passthrough) on a shared IEEE 802.15.4 home channel.
 
 > [!WARNING]
 > **Read Before Starting**
@@ -116,7 +116,7 @@ universal-silabs-flasher --device /dev/ttyACM0 flash \
    ls -l /dev/serial/by-id/*ZBT-2_Open-MultiPAN*
    # Expect:
    #   ...-if00  -> Thread (OTBR, Spinel IID 0)
-   #   ...-if02  -> Zigbee (Zigbee2MQTT zoh, Spinel IID 1)
+   #   ...-if02  -> Zigbee (onboard zigbee-ncp ZNP for Z2M zstack / ZHA znp, or Spinel IID 1 for zoh)
    ```
 
 *(Recommended: install `70-open-multipan-zbt2.rules` to block ModemManager `AT\r` probing — on HAOS, copy it to `CONFIG/udev/70-open-multipan-zbt2.rules` on a FAT32 USB stick labeled `CONFIG`, run **Settings → System → Hardware → Import from USB**, and reboot.)*
@@ -137,13 +137,40 @@ Start the **OTBR** add-on first and confirm your Thread mesh comes online on you
 
 ---
 
-## Step 4: Configure Zigbee2MQTT (`if02`)
+## Step 4: Configure Zigbee on `if02` (Zigbee2MQTT or Home Assistant ZHA)
 
-Open-MultiPAN supports two Zigbee2MQTT modes on `if02`:
+Open-MultiPAN supports **Home Assistant ZHA (`radio_type: znp`)** and **Zigbee2MQTT (`adapter: zstack`)** as first-class controllers on `if02` via the onboard ESP32-S3 `zigbee-ncp` (`zigbee-host@4bbedda`), plus Spinel passthrough (`adapter: zoh`). Run **only one** Zigbee controller at a time against `if02`.
 
-### Option A: Onboard ESP32-S3 `zigbee-ncp` (`adapter: zstack` — Native HAOS UI Support)
+### Option A: Onboard ESP32-S3 `zigbee-ncp` — Home Assistant ZHA (`radio_type: znp`)
 
-When running the onboard `zigbee-ncp` firmware (`-DZBT2_ZIGBEE_NCP=1` / `CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP=y`), the ESP32-S3 speaks TI Z-Stack ZNP natively on `if02`, so **`adapter: zstack` works directly in the stock HAOS Zigbee2MQTT add-on UI** with no `zoh` regex workaround:
+When running the onboard `zigbee-ncp` firmware (`-DZBT2_ZIGBEE_NCP=1` / `CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP=y`, `zigbee-host@4bbedda`), the ESP32-S3 speaks TI Z-Stack 3.30 ZNP natively on `if02` for stock Home Assistant ZHA (`zigpy-znp`):
+
+1. **Add recommended ZHA settings to `/config/configuration.yaml`** and restart Home Assistant before adding ZHA:
+   ```yaml
+   zha:
+     zigpy_config:
+       network:
+         channel: 15               # MUST match your OTBR Thread home channel
+         channels: [15]
+       max_concurrent_requests: 8
+       znp_config:
+         skip_bootloader: false
+   ```
+2. **Add the ZHA integration on `...-if02`:**
+   > [!IMPORTANT]
+   > **ZBT-2 Auto-Discovery Gotcha (`0x303A:0x831A`):** Home Assistant's `homeassistant_connect_zbt2` discovery matches VID/PID `0x303A:0x831A` on **`if00`** (which serves OTBR Spinel, not ZNP). Ignore any auto-discovered ZBT-2 prompt on `if00` — go to **Settings → Devices & services → + Add Integration → Zigbee Home Automation**, choose **Enter Manually** (or explicitly pick **`...-if02`**), and select:
+   - **Serial device path:** `/dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<YOUR_SERIAL>-if02`
+   - **Radio Type:** **ZNP** (`radio_type: znp`)
+   - **Port speed:** `460800`
+   - **Data flow control:** `None`
+3. **Zero-re-pair migration from Zigbee2MQTT (`reuse_settings`) & `< 2 min` rollback:**
+   - Stop and disable the **Zigbee2MQTT** add-on first.
+   - In ZHA's **Network Formation** step, choose **Keep radio network settings** (`reuse_settings`). Because Z2M (`adapter: zstack`) and ZHA (`radio_type: znp`) share the same Z-Stack 3.30 ZNP NV layout stored in ZBT-2 NVS (`0x9000`), ZHA adopts your existing network key, PAN ID, channel, frame counters, and device/link-key tables with **zero re-pairing**.
+   - **Rollback (`< 2 min`):** To return to Zigbee2MQTT at any time, disable/remove ZHA and start Zigbee2MQTT — ZBT-2 NVS (`0x9000`) stays intact and compatible with both.
+
+### Option B: Onboard ESP32-S3 `zigbee-ncp` — Zigbee2MQTT (`adapter: zstack`)
+
+With the same onboard `zigbee-ncp` firmware (`-DZBT2_ZIGBEE_NCP=1`), **`adapter: zstack` works directly in the stock HAOS Zigbee2MQTT add-on UI** with no `zoh` regex workaround:
 
 ```yaml
 serial:
@@ -157,7 +184,7 @@ advanced:
   transmit_power: 6           # EU/ETSI: 6 dBm (+4.16 dBi dipole ~= 10 dBm EIRP); FCC/US: <= 8 dBm
 ```
 
-### Option B: Spinel Passthrough (`adapter: zoh`)
+### Option C: Spinel Passthrough — Zigbee2MQTT (`adapter: zoh`)
 
 > [!IMPORTANT]
 > **HAOS Add-on UI Schema Gotcha (`zoh` only):** The official Home Assistant Zigbee2MQTT add-on UI validation regex (`zstack|deconz|zigate|ezsp|ember|zboss`) currently rejects `zoh` if entered in the Supervisor add-on UI `serial` box. **Leave the add-on UI `serial` field empty** and configure `serial:` directly in `/config/zigbee2mqtt/configuration.yaml` instead. Zigbee2MQTT `2.14.4+` (`zigbee-herdsman 11.3.0+`) loads `adapter: zoh` cleanly from `configuration.yaml`.
@@ -215,9 +242,9 @@ Run through these five quick checks to confirm healthy dual-protocol operation:
    ot-ctl counters mac
    # Check RxErrFcs == 0 (or negligible) and TxErrCca < 5% of TxTotal
    ```
-3. **Zigbee2MQTT Health:**
-   - Open the Zigbee2MQTT UI → **Settings → About** and confirm coordinator type is **`zStack3x0`** (onboard `zigbee-ncp` mode) or **`ZigbeeOnHost`** (`zoh` passthrough mode) on the **exact same home channel** as OTBR.
-   - Check Zigbee2MQTT logs for `Zigbee2MQTT started!` (and `StormShaper extension started` if installed) with zero `Spinel` / `ZNP` reset loops.
+3. **Zigbee Controller Health:**
+   - **Home Assistant ZHA:** Open **Settings → Devices & services → Zigbee Home Automation → Configure** and confirm the radio type is **ZNP**, channel matches OTBR (e.g., `15`), and devices respond cleanly with zero ZNP reset loops in HA logs.
+   - **Zigbee2MQTT:** Open the Zigbee2MQTT UI → **Settings → About** and confirm coordinator type is **`zStack3x0`** (onboard `zigbee-ncp` mode) or **`ZigbeeOnHost`** (`zoh` passthrough mode) on the **exact same home channel** as OTBR, with `Zigbee2MQTT started!` and zero `Spinel` / `ZNP` reset loops.
 4. **Concurrent Actuation Test:**
    - Toggle a Matter-over-Thread device and a Zigbee device back-to-back; confirm both respond promptly and `ot-ctl state` stays unchanged.
 5. **Restart Isolation Test:**
