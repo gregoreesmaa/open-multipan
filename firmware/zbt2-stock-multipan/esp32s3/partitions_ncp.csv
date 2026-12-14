@@ -1,6 +1,9 @@
-# ESP-IDF Partition Table for ZBT-2 ESP32-S3 Onboard Zigbee NCP (2 MB Flash)
-# 128 KB NVS for Z-Stack NV items (network keys, device table, TCLK seed) + ~1.81 MB factory app
+# ESP-IDF Partition Table for ZBT-2 ESP32-S3 Onboard Zigbee NCP (8 MB Flash, Dual-OTA + Rollback)
+# 128 KB NVS at 0x9000 (preserved across upgrades for Z-Stack NV items: keys, device table, TCLK)
+# + 8 KB otadata + 2x 2 MB OTA app slots (ota_0 at 0x30000 matches legacy factory offset)
 # Name,   Type, SubType, Offset,   Size,     Flags
 nvs,      data, nvs,     0x9000,   0x20000,
-phy_init, data, phy,     0x29000,  0x1000,
-factory,  app,  factory, 0x30000,  0x1D0000,
+otadata,  data, ota,     0x29000,  0x2000,
+phy_init, data, phy,     0x2B000,  0x1000,
+ota_0,    app,  ota_0,   0x30000,  0x200000,
+ota_1,    app,  ota_1,   0x230000, 0x200000,

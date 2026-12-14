@@ -30,6 +30,7 @@ if(CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP)
         SRCS ${srcs}
         INCLUDE_DIRS "." "${ZIGBEE_NCP_INCLUDE_DIR}"
         PRIV_REQUIRES
+            app_update
             esp_driver_gpio
             esp_driver_uart
             esp_app_format

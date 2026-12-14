@@ -121,9 +121,10 @@ typedef enum {
 #define RAIL_FIFO_THRESHOLD_DISABLED       0xFFFFu
 #define RAIL_MAX_CSMA_EXPONENT             8u
 #define RAIL_MAX_LBT_TRIES                 15u
-#define RAIL_RX_PACKET_HANDLE_INVALID      ((RAIL_RxPacketHandle_t)0u)
-#define RAIL_RX_PACKET_HANDLE_OLDEST       ((RAIL_RxPacketHandle_t)0xFFFFFFFEu)
-#define RAIL_RX_PACKET_HANDLE_NEWEST       ((RAIL_RxPacketHandle_t)0xFFFFFFFDu)
+#define RAIL_RX_PACKET_HANDLE_INVALID          ((RAIL_RxPacketHandle_t)0u)
+#define RAIL_RX_PACKET_HANDLE_OLDEST           ((RAIL_RxPacketHandle_t)0xFFFFFFFEu)
+#define RAIL_RX_PACKET_HANDLE_NEWEST           ((RAIL_RxPacketHandle_t)0xFFFFFFFDu)
+#define RAIL_RX_PACKET_HANDLE_OLDEST_COMPLETE  ((RAIL_RxPacketHandle_t)0xFFFFFFFCu)
 
 #define RAIL_EVENTS_ALL                    (~0ULL)
 #define RAIL_EVENT_RX_SYNC1_DETECT         (1ULL << 0)

@@ -12,7 +12,7 @@ description = "no_std Silicon Labs EFR32MG24 RAIL + CRYPTOACC staticlib shim for
 crate-type = ["staticlib"]
 
 [dependencies]
-ieee802154-core = { git = "https://github.com/gregoreesmaa/zigbee-host.git", tag = "v0.1.1", default-features = false, features = ["small-crc"] }
+ieee802154-core = { git = "https://github.com/gregoreesmaa/zigbee-host.git", rev = "18254d29abd7cf0142b363b901c888bef8826fb3", default-features = false }
 multipan-rcp = { path = "../../crates/multipan-rcp", default-features = false }
 
 [profile.release]

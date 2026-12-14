@@ -18,10 +18,12 @@
 #include "freertos/ringbuf.h"
 #include "freertos/task.h"
 
+#include "aes/esp_aes.h"
 #include "bootloader_random.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_random.h"
+#include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -33,7 +35,7 @@ static const char *TAG = "ZIGBEE_NCP";
 
 #define ZIGBEE_NCP_TASK_STACK_SIZE          (16U * 1024U)
 #define ZIGBEE_NCP_TASK_PRIORITY            4
-#define ZIGBEE_NCP_TASK_CORE                0
+#define ZIGBEE_NCP_TASK_CORE                1
 
 #define ZIGBEE_NCP_TICK_PERIOD_MS           20U
 #define ZIGBEE_NCP_TICK_PERIOD_US           ((uint64_t)ZIGBEE_NCP_TICK_PERIOD_MS * 1000ULL)
@@ -64,14 +66,89 @@ static _Atomic TaskHandle_t s_ncp_task_handle = NULL;
 static _Atomic bool s_host_disconnect_pending = false;
 static _Atomic bool s_mg24_in_boot = false;
 
+extern void ncp_bridge_notify_usb_tx(void);
+extern void ncp_bridge_notify_uart_tx(void);
+
 static zigbee_ncp_usb_tx_fn s_usb_tx_fn = NULL;
 static zigbee_ncp_uart_tx_fn s_uart_tx_fn = NULL;
 static nvs_handle_t s_nvs_handle = 0;
+static bool s_nvs_was_erased = false;
 
 /* Accessed exclusively from the single zigbee_ncp task context */
 static bool s_nvs_dirty = false;
+static bool s_need_usb_notify = false;
+static bool s_need_uart_notify = false;
 /* Shared 512 B scratch between ncp_nv_write (NVS compare) and ncp_spinel_tx_cb (IID stamp) */
 static uint8_t s_ncp_scratch[SPINEL_HDLC_MAX_FRAME];
+
+/*
+ * ESP32-S3 hardware AES-128-ECB accelerator glue for Rust `zigbee-ncp`.
+ * Single-threaded (`zigbee_ncp` task only): caches the active 16-byte key so
+ * `esp_aes_setkey` only runs when the key actually changes.
+ */
+static esp_aes_context s_hw_aes_ctx;
+static uint8_t s_hw_aes_cached_key[16];
+static bool s_hw_aes_key_valid = false;
+
+void esp32s3_hw_aes128_ecb_encrypt(const uint8_t key[16],
+                                   const uint8_t input[16],
+                                   uint8_t output[16]);
+void esp32s3_hw_aes128_ecb_encrypt_blocks(const uint8_t key[16],
+                                          const uint8_t *in_blocks,
+                                          uint8_t *out_blocks,
+                                          size_t num_blocks);
+
+static inline void esp32s3_hw_aes128_prepare_key(const uint8_t key[16])
+{
+    if (!s_hw_aes_key_valid) {
+        esp_aes_init(&s_hw_aes_ctx);
+        (void)esp_aes_setkey(&s_hw_aes_ctx, key, 128U);
+        memcpy(s_hw_aes_cached_key, key, 16U);
+        s_hw_aes_key_valid = true;
+    } else if (memcmp(s_hw_aes_cached_key, key, 16U) != 0) {
+        (void)esp_aes_setkey(&s_hw_aes_ctx, key, 128U);
+        memcpy(s_hw_aes_cached_key, key, 16U);
+    }
+}
+
+void esp32s3_hw_aes128_ecb_encrypt(const uint8_t key[16],
+                                   const uint8_t input[16],
+                                   uint8_t output[16])
+{
+    esp32s3_hw_aes128_prepare_key(key);
+    (void)esp_aes_crypt_ecb(&s_hw_aes_ctx, ESP_AES_ENCRYPT, input, output);
+}
+
+void esp32s3_hw_aes128_ecb_encrypt_blocks(const uint8_t key[16],
+                                          const uint8_t *in_blocks,
+                                          uint8_t *out_blocks,
+                                          size_t num_blocks)
+{
+    if (num_blocks == 0U) {
+        return;
+    }
+    esp32s3_hw_aes128_prepare_key(key);
+    for (size_t i = 0U; i < num_blocks; i++) {
+        (void)esp_aes_crypt_ecb(
+            &s_hw_aes_ctx,
+            ESP_AES_ENCRYPT,
+            in_blocks + (i * 16U),
+            out_blocks + (i * 16U)
+        );
+    }
+}
+
+static inline void ncp_flush_tx_notifications(void)
+{
+    if (s_need_usb_notify) {
+        s_need_usb_notify = false;
+        ncp_bridge_notify_usb_tx();
+    }
+    if (s_need_uart_notify) {
+        s_need_uart_notify = false;
+        ncp_bridge_notify_uart_tx();
+    }
+}
 
 static bool ncp_log_rate_limit_allow(ncp_log_rate_limit_t *rl, uint32_t *suppressed_out)
 {
@@ -261,6 +338,7 @@ static void ncp_znp_tx_cb(const uint8_t *data, size_t len, void *ctx)
     (void)ctx;
     if ((s_usb_tx_fn != NULL) && (data != NULL) && (len > 0U)) {
         s_usb_tx_fn(data, len);
+        s_need_usb_notify = true;
     }
 }
 
@@ -274,21 +352,41 @@ static void ncp_spinel_tx_cb(const uint8_t *data, size_t len, void *ctx)
     /* Accessed exclusively from the single zigbee_ncp task context */
     static uint8_t encoded[SPINEL_HDLC_MAX_ENCODED];
 
-    size_t stamped_len = spinel_mux_host_to_rcp(
-        SPINEL_MUX_IID_ZIGBEE, data, len, s_ncp_scratch, sizeof(s_ncp_scratch)
-    );
-    if (stamped_len == 0U) {
-        ESP_LOGW(TAG, "Dropped invalid outbound Spinel frame (%u B)", (unsigned)len);
-        return;
+    const uint8_t *tx_payload = NULL;
+    size_t tx_len = 0U;
+
+    /* Fast-path: bypass s_ncp_scratch copy when frame is already valid IID 1
+     * with a single-byte non-RESET Spinel command (CMD_RESET, multi-byte commands
+     * like SoftResetIid, or non-IID1 frames still go through spinel_mux_host_to_rcp). */
+    const uint8_t expected_hdr_prefix =
+        (uint8_t)(SPINEL_HEADER_FLG_VALID |
+                  (SPINEL_MUX_IID_ZIGBEE << SPINEL_HEADER_IID_SHIFT));
+    if ((len >= 2U) &&
+        (len <= SPINEL_HDLC_MAX_FRAME) &&
+        ((data[0] & (SPINEL_HEADER_FLG_MASK | SPINEL_HEADER_IID_MASK)) == expected_hdr_prefix) &&
+        ((data[1] & 0x80U) == 0U) &&
+        (data[1] != SPINEL_CMD_RESET)) {
+        tx_payload = data;
+        tx_len = len;
+    } else {
+        tx_len = spinel_mux_host_to_rcp(
+            SPINEL_MUX_IID_ZIGBEE, data, len, s_ncp_scratch, sizeof(s_ncp_scratch)
+        );
+        if (tx_len == 0U) {
+            ESP_LOGW(TAG, "Dropped invalid outbound Spinel frame (%u B)", (unsigned)len);
+            return;
+        }
+        tx_payload = s_ncp_scratch;
     }
 
-    size_t enc_len = spinel_hdlc_encode(s_ncp_scratch, stamped_len, encoded, sizeof(encoded));
+    size_t enc_len = spinel_hdlc_encode(tx_payload, tx_len, encoded, sizeof(encoded));
     if (enc_len == 0U) {
-        ESP_LOGW(TAG, "Failed to HDLC-encode outbound Spinel frame (%u B)", (unsigned)stamped_len);
+        ESP_LOGW(TAG, "Failed to HDLC-encode outbound Spinel frame (%u B)", (unsigned)tx_len);
         return;
     }
 
     s_uart_tx_fn(encoded, enc_len);
+    s_need_uart_notify = true;
 }
 
 static uint64_t derive_coordinator_ieee(void)
@@ -364,16 +462,28 @@ static void zigbee_ncp_task(void *arg)
     atomic_store_explicit(&s_ncp_task_handle, xTaskGetCurrentTaskHandle(), memory_order_release);
 
     zigbee_ncp_set_ot_stream_raw_meta(handle, true);
+    ncp_flush_tx_notifications();
 
-    ESP_LOGI(TAG, "Onboard Zigbee 3.0 ZNP NCP started (IEEE=0x%016" PRIx64 ", stack_hwm=%u B)",
+    esp_err_t wdt_err = esp_task_wdt_add(NULL);
+    if (wdt_err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_task_wdt_add() failed: %s", esp_err_to_name(wdt_err));
+    }
+
+    ESP_LOGI(TAG, "Onboard Zigbee 3.0 ZNP NCP started (IEEE=0x%016" PRIx64 ", core=%d, stack_hwm=%u B)",
              coordinator_ieee,
+             (int)ZIGBEE_NCP_TASK_CORE,
              (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
+    if (s_nvs_was_erased) {
+        ESP_LOGE(TAG, "DIAGNOSTIC: NVS partition was erased during boot; Zigbee NV state is clean");
+    }
 
     uint64_t last_tick_us = (uint64_t)esp_timer_get_time();
     uint64_t last_yield_us = last_tick_us;
     uint32_t consecutive_bursts = 0U;
 
     while (1) {
+        (void)esp_task_wdt_reset();
+
         if (atomic_exchange_explicit(&s_host_disconnect_pending, false, memory_order_acq_rel)) {
             /* Drain already-buffered ZNP bytes (one bounded pass) before resetting
              * the decoder so a clean disconnect (`SYS.ResetReq(Soft)` immediately
@@ -402,6 +512,7 @@ static void zigbee_ncp_task(void *arg)
                 disc_chunks++;
             }
             zigbee_ncp_on_host_disconnect(handle);
+            ncp_flush_tx_notifications();
             if (s_nvs_dirty) {
                 esp_err_t commit_err = nvs_commit(s_nvs_handle);
                 if (commit_err == ESP_OK) {
@@ -453,11 +564,15 @@ static void zigbee_ncp_task(void *arg)
             more_pending = true;
         }
 
+        /* Batch-wake USB TX (CDC 1) and UART TX once for all frames drained above */
+        ncp_flush_tx_notifications();
+
         /* 3) Periodic 20 ms state-machine tick + coalesced NVS commit */
         now_us = (uint64_t)esp_timer_get_time();
         if ((now_us - last_tick_us) >= ZIGBEE_NCP_TICK_PERIOD_US) {
             if (!atomic_load_explicit(&s_mg24_in_boot, memory_order_acquire)) {
                 zigbee_ncp_tick(handle, now_us);
+                ncp_flush_tx_notifications();
             }
             if (s_nvs_dirty) {
                 esp_err_t commit_err = nvs_commit(s_nvs_handle);
@@ -471,7 +586,7 @@ static void zigbee_ncp_task(void *arg)
         }
 
         /* Under sustained bursts, loop immediately up to 4 times, then sleep 1 tick
-         * so IDLE0 can run and feed the Task Watchdog Timer. Also enforce a 100 ms
+         * so IDLE1 can run and feed the Task Watchdog Timer. Also enforce a 100 ms
          * ceiling without yielding under sustained sub-burst (< 16 items/iter) traffic
          * where ulTaskNotifyTake() returns immediately without blocking. */
         if (more_pending) {
@@ -515,7 +630,18 @@ esp_err_t zigbee_ncp_task_start(zigbee_ncp_usb_tx_fn usb_tx_fn,
 
     esp_err_t err = nvs_flash_init();
     if ((err == ESP_ERR_NVS_NO_FREE_PAGES) || (err == ESP_ERR_NVS_NEW_VERSION_FOUND)) {
-        ESP_LOGW(TAG, "Erasing NVS flash partition (%s)", esp_err_to_name(err));
+        if (err == ESP_ERR_NVS_NO_FREE_PAGES) {
+            ESP_LOGE(TAG,
+                     "CRITICAL: NVS partition has no free pages (%s) — erasing NVS flash! "
+                     "Stored Zigbee network state/keys will be reset.",
+                     esp_err_to_name(err));
+        } else {
+            ESP_LOGE(TAG,
+                     "CRITICAL: NVS partition version mismatch (%s) — erasing NVS flash! "
+                     "Stored Zigbee network state/keys will be reset.",
+                     esp_err_to_name(err));
+        }
+        s_nvs_was_erased = true;
         err = nvs_flash_erase();
         if (err != ESP_OK) {
             return err;

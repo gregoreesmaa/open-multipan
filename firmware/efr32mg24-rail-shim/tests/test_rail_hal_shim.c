@@ -119,6 +119,24 @@ static uint32_t mock_rx_isr_latency_us = 20u;
 static RAIL_Status_t mock_rx_time_frame_end_ret = RAIL_STATUS_NO_ERROR;
 static int mock_copy_rx_packet_calls = 0;
 static int mock_release_rx_packet_calls = 0;
+static bool mock_rx_single_released = false;
+
+typedef struct {
+    uint8_t buf[32];
+    uint16_t len;
+    uint16_t first_portion;
+    RAIL_RxPacketStatus_t status;
+    uint16_t channel;
+    RAIL_RxPacketHandle_t handle;
+} mock_rx_queued_pkt_t;
+
+#define MOCK_RX_QUEUE_CAP 16u
+static mock_rx_queued_pkt_t mock_rx_queue[MOCK_RX_QUEUE_CAP];
+static uint8_t mock_rx_queue_head = 0u;
+static uint8_t mock_rx_queue_tail = 0u;
+static bool mock_rx_queue_mode = false;
+static RAIL_RxPacketHandle_t mock_released_handles[MOCK_RX_QUEUE_CAP];
+static int mock_released_handles_count = 0;
 
 static uint8_t mock_rx_pkt_buf[32];
 static uint16_t mock_rx_pkt_len = 0u;
@@ -133,6 +151,9 @@ static uint8_t cb_header_prefix_last_phr = 0u;
 static int cb_rx_received_calls = 0;
 static uint8_t cb_rx_last_psdu[128];
 static size_t cb_rx_last_len = 0u;
+static uint8_t cb_rx_history_psdu[MOCK_RX_QUEUE_CAP][32];
+static size_t cb_rx_history_len[MOCK_RX_QUEUE_CAP];
+static int cb_rx_history_count = 0;
 static uint64_t cb_rx_last_end_us = 0u;
 static bool cb_rx_in_progress_inside_cb = true;
 static int cb_rx_abort_calls = 0;
@@ -307,6 +328,13 @@ static void reset_mocks(void)
     mock_rx_time_frame_end_ret = RAIL_STATUS_NO_ERROR;
     mock_copy_rx_packet_calls = 0;
     mock_release_rx_packet_calls = 0;
+    mock_rx_single_released = false;
+    memset(mock_rx_queue, 0, sizeof(mock_rx_queue));
+    mock_rx_queue_head = 0u;
+    mock_rx_queue_tail = 0u;
+    mock_rx_queue_mode = false;
+    memset(mock_released_handles, 0, sizeof(mock_released_handles));
+    mock_released_handles_count = 0;
 
     memset(mock_rx_pkt_buf, 0, sizeof(mock_rx_pkt_buf));
     mock_rx_pkt_len = 0u;
@@ -321,6 +349,9 @@ static void reset_mocks(void)
     cb_rx_received_calls = 0;
     memset(cb_rx_last_psdu, 0, sizeof(cb_rx_last_psdu));
     cb_rx_last_len = 0u;
+    memset(cb_rx_history_psdu, 0, sizeof(cb_rx_history_psdu));
+    memset(cb_rx_history_len, 0, sizeof(cb_rx_history_len));
+    cb_rx_history_count = 0;
     cb_rx_last_end_us = 0u;
     cb_rx_in_progress_inside_cb = true;
     cb_rx_abort_calls = 0;
@@ -666,7 +697,26 @@ RAIL_RxPacketHandle_t RAIL_GetRxPacketInfo(
     (void)handle;
     mock_get_rx_packet_info_calls++;
     mock_get_rx_packet_info_last_handle = packetHandle;
-    if (mock_rx_pkt_len == 0u) {
+    if (mock_rx_queue_mode) {
+        if (mock_rx_queue_head >= mock_rx_queue_tail) {
+            return RAIL_RX_PACKET_HANDLE_INVALID;
+        }
+        mock_rx_queued_pkt_t *q = &mock_rx_queue[mock_rx_queue_head];
+        pPacketInfo->packetStatus = q->status;
+        pPacketInfo->packetBytes = q->len;
+        if (q->first_portion > 0u && q->first_portion < q->len) {
+            pPacketInfo->firstPortionBytes = q->first_portion;
+            pPacketInfo->firstPortionData = q->buf;
+            pPacketInfo->lastPortionData = q->buf + q->first_portion;
+        } else {
+            pPacketInfo->firstPortionBytes = q->len;
+            pPacketInfo->firstPortionData = q->buf;
+            pPacketInfo->lastPortionData = NULL;
+        }
+        return q->handle;
+    }
+    if (mock_rx_pkt_len == 0u || mock_rx_single_released) {
+        mock_rx_single_released = false;
         return RAIL_RX_PACKET_HANDLE_INVALID;
     }
     pPacketInfo->packetStatus = mock_rx_pkt_status;
@@ -697,9 +747,14 @@ RAIL_Status_t RAIL_GetRxPacketDetailsAlt(
         mock_time_us - mock_rx_isr_latency_us - mock_rx_time_frame_end_offset_us;
     pPacketDetails->rssi = -55;
     pPacketDetails->lqi = 240u;
-    pPacketDetails->channel = (mock_rx_pkt_channel != 0u)
-        ? mock_rx_pkt_channel
-        : (uint16_t)g_active_channel;
+    if (mock_rx_queue_mode && mock_rx_queue_head < mock_rx_queue_tail
+        && mock_rx_queue[mock_rx_queue_head].channel != 0u) {
+        pPacketDetails->channel = mock_rx_queue[mock_rx_queue_head].channel;
+    } else {
+        pPacketDetails->channel = (mock_rx_pkt_channel != 0u)
+            ? mock_rx_pkt_channel
+            : (uint16_t)g_active_channel;
+    }
     return RAIL_STATUS_NO_ERROR;
 }
 
@@ -730,8 +785,17 @@ void RAIL_CopyRxPacket(uint8_t *pDest, const RAIL_RxPacketInfo_t *pPacketInfo)
 RAIL_Status_t RAIL_ReleaseRxPacket(RAIL_Handle_t handle, RAIL_RxPacketHandle_t packetHandle)
 {
     (void)handle;
-    (void)packetHandle;
     mock_release_rx_packet_calls++;
+    if (mock_released_handles_count < (int)MOCK_RX_QUEUE_CAP) {
+        mock_released_handles[mock_released_handles_count++] = packetHandle;
+    }
+    if (mock_rx_queue_mode) {
+        assert(mock_rx_queue_head < mock_rx_queue_tail);
+        assert(mock_rx_queue[mock_rx_queue_head].handle == packetHandle);
+        mock_rx_queue_head++;
+    } else {
+        mock_rx_single_released = true;
+    }
     return RAIL_STATUS_NO_ERROR;
 }
 
@@ -793,6 +857,11 @@ static void on_test_frame_received(
     cb_rx_in_progress_inside_cb = g_rx_in_progress;
     if (psdu_len <= sizeof(cb_rx_last_psdu)) {
         memcpy(cb_rx_last_psdu, psdu, psdu_len);
+    }
+    if (cb_rx_history_count < (int)MOCK_RX_QUEUE_CAP && psdu_len <= sizeof(cb_rx_history_psdu[0])) {
+        memcpy(cb_rx_history_psdu[cb_rx_history_count], psdu, psdu_len);
+        cb_rx_history_len[cb_rx_history_count] = psdu_len;
+        cb_rx_history_count++;
     }
 }
 
@@ -858,7 +927,7 @@ static void test_a_init_configures_pa_and_tx_power(void)
     printf("[PASS] test_a_init_configures_pa_and_tx_power\n");
 }
 
-static void test_b_rx_isr_reads_newest_once_and_never_releases_unheld(void)
+static void test_b_rx_isr_drains_oldest_complete_and_releases_packets(void)
 {
     reset_mocks();
     rail_hal_rx_callbacks_t cbs = make_test_callbacks();
@@ -877,27 +946,28 @@ static void test_b_rx_isr_reads_newest_once_and_never_releases_unheld(void)
 
     mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
 
-    assert(mock_get_rx_packet_info_calls == 1);
-    assert(mock_get_rx_packet_info_last_handle == RAIL_RX_PACKET_HANDLE_NEWEST);
-    assert(mock_release_rx_packet_calls == 0);
+    assert(mock_get_rx_packet_info_calls == 2); /* 1 packet + 1 INVALID terminator */
+    assert(mock_get_rx_packet_info_last_handle == RAIL_RX_PACKET_HANDLE_OLDEST_COMPLETE);
+    assert(mock_release_rx_packet_calls == 1);
     assert(cb_rx_received_calls == 1);
     assert(cb_rx_last_len == 5u);
     assert(cb_rx_last_psdu[0] == 0x02u && cb_rx_last_psdu[2] == 0x42u);
 
-    /* A packet still RECEIVING or with non-SUCCESS status (e.g. ABORT_FORMAT) must be ignored. */
+    /* A packet still RECEIVING or with non-SUCCESS status (e.g. ABORT_FORMAT) must be
+     * ignored (not delivered to on_frame_received) and still released from the FIFO. */
     mock_rx_pkt_status = RAIL_RX_PACKET_RECEIVING;
     mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
-    assert(mock_get_rx_packet_info_calls == 2);
-    assert(mock_release_rx_packet_calls == 0);
+    assert(mock_get_rx_packet_info_calls == 4);
+    assert(mock_release_rx_packet_calls == 2);
     assert(cb_rx_received_calls == 1);
 
     mock_rx_pkt_status = RAIL_RX_PACKET_ABORT_FORMAT;
     mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
-    assert(mock_get_rx_packet_info_calls == 3);
-    assert(mock_release_rx_packet_calls == 0);
+    assert(mock_get_rx_packet_info_calls == 6);
+    assert(mock_release_rx_packet_calls == 3);
     assert(cb_rx_received_calls == 1);
 
-    printf("[PASS] test_b_rx_isr_reads_newest_once_and_never_releases_unheld\n");
+    printf("[PASS] test_b_rx_isr_drains_oldest_complete_and_releases_packets\n");
 }
 
 static void test_c_tx_fifo_busy_guard_host_vs_ack(void)
@@ -3341,10 +3411,97 @@ static void test_ai_round4_cal_preempt_rx_sync_fifo_reset_abort_and_ack_watchdog
     printf("[PASS] test_ai_round4_cal_preempt_rx_sync_fifo_reset_abort_and_ack_watchdog_stop\n");
 }
 
+static void test_aj_rx_isr_drains_back_to_back_completed_packets_in_order(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_OK);
+
+    /* 1. Two back-to-back completed RX packets queued before a single ISR firing:
+     *    both must be drained in FIFO order via OLDEST_COMPLETE and released in order. */
+    mock_rx_queue_mode = true;
+    const uint8_t pkt1[6] = { 5u, 0x02u, 0x00u, 0x11u, 0xAAu, 0xBBu };
+    const uint8_t pkt2[9] = { 8u, 0x61u, 0x88u, 0x22u, 0xCDu, 0xABu, 0x01u, 0xDEu, 0xADu };
+
+    memcpy(mock_rx_queue[0].buf, pkt1, sizeof(pkt1));
+    mock_rx_queue[0].len = sizeof(pkt1);
+    mock_rx_queue[0].status = RAIL_RX_PACKET_READY_SUCCESS;
+    mock_rx_queue[0].channel = 15u;
+    mock_rx_queue[0].handle = (RAIL_RxPacketHandle_t)0x1001u;
+
+    memcpy(mock_rx_queue[1].buf, pkt2, sizeof(pkt2));
+    mock_rx_queue[1].len = sizeof(pkt2);
+    mock_rx_queue[1].status = RAIL_RX_PACKET_READY_SUCCESS;
+    mock_rx_queue[1].channel = 15u;
+    mock_rx_queue[1].handle = (RAIL_RxPacketHandle_t)0x1002u;
+
+    mock_rx_queue_head = 0u;
+    mock_rx_queue_tail = 2u;
+
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+
+    assert(mock_get_rx_packet_info_calls == 3); /* pkt1, pkt2, INVALID */
+    assert(mock_get_rx_packet_info_last_handle == RAIL_RX_PACKET_HANDLE_OLDEST_COMPLETE);
+    assert(mock_release_rx_packet_calls == 2);
+    assert(mock_released_handles_count == 2);
+    assert(mock_released_handles[0] == (RAIL_RxPacketHandle_t)0x1001u);
+    assert(mock_released_handles[1] == (RAIL_RxPacketHandle_t)0x1002u);
+    assert(mock_rx_queue_head == mock_rx_queue_tail);
+    assert(cb_rx_received_calls == 2);
+    assert(cb_rx_abort_calls == 0);
+    assert(cb_rx_history_count == 2);
+    assert(cb_rx_history_len[0] == 5u);
+    assert(memcmp(cb_rx_history_psdu[0], &pkt1[1], 5u) == 0);
+    assert(cb_rx_history_len[1] == 8u);
+    assert(memcmp(cb_rx_history_psdu[1], &pkt2[1], 8u) == 0);
+
+    /* 2. Bounded 8-packet drain per ISR: 10 queued packets drain 8 on first ISR and
+     *    the remaining 2 on the next ISR, all released in exact FIFO order. */
+    mock_rx_queue_head = 0u;
+    mock_rx_queue_tail = 10u;
+    mock_get_rx_packet_info_calls = 0;
+    mock_release_rx_packet_calls = 0;
+    mock_released_handles_count = 0;
+    cb_rx_received_calls = 0;
+    cb_rx_history_count = 0;
+    for (uint8_t i = 0u; i < 10u; i++) {
+        mock_rx_queue[i].buf[0] = 5u;
+        mock_rx_queue[i].buf[1] = 0x02u;
+        mock_rx_queue[i].buf[2] = 0x00u;
+        mock_rx_queue[i].buf[3] = (uint8_t)(0x50u + i);
+        mock_rx_queue[i].buf[4] = 0xAAu;
+        mock_rx_queue[i].buf[5] = 0xBBu;
+        mock_rx_queue[i].len = 6u;
+        mock_rx_queue[i].first_portion = 0u;
+        mock_rx_queue[i].status = RAIL_RX_PACKET_READY_SUCCESS;
+        mock_rx_queue[i].channel = 15u;
+        mock_rx_queue[i].handle = (RAIL_RxPacketHandle_t)(0x2000u + i);
+    }
+
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+    assert(mock_get_rx_packet_info_calls == 8);
+    assert(mock_release_rx_packet_calls == 8);
+    assert(cb_rx_received_calls == 8);
+    assert(mock_rx_queue_head == 8u);
+
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+    assert(mock_get_rx_packet_info_calls == 11); /* +2 packets + 1 INVALID */
+    assert(mock_release_rx_packet_calls == 10);
+    assert(cb_rx_received_calls == 10);
+    assert(mock_rx_queue_head == 10u);
+    assert(cb_rx_history_count == 10);
+    for (int i = 0; i < 10; i++) {
+        assert(mock_released_handles[i] == (RAIL_RxPacketHandle_t)(0x2000u + (uint32_t)i));
+        assert(cb_rx_history_psdu[i][2] == (uint8_t)(0x50u + (uint8_t)i));
+    }
+
+    printf("[PASS] test_aj_rx_isr_drains_back_to_back_completed_packets_in_order\n");
+}
+
 int main(void)
 {
     test_a_init_configures_pa_and_tx_power();
-    test_b_rx_isr_reads_newest_once_and_never_releases_unheld();
+    test_b_rx_isr_drains_oldest_complete_and_releases_packets();
     test_c_tx_fifo_busy_guard_host_vs_ack();
     test_d_ack_tx_completion_does_not_clobber_host_poll_state();
     test_e_scheduled_tx_deadline_and_wraparound_guards();
@@ -3378,6 +3535,7 @@ int main(void)
     test_ag_round2_tx_busy_deferral_power_clamp_split_stop_and_init();
     test_ah_round3_tx_power_sentinel_abort_counter_deferred_fifo_and_cal_bailout();
     test_ai_round4_cal_preempt_rx_sync_fifo_reset_abort_and_ack_watchdog_stop();
-    printf("ALL 35 C99 REGRESSION TESTS PASSED\n");
+    test_aj_rx_isr_drains_back_to_back_completed_packets_in_order();
+    printf("ALL 36 C99 REGRESSION TESTS PASSED\n");
     return 0;
 }

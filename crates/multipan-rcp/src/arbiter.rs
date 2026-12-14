@@ -547,20 +547,36 @@ impl ChannelLoadEstimator {
         if elapsed < CHANNEL_LOAD_WINDOW_US {
             return;
         }
-        let windows_elapsed = elapsed / CHANNEL_LOAD_WINDOW_US;
+        const WINDOW_US_U32: u32 = CHANNEL_LOAD_WINDOW_US as u32;
+        const _: () = assert!(CHANNEL_LOAD_WINDOW_US == 250_000);
 
-        // Fold the completed active window into the Q8 EWMA (alpha = 1/2).
-        let clamped_airtime = (self.window_airtime_us as u64).min(CHANNEL_LOAD_WINDOW_US);
-        let sample_busy_q8 = ((clamped_airtime * (Self::MAX_PCT_Q8 as u64))
-            / CHANNEL_LOAD_WINDOW_US)
-            .min(Self::MAX_PCT_Q8 as u64) as u16;
-        self.busy_q8 = ((self.busy_q8 as u32 + sample_busy_q8 as u32) >> 1) as u16;
+        if elapsed > u32::MAX as u64 {
+            // More than ~71.5 minutes (>17,179 windows) elapsed: EWMA decays completely to 0.
+            // Reset directly to `now_us` without invoking 64-bit software division (`__aeabi_uldivmod`).
+            self.busy_q8 = 0;
+            self.cca_fail_q8 = 0;
+            self.window_start_us = now_us;
+            self.window_airtime_us = 0;
+            self.window_cca_total = 0;
+            self.window_cca_fails = 0;
+            return;
+        }
+        let windows_elapsed = (elapsed as u32) / WINDOW_US_U32;
+
+        // Fold the completed active window into the Q8 EWMA (alpha = 1/2) using 32-bit UDIV:
+        // (clamped_airtime * 25_600) / 250_000 == (clamped_airtime * 256) / 2_500.
+        let clamped_airtime = self.window_airtime_us.min(WINDOW_US_U32);
+        let sample_busy_q8 = ((clamped_airtime * 256) / 2_500).min(Self::MAX_PCT_Q8 as u32) as u16;
+        let busy_round = u32::from(sample_busy_q8 > self.busy_q8);
+        self.busy_q8 = ((self.busy_q8 as u32 + sample_busy_q8 as u32 + busy_round) >> 1) as u16;
 
         if self.window_cca_total > 0 {
             let sample_cca_q8 = (((self.window_cca_fails as u32) * (Self::MAX_PCT_Q8 as u32))
                 / (self.window_cca_total as u32))
                 .min(Self::MAX_PCT_Q8 as u32) as u16;
-            self.cca_fail_q8 = ((self.cca_fail_q8 as u32 + sample_cca_q8 as u32) >> 1) as u16;
+            let cca_round = u32::from(sample_cca_q8 > self.cca_fail_q8);
+            self.cca_fail_q8 =
+                ((self.cca_fail_q8 as u32 + sample_cca_q8 as u32 + cca_round) >> 1) as u16;
         } else {
             self.cca_fail_q8 >>= 1;
         }
@@ -571,14 +587,13 @@ impl ChannelLoadEstimator {
             self.busy_q8 = 0;
             self.cca_fail_q8 = 0;
         } else if extra_idle > 0 {
-            let shift = extra_idle as u32;
-            self.busy_q8 >>= shift;
-            self.cca_fail_q8 >>= shift;
+            self.busy_q8 >>= extra_idle;
+            self.cca_fail_q8 >>= extra_idle;
         }
 
         self.window_start_us = self
             .window_start_us
-            .saturating_add(windows_elapsed.saturating_mul(CHANNEL_LOAD_WINDOW_US));
+            .saturating_add((windows_elapsed as u64) * CHANNEL_LOAD_WINDOW_US);
         self.window_airtime_us = 0;
         self.window_cca_total = 0;
         self.window_cca_fails = 0;
@@ -1708,29 +1723,44 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
 
         let yield_to_zigbee =
             zb_any_ready && self.consecutive_thread_tx >= self.max_consecutive_thread_tx;
+        let starvation_ceiling = self.max_consecutive_thread_tx.saturating_mul(2).max(1);
+        let starvation_escape = zb_any_ready && self.consecutive_thread_tx >= starvation_ceiling;
 
         // 3. Anti-starvation yield to Zigbee (preferring `zigbee_high` over `zigbee_normal`,
         //    only when Zigbee is ready now, does not violate a CSL window, and fits before any
         //    pending scheduled Thread High deadline).
-        //    Cache `csl_overlap_end` so later steps do not rescan CSL windows.
+        //    When `consecutive_thread_tx` reaches the hard starvation ceiling
+        //    (`2 * max_consecutive_thread_tx`), fall back from the widened CCA guard to the
+        //    non-widened baseline `csma_guard_us` so Wi-Fi/CCA escalation cannot indefinitely
+        //    starve Zigbee behind continuous `thread_high` traffic while still respecting active
+        //    CSL RX windows and hard scheduled deadlines.
+        //    Cache `csl_overlap_end` (only when using the normal widened guard) so later steps do
+        //    not rescan CSL windows.
         let mut zb_high_csl_overlap_cached: Option<Option<u64>> = None;
         let mut zb_norm_csl_overlap_cached: Option<Option<u64>> = None;
         if yield_to_zigbee {
+            let active_guard = if starvation_escape {
+                self.csma_guard_us
+            } else {
+                self.effective_csma_guard_us()
+            };
             if zb_high_ready {
                 let zb_head = self.zigbee_high.peek().unwrap();
-                let csl_end = self.csl_overlap_end(
+                let zb_guard = if zb_head.csma_ca_enabled {
+                    active_guard
+                } else {
+                    0
+                };
+                let csl_end = self.csl_overlap_end_with_guard(
                     now_us,
                     zb_head.len as usize,
                     zb_head.ack_requested(),
                     zb_head.is_2015_frame(),
-                    zb_head.csma_ca_enabled,
+                    zb_guard,
                 );
-                zb_high_csl_overlap_cached = Some(csl_end);
-                let zb_guard = if zb_head.csma_ca_enabled {
-                    self.effective_csma_guard_us()
-                } else {
-                    0
-                };
+                if !starvation_escape {
+                    zb_high_csl_overlap_cached = Some(csl_end);
+                }
                 if csl_end.is_none()
                     && Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard)
                 {
@@ -1741,19 +1771,21 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             }
             if zb_norm_ready {
                 let zb_head = self.zigbee_normal.peek().unwrap();
-                let csl_end = self.csl_overlap_end(
+                let zb_guard = if zb_head.csma_ca_enabled {
+                    active_guard
+                } else {
+                    0
+                };
+                let csl_end = self.csl_overlap_end_with_guard(
                     now_us,
                     zb_head.len as usize,
                     zb_head.ack_requested(),
                     zb_head.is_2015_frame(),
-                    zb_head.csma_ca_enabled,
+                    zb_guard,
                 );
-                zb_norm_csl_overlap_cached = Some(csl_end);
-                let zb_guard = if zb_head.csma_ca_enabled {
-                    self.effective_csma_guard_us()
-                } else {
-                    0
-                };
+                if !starvation_escape {
+                    zb_norm_csl_overlap_cached = Some(csl_end);
+                }
                 if csl_end.is_none()
                     && Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard)
                 {
@@ -1948,6 +1980,39 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     }
 
     /// Returns `Some(end_us)` if a frame of `frame_len` starting at `now_us` (including
+    /// `guard_us`) would overlap any active Thread CSL window.
+    #[inline]
+    fn csl_overlap_end_with_guard(
+        &self,
+        now_us: u64,
+        frame_len: usize,
+        ack_requested: bool,
+        is_2015: bool,
+        guard_us: u64,
+    ) -> Option<u64> {
+        if self.csl_window_count == 0 {
+            return None;
+        }
+        let tx_end = now_us
+            .saturating_add(Self::airtime_us_for_frame(
+                frame_len,
+                ack_requested,
+                is_2015,
+            ))
+            .saturating_add(guard_us);
+        let mut latest_end: Option<u64> = None;
+        for w in &self.csl_windows[..self.csl_window_count as usize] {
+            if now_us < w.end_us && tx_end > w.start_us {
+                latest_end = Some(match latest_end {
+                    Some(prev) if prev > w.end_us => prev,
+                    _ => w.end_us,
+                });
+            }
+        }
+        latest_end
+    }
+
+    /// Returns `Some(end_us)` if a frame of `frame_len` starting at `now_us` (including
     /// `self.effective_csma_guard_us()` when `csma_ca_enabled` is `true`) would overlap any active
     /// Thread CSL window.
     #[inline]
@@ -1959,31 +2024,12 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         is_2015: bool,
         csma_ca_enabled: bool,
     ) -> Option<u64> {
-        if self.csl_window_count == 0 {
-            return None;
-        }
         let guard = if csma_ca_enabled {
             self.effective_csma_guard_us()
         } else {
             0
         };
-        let tx_end = now_us
-            .saturating_add(Self::airtime_us_for_frame(
-                frame_len,
-                ack_requested,
-                is_2015,
-            ))
-            .saturating_add(guard);
-        let mut latest_end: Option<u64> = None;
-        for w in &self.csl_windows[..self.csl_window_count as usize] {
-            if now_us < w.end_us && tx_end > w.start_us {
-                latest_end = Some(match latest_end {
-                    Some(prev) if prev > w.end_us => prev,
-                    _ => w.end_us,
-                });
-            }
-        }
-        latest_end
+        self.csl_overlap_end_with_guard(now_us, frame_len, ack_requested, is_2015, guard)
     }
 }
 
@@ -2914,5 +2960,151 @@ mod tests {
             !matches!(dec, ArbiterDecision::Transmit(r) if r.iid == Iid::Zigbee),
             "Zigbee must not launch when a scheduled thread_high slot behind a backed-off head would be overrun: {dec:?}"
         );
+    }
+
+    #[test]
+    fn zigbee_not_starved_under_widened_cca_and_continuous_thread_high() {
+        let mut arb: TxArbiter<8> = TxArbiter::new();
+        arb.set_csma_guard_us(2_240);
+        arb.set_max_consecutive_thread_tx(2);
+
+        // Trigger widened CCA (cca_fail_pct = 10% >= 5%) -> effective_csma_guard_us() == 5_060 us.
+        let t0 = 10_000u64;
+        for i in 0..10u64 {
+            arb.record_cca_result(t0 + i * 1_000, i >= 2);
+        }
+        arb.channel_load_mut().advance(t0 + CHANNEL_LOAD_WINDOW_US);
+        assert_eq!(arb.channel_load().cca_fail_pct(), 10);
+        assert_eq!(arb.effective_csma_guard_us(), 5_060);
+
+        // 100-byte IEEE 802.15.4-2006 Zigbee frame with ACK requested:
+        // airtime = 192 + 100*32 + 192 + 352 + 96 = 4_032 us.
+        // With widened guard (5_060 us) it needs 9_092 us; with baseline guard (2_240 us) 6_272 us.
+        let mut zb_frame = [0xAAu8; 100];
+        zb_frame[0] = 0x61; // Data frame, ACK requested
+        zb_frame[1] = 0x88; // IEEE 802.15.4-2006 (version 1)
+        let now = t0 + CHANNEL_LOAD_WINDOW_US + 1_000;
+        let sched_ts = now + 7_500; // > 6_272 us (baseline), < 9_092 us (widened)
+
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &zb_frame, None, 99)
+            .unwrap();
+        // Scheduled Thread High frame 7.5 ms ahead + continuous unscheduled Thread High frames.
+        arb.enqueue_raw(
+            Iid::Thread,
+            TxPriority::High,
+            &[0x41u8; 20],
+            Some(sched_ts),
+            50,
+        )
+        .unwrap();
+
+        // First 4 polls (up to 2 * max_consecutive_thread_tx) dispatch unscheduled Thread High
+        // because widened guard (5_060 us) prevents Zigbee from fitting before `sched_ts`.
+        for tid in 1u8..=4 {
+            arb.enqueue_raw(Iid::Thread, TxPriority::High, &[0x41u8; 20], None, tid)
+                .unwrap();
+            let dec = arb.poll_next(now);
+            assert!(
+                matches!(dec, ArbiterDecision::Transmit(r) if r.iid == Iid::Thread && r.tid == tid),
+                "expected Thread High tid={tid} before starvation ceiling, got {dec:?}"
+            );
+        }
+
+        // On the 5th poll (`consecutive_thread_tx == 4 >= 2 * 2`), starvation escape drops back to
+        // baseline `csma_guard_us` (2_240 us), allowing Zigbee to fit before `sched_ts` and
+        // preempt the next unscheduled Thread High frame.
+        arb.enqueue_raw(Iid::Thread, TxPriority::High, &[0x41u8; 20], None, 5)
+            .unwrap();
+        let dec = arb.poll_next(now);
+        assert!(
+            matches!(dec, ArbiterDecision::Transmit(r) if r.iid == Iid::Zigbee && r.tid == 99),
+            "expected Zigbee starvation escape to preempt unscheduled Thread High, got {dec:?}"
+        );
+
+        // Verify active CSL RX windows are STILL respected even when starvation_escape is active.
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &zb_frame, None, 100)
+            .unwrap();
+        arb.reserve_csl_window(now.saturating_sub(200), now + 2_000)
+            .unwrap();
+        for tid in 10u8..=14 {
+            arb.enqueue_raw(Iid::Thread, TxPriority::High, &[0x41u8; 20], None, tid)
+                .unwrap();
+            let dec = arb.poll_next(now);
+            assert!(
+                matches!(dec, ArbiterDecision::Transmit(r) if r.iid == Iid::Thread),
+                "active CSL RX window must never be violated by Zigbee starvation escape: {dec:?}"
+            );
+        }
+        arb.clear_csl_windows();
+
+        // Verify a hard scheduled deadline too close for `airtime + baseline_guard` (3_000 < 6_272)
+        // is STILL respected even when starvation_escape is active.
+        arb.clear_iid(Iid::Thread);
+        arb.enqueue_raw(
+            Iid::Thread,
+            TxPriority::High,
+            &[0x41u8; 20],
+            Some(now + 3_000),
+            60,
+        )
+        .unwrap();
+        for tid in 20u8..=25 {
+            arb.enqueue_raw(Iid::Thread, TxPriority::High, &[0x41u8; 20], None, tid)
+                .unwrap();
+            let dec = arb.poll_next(now);
+            assert!(
+                matches!(dec, ArbiterDecision::Transmit(r) if r.iid == Iid::Thread),
+                "hard scheduled Thread High deadline must not be overrun by Zigbee: {dec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn channel_load_estimator_advance_32bit_udiv_accuracy_and_large_jump() {
+        // Verify exact match against 64-bit reference formula across boundary and representative
+        // airtime values.
+        let test_airtimes: &[u32] = &[
+            0, 1, 9, 10, 976, 977, 2_500, 12_345, 62_500, 70_000, 125_000, 187_500, 249_999,
+            250_000, 500_000, // exceeds window, must clamp to 250_000
+        ];
+        for &airtime in test_airtimes {
+            let mut est = ChannelLoadEstimator::new();
+            est.record_airtime_us(1_000, airtime);
+            est.advance(1_000 + CHANNEL_LOAD_WINDOW_US);
+
+            let clamped = (airtime as u64).min(CHANNEL_LOAD_WINDOW_US);
+            let expected_sample_q8 =
+                ((clamped * (ChannelLoadEstimator::MAX_PCT_Q8 as u64)) / CHANNEL_LOAD_WINDOW_US)
+                    .min(ChannelLoadEstimator::MAX_PCT_Q8 as u64) as u16;
+            // First window folds into initial busy_q8 = 0 with alpha = 1/2 (rounding toward sample).
+            let expected_busy_q8 = (expected_sample_q8 + u16::from(expected_sample_q8 > 0)) >> 1;
+            assert_eq!(
+                est.busy_q8, expected_busy_q8,
+                "Q8 mismatch for airtime={airtime}"
+            );
+            assert_eq!(est.busy_pct(), (expected_busy_q8 >> 8).min(100) as u8);
+        }
+
+        // Verify multi-window idle decay and > u32::MAX timestamp jump (~71.5 min).
+        let mut est = ChannelLoadEstimator::new();
+        est.record_airtime_us(5_000, 250_000); // 100% -> EWMA 50%
+        est.advance(5_000 + CHANNEL_LOAD_WINDOW_US);
+        assert_eq!(est.busy_pct(), 50);
+
+        // Advance by 3 windows (1 active idle + 2 extra idle -> >> 3): 50% -> 6.25% (6%).
+        est.advance(5_000 + 4 * CHANNEL_LOAD_WINDOW_US);
+        assert_eq!(est.busy_pct(), 6);
+
+        // Jump by > u32::MAX microseconds (5_000_000_000 us = 5,000 s > 71.5 min).
+        let far_future = 5_000 + 4 * CHANNEL_LOAD_WINDOW_US + 5_000_000_000;
+        est.advance(far_future);
+        assert_eq!(est.busy_pct(), 0);
+        assert_eq!(est.cca_fail_pct(), 0);
+
+        // Estimator must resume normal 250 ms window tracking cleanly after the large jump.
+        est.record_airtime_us(far_future + 100, 125_000); // 50% -> EWMA 25%
+        est.advance(far_future + CHANNEL_LOAD_WINDOW_US);
+        assert_eq!(est.busy_pct(), 25);
+        assert_eq!(est.recommended_csma(), WIDENED_CSMA_PARAMS);
     }
 }

@@ -482,69 +482,80 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
     }
 after_bcmatch:
 
-    /* 4. Complete packet received (EOF): synchronously process the newest
-     *    completed RX packet and let RAIL auto-release on ISR return. */
+    /* 4. Complete packet received (EOF): drain all completed RX packets in FIFO
+     *    order via RAIL_RX_PACKET_HANDLE_OLDEST_COMPLETE (bounded to 8 per ISR)
+     *    so back-to-back short frames are never silently skipped. */
     if ((events & RAIL_EVENT_RX_PACKET_RECEIVED) != 0u) {
         g_rx_in_progress = false;
         g_rx_watchdog_abort_pending = false;
         g_bcmatch_fired = false;
         g_bcmatch_stage = 0u;
-        RAIL_RxPacketInfo_t pkt_info;
-        RAIL_RxPacketHandle_t pkt_handle = RAIL_GetRxPacketInfo(
-            handle,
-            RAIL_RX_PACKET_HANDLE_NEWEST,
-            &pkt_info);
-
-        if (pkt_handle != RAIL_RX_PACKET_HANDLE_INVALID
-            && pkt_info.packetStatus == RAIL_RX_PACKET_READY_SUCCESS) {
-            RAIL_RxPacketDetails_t details = {
-                .timeReceived = {
-                    .timePosition = RAIL_PACKET_TIME_AT_PACKET_END,
-                    .totalPacketBytes = pkt_info.packetBytes,
-                },
-            };
-            RAIL_Status_t det_st = RAIL_GetRxPacketDetailsAlt(handle, pkt_handle, &details);
-            if (det_st == RAIL_STATUS_NO_ERROR
-                && details.channel != (uint16_t)g_active_channel) {
-                /* Stale pre-switch RX packet completed on a previous channel: drop it. */
-                if (g_callbacks.on_rx_abort != NULL) {
-                    g_callbacks.on_rx_abort(g_callbacks.ctx);
-                }
-            } else {
-                if (det_st == RAIL_STATUS_NO_ERROR) {
-                    details.timeReceived.totalPacketBytes = pkt_info.packetBytes;
-                    det_st = RAIL_GetRxTimeFrameEndAlt(handle, &details);
-                }
-                uint64_t rx_end_us = (det_st == RAIL_STATUS_NO_ERROR)
-                    ? extend_historical_rail_time_us(details.timeReceived.packetTime)
-                    : rail_hal_now_us();
-
-                /* Extract PHR + PSDU (packetBytes includes 1-byte PHR).
-                 * Use zero-copy fast path when the packet is contiguous in RX FIFO. */
-                uint16_t total = pkt_info.packetBytes;
-                if (total >= 2u && total <= (RAIL_HAL_MAX_PSDU_LEN + 1u)) {
-                    const uint8_t *psdu_ptr;
-                    if (pkt_info.firstPortionBytes == total && pkt_info.firstPortionData != NULL) {
-                        psdu_ptr = pkt_info.firstPortionData + 1u;
-                    } else {
-                        RAIL_CopyRxPacket(g_rx_scratch, &pkt_info);
-                        psdu_ptr = &g_rx_scratch[1];
-                    }
-                    size_t psdu_len = (size_t)(total - 1u);
-                    if (g_callbacks.on_frame_received != NULL) {
-                        g_callbacks.on_frame_received(
-                            g_callbacks.ctx,
-                            psdu_ptr,
-                            psdu_len,
-                            rx_end_us,
-                            details.rssi,
-                            details.lqi);
-                    }
-                } else if (g_callbacks.on_rx_abort != NULL) {
-                    g_callbacks.on_rx_abort(g_callbacks.ctx);
-                }
+        bool processed_any = false;
+        for (uint8_t rx_iter = 0u; rx_iter < 8u; rx_iter++) {
+            RAIL_RxPacketInfo_t pkt_info;
+            RAIL_RxPacketHandle_t pkt_handle = RAIL_GetRxPacketInfo(
+                handle,
+                RAIL_RX_PACKET_HANDLE_OLDEST_COMPLETE,
+                &pkt_info);
+            if (pkt_handle == RAIL_RX_PACKET_HANDLE_INVALID) {
+                break;
             }
-        } else if (g_callbacks.on_rx_abort != NULL) {
+            processed_any = true;
+            if (pkt_info.packetStatus == RAIL_RX_PACKET_READY_SUCCESS) {
+                RAIL_RxPacketDetails_t details = {
+                    .timeReceived = {
+                        .timePosition = RAIL_PACKET_TIME_AT_PACKET_END,
+                        .totalPacketBytes = pkt_info.packetBytes,
+                    },
+                };
+                RAIL_Status_t det_st = RAIL_GetRxPacketDetailsAlt(handle, pkt_handle, &details);
+                if (det_st == RAIL_STATUS_NO_ERROR
+                    && details.channel != (uint16_t)g_active_channel) {
+                    /* Stale pre-switch RX packet completed on a previous channel: drop it. */
+                    if (g_callbacks.on_rx_abort != NULL) {
+                        g_callbacks.on_rx_abort(g_callbacks.ctx);
+                    }
+                } else {
+                    if (det_st == RAIL_STATUS_NO_ERROR) {
+                        details.timeReceived.totalPacketBytes = pkt_info.packetBytes;
+                        det_st = RAIL_GetRxTimeFrameEndAlt(handle, &details);
+                    }
+                    uint64_t rx_end_us = (det_st == RAIL_STATUS_NO_ERROR)
+                        ? extend_historical_rail_time_us(details.timeReceived.packetTime)
+                        : rail_hal_now_us();
+
+                    /* Extract PHR + PSDU (packetBytes includes 1-byte PHR).
+                     * Use zero-copy fast path when the packet is contiguous in RX FIFO. */
+                    uint16_t total = pkt_info.packetBytes;
+                    if (total >= 2u && total <= (RAIL_HAL_MAX_PSDU_LEN + 1u)) {
+                        const uint8_t *psdu_ptr;
+                        if (pkt_info.firstPortionBytes == total
+                            && pkt_info.firstPortionData != NULL) {
+                            psdu_ptr = pkt_info.firstPortionData + 1u;
+                        } else {
+                            RAIL_CopyRxPacket(g_rx_scratch, &pkt_info);
+                            psdu_ptr = &g_rx_scratch[1];
+                        }
+                        size_t psdu_len = (size_t)(total - 1u);
+                        if (g_callbacks.on_frame_received != NULL) {
+                            g_callbacks.on_frame_received(
+                                g_callbacks.ctx,
+                                psdu_ptr,
+                                psdu_len,
+                                rx_end_us,
+                                details.rssi,
+                                details.lqi);
+                        }
+                    } else if (g_callbacks.on_rx_abort != NULL) {
+                        g_callbacks.on_rx_abort(g_callbacks.ctx);
+                    }
+                }
+            } else if (g_callbacks.on_rx_abort != NULL) {
+                g_callbacks.on_rx_abort(g_callbacks.ctx);
+            }
+            (void)RAIL_ReleaseRxPacket(handle, pkt_handle);
+        }
+        if (!processed_any && g_callbacks.on_rx_abort != NULL) {
             g_callbacks.on_rx_abort(g_callbacks.ctx);
         }
     }
@@ -827,11 +838,13 @@ bool rail_hal_set_channel(uint8_t channel)
                 (void)RAIL_SetRxFifoThreshold(
                     g_rail_handle, RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u);
             }
-            if (RAIL_StartRx(g_rail_handle, g_active_channel, NULL)
-                != RAIL_STATUS_NO_ERROR) {
-                g_pending_rx_channel_sync = true;
-            } else {
-                g_pending_rx_channel_sync = false;
+            if (changed || g_pending_rx_channel_sync) {
+                if (RAIL_StartRx(g_rail_handle, g_active_channel, NULL)
+                    != RAIL_STATUS_NO_ERROR) {
+                    g_pending_rx_channel_sync = true;
+                } else {
+                    g_pending_rx_channel_sync = false;
+                }
             }
         }
     }

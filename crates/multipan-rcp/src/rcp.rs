@@ -268,6 +268,8 @@ pub struct PanConfig {
     pub csl_period: u16,
     /// Reference timestamp (us) of a CSL sample point for computing `csl_phase`.
     pub csl_phase_ref_us: u64,
+    /// `true` once `csl_phase_ref_us` has been explicitly configured (so timestamp `0` is valid).
+    pub csl_phase_ref_valid: bool,
     /// Thread CSL timeout in seconds (`SPINEL_PROP_THREAD_CSL_TIMEOUT`).
     pub csl_timeout_s: u32,
     /// Thread CSL channel (`SPINEL_PROP_THREAD_CSL_CHANNEL`; `0` = network channel or `11..=26`).
@@ -316,6 +318,7 @@ impl PartialEq for PanConfig {
             && self.frame_counter == other.frame_counter
             && self.csl_period == other.csl_period
             && self.csl_phase_ref_us == other.csl_phase_ref_us
+            && self.csl_phase_ref_valid == other.csl_phase_ref_valid
             && self.csl_timeout_s == other.csl_timeout_s
             && self.csl_channel == other.csl_channel
             && self.csl_peer_short_addr == other.csl_peer_short_addr
@@ -362,6 +365,7 @@ impl core::fmt::Debug for PanConfig {
             .field("frame_counter", &self.frame_counter)
             .field("csl_period", &self.csl_period)
             .field("csl_phase_ref_us", &self.csl_phase_ref_us)
+            .field("csl_phase_ref_valid", &self.csl_phase_ref_valid)
             .field("csl_timeout_s", &self.csl_timeout_s)
             .field("csl_channel", &self.csl_channel)
             .field("csl_peer_short_addr", &self.csl_peer_short_addr)
@@ -420,6 +424,7 @@ impl PanConfig {
             frame_counter: 0,
             csl_period: 0,
             csl_phase_ref_us: 0,
+            csl_phase_ref_valid: false,
             csl_timeout_s: 20,
             csl_channel: 0,
             csl_peer_short_addr: 0xFFFF,
@@ -988,11 +993,12 @@ pub struct MultipanRcp<H: RadioHal, C: KeyedAes128Cipher = Aes128> {
     last_micro_hop_end_us: u64,
     has_completed_micro_hop: bool,
     last_rx_rssi_dbm: i8,
+    last_hal_tx_power_dbm: Option<i8>,
     region_code: u16,
     hw_addrs: [u64; 2],
     pans: [PanConfig; 2],
     cached_aes: [Option<CachedCipher<C>>; 2],
-    src_match: SourceMatchTable<1024>,
+    src_match: SourceMatchTable<256>,
     arbiter: TxArbiter,
     pending_ack: PendingAckPlan,
     pending_ack_valid: bool,
@@ -1031,6 +1037,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             last_micro_hop_end_us: 0,
             has_completed_micro_hop: false,
             last_rx_rssi_dbm: -90,
+            last_hal_tx_power_dbm: None,
             region_code: 0,
             hw_addrs: [0, 0],
             pans: [PanConfig::new(), PanConfig::new()],
@@ -1086,6 +1093,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             core::ptr::addr_of_mut!((*dst).last_micro_hop_end_us).write(0);
             core::ptr::addr_of_mut!((*dst).has_completed_micro_hop).write(false);
             core::ptr::addr_of_mut!((*dst).last_rx_rssi_dbm).write(-90);
+            core::ptr::addr_of_mut!((*dst).last_hal_tx_power_dbm).write(None);
             core::ptr::addr_of_mut!((*dst).region_code).write(0);
             core::ptr::addr_of_mut!((*dst).hw_addrs).write([0, 0]);
             core::ptr::addr_of_mut!((*dst).pans).write([PanConfig::new(), PanConfig::new()]);
@@ -1117,6 +1125,14 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     fn clear_pending_ack(&mut self) {
         self.pending_ack_valid = false;
         self.pending_hdr_cache.hdr_len = 0;
+    }
+
+    #[inline]
+    fn set_hal_tx_power_cached(&mut self, dbm: i8) {
+        if self.last_hal_tx_power_dbm != Some(dbm) {
+            self.hal.set_tx_power(dbm);
+            self.last_hal_tx_power_dbm = Some(dbm);
+        }
     }
 
     #[inline]
@@ -1162,8 +1178,13 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     }
 
     #[inline]
-    fn periodic_csl_sample_us(csl_period: u16, csl_phase_ref_us: u64, now_us: u64) -> Option<u64> {
-        if csl_period == 0 || csl_phase_ref_us == 0 {
+    fn periodic_csl_sample_us(
+        csl_period: u16,
+        csl_phase_ref_us: u64,
+        csl_phase_ref_valid: bool,
+        now_us: u64,
+    ) -> Option<u64> {
+        if csl_period == 0 || (!csl_phase_ref_valid && csl_phase_ref_us == 0) {
             return None;
         }
         let period_us_u32 = u32::from(csl_period) * 160;
@@ -1193,7 +1214,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     #[inline]
     fn next_periodic_csl_sample_us(&self, now_us: u64) -> Option<u64> {
         let pan = &self.pans[0];
-        Self::periodic_csl_sample_us(pan.csl_period, pan.csl_phase_ref_us, now_us)
+        Self::periodic_csl_sample_us(
+            pan.csl_period,
+            pan.csl_phase_ref_us,
+            pan.csl_phase_ref_valid,
+            now_us,
+        )
     }
 
     #[inline]
@@ -1375,8 +1401,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             self.rx_in_progress_until_us = 0;
             self.micro_hop.active = false;
             self.micro_hop.snap_back_requested = false;
-            self.hal
-                .set_tx_power(self.effective_tx_power_dbm(Iid::Thread));
+            let tx_pwr = self.effective_tx_power_dbm(Iid::Thread);
+            self.set_hal_tx_power_cached(tx_pwr);
             self.last_micro_hop_end_us = now_us;
             self.has_completed_micro_hop = true;
             return true;
@@ -1392,8 +1418,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             self.rx_in_progress_until_us = 0;
             self.micro_hop.active = false;
             self.micro_hop.snap_back_requested = false;
-            self.hal
-                .set_tx_power(self.effective_tx_power_dbm(Iid::Thread));
+            let tx_pwr = self.effective_tx_power_dbm(Iid::Thread);
+            self.set_hal_tx_power_cached(tx_pwr);
             self.last_micro_hop_end_us = self.hal.now_us();
             self.has_completed_micro_hop = true;
         }
@@ -1647,6 +1673,9 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         let fc = pan.frame_counter;
         let next = fc.checked_add(1)?;
         pan.frame_counter = next;
+        if self.pending_ack_valid && self.pending_ack.iid == iid {
+            self.clear_pending_ack();
+        }
         Some(fc)
     }
 
@@ -1657,6 +1686,9 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     pub fn set_mac_frame_counter(&mut self, iid: Iid, fc: u32) {
         if let Some(pan) = self.pan_config_mut(iid) {
             pan.frame_counter = fc;
+            if self.pending_ack_valid && self.pending_ack.iid == iid {
+                self.clear_pending_ack();
+            }
         }
     }
 
@@ -1772,7 +1804,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
 
     /// Returns a shared reference to the O(1) source-match table.
     #[inline]
-    pub const fn src_match(&self) -> &SourceMatchTable<1024> {
+    pub const fn src_match(&self) -> &SourceMatchTable<256> {
         &self.src_match
     }
 
@@ -1780,7 +1812,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     ///
     /// Invalidates any pending `BCMATCH` ACK plan so FPB changes take effect immediately.
     #[inline]
-    pub fn src_match_mut(&mut self) -> &mut SourceMatchTable<1024> {
+    pub fn src_match_mut(&mut self) -> &mut SourceMatchTable<256> {
         self.clear_pending_ack();
         &mut self.src_match
     }
@@ -2035,6 +2067,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 && pan.csl_phase_ref_us == self.pending_hdr_cache.csl_phase_ref_us
                 && pan.csl_peer_short_addr == self.pending_hdr_cache.csl_peer_short_addr
                 && pan.csl_peer_ext_addr == self.pending_hdr_cache.csl_peer_ext_addr
+                && plan.used_fc.is_none_or(|fc| fc == pan.frame_counter)
             {
                 let iid = plan.iid;
                 let plan_frame_pending = plan.frame_pending;
@@ -2044,7 +2077,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     self.active_radio_channel(),
                     pan.tx_power_dbm,
                 );
-                self.hal.set_tx_power(pan_tx_power);
+                self.set_hal_tx_power_cached(pan_tx_power);
+                let plan = &self.pending_ack;
                 let tx_ok = match transmit_ack_with_fallback(
                     &mut self.hal,
                     tx_time,
@@ -2065,7 +2099,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 let (ack_sent, ack_was_enh, ack_tx_time_us, ack_sec) =
                     if let Some((actual_tx_time, used_fc, ack_len, is_enh_ack, ack_sec)) = tx_ok {
                         if let Some(fc) = used_fc {
-                            self.pans[idx].frame_counter = fc + 1;
+                            self.pans[idx].frame_counter =
+                                self.pans[idx].frame_counter.max(fc.saturating_add(1));
                         }
                         self.arbiter
                             .mark_ack_tx_started(actual_tx_time.saturating_add(TxArbiter::<
@@ -2351,6 +2386,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     && pan.csl_phase_ref_us == cache.csl_phase_ref_us
                     && pan.csl_peer_short_addr == cache.csl_peer_short_addr
                     && pan.csl_peer_ext_addr == cache.csl_peer_ext_addr
+                    && p.used_fc.is_none_or(|fc| fc == pan.frame_counter)
             };
 
             if reuse_pending {
@@ -2359,7 +2395,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     self.active_radio_channel(),
                     self.pans[idx].tx_power_dbm,
                 );
-                self.hal.set_tx_power(eff_dbm);
+                self.set_hal_tx_power_cached(eff_dbm);
                 let tx_ok = {
                     let plan = &self.pending_ack;
                     match transmit_ack_with_fallback(
@@ -2382,7 +2418,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 self.clear_pending_ack();
                 if let Some((actual_tx_time, used_fc, ack_len, is_enh_ack, fpb, sec)) = tx_ok {
                     if let Some(fc) = used_fc {
-                        self.pans[idx].frame_counter = fc + 1;
+                        self.pans[idx].frame_counter =
+                            self.pans[idx].frame_counter.max(fc.saturating_add(1));
                     }
                     self.arbiter
                         .mark_ack_tx_started(actual_tx_time.saturating_add(TxArbiter::<
@@ -2421,7 +2458,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         self.active_radio_channel(),
                         self.pans[idx].tx_power_dbm,
                     );
-                    self.hal.set_tx_power(eff_dbm);
+                    self.set_hal_tx_power_cached(eff_dbm);
                     let tx_ok = {
                         let plan = &self.pending_ack;
                         match transmit_ack_with_fallback(
@@ -2444,7 +2481,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     self.clear_pending_ack();
                     if let Some((actual_tx_time, used_fc, ack_len, is_enh_ack, fpb, sec)) = tx_ok {
                         if let Some(fc) = used_fc {
-                            self.pans[idx].frame_counter = fc + 1;
+                            self.pans[idx].frame_counter =
+                                self.pans[idx].frame_counter.max(fc.saturating_add(1));
                         }
                         self.arbiter
                             .mark_ack_tx_started(actual_tx_time.saturating_add(TxArbiter::<
@@ -3157,7 +3195,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         pan.tx_power_dbm,
                     );
                     let pan_cca = pan.cca_threshold_dbm;
-                    self.hal.set_tx_power(pan_tx_power);
+                    self.set_hal_tx_power_cached(pan_tx_power);
                     let _ = self.hal.set_cca_threshold(pan_cca);
                 }
                 let csma = if self.micro_hop.active {
@@ -4008,6 +4046,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         pan.tx_power_dbm = dbm;
                         if write_hal {
                             self.hal.set_tx_power(eff);
+                            self.last_hal_tx_power_dbm = Some(eff);
                         }
                     }
                 }
@@ -4048,6 +4087,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 let eff = self.effective_tx_power_dbm(hal_iid);
                 if !self.hal.is_tx_in_flight() && !self.arbiter.is_busy(self.hal.now_us()) {
                     self.hal.set_tx_power(eff);
+                    self.last_hal_tx_power_dbm = Some(eff);
                 }
                 self.reply_prop(
                     iid,
@@ -4167,15 +4207,19 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 }
                 let fc = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
                 let set_if_larger = payload.len() == 5 && payload[4] != 0;
-                let stored_fc = {
+                let (stored_fc, changed) = {
                     let Some(pan) = self.pan_config_mut(iid) else {
                         return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                     };
+                    let prev = pan.frame_counter;
                     if !set_if_larger || fc > pan.frame_counter {
                         pan.frame_counter = fc;
                     }
-                    pan.frame_counter
+                    (pan.frame_counter, pan.frame_counter != prev)
                 };
+                if changed && self.pending_ack_valid && self.pending_ack.iid == iid {
+                    self.clear_pending_ack();
+                }
                 self.reply_prop(
                     iid,
                     tid,
@@ -4435,7 +4479,9 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 } else {
                     None
                 };
-                let Some(csl_phase_ref_us) = self.pan_config(iid).map(|p| p.csl_phase_ref_us)
+                let Some((csl_phase_ref_us, csl_phase_ref_valid)) = self
+                    .pan_config(iid)
+                    .map(|p| (p.csl_phase_ref_us, p.csl_phase_ref_valid))
                 else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
@@ -4443,8 +4489,13 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 if iid == Iid::Thread && csl_period > 0 {
                     let now = self.hal.now_us();
                     let period_us = u64::from(u32::from(csl_period) * 160);
-                    let start_us = Self::periodic_csl_sample_us(csl_period, csl_phase_ref_us, now)
-                        .unwrap_or_else(|| now.saturating_add(period_us));
+                    let start_us = Self::periodic_csl_sample_us(
+                        csl_period,
+                        csl_phase_ref_us,
+                        csl_phase_ref_valid,
+                        now,
+                    )
+                    .unwrap_or_else(|| now.saturating_add(period_us));
                     let end_us = start_us.saturating_add(CSL_DEFAULT_SAMPLE_WINDOW_US);
                     self.arbiter.expire_csl_windows(now);
                     if self.arbiter.reserve_csl_window(start_us, end_us).is_err() {
@@ -4495,6 +4546,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 };
                 pan.csl_phase_ref_us = sample_time_us;
+                pan.csl_phase_ref_valid = true;
                 if self.micro_hop.active {
                     if let Some(next_sample) = self.next_periodic_csl_sample_us(now) {
                         self.clamp_micro_hop_before(next_sample);
@@ -4585,6 +4637,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 };
                 pan.csl_period = csl_period;
                 pan.csl_phase_ref_us = csl_phase_ref_us;
+                pan.csl_phase_ref_valid = true;
                 if csl_period == 0 {
                     pan.csl_peer_short_addr = 0xFFFF;
                     pan.csl_peer_ext_addr = 0;
@@ -8673,8 +8726,8 @@ mod tests {
         assert_eq!(rcp.arbiter.channel_load().cca_fail_q8(), 6_400);
         assert_eq!(rcp.arbiter.channel_load().cca_fail_pct(), 25);
         // TX airtime = 192 + 125*32 = 4192 us; ACK airtime = 192 + 5*32 = 352 us; total = 4544 us.
-        // sample_busy_q8 = (4544 * 25600) / 250000 = 465 -> EWMA from 0 = 232.
-        assert_eq!(rcp.arbiter.channel_load().busy_q8(), 232);
+        // sample_busy_q8 = (4544 * 256) / 2500 = 465 -> EWMA from 0 (rounded toward sample) = (0 + 465 + 1) >> 1 = 233.
+        assert_eq!(rcp.arbiter.channel_load().busy_q8(), 233);
     }
 
     #[test]
@@ -11456,5 +11509,341 @@ mod tests {
         assert!(rcp.maybe_finish_micro_hop(t0 + MICRO_HOP_MAX_TOTAL_US));
         assert!(!rcp.micro_hop_state().active);
         assert_eq!(rcp.hal().channel, 15);
+    }
+
+    #[test]
+    fn bcmatch_enh_ack_does_not_reuse_nonce_or_regress_frame_counter() {
+        use ieee802154_core::frame::{
+            build_frame, parse_frame, AddrMode, FrameBuilder, FrameControl,
+        };
+        use std::vec::Vec;
+
+        struct AckCaptureHal {
+            acks: Vec<Vec<u8>>,
+        }
+        impl RadioHal for AckCaptureHal {
+            fn now_us(&self) -> u64 {
+                0
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, frame: &[u8]) -> Result<(), HalError> {
+                self.acks.push(frame.to_vec());
+                Ok(())
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(AckCaptureHal { acks: Vec::new() });
+        let pan_id = 0xBEEFu16;
+        let coord_short = 0x0001u16;
+        let peer_short = 0x0002u16;
+        let key = [0x5Au8; 16];
+
+        let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+        pan.pan_id = pan_id;
+        pan.short_addr = coord_short;
+        pan.ext_addr = 0x0102_0304_0506_0708;
+        pan.enabled = true;
+        pan.security_key = Some(key);
+        pan.key_index = 1;
+        pan.frame_counter = 100;
+
+        let build_rx = |seq: u8| -> (Vec<u8>, usize) {
+            let mut buf = [0u8; 64];
+            let len = build_frame(
+                &FrameBuilder {
+                    fcf: FrameControl {
+                        frame_type: FrameType::Data,
+                        security_enabled: true,
+                        frame_pending: false,
+                        ack_request: true,
+                        pan_id_compression: true,
+                        seq_num_suppression: false,
+                        ie_present: false,
+                        dst_addr_mode: AddrMode::Short,
+                        frame_version: FrameVersion::Ieee2015,
+                        src_addr_mode: AddrMode::Short,
+                    },
+                    seq_num: Some(seq),
+                    dst_pan_id: Some(pan_id),
+                    dst_addr: Addr::Short(coord_short),
+                    src_pan_id: None,
+                    src_addr: Addr::Short(peer_short),
+                    aux_security: Some(AuxSecurityHeader {
+                        sec_level: SecurityLevel::EncMic32,
+                        key_id: KeyIdentifier::KeyIndex(1),
+                        frame_counter: Some(1),
+                        asn_in_nonce: false,
+                    }),
+                    header_ies: &[],
+                    payload: &[0xDE, 0xAD],
+                },
+                &mut buf,
+            )
+            .unwrap();
+            (buf[..len].to_vec(), len)
+        };
+
+        // 1. Exact BCMATCH -> allocate_tx_frame_counter -> EOF race.
+        let (rx1, len1) = build_rx(1);
+        let plan1 = rcp
+            .on_header_prefix(&rx1[..len1 - 2], 10_000, Some(len1))
+            .expect("BCMATCH must build Enh-Ack plan");
+        assert_eq!(plan1.used_fc, Some(100));
+        assert!(rcp.pending_ack_valid);
+
+        let tx_fc = rcp.allocate_tx_frame_counter(Iid::Thread);
+        assert_eq!(tx_fc, Some(100));
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 101);
+        assert!(
+            !rcp.pending_ack_valid,
+            "allocate_tx_frame_counter must invalidate pending BCMATCH ACK plan"
+        );
+
+        let out1 = rcp.on_frame_received(&rx1, 12_000);
+        assert!(matches!(
+            out1,
+            RxOutcome::Received {
+                ack_sent: true,
+                ack_was_enh: true,
+                ..
+            }
+        ));
+        let ack1 = rcp.hal().acks.last().expect("Enh-Ack must be transmitted");
+        let parsed1 = parse_frame(ack1).expect("Enh-Ack must parse cleanly");
+        assert_eq!(
+            parsed1.aux_security.and_then(|a| a.frame_counter),
+            Some(101),
+            "Enh-Ack must be rebuilt with fresh fc=101, never reusing tx_fc=100"
+        );
+        assert_eq!(
+            rcp.pan_config(Iid::Thread).unwrap().frame_counter,
+            102,
+            "pan.frame_counter must advance monotonically and never regress"
+        );
+
+        // 2. BCMATCH -> set_mac_frame_counter -> EOF.
+        let (rx2, len2) = build_rx(2);
+        let plan2 = rcp
+            .on_header_prefix(&rx2[..len2 - 2], 20_000, Some(len2))
+            .expect("BCMATCH must build Enh-Ack plan");
+        assert_eq!(plan2.used_fc, Some(102));
+
+        rcp.set_mac_frame_counter(Iid::Thread, 500);
+        assert!(!rcp.pending_ack_valid);
+
+        let out2 = rcp.on_frame_received(&rx2, 22_000);
+        assert!(matches!(
+            out2,
+            RxOutcome::Received {
+                ack_sent: true,
+                ack_was_enh: true,
+                ..
+            }
+        ));
+        let parsed2 = parse_frame(rcp.hal().acks.last().unwrap()).unwrap();
+        assert_eq!(
+            parsed2.aux_security.and_then(|a| a.frame_counter),
+            Some(500)
+        );
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 501);
+
+        // 3. BCMATCH -> SpinelProp::RcpMacFrameCounter -> EOF.
+        let (rx3, len3) = build_rx(3);
+        let plan3 = rcp
+            .on_header_prefix(&rx3[..len3 - 2], 30_000, Some(len3))
+            .expect("BCMATCH must build Enh-Ack plan");
+        assert_eq!(plan3.used_fc, Some(501));
+
+        let mut sp_buf = [0u8; 32];
+        let sp_n = encode_spinel_frame(
+            &SpinelFrame {
+                header: SpinelHeader::new(Iid::Thread, 1),
+                cmd: SpinelCmd::PropValueSet,
+                prop: Some(SpinelProp::RcpMacFrameCounter),
+                payload: &600u32.to_le_bytes(),
+            },
+            &mut sp_buf,
+        )
+        .unwrap();
+        let _ = rcp.handle_spinel_frame(&sp_buf[..sp_n]).unwrap();
+        assert!(!rcp.pending_ack_valid);
+
+        let out3 = rcp.on_frame_received(&rx3, 32_000);
+        assert!(matches!(
+            out3,
+            RxOutcome::Received {
+                ack_sent: true,
+                ack_was_enh: true,
+                ..
+            }
+        ));
+        let parsed3 = parse_frame(rcp.hal().acks.last().unwrap()).unwrap();
+        assert_eq!(
+            parsed3.aux_security.and_then(|a| a.frame_counter),
+            Some(600)
+        );
+        assert_eq!(rcp.pan_config(Iid::Thread).unwrap().frame_counter, 601);
+
+        // 4. Defense-in-depth (fast path): direct pans[0].frame_counter mutation leaves
+        //    pending_ack_valid=true, yet EOF fast-path rejects stale used_fc and rebuilds cleanly.
+        let (rx4, len4) = build_rx(4);
+        let plan4 = rcp
+            .on_header_prefix(&rx4[..len4 - 2], 40_000, Some(len4))
+            .expect("BCMATCH must build Enh-Ack plan");
+        assert_eq!(plan4.used_fc, Some(601));
+        rcp.pans[0].frame_counter = 700;
+        assert!(rcp.pending_ack_valid);
+
+        let out4 = rcp.on_frame_received(&rx4, 42_000);
+        assert!(matches!(
+            out4,
+            RxOutcome::Received {
+                ack_sent: true,
+                ack_was_enh: true,
+                ..
+            }
+        ));
+        let parsed4 = parse_frame(rcp.hal().acks.last().unwrap()).unwrap();
+        assert_eq!(
+            parsed4.aux_security.and_then(|a| a.frame_counter),
+            Some(700),
+            "EOF fast path must refuse stale used_fc=601 even if pending_ack_valid was still true"
+        );
+        assert_eq!(
+            rcp.pan_config(Iid::Thread).unwrap().frame_counter,
+            701,
+            "pan.frame_counter must never regress from 700 to 602"
+        );
+
+        // 5. Defense-in-depth (reuse_pending slow path): bypass fast-path header cache
+        //    (hdr_len = 0) while keeping pending_ack_valid=true and mutating pans[0].frame_counter.
+        let (rx5, len5) = build_rx(5);
+        let plan5 = rcp
+            .on_header_prefix(&rx5[..len5 - 2], 50_000, Some(len5))
+            .expect("BCMATCH must build Enh-Ack plan");
+        assert_eq!(plan5.used_fc, Some(701));
+        rcp.pending_hdr_cache.hdr_len = 0;
+        rcp.pans[0].frame_counter = 800;
+        assert!(rcp.pending_ack_valid);
+
+        let out5 = rcp.on_frame_received(&rx5, 52_000);
+        assert!(matches!(
+            out5,
+            RxOutcome::Received {
+                ack_sent: true,
+                ack_was_enh: true,
+                ..
+            }
+        ));
+        let parsed5 = parse_frame(rcp.hal().acks.last().unwrap()).unwrap();
+        assert_eq!(
+            parsed5.aux_security.and_then(|a| a.frame_counter),
+            Some(800),
+            "EOF reuse_pending must refuse stale used_fc=701 even if pending_ack_valid was still true"
+        );
+        assert_eq!(
+            rcp.pan_config(Iid::Thread).unwrap().frame_counter,
+            801,
+            "pan.frame_counter must never regress from 800 to 702"
+        );
+    }
+
+    #[test]
+    fn csl_phase_ref_zero_valid_and_ack_tx_power_cached() {
+        use ieee802154_core::frame::{build_frame, AddrMode, FrameBuilder, FrameControl};
+
+        struct CountingHal {
+            set_tx_power_calls: u32,
+            last_tx_power: i8,
+        }
+        impl RadioHal for CountingHal {
+            fn now_us(&self) -> u64 {
+                100_000
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, dbm: i8) {
+                self.set_tx_power_calls += 1;
+                self.last_tx_power = dbm;
+            }
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+        }
+
+        // 1. periodic_csl_sample_us distinguishes unset (valid=false, ref=0) from valid ref=0.
+        assert_eq!(
+            MultipanRcp::<CountingHal>::periodic_csl_sample_us(100, 0, false, 1_000),
+            None
+        );
+        assert_eq!(
+            MultipanRcp::<CountingHal>::periodic_csl_sample_us(100, 0, true, 1_000),
+            Some(0)
+        );
+        assert_eq!(
+            MultipanRcp::<CountingHal>::periodic_csl_sample_us(100, 0, true, 5_000),
+            Some(16_000)
+        );
+
+        let mut rcp = MultipanRcp::new(CountingHal {
+            set_tx_power_calls: 0,
+            last_tx_power: 0,
+        });
+        let pan = rcp.pan_config_mut(Iid::Thread).unwrap();
+        pan.pan_id = 0x1234;
+        pan.short_addr = 0x0001;
+        pan.ext_addr = 0x1122_3344_5566_7788;
+        pan.enabled = true;
+        pan.tx_power_dbm = 6;
+
+        // 2. Steady-state ACKs skip redundant hal.set_tx_power() calls.
+        let mut frame = [0u8; 64];
+        let len = build_frame(
+            &FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::Data,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2006,
+                    src_addr_mode: AddrMode::Short,
+                },
+                seq_num: Some(10),
+                dst_pan_id: Some(0x1234),
+                dst_addr: Addr::Short(0x0001),
+                src_pan_id: None,
+                src_addr: Addr::Short(0x0002),
+                aux_security: None,
+                header_ies: &[],
+                payload: &[1, 2, 3],
+            },
+            &mut frame,
+        )
+        .unwrap();
+
+        let _ = rcp.on_frame_received(&frame[..len], 10_000);
+        let _ = rcp.on_frame_received(&frame[..len], 20_000);
+        assert_eq!(rcp.hal().last_tx_power, 6);
+        assert_eq!(
+            rcp.hal().set_tx_power_calls,
+            1,
+            "second steady-state ACK at same power must not re-invoke hal.set_tx_power()"
+        );
     }
 }

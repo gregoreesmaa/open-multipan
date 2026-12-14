@@ -39,6 +39,9 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+#include "esp_ota_ops.h"
+#endif
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "rom/ets_sys.h"
@@ -65,7 +68,12 @@ static const char *TAG = "ZBT2_MPAN";
 #define BOARD_UART_DEFAULT_BAUD     CONFIG_BOARD_UART_DEFAULT_BAUD_RATE
 #define BOARD_UART_BOOTLOADER_BAUD  CONFIG_BOARD_UART_BOOTLOADER_BAUD_RATE
 
+/* Guarantee >= 8192 B UART RX buffer (~177 ms at 460.8 kbps) for NVS flash-erase stalls */
+#if CONFIG_UART_RX_BUF_SIZE < 8192
+#define UART_RX_BUF_SIZE            8192
+#else
 #define UART_RX_BUF_SIZE            CONFIG_UART_RX_BUF_SIZE
+#endif
 #define UART_TX_BUF_SIZE            CONFIG_UART_TX_BUF_SIZE
 #define UART_QUEUE_SIZE             32
 
@@ -233,21 +241,28 @@ static void usb_tx_enqueue(uint8_t port_iid, const uint8_t *data, size_t len)
     }
 }
 
-static void uart_tx_enqueue_frame(uint8_t port_iid, const uint8_t *data, size_t len)
+static bool uart_tx_ringbuf_push(uint8_t port_iid, const uint8_t *data, size_t len)
 {
     if ((port_iid >= SPINEL_MUX_NUM_PORTS) || (len == 0U)) {
-        return;
+        return false;
     }
     BaseType_t res = xRingbufferSend(s_uart_tx_ringbuf[port_iid], data, len, 0);
     if (res == pdTRUE) {
+        return true;
+    }
+    uint32_t suppressed = 0U;
+    if (log_rate_limit_allow(&s_rl_uart_tx_rb[port_iid], &suppressed)) {
+        ESP_LOGW(TAG, "UART TX ringbuf[%u] full, dropped %u bytes (suppressed %" PRIu32 ")",
+                 (unsigned)port_iid, (unsigned)len, suppressed);
+    }
+    return false;
+}
+
+static void uart_tx_enqueue_frame(uint8_t port_iid, const uint8_t *data, size_t len)
+{
+    if (uart_tx_ringbuf_push(port_iid, data, len)) {
         if (s_uart_tx_handle != NULL) {
             xTaskNotifyGive(s_uart_tx_handle);
-        }
-    } else {
-        uint32_t suppressed = 0U;
-        if (log_rate_limit_allow(&s_rl_uart_tx_rb[port_iid], &suppressed)) {
-            ESP_LOGW(TAG, "UART TX ringbuf[%u] full, dropped %u bytes (suppressed %" PRIu32 ")",
-                     (unsigned)port_iid, (unsigned)len, suppressed);
         }
     }
 }
@@ -1220,6 +1235,9 @@ static void bootloader_reset_task(void *arg)
 }
 
 #ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+void ncp_bridge_notify_usb_tx(void);
+void ncp_bridge_notify_uart_tx(void);
+
 static void ncp_bridge_usb_tx(const uint8_t *data, size_t len)
 {
     if (atomic_load_explicit(&s_shutting_down, memory_order_acquire) || (len == 0U)) {
@@ -1231,7 +1249,12 @@ static void ncp_bridge_usb_tx(const uint8_t *data, size_t len)
         usb_tx_ringbuf_push(TINYUSB_CDC_ACM_1, data + offset, chunk);
         offset += chunk;
     }
-    if (s_usb_tx_handle[TINYUSB_CDC_ACM_1] != NULL) {
+}
+
+void ncp_bridge_notify_usb_tx(void)
+{
+    if (!atomic_load_explicit(&s_shutting_down, memory_order_acquire) &&
+        (s_usb_tx_handle[TINYUSB_CDC_ACM_1] != NULL)) {
         xTaskNotifyGive(s_usb_tx_handle[TINYUSB_CDC_ACM_1]);
     }
 }
@@ -1241,7 +1264,15 @@ static void ncp_bridge_uart_tx(const uint8_t *hdlc_frame, size_t len)
     if (atomic_load_explicit(&s_in_boot, memory_order_acquire)) {
         return;
     }
-    uart_tx_enqueue_frame(SPINEL_MUX_IID_ZIGBEE, hdlc_frame, len);
+    (void)uart_tx_ringbuf_push(SPINEL_MUX_IID_ZIGBEE, hdlc_frame, len);
+}
+
+void ncp_bridge_notify_uart_tx(void)
+{
+    if (!atomic_load_explicit(&s_in_boot, memory_order_acquire) &&
+        (s_uart_tx_handle != NULL)) {
+        xTaskNotifyGive(s_uart_tx_handle);
+    }
 }
 #endif
 
@@ -1388,9 +1419,19 @@ void app_main(void)
     }
 
     uart_flush_input(BOARD_UART_PORT);
-    xTaskCreatePinnedToCore(
+    BaseType_t uart_rx_ok = xTaskCreatePinnedToCore(
         uart_rx_task, "uart_rx", stack_size, (void *)uart_queue, 6, NULL, 0
     );
+    assert(uart_rx_ok == pdPASS);
+
+#ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    /* All critical subsystems (UART, TinyUSB CDC, onboard Zigbee NCP, worker tasks)
+     * initialized cleanly; confirm the running OTA image to cancel bootloader rollback. */
+    esp_err_t ota_err = esp_ota_mark_app_valid_cancel_rollback();
+    if (ota_err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_ota_mark_app_valid_cancel_rollback failed: %s", esp_err_to_name(ota_err));
+    }
+#endif
 
 #ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
     ESP_LOGI(TAG, "ZBT-2 Dual-CDC MultiPAN bridge initialized (CDC0=Thread IID0, CDC1=Onboard Zigbee ZNP NCP -> IID1)");
