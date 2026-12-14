@@ -69,6 +69,7 @@ static _Atomic bool s_mg24_in_boot = false;
 
 extern void ncp_bridge_notify_usb_tx(void);
 extern void ncp_bridge_notify_uart_tx(void);
+extern void ncp_bridge_maybe_resume_usb_rx(void);
 extern void zigbee_ncp_set_znp_tx_batching(ZigbeeNcpHandle *handle, bool enabled);
 
 static zigbee_ncp_usb_tx_fn s_usb_tx_fn = NULL;
@@ -80,8 +81,55 @@ static bool s_nvs_was_erased = false;
 static bool s_nvs_dirty = false;
 static bool s_need_usb_notify = false;
 static bool s_need_uart_notify = false;
+static _Atomic uint32_t s_health_nvs_writes = 0U;
+static _Atomic uint32_t s_health_nvs_max_write_us = 0U;
 /* Shared 512 B scratch between ncp_nv_write (NVS compare) and ncp_spinel_tx_cb (IID stamp) */
 static uint8_t s_ncp_scratch[SPINEL_HDLC_MAX_FRAME];
+
+void zigbee_ncp_get_nvs_health(uint32_t *nvs_writes, uint32_t *nvs_max_write_us);
+size_t zigbee_ncp_znp_rx_free_space(void);
+size_t zigbee_ncp_znp_rx_capacity(void);
+
+size_t zigbee_ncp_znp_rx_free_space(void)
+{
+    if (s_znp_rx_ringbuf == NULL) {
+        return ZIGBEE_NCP_ZNP_RX_RINGBUF_SIZE;
+    }
+    return xRingbufferGetCurFreeSize(s_znp_rx_ringbuf);
+}
+
+size_t zigbee_ncp_znp_rx_capacity(void)
+{
+    return ZIGBEE_NCP_ZNP_RX_RINGBUF_SIZE;
+}
+
+void zigbee_ncp_get_nvs_health(uint32_t *nvs_writes, uint32_t *nvs_max_write_us)
+{
+    if (nvs_writes != NULL) {
+        *nvs_writes = atomic_load_explicit(&s_health_nvs_writes, memory_order_relaxed);
+    }
+    if (nvs_max_write_us != NULL) {
+        *nvs_max_write_us = atomic_load_explicit(&s_health_nvs_max_write_us, memory_order_relaxed);
+    }
+}
+
+static void ncp_record_nvs_write_timing(int64_t start_us, bool succeeded)
+{
+    int64_t elapsed_us = esp_timer_get_time() - start_us;
+    if (elapsed_us < 0) {
+        elapsed_us = 0;
+    }
+    uint32_t dur_us = (elapsed_us > (int64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)elapsed_us;
+    uint32_t prev_max = atomic_load_explicit(&s_health_nvs_max_write_us, memory_order_relaxed);
+    while ((dur_us > prev_max) &&
+           !atomic_compare_exchange_weak_explicit(
+               &s_health_nvs_max_write_us, &prev_max, dur_us,
+               memory_order_relaxed, memory_order_relaxed)) {
+    }
+    if (succeeded) {
+        atomic_fetch_add_explicit(&s_health_nvs_writes, 1U, memory_order_relaxed);
+    }
+}
 
 /*
  * ESP32-S3 hardware AES-128 accelerator glue for Rust `zigbee-ncp`.
@@ -408,7 +456,9 @@ static int32_t ncp_nv_write(void *ctx,
         }
     }
 
+    int64_t nvs_t0_us = esp_timer_get_time();
     esp_err_t err = nvs_set_blob(nvs, key, data, len);
+    ncp_record_nvs_write_timing(nvs_t0_us, err == ESP_OK);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "NVS set %s (%u B) failed: %s", key, (unsigned)len, esp_err_to_name(err));
         return -1;
@@ -551,7 +601,9 @@ static esp_err_t load_or_create_tclk_seed(nvs_handle_t nvs, uint8_t seed_out[32]
     bootloader_random_enable();
     esp_fill_random(seed_out, 32U);
     bootloader_random_disable();
+    int64_t nvs_t0_us = esp_timer_get_time();
     err = nvs_set_blob(nvs, ZIGBEE_NCP_NVS_TCLK_KEY, seed_out, 32U);
+    ncp_record_nvs_write_timing(nvs_t0_us, err == ESP_OK);
     if (err != ESP_OK) {
         return err;
     }
@@ -644,6 +696,9 @@ static void zigbee_ncp_task(void *arg)
                 vRingbufferReturnItem(s_znp_rx_ringbuf, (void *)chunk);
                 disc_chunks++;
             }
+            if (disc_chunks > 0U) {
+                ncp_bridge_maybe_resume_usb_rx();
+            }
             zigbee_ncp_on_host_disconnect(handle);
             ncp_flush_tx_notifications();
             if (s_nvs_dirty) {
@@ -692,6 +747,9 @@ static void zigbee_ncp_task(void *arg)
             }
             vRingbufferReturnItem(s_znp_rx_ringbuf, (void *)chunk);
             znp_drained++;
+        }
+        if (znp_drained > 0U) {
+            ncp_bridge_maybe_resume_usb_rx();
         }
         if (znp_drained == ZIGBEE_NCP_MAX_DRAIN_PER_ITER) {
             more_pending = true;

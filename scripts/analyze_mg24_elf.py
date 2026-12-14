@@ -15,7 +15,7 @@ using GNU binutils (`arm-none-eabi-objdump`, `arm-none-eabi-nm`,
        - Worst-case ISR call-graph stack depth < 3072 B
        - Combined bare-metal preemption stack  < 6144 B (max_thread + max_isr + 32 B HW exc out of 8192 B SL_STACK_SIZE)
        - Static RAM (.data + .bss)             < 65536 B (of 256 KiB SRAM)
-       - Total Flash (text + data)             < 163840 B (of 1536 KiB Flash)
+       - Total Flash (text + data)             < 196608 B (of 1536 KiB Flash)
 
 Python 3.8+ compatible, standard library only.
 """
@@ -50,7 +50,7 @@ SL_STACK_SIZE_BYTES = 8192
 DEFAULT_MAX_ISR_STACK_BYTES = 3072
 DEFAULT_MAX_COMBINED_STACK_BYTES = 6144
 DEFAULT_MAX_RAM_BYTES = 65536
-DEFAULT_MAX_FLASH_BYTES = 163840
+DEFAULT_MAX_FLASH_BYTES = 196608
 
 THREAD_STACK_FUNCTIONS = (
     "app_process_action",

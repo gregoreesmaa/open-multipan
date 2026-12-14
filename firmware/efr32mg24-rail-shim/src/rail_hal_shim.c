@@ -938,6 +938,104 @@ RAIL_HAL_RAMFUNC int8_t rail_hal_get_rssi_dbm(void)
     return g_last_valid_rssi_dbm;
 }
 
+int8_t rail_hal_sample_energy_dbm(uint8_t channel, uint32_t duration_us);
+
+int8_t rail_hal_sample_energy_dbm(uint8_t channel, uint32_t duration_us)
+{
+    if (!g_initialized || channel < 11u || channel > 26u) {
+        return g_last_valid_rssi_dbm;
+    }
+    /* Hard upper bound (8 ms < MICRO_HOP_LISTEN_US = 12 ms) so an ED sample can
+     * never stall the radio or exceed the MultiPAN micro-hop safety envelope. */
+    uint32_t clamped_us = (duration_us > 8000u) ? 8000u : duration_us;
+#ifdef EFR32MG24_GSDK_PRESENT
+    CORE_DECLARE_IRQ_STATE;
+    CORE_ENTER_ATOMIC();
+    if (g_rail_handle == NULL
+        || g_ack_tx_in_flight
+        || g_host_tx_in_flight
+        || (RAIL_GetRadioState(g_rail_handle) & RAIL_RF_STATE_TX) != 0u) {
+        int8_t fallback = g_last_valid_rssi_dbm;
+        CORE_EXIT_ATOMIC();
+        return fallback;
+    }
+    if (g_active_channel != channel) {
+        g_active_channel = channel;
+        g_rx_in_progress = false;
+        g_bcmatch_fired = false;
+        g_bcmatch_stage = 0u;
+        g_rx_watchdog_abort_pending = false;
+        if (RAIL_StartRx(g_rail_handle, channel, NULL) != RAIL_STATUS_NO_ERROR) {
+            g_pending_rx_channel_sync = true;
+            int8_t fallback = g_last_valid_rssi_dbm;
+            CORE_EXIT_ATOMIC();
+            return fallback;
+        }
+        g_pending_rx_channel_sync = false;
+    }
+    uint64_t start_us = rail_hal_now_us_locked();
+    CORE_EXIT_ATOMIC();
+
+    int16_t max_qdbm = RAIL_RSSI_INVALID;
+    /* Bounded IEEE 802.15.4 8-symbol (128 us) peak-hold RSSI sampling loop.
+     * Runs with IRQs UNMASKED so EUSART RX, RAIL SYNC1/BCMATCH/EOF, and 192 us
+     * Enh-Ack ISRs run with zero blackout; bails out immediately if preempted.
+     * Both time-bounded (<= 8 ms) and iteration-bounded (<= 64 samples) so host
+     * mock tests with a static RAIL_GetTime() always terminate cleanly. */
+    uint32_t max_samples = (clamped_us / 128u) + 1u;
+    if (max_samples > 64u) {
+        max_samples = 64u;
+    }
+    for (uint32_t i = 0u; i < max_samples; i++) {
+        if (g_ack_tx_in_flight
+            || g_host_tx_in_flight
+            || g_active_channel != channel) {
+            break;
+        }
+        int16_t rssi_qdbm = RAIL_GetRssi(g_rail_handle, false);
+        if (rssi_qdbm != RAIL_RSSI_INVALID
+            && (max_qdbm == RAIL_RSSI_INVALID || rssi_qdbm > max_qdbm)) {
+            max_qdbm = rssi_qdbm;
+        }
+        if (clamped_us == 0u
+            || g_ack_tx_in_flight
+            || g_host_tx_in_flight
+            || g_active_channel != channel) {
+            break;
+        }
+        uint64_t now_us = rail_hal_now_us();
+        if ((now_us - start_us) >= (uint64_t)clamped_us) {
+            break;
+        }
+        uint64_t next_sample_us = now_us + 128ULL;
+        for (uint32_t spin = 0u; spin < 4096u; spin++) {
+            if (g_ack_tx_in_flight
+                || g_host_tx_in_flight
+                || g_active_channel != channel) {
+                break;
+            }
+            uint64_t t = rail_hal_now_us();
+            if (t >= next_sample_us || (t - start_us) >= (uint64_t)clamped_us) {
+                break;
+            }
+        }
+    }
+    if (max_qdbm == RAIL_RSSI_INVALID) {
+        return g_last_valid_rssi_dbm;
+    }
+    int16_t dbm = max_qdbm / 4;
+    if (dbm < -128) {
+        dbm = -128;
+    } else if (dbm > 127) {
+        dbm = 127;
+    }
+    return (int8_t)dbm;
+#else
+    (void)clamped_us;
+    return g_last_valid_rssi_dbm;
+#endif
+}
+
 void rail_hal_abort_tx(void)
 {
 #ifdef EFR32MG24_GSDK_PRESENT

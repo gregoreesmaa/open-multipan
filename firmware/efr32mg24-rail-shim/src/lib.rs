@@ -26,8 +26,9 @@ use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU8, Atomic
 use ieee802154_core::aes_ccm::{Aes128, Aes128BlockCipher, KeyedAes128Cipher, SecurityLevel};
 use ieee802154_core::spinel::{encode_hdlc, HdlcDecoder, Iid};
 use multipan_rcp::{
-    CsmaParams, HalError, MultipanRcp, RadioHal, RxOutcome, SpinelDispatchOutcome, SpinelPacket,
-    TxPollOutcome, MAX_SPINEL_PACKET_LEN, SPINEL_STATUS_CCA_FAILURE,
+    CsmaParams, HalError, MultipanRcp, RadioHal, RailDiagCounters, RxOutcome,
+    SpinelDispatchOutcome, SpinelPacket, TxPollOutcome, MAX_SPINEL_PACKET_LEN,
+    SPINEL_STATUS_CCA_FAILURE,
 };
 
 #[cfg(not(test))]
@@ -116,6 +117,15 @@ impl From<CsmaParams> for RailHalCsma {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RailHalDiagCounters {
+    pub enh_ack_preempt_count: u32,
+    pub enh_ack_late_fallback_count: u32,
+    pub rx_watchdog_reset_count: u32,
+    pub rx_fifo_overflow_count: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct RailHalRxCallbacks {
     pub on_rx_frame_start: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
@@ -154,6 +164,7 @@ extern "C" {
     fn rail_hal_set_tx_power(dbm: i8);
     fn rail_hal_set_cca_threshold(dbm: i8);
     fn rail_hal_get_rssi_dbm() -> i8;
+    fn rail_hal_sample_energy_dbm(channel: u8, duration_us: u32) -> i8;
     fn rail_hal_abort_tx();
     fn rail_hal_is_radio_tx_busy() -> bool;
     fn rail_hal_has_unconsumed_tx_error() -> bool;
@@ -171,6 +182,7 @@ extern "C" {
     fn rail_hal_on_rx_frame_end();
     fn rail_hal_poll_tx_complete_ex(allow_cal: bool) -> RailHalTxPoll;
     fn rail_hal_service_rx_watchdog();
+    fn rail_hal_get_diag_counters(out: *mut RailHalDiagCounters);
 
     fn efr32_cryptoacc_aes128_ecb_encrypt_blocks(
         key: *const u8,
@@ -188,6 +200,11 @@ extern "C" {
         mic_out: *mut u8,
         mic_len: u8,
     ) -> i32;
+}
+
+#[cfg(target_arch = "arm")]
+extern "C" {
+    fn zbt2_get_eusart_rxof_count() -> u32;
 }
 
 // ---------------------------------------------------------------------------
@@ -259,6 +276,12 @@ impl RadioHal for Efr32RailHal {
     fn ambient_rssi_dbm(&self) -> i8 {
         // SAFETY: `rail_hal_get_rssi_dbm` is a non-blocking RAIL_GetRssi(false) read.
         unsafe { rail_hal_get_rssi_dbm() }
+    }
+
+    #[inline]
+    fn sample_energy_dbm(&mut self, channel: u8, duration_us: u32) -> i8 {
+        // SAFETY: Exclusive `&mut self` ensures single-owner radio state access.
+        unsafe { rail_hal_sample_energy_dbm(channel, duration_us) }
     }
 
     #[inline]
@@ -358,6 +381,25 @@ impl RadioHal for Efr32RailHal {
         // SAFETY: All C shim helpers read volatile TX state atomically.
         has_latched_err
             || unsafe { rail_hal_is_radio_tx_busy() || rail_hal_has_unconsumed_tx_error() }
+    }
+
+    #[inline]
+    fn diag_counters(&self) -> RailDiagCounters {
+        let mut c = RailHalDiagCounters::default();
+        // SAFETY: `c` is a valid aligned struct; the C shim snapshots counters atomically.
+        unsafe { rail_hal_get_diag_counters(&mut c) };
+        #[cfg(target_arch = "arm")]
+        // SAFETY: `zbt2_get_eusart_rxof_count` reads a volatile `uint32_t` counter.
+        let eusart_rxof_count = unsafe { zbt2_get_eusart_rxof_count() };
+        #[cfg(not(target_arch = "arm"))]
+        let eusart_rxof_count = 0;
+        RailDiagCounters {
+            enh_ack_preempt_count: c.enh_ack_preempt_count,
+            enh_ack_late_fallback_count: c.enh_ack_late_fallback_count,
+            rx_watchdog_reset_count: c.rx_watchdog_reset_count,
+            rx_fifo_overflow_count: c.rx_fifo_overflow_count,
+            eusart_rxof_count,
+        }
     }
 }
 
@@ -1068,7 +1110,11 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
                 let out = rcp.handle_spinel_frame_split(spinel_frame).ok();
                 let ack_wait = rcp.has_pending_ack_wait();
                 HAS_PENDING_ACK_WAIT.store(ack_wait, Ordering::Release);
-                if ack_wait || rcp.arbiter().total_pending() > 0 || rcp.micro_hop_state().active {
+                if ack_wait
+                    || rcp.arbiter().total_pending() > 0
+                    || rcp.micro_hop_state().active
+                    || rcp.has_active_energy_scan()
+                {
                     TX_POLL_NEEDED.store(true, Ordering::Release);
                     TX_POLL_THROTTLED.store(false, Ordering::Release);
                 }
@@ -1116,6 +1162,7 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
                         if ack_wait
                             || rcp.arbiter().total_pending() > 0
                             || rcp.micro_hop_state().active
+                            || rcp.has_active_energy_scan()
                         {
                             TX_POLL_NEEDED.store(true, Ordering::Release);
                             TX_POLL_THROTTLED.store(false, Ordering::Release);
@@ -1336,6 +1383,7 @@ pub extern "C" fn open_multipan_rcp_tick() {
                 && rcp.arbiter().total_pending() == 0
                 && !ack_wait
                 && !rcp.micro_hop_state().active
+                && !rcp.has_active_energy_scan()
             {
                 TX_POLL_NEEDED.store(false, Ordering::Release);
                 TX_POLL_THROTTLED.store(false, Ordering::Release);
@@ -1716,6 +1764,11 @@ mod preemption_watermark_tests {
     }
 
     #[no_mangle]
+    extern "C" fn rail_hal_sample_energy_dbm(_channel: u8, _duration_us: u32) -> i8 {
+        -90
+    }
+
+    #[no_mangle]
     extern "C" fn rail_hal_abort_tx() {
         MOCK_TX_PENDING.store(RailHalTxPoll::InFlight as u8, Ordering::Release);
         ABORT_TX_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -1801,6 +1854,27 @@ mod preemption_watermark_tests {
 
     #[no_mangle]
     extern "C" fn rail_hal_service_rx_watchdog() {}
+
+    static MOCK_DIAG_PREEMPT: AtomicU32 = AtomicU32::new(0);
+    static MOCK_DIAG_LATE_FALLBACK: AtomicU32 = AtomicU32::new(0);
+    static MOCK_DIAG_WATCHDOG_RESET: AtomicU32 = AtomicU32::new(0);
+    static MOCK_DIAG_RX_FIFO_OVERFLOW: AtomicU32 = AtomicU32::new(0);
+
+    #[no_mangle]
+    unsafe extern "C" fn rail_hal_get_diag_counters(out: *mut RailHalDiagCounters) {
+        if out.is_null() {
+            return;
+        }
+        // SAFETY: Caller passes a valid aligned `RailHalDiagCounters` pointer.
+        unsafe {
+            *out = RailHalDiagCounters {
+                enh_ack_preempt_count: MOCK_DIAG_PREEMPT.load(Ordering::Relaxed),
+                enh_ack_late_fallback_count: MOCK_DIAG_LATE_FALLBACK.load(Ordering::Relaxed),
+                rx_watchdog_reset_count: MOCK_DIAG_WATCHDOG_RESET.load(Ordering::Relaxed),
+                rx_fifo_overflow_count: MOCK_DIAG_RX_FIFO_OVERFLOW.load(Ordering::Relaxed),
+            };
+        }
+    }
 
     #[no_mangle]
     unsafe extern "C" fn efr32_cryptoacc_aes128_ecb_encrypt_blocks(
@@ -3413,5 +3487,32 @@ mod preemption_watermark_tests {
             s0 && s1 && exp == 0,
             "init must clear and zeroize SW_AES_CACHE"
         );
+    }
+
+    #[test]
+    fn efr32_rail_hal_diag_counters_reads_c_shim() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        MOCK_DIAG_PREEMPT.store(11, Ordering::Relaxed);
+        MOCK_DIAG_LATE_FALLBACK.store(22, Ordering::Relaxed);
+        MOCK_DIAG_WATCHDOG_RESET.store(33, Ordering::Relaxed);
+        MOCK_DIAG_RX_FIFO_OVERFLOW.store(44, Ordering::Relaxed);
+
+        let hal = Efr32RailHal { _private: () };
+        let diag = hal.diag_counters();
+        assert_eq!(
+            diag,
+            RailDiagCounters {
+                enh_ack_preempt_count: 11,
+                enh_ack_late_fallback_count: 22,
+                rx_watchdog_reset_count: 33,
+                rx_fifo_overflow_count: 44,
+                eusart_rxof_count: 0,
+            }
+        );
+
+        MOCK_DIAG_PREEMPT.store(0, Ordering::Relaxed);
+        MOCK_DIAG_LATE_FALLBACK.store(0, Ordering::Relaxed);
+        MOCK_DIAG_WATCHDOG_RESET.store(0, Ordering::Relaxed);
+        MOCK_DIAG_RX_FIFO_OVERFLOW.store(0, Ordering::Relaxed);
     }
 }

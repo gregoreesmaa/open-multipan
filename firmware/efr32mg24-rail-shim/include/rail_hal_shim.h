@@ -162,6 +162,13 @@ void rail_hal_set_cca_threshold(int8_t dbm);
 /** Returns instantaneous ambient RSSI in dBm (or -95 dBm if RAIL_RSSI_INVALID). */
 int8_t rail_hal_get_rssi_dbm(void);
 
+/**
+ * Tunes to `channel` (11..=26) and samples peak RSSI over `duration_us`
+ * microseconds for IEEE 802.15.4 Energy Detection (ED) scanning.
+ * Returns peak energy in dBm (or -95 dBm if invalid).
+ */
+int8_t rail_hal_sample_energy_dbm(uint8_t channel, uint32_t duration_us);
+
 /** Aborts any active or pending host TX and clears in-flight TX tracking state. */
 void rail_hal_abort_tx(void);
 

@@ -122,6 +122,19 @@ pub trait RadioHal {
         -95
     }
 
+    /// Samples peak energy (RSSI in dBm) on `channel` (`11..=26`) over a bounded
+    /// window of at most `duration_us` microseconds.
+    ///
+    /// Called by [`crate::MultipanRcp`] during `SPINEL_PROP_MAC_SCAN_STATE = 2` (ENERGY)
+    /// after tuning the radio to `channel` (or directly on the home channel without
+    /// hopping). Implementations MUST return promptly within `duration_us` (strictly
+    /// bounded below `MICRO_HOP_LISTEN_US`).
+    ///
+    /// Default fallback returns [`ambient_rssi_dbm`](Self::ambient_rssi_dbm).
+    fn sample_energy_dbm(&mut self, _channel: u8, _duration_us: u32) -> i8 {
+        self.ambient_rssi_dbm()
+    }
+
     /// Returns the transceiver receiver sensitivity in dBm (used for
     /// `SPINEL_PROP_PHY_RX_SENSITIVITY`).
     fn rx_sensitivity_dbm(&self) -> i8 {
@@ -193,5 +206,11 @@ pub trait RadioHal {
     /// colliding sequence number from aborting an un-transmitted frame still in CSMA.
     fn is_tx_in_flight(&self) -> bool {
         false
+    }
+
+    /// Returns a snapshot of low-level radio/UART hardware diagnostic counters
+    /// reported in `SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY` (`0x3F00`).
+    fn diag_counters(&self) -> crate::telemetry::RailDiagCounters {
+        crate::telemetry::RailDiagCounters::default()
     }
 }

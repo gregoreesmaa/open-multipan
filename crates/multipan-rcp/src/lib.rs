@@ -17,8 +17,10 @@ pub mod arbiter;
 pub mod hal;
 #[cfg(any(test, feature = "conformance"))]
 pub mod hal_conformance;
+pub mod link_metrics;
 pub mod rcp;
 pub mod src_match;
+pub mod telemetry;
 
 pub use arbiter::{
     ArbiterDecision, ArbiterError, CcaFailureOutcome, TxArbiter, TxPriority, TxRequest,
@@ -26,6 +28,16 @@ pub use arbiter::{
     DEFAULT_QUEUE_CAP,
 };
 pub use hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US, MAX_ACK_GEN_BUDGET_US};
+pub use link_metrics::{
+    encode_enh_ack_probing_ie, encode_enh_ack_probing_ie_content, scale_link_margin, scale_rssi,
+    EnhAckProbingConfig, LinkMetricsError, LinkMetricsFlags, LinkMetricsSample, LinkMetricsTable,
+    DEFAULT_LINK_METRICS_CAPACITY, DEFAULT_NOISE_FLOOR_DBM, IE_ID_VENDOR_SPECIFIC,
+    MAX_ENH_ACK_PROBING_IE_CONTENT_LEN, MAX_ENH_ACK_PROBING_IE_LEN,
+    SPINEL_ENH_ACK_PROBING_PAYLOAD_LEN, SPINEL_PROP_RCP_ENH_ACK_PROBING,
+    SPINEL_THREAD_LINK_METRIC_LINK_MARGIN, SPINEL_THREAD_LINK_METRIC_LQI,
+    SPINEL_THREAD_LINK_METRIC_PDU_COUNT, SPINEL_THREAD_LINK_METRIC_RSSI,
+    THREAD_IE_SUBTYPE_LINK_METRICS, THREAD_VENDOR_OUI,
+};
 pub use rcp::{
     encode_reset_status_frame, next_mac_key_id, prev_mac_key_id, resolve_tx_delay_time_us,
     MicroHopState, MultipanRcp, PanConfig, PendingAckPlan, PreparedStreamRawTx, RcpTelemetry,
@@ -42,6 +54,11 @@ pub use rcp::{
     SPINEL_STATUS_UNIMPLEMENTED,
 };
 pub use src_match::{MatchAddr, MatchKey, SourceMatchTable, SrcMatchError};
+pub use telemetry::{
+    decode_telemetry_v1, encode_telemetry_v1, RailDiagCounters,
+    SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY, TELEMETRY_FORMAT_V1, TELEMETRY_V1_HEADER_LEN,
+    TELEMETRY_V1_LEN,
+};
 
 #[cfg(test)]
 mod tests {
@@ -7426,13 +7443,13 @@ mod tests {
     }
 
     #[test]
-    fn mac_scan_state_prop_value_get_and_radio_caps_no_energy_scan() {
+    fn mac_scan_state_prop_value_get_and_radio_caps_energy_scan() {
         use ieee802154_core::spinel::RADIO_CAPS_ENERGY_SCAN;
 
-        assert_eq!(
+        assert_ne!(
             RCP_RADIO_CAPS & RADIO_CAPS_ENERGY_SCAN,
             0,
-            "RCP_RADIO_CAPS must not advertise ENERGY_SCAN"
+            "RCP_RADIO_CAPS must advertise ENERGY_SCAN"
         );
 
         let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));

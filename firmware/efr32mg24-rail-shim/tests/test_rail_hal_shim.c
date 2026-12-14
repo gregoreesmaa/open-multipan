@@ -86,6 +86,9 @@ static RAIL_Status_t mock_stop_tx_active_ret = RAIL_STATUS_NO_ERROR;
 static bool mock_start_rx_saw_initialized = false;
 static int16_t mock_rssi_qdbm = -360; /* -90 dBm in quarter-dBm */
 static int mock_get_rssi_calls = 0;
+static int mock_get_rssi_max_atomic_depth = 0;
+static bool mock_get_rssi_last_wait = false;
+static void (*mock_on_get_rssi)(void) = NULL;
 static RAIL_ScheduleTxConfig_t mock_last_sched_tx_cfg;
 
 static int mock_reset_fifo_calls = 0;
@@ -296,6 +299,9 @@ static void reset_mocks(void)
     mock_start_rx_saw_initialized = false;
     mock_rssi_qdbm = -360;
     mock_get_rssi_calls = 0;
+    mock_get_rssi_max_atomic_depth = 0;
+    mock_get_rssi_last_wait = false;
+    mock_on_get_rssi = NULL;
     memset(&mock_last_sched_tx_cfg, 0, sizeof(mock_last_sched_tx_cfg));
 
     mock_reset_fifo_calls = 0;
@@ -541,8 +547,14 @@ RAIL_Time_t RAIL_GetTime(void)
 int16_t RAIL_GetRssi(RAIL_Handle_t handle, bool wait)
 {
     (void)handle;
-    (void)wait;
     mock_get_rssi_calls++;
+    mock_get_rssi_last_wait = wait;
+    if (mock_atomic_depth > mock_get_rssi_max_atomic_depth) {
+        mock_get_rssi_max_atomic_depth = mock_atomic_depth;
+    }
+    if (mock_on_get_rssi != NULL) {
+        mock_on_get_rssi();
+    }
     return mock_rssi_qdbm;
 }
 
@@ -3624,6 +3636,103 @@ static void test_ak_r1_mp2_cal_due_64bit_bcmatch_29b_and_cached_ambient_rssi(voi
     printf("[PASS] test_ak_r1_mp2_cal_due_64bit_bcmatch_29b_and_cached_ambient_rssi\n");
 }
 
+static int test_al_rssi_seq_idx = 0;
+static const int16_t test_al_rssi_seq[4] = { -340, -240, -300, -280 }; /* peak = -240 (-60 dBm) */
+static bool test_al_saw_wait_true = false;
+
+static void test_al_on_get_rssi_peak_seq(void)
+{
+    if (mock_get_rssi_last_wait) {
+        test_al_saw_wait_true = true;
+    }
+    if (test_al_rssi_seq_idx < 4) {
+        mock_rssi_qdbm = test_al_rssi_seq[test_al_rssi_seq_idx++];
+    }
+}
+
+static void test_al_on_get_rssi_preempt_ack(void)
+{
+    if (mock_get_rssi_calls == 1) {
+        g_ack_tx_in_flight = true;
+    }
+}
+
+static void test_al_on_get_rssi_preempt_host(void)
+{
+    if (mock_get_rssi_calls == 1) {
+        g_host_tx_in_flight = true;
+    }
+}
+
+static void test_al_on_get_rssi_preempt_channel(void)
+{
+    if (mock_get_rssi_calls == 1) {
+        g_active_channel = 20u;
+    }
+}
+
+static void test_al_r5_sample_energy_dbm_unmasked_irqs_and_early_preemption_bailout(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
+
+    /* 1. Multi-sample ED polling loop must run with IRQs UNMASKED (mock_atomic_depth == 0),
+     *    call RAIL_GetRssi(..., false) without blocking, and return peak clamped dBm. */
+    test_al_rssi_seq_idx = 0;
+    test_al_saw_wait_true = false;
+    mock_get_time_auto_increment_us = 128u;
+    mock_on_get_rssi = test_al_on_get_rssi_peak_seq;
+
+    int8_t peak = rail_hal_sample_energy_dbm(15u, 512u);
+    assert(mock_get_rssi_calls >= 2);
+    assert(mock_get_rssi_max_atomic_depth == 0);
+    assert(test_al_saw_wait_true == false);
+    assert(peak == -60);
+    assert(mock_atomic_depth == 0);
+
+    /* 2. Mid-loop preemption by Enh-Ack TX (g_ack_tx_in_flight) must bail out immediately. */
+    reset_mocks();
+    assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
+    mock_rssi_qdbm = -260; /* -65 dBm */
+    mock_get_time_auto_increment_us = 128u;
+    mock_on_get_rssi = test_al_on_get_rssi_preempt_ack;
+
+    int8_t ed_ack = rail_hal_sample_energy_dbm(15u, 2000u);
+    assert(mock_get_rssi_calls == 1);
+    assert(mock_get_rssi_max_atomic_depth == 0);
+    assert(ed_ack == -65);
+    assert(mock_atomic_depth == 0);
+
+    /* 3. Mid-loop preemption by Host TX (g_host_tx_in_flight) must bail out immediately. */
+    reset_mocks();
+    assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
+    mock_rssi_qdbm = -280; /* -70 dBm */
+    mock_get_time_auto_increment_us = 128u;
+    mock_on_get_rssi = test_al_on_get_rssi_preempt_host;
+
+    int8_t ed_host = rail_hal_sample_energy_dbm(15u, 2000u);
+    assert(mock_get_rssi_calls == 1);
+    assert(mock_get_rssi_max_atomic_depth == 0);
+    assert(ed_host == -70);
+    assert(mock_atomic_depth == 0);
+
+    /* 4. Mid-loop preemption by channel switch (g_active_channel != channel) must bail out immediately. */
+    reset_mocks();
+    assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
+    mock_rssi_qdbm = -300; /* -75 dBm */
+    mock_get_time_auto_increment_us = 128u;
+    mock_on_get_rssi = test_al_on_get_rssi_preempt_channel;
+
+    int8_t ed_ch = rail_hal_sample_energy_dbm(15u, 2000u);
+    assert(mock_get_rssi_calls == 1);
+    assert(mock_get_rssi_max_atomic_depth == 0);
+    assert(ed_ch == -75);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_al_r5_sample_energy_dbm_unmasked_irqs_and_early_preemption_bailout\n");
+}
+
 int main(void)
 {
     test_a_init_configures_pa_and_tx_power();
@@ -3663,6 +3772,7 @@ int main(void)
     test_ai_round4_cal_preempt_rx_sync_fifo_reset_abort_and_ack_watchdog_stop();
     test_aj_rx_isr_drains_back_to_back_completed_packets_in_order();
     test_ak_r1_mp2_cal_due_64bit_bcmatch_29b_and_cached_ambient_rssi();
-    printf("ALL 37 C99 REGRESSION TESTS PASSED\n");
+    test_al_r5_sample_energy_dbm_unmasked_irqs_and_early_preemption_bailout();
+    printf("ALL 38 C99 REGRESSION TESTS PASSED\n");
     return 0;
 }

@@ -2697,3 +2697,224 @@ fn mac_src_match_enabled_bcmatch_to_eof_race_clears_stale_frame_pending() {
         "Enh-Ack MUST have frame_pending == true after MacSrcMatchEnabled toggled false before EOF"
     );
 }
+
+#[test]
+fn thread_link_metrics_enh_ack_probing_emits_vendor_ie_on_air() {
+    use multipan_rcp::link_metrics::{
+        scale_link_margin, scale_rssi, SPINEL_PROP_RCP_ENH_ACK_PROBING,
+        SPINEL_THREAD_LINK_METRIC_LINK_MARGIN, SPINEL_THREAD_LINK_METRIC_LQI,
+        SPINEL_THREAD_LINK_METRIC_RSSI, THREAD_IE_SUBTYPE_LINK_METRICS, THREAD_VENDOR_OUI,
+    };
+
+    let mut rcp = MultipanRcp::new(MockRadioHal::new(100_000));
+    rcp.set_stream_raw_ot_metadata(Iid::Thread, true);
+
+    let coord_ext: u64 = 0xDEAD_BEEF_CAFE_2015;
+    let peer_ext: u64 = 0x1122_3344_5566_7788;
+    let peer_short: u16 = 0x4455;
+    let key_id: u8 = 1;
+    let key: [u8; 16] = [
+        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE,
+        0x0F,
+    ];
+
+    for (tid, prop, payload) in [
+        (1u8, SpinelProp::PhyEnabled, vec![1u8]),
+        (2, SpinelProp::PhyChan, vec![15u8]),
+        (3, SpinelProp::Mac154PanId, 0x1234u16.to_le_bytes().to_vec()),
+        (4, SpinelProp::Mac154Saddr, 0x0001u16.to_le_bytes().to_vec()),
+        (5, SpinelProp::Mac154Laddr, coord_ext.to_be_bytes().to_vec()),
+        (
+            6,
+            SpinelProp::RcpMacKey,
+            make_rcp_mac_key_payload(key_id, None, &key, None),
+        ),
+        (
+            7,
+            SpinelProp::RcpMacFrameCounter,
+            100u32.to_le_bytes().to_vec(),
+        ),
+        (8, SpinelProp::MacSrcMatchEnabled, vec![1u8]),
+        (9, SpinelProp::MacRawStreamEnabled, vec![1u8]),
+    ] {
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            tid,
+            SpinelCmd::PropValueSet,
+            Some(prop),
+            &payload,
+        ))
+        .expect("Thread setup command");
+    }
+
+    let make_probing_payload = |short: u16, ext: u64, flags: u8| -> [u8; 11] {
+        let mut p = [0u8; 11];
+        p[0..2].copy_from_slice(&short.to_le_bytes());
+        p[2..10].copy_from_slice(&ext.to_be_bytes());
+        p[10] = flags;
+        p
+    };
+
+    // 1. Enable Link Metrics Enh-Ack probing for LQI | LINK_MARGIN | RSSI.
+    let flags = SPINEL_THREAD_LINK_METRIC_LQI
+        | SPINEL_THREAD_LINK_METRIC_LINK_MARGIN
+        | SPINEL_THREAD_LINK_METRIC_RSSI;
+    let set_resp = rcp
+        .handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            10,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Unknown(SPINEL_PROP_RCP_ENH_ACK_PROBING)),
+            &make_probing_payload(peer_short, peer_ext, flags),
+        ))
+        .expect("enable enh-ack probing")
+        .expect("status reply");
+    let decoded = decode_spinel_frame(set_resp.as_bytes()).expect("decode set_resp");
+    assert_eq!(decoded.payload, &[SPINEL_STATUS_OK]);
+
+    // Helper to verify CCM* authentication on emitted Enh-Ack and return its Header IE bytes.
+    let verify_ack_and_header_ies = |ack: &[u8]| -> (bool, Vec<u8>) {
+        let parsed = parse_frame(ack).expect("parse Enh-Ack");
+        assert_eq!(parsed.prefix.fcf.frame_type, FrameType::Ack);
+        assert_eq!(parsed.prefix.fcf.frame_version, FrameVersion::Ieee2015);
+        assert!(parsed.prefix.fcf.security_enabled);
+        let aux = parsed.aux_security.expect("Enh-Ack AuxSecurityHeader");
+        let fc = aux.frame_counter.expect("Enh-Ack frame counter");
+        let nonce = build_nonce(coord_ext, fc, aux.sec_level);
+        let mut payload = parsed.payload.to_vec();
+        ccm_star_decrypt(
+            &key,
+            &nonce,
+            &ack[..parsed.mhr_len],
+            &mut payload,
+            parsed.mic,
+            aux.sec_level,
+        )
+        .expect("Enh-Ack CCM* authentication must pass with Vendor Header IE in AAD");
+        // Aux security header with KeyIndex + 4-byte FC is always 6 bytes (1 ctrl + 4 fc + 1 key_id).
+        let aux_end = parsed.prefix.header_len + 6;
+        (
+            parsed.prefix.fcf.ie_present,
+            ack[aux_end..parsed.mhr_len].to_vec(),
+        )
+    };
+
+    // 2. Receive secured Thread 2015 frame #1 (with BCMATCH prefix first, then EOF with real RSSI/LQI).
+    let f1 = build_secured_2015_ext_frame(true, 0x31, coord_ext, peer_ext, key_id, 10, b"probe-1");
+    let rx_start_1 = 200_000u64;
+    let rx_end_1 = rx_start_1 + 192 + (f1.len() as u64) * 32;
+    rcp.hal_mut().now_us = rx_start_1;
+    let _ = rcp.on_header_prefix(&f1[..19], rx_start_1, Some(f1.len()));
+
+    let rssi_1: i8 = -62;
+    let lqi_1: u8 = 212;
+    let noise_floor = rcp.hal().ambient_rssi_dbm();
+    rcp.hal_mut().now_us = rx_end_1;
+    match rcp.on_frame_received_with_rssi(&f1, rx_end_1, rssi_1, lqi_1) {
+        RxOutcome::Received {
+            iid,
+            ack_sent: true,
+            ack_was_enh: true,
+            ..
+        } => assert_eq!(iid, Iid::Thread),
+        other => panic!("probe-1: unexpected RxOutcome {other:?}"),
+    }
+
+    let ack1 = rcp.hal().tx_log.last().unwrap().frame.clone();
+    let (ie_present_1, header_ies_1) = verify_ack_and_header_ies(&ack1);
+    assert!(
+        ie_present_1,
+        "Enh-Ack for probed peer MUST have fcf.ie_present == true"
+    );
+    let expected_ie_1: [u8; 9] = [
+        0x07,
+        0x00, // Header IE descriptor: len=7, element_id=0x00 (Vendor Specific), type=0
+        THREAD_VENDOR_OUI[0],
+        THREAD_VENDOR_OUI[1],
+        THREAD_VENDOR_OUI[2],
+        THREAD_IE_SUBTYPE_LINK_METRICS,
+        lqi_1,
+        scale_link_margin(rssi_1, noise_floor),
+        scale_rssi(rssi_1),
+    ];
+    assert_eq!(
+        header_ies_1.as_slice(),
+        &expected_ie_1,
+        "Enh-Ack must carry exact 9-byte Thread Link Metrics Vendor Header IE with real packet metrics"
+    );
+
+    // 3. Second frame with different RSSI/LQI proves metrics are measured per-packet at EOF.
+    let f2 = build_secured_2015_ext_frame(true, 0x32, coord_ext, peer_ext, key_id, 11, b"probe-2");
+    let rx_start_2 = rx_end_1 + 10_000;
+    let rx_end_2 = rx_start_2 + 192 + (f2.len() as u64) * 32;
+    rcp.hal_mut().now_us = rx_start_2;
+    let _ = rcp.on_header_prefix(&f2[..19], rx_start_2, Some(f2.len()));
+
+    let rssi_2: i8 = -78;
+    let lqi_2: u8 = 165;
+    rcp.hal_mut().now_us = rx_end_2;
+    match rcp.on_frame_received_with_rssi(&f2, rx_end_2, rssi_2, lqi_2) {
+        RxOutcome::Received {
+            iid,
+            ack_sent: true,
+            ack_was_enh: true,
+            ..
+        } => assert_eq!(iid, Iid::Thread),
+        other => panic!("probe-2: unexpected RxOutcome {other:?}"),
+    }
+
+    let ack2 = rcp.hal().tx_log.last().unwrap().frame.clone();
+    let (ie_present_2, header_ies_2) = verify_ack_and_header_ies(&ack2);
+    assert!(ie_present_2);
+    let expected_ie_2: [u8; 9] = [
+        0x07,
+        0x00,
+        THREAD_VENDOR_OUI[0],
+        THREAD_VENDOR_OUI[1],
+        THREAD_VENDOR_OUI[2],
+        THREAD_IE_SUBTYPE_LINK_METRICS,
+        lqi_2,
+        scale_link_margin(rssi_2, noise_floor),
+        scale_rssi(rssi_2),
+    ];
+    assert_eq!(header_ies_2.as_slice(), &expected_ie_2);
+
+    // 4. Clear probing (flags = 0) -> subsequent Enh-Ack omits the Vendor Header IE.
+    let clr_resp = rcp
+        .handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            11,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Unknown(SPINEL_PROP_RCP_ENH_ACK_PROBING)),
+            &make_probing_payload(peer_short, peer_ext, 0),
+        ))
+        .expect("clear enh-ack probing")
+        .expect("status reply");
+    let decoded_clr = decode_spinel_frame(clr_resp.as_bytes()).expect("decode clr_resp");
+    assert_eq!(decoded_clr.payload, &[SPINEL_STATUS_OK]);
+
+    let f3 = build_secured_2015_ext_frame(true, 0x33, coord_ext, peer_ext, key_id, 12, b"probe-3");
+    let rx_start_3 = rx_end_2 + 10_000;
+    let rx_end_3 = rx_start_3 + 192 + (f3.len() as u64) * 32;
+    rcp.hal_mut().now_us = rx_start_3;
+    let _ = rcp.on_header_prefix(&f3[..19], rx_start_3, Some(f3.len()));
+
+    rcp.hal_mut().now_us = rx_end_3;
+    match rcp.on_frame_received_with_rssi(&f3, rx_end_3, -55, 240) {
+        RxOutcome::Received {
+            iid,
+            ack_sent: true,
+            ack_was_enh: true,
+            ..
+        } => assert_eq!(iid, Iid::Thread),
+        other => panic!("probe-3: unexpected RxOutcome {other:?}"),
+    }
+
+    let ack3 = rcp.hal().tx_log.last().unwrap().frame.clone();
+    let (ie_present_3, header_ies_3) = verify_ack_and_header_ies(&ack3);
+    assert!(
+        !ie_present_3,
+        "Enh-Ack after clearing probing MUST omit Vendor Header IE"
+    );
+    assert!(header_ies_3.is_empty());
+}
