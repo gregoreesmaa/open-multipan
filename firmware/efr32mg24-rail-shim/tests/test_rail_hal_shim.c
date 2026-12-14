@@ -85,6 +85,7 @@ static RAIL_StopMode_t mock_stop_tx_modes_seen = 0u;
 static RAIL_Status_t mock_stop_tx_active_ret = RAIL_STATUS_NO_ERROR;
 static bool mock_start_rx_saw_initialized = false;
 static int16_t mock_rssi_qdbm = -360; /* -90 dBm in quarter-dBm */
+static int mock_get_rssi_calls = 0;
 static RAIL_ScheduleTxConfig_t mock_last_sched_tx_cfg;
 
 static int mock_reset_fifo_calls = 0;
@@ -144,7 +145,7 @@ static uint16_t mock_rx_pkt_first_portion = 0u; /* 0 = contiguous (equal to mock
 static RAIL_RxPacketStatus_t mock_rx_pkt_status = RAIL_RX_PACKET_READY_SUCCESS;
 
 static int cb_header_prefix_calls = 0;
-static uint8_t cb_header_prefix_last[32];
+static uint8_t cb_header_prefix_last[64];
 static size_t cb_header_prefix_last_len = 0u;
 static uint8_t cb_header_prefix_last_phr = 0u;
 
@@ -294,6 +295,7 @@ static void reset_mocks(void)
     mock_stop_tx_active_ret = RAIL_STATUS_NO_ERROR;
     mock_start_rx_saw_initialized = false;
     mock_rssi_qdbm = -360;
+    mock_get_rssi_calls = 0;
     memset(&mock_last_sched_tx_cfg, 0, sizeof(mock_last_sched_tx_cfg));
 
     mock_reset_fifo_calls = 0;
@@ -540,6 +542,7 @@ int16_t RAIL_GetRssi(RAIL_Handle_t handle, bool wait)
 {
     (void)handle;
     (void)wait;
+    mock_get_rssi_calls++;
     return mock_rssi_qdbm;
 }
 
@@ -1838,13 +1841,17 @@ static void test_t_single_cca_scheduled_tx_rssi_and_abort_tx(void)
     assert(g_host_tx_in_flight == false);
     assert(g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT);
 
-    /* rail_hal_get_rssi_dbm() defaults to -95 before any valid sample, converts
-     * quarter-dBm, and caches the last valid reading on subsequent RAIL_RSSI_INVALID. */
+    /* rail_hal_get_rssi_dbm() defaults to -95 before any valid sample and is lock-free
+     * (0 RAIL_GetRssi calls); rail_hal_refresh_ambient_rssi() converts quarter-dBm in
+     * thread mode and preserves the last valid reading on subsequent RAIL_RSSI_INVALID. */
     mock_rssi_qdbm = RAIL_RSSI_INVALID;
+    rail_hal_refresh_ambient_rssi();
     assert(rail_hal_get_rssi_dbm() == -95);
     mock_rssi_qdbm = -324; /* -81 dBm */
+    rail_hal_refresh_ambient_rssi();
     assert(rail_hal_get_rssi_dbm() == -81);
     mock_rssi_qdbm = RAIL_RSSI_INVALID;
+    rail_hal_refresh_ambient_rssi();
     assert(rail_hal_get_rssi_dbm() == -81);
 
     printf("[PASS] test_t_single_cca_scheduled_tx_rssi_and_abort_tx\n");
@@ -3498,6 +3505,125 @@ static void test_aj_rx_isr_drains_back_to_back_completed_packets_in_order(void)
     printf("[PASS] test_aj_rx_isr_drains_back_to_back_completed_packets_in_order\n");
 }
 
+static void test_ak_r1_mp2_cal_due_64bit_bcmatch_29b_and_cached_ambient_rssi(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
+
+    /* 1. 29 B BCMATCH non-truncation: IEEE 802.15.4-2006 (frame_ver=1), ExtDst (3) +
+     *    ExtSrc (3) + DstPAN + SrcPAN (pan_compress=0) + 6 B Mode-1 AuxSec (sec=1):
+     *    FCF = 0x1000 (v2006) | 0x0008 (sec) | 0x0C00 (dst=3) | 0xC000 (src=3) | 0x0001 (Data)
+     *        = 0xDC09 -> needed = 2 + 1 + 10 + 10 + 6 = 29 B (threshold = 30 B).
+     *    Previously capped at 27 B (max_copy 28 B), truncating the last 2 B of AuxSec. */
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    assert(g_bcmatch_stage == 0u);
+    mock_peek_buf[0] = 60u; /* PHR = 60 B (> 29 + 2) */
+    mock_peek_buf[1] = 0x09u;
+    mock_peek_buf[2] = 0xDCu;
+    for (uint8_t i = 3u; i < 40u; i++) {
+        mock_peek_buf[i] = (uint8_t)(0x40u + i);
+    }
+    mock_peek_len = 19u;
+    mock_peek_first_portion = 9u; /* Wrapped RX FIFO */
+
+    /* Stage 0 re-arms to 30 B (1 B PHR + 29 B MHR+AuxSec). */
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_ALMOST_FULL);
+    assert(cb_header_prefix_calls == 0);
+    assert(g_bcmatch_stage == 1u);
+    assert(g_bcmatch_fired == false);
+    assert(mock_set_rx_fifo_threshold_last == 30u);
+
+    /* Stage 1 fires at 30 B (wrapped): delivers all 29 B without truncation. */
+    mock_peek_len = 30u;
+    mock_peek_first_portion = 13u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_ALMOST_FULL);
+    assert(cb_header_prefix_calls == 1);
+    assert(g_bcmatch_fired == true);
+    assert(cb_header_prefix_last_phr == 60u);
+    assert(cb_header_prefix_last_len == 29u);
+    assert(cb_header_prefix_last[0] == 0x09u);
+    assert(cb_header_prefix_last[1] == 0xDCu);
+    assert(cb_header_prefix_last[28] == (uint8_t)(0x40u + 29u));
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_ABORTED);
+    assert(g_rx_in_progress == false);
+
+    /* 2. Thread-mode ambient RSSI refresh + zero-Flash-call rail_hal_get_rssi_dbm(). */
+    mock_get_rssi_calls = 0;
+    mock_rssi_qdbm = -300; /* -75 dBm */
+    /* rail_hal_get_rssi_dbm() must NEVER call RAIL_GetRssi(). */
+    assert(rail_hal_get_rssi_dbm() == -95);
+    assert(mock_get_rssi_calls == 0);
+
+    /* Gated off while g_rx_in_progress is true -> 0 RAIL_GetRssi() calls. */
+    g_rx_in_progress = true;
+    rail_hal_refresh_ambient_rssi();
+    assert(mock_get_rssi_calls == 0);
+    assert(rail_hal_get_rssi_dbm() == -95);
+    g_rx_in_progress = false;
+
+    /* Gated off while g_ack_tx_in_flight is true -> 0 RAIL_GetRssi() calls. */
+    g_ack_tx_in_flight = true;
+    rail_hal_refresh_ambient_rssi();
+    assert(mock_get_rssi_calls == 0);
+    g_ack_tx_in_flight = false;
+
+    /* Gated off while g_host_tx_in_flight is true -> 0 RAIL_GetRssi() calls. */
+    g_host_tx_in_flight = true;
+    rail_hal_refresh_ambient_rssi();
+    assert(mock_get_rssi_calls == 0);
+    g_host_tx_in_flight = false;
+
+    /* Idle refresh updates cache; subsequent rail_hal_get_rssi_dbm() reads cache with 0 calls. */
+    rail_hal_refresh_ambient_rssi();
+    assert(mock_get_rssi_calls == 1);
+    assert(rail_hal_get_rssi_dbm() == -75);
+    assert(mock_get_rssi_calls == 1);
+
+    /* Clamping check: out-of-range quarter-dBm clamps to [-128, 127]. */
+    mock_rssi_qdbm = -600; /* -150 dBm -> clamped to -128 */
+    rail_hal_refresh_ambient_rssi();
+    assert(rail_hal_get_rssi_dbm() == -128);
+    mock_rssi_qdbm = 600; /* +150 dBm -> clamped to 127 */
+    rail_hal_refresh_ambient_rssi();
+    assert(rail_hal_get_rssi_dbm() == 127);
+
+    /* 3. cal_due 64-bit check: no 35.79-min (2^31 us) 32-bit signed wraparound bug. */
+    reset_mocks();
+    assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
+    mock_time_us = 100000u;
+    uint64_t t0 = rail_hal_now_us();
+    g_cal_needed = true;
+    /* Set retry deadline 40 minutes (~2.4e9 us > 2^31 us = 2,147,483,648 us) in the future.
+     * Old signed 32-bit `(int32_t)(now - retry) >= 0` wrapped negative->positive and fired early! */
+    g_cal_retry_after_us = t0 + 2400000000ULL;
+    mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
+    mock_calibrate_calls = 0;
+    assert(rail_hal_poll_tx_complete_ex(true) == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_calibrate_calls == 0);
+    assert(g_cal_needed == true);
+
+    /* Advance 64-bit time by 40 minutes in two 20-minute steps (valid 32-bit monotonic deltas). */
+    mock_time_us += 1200000000u;
+    (void)rail_hal_now_us();
+    assert(rail_hal_poll_tx_complete_ex(true) == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_calibrate_calls == 0);
+
+    mock_time_us += 1200000000u;
+    assert(rail_hal_now_us() >= g_cal_retry_after_us);
+    assert(rail_hal_poll_tx_complete_ex(true) == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_calibrate_calls == 1);
+    assert(g_cal_needed == false);
+
+    /* Fast-path short-circuit when g_cal_needed == false: 0 RAIL_GetRadioState calls. */
+    int rstate_before = mock_get_radio_state_calls;
+    assert(rail_hal_poll_tx_complete_ex(true) == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_get_radio_state_calls == rstate_before);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_ak_r1_mp2_cal_due_64bit_bcmatch_29b_and_cached_ambient_rssi\n");
+}
+
 int main(void)
 {
     test_a_init_configures_pa_and_tx_power();
@@ -3536,6 +3662,7 @@ int main(void)
     test_ah_round3_tx_power_sentinel_abort_counter_deferred_fifo_and_cal_bailout();
     test_ai_round4_cal_preempt_rx_sync_fifo_reset_abort_and_ack_watchdog_stop();
     test_aj_rx_isr_drains_back_to_back_completed_packets_in_order();
-    printf("ALL 36 C99 REGRESSION TESTS PASSED\n");
+    test_ak_r1_mp2_cal_due_64bit_bcmatch_29b_and_cached_ambient_rssi();
+    printf("ALL 37 C99 REGRESSION TESTS PASSED\n");
     return 0;
 }

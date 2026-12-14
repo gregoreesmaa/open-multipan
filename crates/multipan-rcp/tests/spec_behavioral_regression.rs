@@ -18,6 +18,7 @@ use multipan_rcp::arbiter::{ChannelLoadEstimator, CHANNEL_LOAD_WINDOW_US};
 use multipan_rcp::{
     ArbiterDecision, HalError, MatchAddr, MultipanRcp, RadioHal, RxOutcome, SourceMatchTable,
     SrcMatchError, TxArbiter, TxPollOutcome, TxPriority, TxRequest, A_TURNAROUND_TIME_US,
+    CSL_DEFAULT_SAMPLE_WINDOW_US, SPINEL_STATUS_INVALID_ARGUMENT, SPINEL_STATUS_NOMEM,
     SPINEL_STATUS_OK,
 };
 
@@ -1591,5 +1592,1108 @@ fn channel_load_estimator_saturation_reaches_100_percent() {
         "sustained 100% CCA failure over 100 windows must saturate at 100% (cca_fail_q8={}, cca_fail_pct={})",
         est.cca_fail_q8(),
         est.cca_fail_pct()
+    );
+}
+
+// ===========================================================================
+// 6. Periodic CSL Enforcement Across 20+ Consecutive Periods
+// ===========================================================================
+
+fn spinel_cmd_large(
+    iid: Iid,
+    tid: u8,
+    cmd: SpinelCmd,
+    prop: Option<SpinelProp>,
+    payload: &[u8],
+) -> Vec<u8> {
+    let f = SpinelFrame {
+        header: SpinelHeader::new(iid, tid),
+        cmd,
+        prop,
+        payload,
+    };
+    let mut buf = vec![0u8; payload.len() + 64];
+    let n = encode_spinel_frame(&f, &mut buf).expect("encode_spinel_frame");
+    buf.truncate(n);
+    buf
+}
+
+fn decode_last_status(resp: Option<multipan_rcp::SpinelPacket>) -> u8 {
+    let pkt = resp.expect("expected Spinel LastStatus response");
+    let dec = decode_spinel_frame(pkt.as_bytes()).expect("decode_spinel_frame");
+    assert_eq!(
+        dec.prop,
+        Some(SpinelProp::LastStatus),
+        "expected LastStatus property, got {:?}",
+        dec.prop
+    );
+    assert!(
+        !dec.payload.is_empty(),
+        "LastStatus payload must not be empty"
+    );
+    dec.payload[0]
+}
+
+#[test]
+fn periodic_csl_enforcement_across_25_consecutive_periods_arbiter_and_rcp() {
+    // Part A: Direct TxArbiter::poll_next black-box check across 25 consecutive CSL periods
+    // for BOTH Zigbee (Normal) and Thread (Normal) TX.
+    let csl_period_units: u16 = 250; // 250 * 160 us = 40_000 us (40 ms)
+    let period_us: u64 = (csl_period_units as u64) * 160;
+    let window_us: u64 = CSL_DEFAULT_SAMPLE_WINDOW_US; // 2_000 us
+    let phase_ref_us: u64 = 100_000;
+
+    let mut arb: TxArbiter<32> = TxArbiter::new();
+    arb.set_periodic_csl(period_us as u32, phase_ref_us, window_us);
+
+    let zb_frame = build_unsecured_zigbee_frame(1, 0x1234, 0x2222, 0x0000);
+    let th_frame = [0x41u8; 40];
+
+    let mut arb_zb_dispatched = 0usize;
+    let mut arb_th_normal_dispatched = 0usize;
+
+    for k in 0..25u64 {
+        let sample_start = phase_ref_us + k * period_us;
+        let sample_end = sample_start + window_us;
+
+        // Probe timestamps right before and inside the k-th CSL RX window.
+        // Neither Zigbee nor thread_normal may EVER be dispatched overlapping [sample_start, sample_end).
+        for probe_us in [
+            sample_start - 1_500,
+            sample_start - 500,
+            sample_start,
+            sample_start + 500,
+            sample_start + window_us - 100,
+        ] {
+            // 1. Zigbee Normal TX
+            let mut zb_arb: TxArbiter<8> = TxArbiter::new();
+            zb_arb.set_periodic_csl(period_us as u32, phase_ref_us, window_us);
+            zb_arb
+                .enqueue(
+                    TxRequest::new(Iid::Zigbee, TxPriority::Normal, &zb_frame, None, 1).unwrap(),
+                )
+                .unwrap();
+            match zb_arb.poll_next(probe_us) {
+                ArbiterDecision::Transmit(req) => {
+                    let airtime = TxArbiter::<8>::airtime_us_for_frame(
+                        req.frame_bytes().len(),
+                        req.ack_requested(),
+                        req.is_2015_frame(),
+                    );
+                    let tx_end = probe_us + airtime;
+                    let overlaps = probe_us < sample_end && tx_end > sample_start;
+                    assert!(
+                        !overlaps,
+                        "period {k}: TxArbiter dispatched Zigbee TX [{probe_us}, {tx_end}) overlapping CSL window [{sample_start}, {sample_end})"
+                    );
+                }
+                ArbiterDecision::DeferredLocal { retry_after_us, .. } => {
+                    assert!(
+                        retry_after_us >= sample_end,
+                        "period {k}: Zigbee DeferredLocal retry_after_us={retry_after_us} must be >= sample_end={sample_end}"
+                    );
+                }
+                other => {
+                    panic!("period {k} probe={probe_us}: unexpected Zigbee decision {other:?}")
+                }
+            }
+
+            // 2. Thread Normal TX
+            let mut th_arb: TxArbiter<8> = TxArbiter::new();
+            th_arb.set_periodic_csl(period_us as u32, phase_ref_us, window_us);
+            th_arb
+                .enqueue(
+                    TxRequest::new(Iid::Thread, TxPriority::Normal, &th_frame, None, 2).unwrap(),
+                )
+                .unwrap();
+            match th_arb.poll_next(probe_us) {
+                ArbiterDecision::Transmit(req) => {
+                    let airtime = TxArbiter::<8>::airtime_us_for_frame(
+                        req.frame_bytes().len(),
+                        req.ack_requested(),
+                        req.is_2015_frame(),
+                    );
+                    let tx_end = probe_us + airtime;
+                    let overlaps = probe_us < sample_end && tx_end > sample_start;
+                    assert!(
+                        !overlaps,
+                        "period {k}: TxArbiter dispatched thread_normal TX [{probe_us}, {tx_end}) overlapping CSL window [{sample_start}, {sample_end})"
+                    );
+                }
+                ArbiterDecision::DeferredLocal { retry_after_us, .. } => {
+                    assert!(
+                        retry_after_us >= sample_end,
+                        "period {k}: thread_normal DeferredLocal retry_after_us={retry_after_us} must be >= sample_end={sample_end}"
+                    );
+                }
+                other => {
+                    panic!(
+                        "period {k} probe={probe_us}: unexpected thread_normal decision {other:?}"
+                    )
+                }
+            }
+        }
+
+        // Safe gap well after the k-th CSL window (15 ms after sample_end): both MUST dispatch.
+        let safe_us = sample_end + 15_000;
+        arb.enqueue(
+            TxRequest::new(
+                Iid::Zigbee,
+                TxPriority::Normal,
+                &zb_frame,
+                None,
+                ((k % 15) + 1) as u8,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        match arb.poll_next(safe_us) {
+            ArbiterDecision::Transmit(req) => {
+                assert_eq!(req.iid, Iid::Zigbee);
+                let airtime = TxArbiter::<32>::airtime_us_for_frame(
+                    req.frame_bytes().len(),
+                    req.ack_requested(),
+                    req.is_2015_frame(),
+                );
+                arb.mark_tx_started(req.iid, safe_us + airtime);
+                arb_zb_dispatched += 1;
+            }
+            other => panic!("period {k}: expected Zigbee TX in safe gap, got {other:?}"),
+        }
+
+        let safe_th_us = safe_us + 5_000;
+        arb.enqueue(
+            TxRequest::new(
+                Iid::Thread,
+                TxPriority::Normal,
+                &th_frame,
+                None,
+                ((k % 15) + 1) as u8,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        match arb.poll_next(safe_th_us) {
+            ArbiterDecision::Transmit(req) => {
+                assert_eq!(req.iid, Iid::Thread);
+                let airtime = TxArbiter::<32>::airtime_us_for_frame(
+                    req.frame_bytes().len(),
+                    req.ack_requested(),
+                    req.is_2015_frame(),
+                );
+                arb.mark_tx_started(req.iid, safe_th_us + airtime);
+                arb_th_normal_dispatched += 1;
+            }
+            other => panic!("period {k}: expected thread_normal TX in safe gap, got {other:?}"),
+        }
+    }
+    assert_eq!(arb_zb_dispatched, 25);
+    assert_eq!(arb_th_normal_dispatched, 25);
+
+    // Part B: End-to-end MultipanRcp via Spinel RcpEnableCsl + RcpUpdateCslSampleTime
+    // across 25 consecutive CSL periods (without ever calling RcpUpdateCslSampleTime again).
+    let coord_ext: u64 = 0xDEAD_BEEF_CAFE_0010;
+    let child_ext: u64 = 0x1122_3344_5566_77AA;
+    let mut rcp = MultipanRcp::new(MockRadioHal::new(phase_ref_us - 10_000));
+    rcp.set_stream_raw_ot_metadata(Iid::Thread, true);
+    rcp.set_stream_raw_ot_metadata(Iid::Zigbee, true);
+
+    for cmd in [
+        spinel_cmd(
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::PhyChan),
+            &[15],
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &0xB18Fu16.to_le_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154Saddr),
+            &0x0400u16.to_le_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            4,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154Laddr),
+            &coord_ext.to_be_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            5,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::RcpEnableCsl),
+            &make_enable_csl_payload(csl_period_units, 0x1234, child_ext),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            6,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::RcpUpdateCslSampleTime),
+            &(phase_ref_us as u32).to_le_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            7,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacRawStreamEnabled),
+            &[1],
+        ),
+        spinel_cmd(
+            Iid::Zigbee,
+            8,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &0x1234u16.to_le_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Zigbee,
+            9,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154Saddr),
+            &0x0000u16.to_le_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Zigbee,
+            10,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacRawStreamEnabled),
+            &[1],
+        ),
+    ] {
+        rcp.handle_spinel_frame(&cmd).unwrap();
+    }
+
+    let zb_meta = StreamRawTxMeta {
+        channel: 15,
+        max_csma_backoffs: 4,
+        max_frame_retries: 0,
+        csma_ca_enabled: true,
+        is_header_updated: false,
+        is_a_retransmit: false,
+        is_security_processed: true,
+        tx_delay_us: 0,
+        tx_delay_base_time_us: 0,
+    };
+    let mut zb_raw = [0u8; 200];
+    let zb_raw_len = encode_stream_raw_tx(&zb_frame, &zb_meta, &mut zb_raw).unwrap();
+
+    // Unscheduled Thread Data frame (normal priority in StreamRaw).
+    let th_data_frame = build_unsecured_zigbee_frame(2, 0xB18F, 0x1234, 0x0400);
+    let mut th_raw = [0u8; 200];
+    let th_raw_len = encode_stream_raw_tx(&th_data_frame, &zb_meta, &mut th_raw).unwrap();
+
+    let mut rcp_zb_sent = 0usize;
+    let mut rcp_th_sent = 0usize;
+
+    // Advance strictly monotonically across 50 consecutive CSL periods (25 Zigbee + 25 thread_normal).
+    for k in 0..50u64 {
+        let sample_start = phase_ref_us + k * period_us;
+        let sample_end = sample_start + window_us;
+        let tid = ((k % 14) + 1) as u8;
+        let is_zigbee = k % 2 == 0;
+        let (iid, raw_slice, label) = if is_zigbee {
+            (Iid::Zigbee, &zb_raw[..zb_raw_len], "Zigbee")
+        } else {
+            (Iid::Thread, &th_raw[..th_raw_len], "thread_normal")
+        };
+
+        // Enqueue TX right before the k-th CSL window; poll_tx MUST defer across the window!
+        rcp.hal_mut().now_us = sample_start - 800;
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                iid,
+                tid,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                raw_slice,
+            ))
+            .unwrap();
+        assert!(resp.is_none());
+
+        for probe_us in [sample_start - 800, sample_start, sample_start + 1_000] {
+            rcp.hal_mut().now_us = probe_us;
+            let out = rcp.poll_tx();
+            assert!(
+                matches!(out, TxPollOutcome::DeferredLocal { iid: got, .. } if got == iid),
+                "period {k} probe={probe_us}: MultipanRcp MUST defer {label} TX overlapping CSL window [{sample_start}, {sample_end}), got {out:?}"
+            );
+        }
+
+        // Advance past CSL window -> TX MUST now transmit cleanly.
+        rcp.hal_mut().now_us = sample_end + 1_000;
+        match rcp.poll_tx() {
+            TxPollOutcome::Transmitted { iid: got, .. } if got == iid => {
+                if is_zigbee {
+                    rcp_zb_sent += 1;
+                } else {
+                    rcp_th_sent += 1;
+                }
+            }
+            other => panic!("period {k}: expected {label} TX after CSL window, got {other:?}"),
+        }
+    }
+
+    assert_eq!(rcp_zb_sent, 25);
+    assert_eq!(rcp_th_sent, 25);
+}
+
+// ===========================================================================
+// 7. MacSrcMatchShortEntries & MacSrcMatchExtEntries Bulk SET
+// ===========================================================================
+
+fn build_short_data_req_from_child(
+    seq: u8,
+    pan_id: u16,
+    coord_short: u16,
+    child_short: u16,
+) -> Vec<u8> {
+    let fb = FrameBuilder {
+        fcf: FrameControl {
+            frame_type: FrameType::MacCommand,
+            security_enabled: false,
+            frame_pending: false,
+            ack_request: true,
+            pan_id_compression: true,
+            seq_num_suppression: false,
+            ie_present: false,
+            dst_addr_mode: AddrMode::Short,
+            frame_version: FrameVersion::Ieee2006,
+            src_addr_mode: AddrMode::Short,
+        },
+        seq_num: Some(seq),
+        dst_pan_id: Some(pan_id),
+        dst_addr: Addr::Short(coord_short),
+        src_pan_id: None,
+        src_addr: Addr::Short(child_short),
+        aux_security: None,
+        header_ies: &[],
+        payload: &[0x04], // IEEE 802.15.4 Data Request MAC command
+    };
+    let mut raw = [0u8; MAX_PSDU_LEN];
+    let len = build_frame(&fb, &mut raw).expect("build_frame");
+    raw[..len].to_vec()
+}
+
+fn probe_short_fp(
+    rcp: &mut MultipanRcp<MockRadioHal>,
+    pan_id: u16,
+    coord_short: u16,
+    child_short: u16,
+    seq: u8,
+) -> bool {
+    let frame = build_short_data_req_from_child(seq, pan_id, coord_short, child_short);
+    let start = rcp.hal().now_us + 5_000;
+    let end = start + 192 + (frame.len() as u64) * 32;
+    rcp.hal_mut().now_us = start;
+    rcp.on_header_prefix(&frame[..11], start, Some(frame.len()));
+    rcp.hal_mut().now_us = end;
+    match rcp.on_frame_received(&frame, end) {
+        RxOutcome::Received { ack_sent: true, .. } => {
+            let ack = &rcp.hal().tx_log.last().unwrap().frame;
+            parse_frame(ack).unwrap().prefix.fcf.frame_pending
+        }
+        other => panic!("expected Received with ack_sent=true, got {other:?}"),
+    }
+}
+
+fn probe_ext_fp(
+    rcp: &mut MultipanRcp<MockRadioHal>,
+    coord_ext: u64,
+    child_ext: u64,
+    key_id: u8,
+    seq: u8,
+) -> bool {
+    let frame = build_secured_2015_ext_frame(
+        true,
+        seq,
+        coord_ext,
+        child_ext,
+        key_id,
+        100 + seq as u32,
+        b"poll",
+    );
+    let start = rcp.hal().now_us + 5_000;
+    let end = start + 192 + (frame.len() as u64) * 32;
+    rcp.hal_mut().now_us = start;
+    rcp.on_header_prefix(&frame[..19], start, Some(frame.len()));
+    rcp.hal_mut().now_us = end;
+    match rcp.on_frame_received(&frame, end) {
+        RxOutcome::Received { ack_sent: true, .. } => {
+            let ack = &rcp.hal().tx_log.last().unwrap().frame;
+            parse_frame(ack).unwrap().prefix.fcf.frame_pending
+        }
+        other => panic!("expected Received with ack_sent=true, got {other:?}"),
+    }
+}
+
+#[test]
+fn mac_src_match_short_and_ext_bulk_set_alignment_and_overcapacity() {
+    let coord_ext: u64 = 0xDEAD_BEEF_CAFE_0020;
+    let coord_short: u16 = 0x0400;
+    let thread_pan: u16 = 0xB18F;
+    let zigbee_pan: u16 = 0x1234;
+    let key: [u8; 16] = [0x33; 16];
+
+    let mut rcp = MultipanRcp::new(MockRadioHal::new(100_000));
+    rcp.set_stream_raw_ot_metadata(Iid::Thread, true);
+    rcp.set_stream_raw_ot_metadata(Iid::Zigbee, true);
+
+    for cmd in [
+        spinel_cmd(
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::PhyChan),
+            &[15],
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &thread_pan.to_le_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154Saddr),
+            &coord_short.to_le_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            4,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154Laddr),
+            &coord_ext.to_be_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            5,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::RcpMacKey),
+            &make_rcp_mac_key_payload(1, None, &key, None),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            6,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::RcpMacFrameCounter),
+            &10u32.to_le_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            7,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchEnabled),
+            &[1],
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            8,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacRawStreamEnabled),
+            &[1],
+        ),
+        spinel_cmd(
+            Iid::Zigbee,
+            9,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &zigbee_pan.to_le_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Zigbee,
+            10,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154Saddr),
+            &0x0000u16.to_le_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Zigbee,
+            11,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchEnabled),
+            &[1],
+        ),
+        spinel_cmd(
+            Iid::Zigbee,
+            12,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacRawStreamEnabled),
+            &[1],
+        ),
+    ] {
+        rcp.handle_spinel_frame(&cmd).unwrap();
+    }
+
+    // 1. Bulk SET short entries [0x1001, 0x1002, 0x1003].
+    let mut short_v1 = Vec::new();
+    for s in [0x1001u16, 0x1002, 0x1003] {
+        short_v1.extend_from_slice(&s.to_le_bytes());
+    }
+    let resp = rcp
+        .handle_spinel_frame(&spinel_cmd_large(
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchShortEntries),
+            &short_v1,
+        ))
+        .unwrap();
+    assert_eq!(decode_last_status(resp), SPINEL_STATUS_OK);
+    assert!(probe_short_fp(&mut rcp, thread_pan, coord_short, 0x1001, 1));
+    assert!(probe_short_fp(&mut rcp, thread_pan, coord_short, 0x1002, 2));
+    assert!(probe_short_fp(&mut rcp, thread_pan, coord_short, 0x1003, 3));
+    assert!(!probe_short_fp(
+        &mut rcp,
+        thread_pan,
+        coord_short,
+        0x1099,
+        4
+    ));
+
+    // 2. Bulk SET ext entries [ext1, ext2, ext3] — must NOT disturb short entries.
+    let ext1 = 0x1122_3344_5566_0001u64;
+    let ext2 = 0x1122_3344_5566_0002u64;
+    let ext3 = 0x1122_3344_5566_0003u64;
+    let mut ext_v1 = Vec::new();
+    for e in [ext1, ext2, ext3] {
+        ext_v1.extend_from_slice(&e.to_be_bytes());
+    }
+    let resp = rcp
+        .handle_spinel_frame(&spinel_cmd_large(
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchExtEntries),
+            &ext_v1,
+        ))
+        .unwrap();
+    assert_eq!(decode_last_status(resp), SPINEL_STATUS_OK);
+    assert!(probe_ext_fp(&mut rcp, coord_ext, ext1, 1, 5));
+    assert!(probe_ext_fp(&mut rcp, coord_ext, ext2, 1, 6));
+    assert!(probe_ext_fp(&mut rcp, coord_ext, ext3, 1, 7));
+    assert!(probe_short_fp(&mut rcp, thread_pan, coord_short, 0x1001, 8));
+
+    // 3. Bulk REPLACE short entries with [0x2001, 0x2002] — old shorts gone, ext preserved.
+    let mut short_v2 = Vec::new();
+    for s in [0x2001u16, 0x2002] {
+        short_v2.extend_from_slice(&s.to_le_bytes());
+    }
+    let resp = rcp
+        .handle_spinel_frame(&spinel_cmd_large(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchShortEntries),
+            &short_v2,
+        ))
+        .unwrap();
+    assert_eq!(decode_last_status(resp), SPINEL_STATUS_OK);
+    assert!(!probe_short_fp(
+        &mut rcp,
+        thread_pan,
+        coord_short,
+        0x1001,
+        9
+    ));
+    assert!(!probe_short_fp(
+        &mut rcp,
+        thread_pan,
+        coord_short,
+        0x1002,
+        10
+    ));
+    assert!(probe_short_fp(
+        &mut rcp,
+        thread_pan,
+        coord_short,
+        0x2001,
+        11
+    ));
+    assert!(probe_short_fp(
+        &mut rcp,
+        thread_pan,
+        coord_short,
+        0x2002,
+        12
+    ));
+    assert!(probe_ext_fp(&mut rcp, coord_ext, ext1, 1, 13));
+
+    // 4. Bulk REPLACE ext entries with [ext4, ext5] — old exts gone, shorts preserved.
+    let ext4 = 0x1122_3344_5566_0004u64;
+    let ext5 = 0x1122_3344_5566_0005u64;
+    let mut ext_v2 = Vec::new();
+    for e in [ext4, ext5] {
+        ext_v2.extend_from_slice(&e.to_be_bytes());
+    }
+    let resp = rcp
+        .handle_spinel_frame(&spinel_cmd_large(
+            Iid::Thread,
+            4,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchExtEntries),
+            &ext_v2,
+        ))
+        .unwrap();
+    assert_eq!(decode_last_status(resp), SPINEL_STATUS_OK);
+    assert!(!probe_ext_fp(&mut rcp, coord_ext, ext1, 1, 14));
+    assert!(probe_ext_fp(&mut rcp, coord_ext, ext4, 1, 15));
+    assert!(probe_ext_fp(&mut rcp, coord_ext, ext5, 1, 16));
+    assert!(probe_short_fp(
+        &mut rcp,
+        thread_pan,
+        coord_short,
+        0x2001,
+        17
+    ));
+
+    // 5. Bad alignment MUST return SPINEL_STATUS_INVALID_ARGUMENT without corrupting tables.
+    for bad_short in [&[0xAAu8][..], &[0xAA, 0xBB, 0xCC][..]] {
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd_large(
+                Iid::Thread,
+                5,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacSrcMatchShortEntries),
+                bad_short,
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_last_status(resp),
+            SPINEL_STATUS_INVALID_ARGUMENT,
+            "unaligned short payload len={} must return INVALID_ARGUMENT",
+            bad_short.len()
+        );
+    }
+    for bad_ext in [&[0xAAu8][..], &[0u8; 7][..], &[0u8; 9][..]] {
+        let resp = rcp
+            .handle_spinel_frame(&spinel_cmd_large(
+                Iid::Thread,
+                6,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacSrcMatchExtEntries),
+                bad_ext,
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_last_status(resp),
+            SPINEL_STATUS_INVALID_ARGUMENT,
+            "unaligned ext payload len={} must return INVALID_ARGUMENT",
+            bad_ext.len()
+        );
+    }
+    // Existing entries still intact!
+    assert!(probe_short_fp(
+        &mut rcp,
+        thread_pan,
+        coord_short,
+        0x2001,
+        18
+    ));
+    assert!(probe_short_fp(
+        &mut rcp,
+        thread_pan,
+        coord_short,
+        0x2002,
+        19
+    ));
+    assert!(probe_ext_fp(&mut rcp, coord_ext, ext4, 1, 20));
+    assert!(probe_ext_fp(&mut rcp, coord_ext, ext5, 1, 21));
+
+    // 6. Direct over-capacity (>256 unique entries) MUST return SPINEL_STATUS_NOMEM
+    //    without losing existing entries.
+    let mut over_short = Vec::with_capacity(257 * 2);
+    for i in 0..257u16 {
+        over_short.extend_from_slice(&(0x5000 + i).to_le_bytes());
+    }
+    let resp = rcp
+        .handle_spinel_frame(&spinel_cmd_large(
+            Iid::Thread,
+            7,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchShortEntries),
+            &over_short,
+        ))
+        .unwrap();
+    assert_eq!(decode_last_status(resp), SPINEL_STATUS_NOMEM);
+    assert!(probe_short_fp(
+        &mut rcp,
+        thread_pan,
+        coord_short,
+        0x2001,
+        22
+    ));
+    assert!(probe_short_fp(
+        &mut rcp,
+        thread_pan,
+        coord_short,
+        0x2002,
+        23
+    ));
+    assert!(probe_ext_fp(&mut rcp, coord_ext, ext4, 1, 24));
+
+    let mut over_ext = Vec::with_capacity(257 * 8);
+    for i in 0..257u64 {
+        over_ext.extend_from_slice(&(0xAA00_0000_0000_0000 + i).to_be_bytes());
+    }
+    let resp = rcp
+        .handle_spinel_frame(&spinel_cmd_large(
+            Iid::Thread,
+            8,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchExtEntries),
+            &over_ext,
+        ))
+        .unwrap();
+    assert_eq!(decode_last_status(resp), SPINEL_STATUS_NOMEM);
+    assert!(probe_ext_fp(&mut rcp, coord_ext, ext4, 1, 25));
+    assert!(probe_ext_fp(&mut rcp, coord_ext, ext5, 1, 26));
+    assert!(probe_short_fp(
+        &mut rcp,
+        thread_pan,
+        coord_short,
+        0x2001,
+        27
+    ));
+
+    // 7. Mixed short+ext over-capacity on the SAME IID:
+    //    Install 120 ext entries on Thread (alongside existing 2 short entries [0x2001, 0x2002]).
+    //    Then attempt bulk SET of 150 unique short entries (120 + 150 = 270 > 256).
+    //    MUST return SPINEL_STATUS_NOMEM AND preserve existing short [0x2001, 0x2002] + all 120 ext!
+    let mut ext_120 = Vec::with_capacity(120 * 8);
+    for i in 0..120u64 {
+        ext_120.extend_from_slice(&(0xBB00_0000_0000_0000 + i).to_be_bytes());
+    }
+    let resp = rcp
+        .handle_spinel_frame(&spinel_cmd_large(
+            Iid::Thread,
+            9,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchExtEntries),
+            &ext_120,
+        ))
+        .unwrap();
+    assert_eq!(decode_last_status(resp), SPINEL_STATUS_OK);
+
+    let mut short_150 = Vec::with_capacity(150 * 2);
+    for i in 0..150u16 {
+        short_150.extend_from_slice(&(0x6000 + i).to_le_bytes());
+    }
+    let resp = rcp
+        .handle_spinel_frame(&spinel_cmd_large(
+            Iid::Thread,
+            10,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchShortEntries),
+            &short_150,
+        ))
+        .unwrap();
+    assert_eq!(
+        decode_last_status(resp),
+        SPINEL_STATUS_NOMEM,
+        "120 ext + 150 short (>256) must return NOMEM"
+    );
+    assert!(
+        probe_short_fp(&mut rcp, thread_pan, coord_short, 0x2001, 28),
+        "existing short 0x2001 must NOT be lost after failed over-capacity bulk SET"
+    );
+    assert!(
+        probe_short_fp(&mut rcp, thread_pan, coord_short, 0x2002, 29),
+        "existing short 0x2002 must NOT be lost after failed over-capacity bulk SET"
+    );
+    assert!(
+        probe_ext_fp(&mut rcp, coord_ext, 0xBB00_0000_0000_0000, 1, 30),
+        "existing ext entry must NOT be lost after failed over-capacity short bulk SET"
+    );
+
+    // 8. Reverse mixed over-capacity: install 120 short entries on Thread, keep 2 ext entries,
+    //    then attempt bulk SET of 150 unique ext entries (120 + 150 = 270 > 256).
+    let resp = rcp
+        .handle_spinel_frame(&spinel_cmd_large(
+            Iid::Thread,
+            11,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchExtEntries),
+            &ext_v2,
+        ))
+        .unwrap();
+    assert_eq!(decode_last_status(resp), SPINEL_STATUS_OK);
+    let mut short_120 = Vec::with_capacity(120 * 2);
+    for i in 0..120u16 {
+        short_120.extend_from_slice(&(0x7000 + i).to_le_bytes());
+    }
+    let resp = rcp
+        .handle_spinel_frame(&spinel_cmd_large(
+            Iid::Thread,
+            12,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchShortEntries),
+            &short_120,
+        ))
+        .unwrap();
+    assert_eq!(decode_last_status(resp), SPINEL_STATUS_OK);
+
+    let mut ext_150 = Vec::with_capacity(150 * 8);
+    for i in 0..150u64 {
+        ext_150.extend_from_slice(&(0xCC00_0000_0000_0000 + i).to_be_bytes());
+    }
+    let resp = rcp
+        .handle_spinel_frame(&spinel_cmd_large(
+            Iid::Thread,
+            13,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchExtEntries),
+            &ext_150,
+        ))
+        .unwrap();
+    assert_eq!(
+        decode_last_status(resp),
+        SPINEL_STATUS_NOMEM,
+        "120 short + 150 ext (>256) must return NOMEM"
+    );
+    assert!(
+        probe_ext_fp(&mut rcp, coord_ext, ext4, 1, 31),
+        "existing ext4 must NOT be lost after failed over-capacity ext bulk SET"
+    );
+    assert!(
+        probe_ext_fp(&mut rcp, coord_ext, ext5, 1, 32),
+        "existing ext5 must NOT be lost after failed over-capacity ext bulk SET"
+    );
+}
+
+// ===========================================================================
+// 8. MacSrcMatchEnabled BCMATCH-to-EOF Race
+// ===========================================================================
+
+#[test]
+fn mac_src_match_enabled_bcmatch_to_eof_race_clears_stale_frame_pending() {
+    let coord_ext: u64 = 0xDEAD_BEEF_CAFE_0030;
+    let coord_short: u16 = 0x0400;
+    let child_short: u16 = 0x3333;
+    let child_ext: u64 = 0x1122_3344_5566_3333;
+    let pan_id: u16 = 0xB18F;
+    let key: [u8; 16] = [0x55; 16];
+
+    let mut rcp = MultipanRcp::new(MockRadioHal::new(100_000));
+    rcp.set_stream_raw_ot_metadata(Iid::Thread, true);
+
+    for cmd in [
+        spinel_cmd(
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::PhyChan),
+            &[15],
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154PanId),
+            &pan_id.to_le_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154Saddr),
+            &coord_short.to_le_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            4,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::Mac154Laddr),
+            &coord_ext.to_be_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            5,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::RcpMacKey),
+            &make_rcp_mac_key_payload(1, None, &key, None),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            6,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::RcpMacFrameCounter),
+            &10u32.to_le_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            7,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchEnabled),
+            &[1],
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            8,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchShortEntries),
+            &child_short.to_le_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            9,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSrcMatchExtEntries),
+            &child_ext.to_be_bytes(),
+        ),
+        spinel_cmd(
+            Iid::Thread,
+            10,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacRawStreamEnabled),
+            &[1],
+        ),
+    ] {
+        rcp.handle_spinel_frame(&cmd).unwrap();
+    }
+
+    // Case A: IEEE 802.15.4-2006 Data frame Imm-Ack race (matching short child).
+    // 1. BCMATCH with src_match_enabled = true -> matching child plans FP=1.
+    let imm_frame = build_unsecured_zigbee_frame(0x41, pan_id, coord_short, child_short);
+    let rx_start = 110_000u64;
+    let rx_end = rx_start + 192 + (imm_frame.len() as u64) * 32;
+    rcp.hal_mut().now_us = rx_start;
+    let plan = rcp
+        .on_header_prefix(&imm_frame[..11], rx_start, Some(imm_frame.len()))
+        .expect("BCMATCH must plan Imm-Ack");
+    assert!(
+        plan.frame_pending,
+        "BCMATCH with src_match_enabled=true and matching child must plan FP=1"
+    );
+
+    // 2. Host toggles MacSrcMatchEnabled = false BEFORE EOF!
+    //    (For 2006 Data frames, disabled src_match must yield FP=0, never stale FP=1.)
+    rcp.handle_spinel_frame(&spinel_cmd(
+        Iid::Thread,
+        11,
+        SpinelCmd::PropValueSet,
+        Some(SpinelProp::MacSrcMatchEnabled),
+        &[0],
+    ))
+    .unwrap();
+
+    // 3. EOF arrives -> emitted Imm-Ack MUST have frame_pending == false (no stale FP=1!).
+    rcp.hal_mut().now_us = rx_end;
+    match rcp.on_frame_received(&imm_frame, rx_end) {
+        RxOutcome::Received {
+            iid,
+            ack_sent: true,
+            ack_was_enh: false,
+            ..
+        } => {
+            assert_eq!(iid, Iid::Thread);
+        }
+        other => panic!("Imm-Ack race: unexpected RxOutcome {other:?}"),
+    }
+    let imm_ack = &rcp.hal().tx_log.last().unwrap().frame;
+    let parsed_imm = parse_frame(imm_ack).expect("parse Imm-Ack");
+    assert!(
+        !parsed_imm.prefix.fcf.frame_pending,
+        "Imm-Ack MUST have frame_pending == false after MacSrcMatchEnabled toggled false before EOF"
+    );
+
+    // Case B: IEEE 802.15.4-2015 secured Enh-Ack race (unmatched ext child, false -> true).
+    // Currently MacSrcMatchEnabled = false -> BCMATCH conservatively plans FP=1.
+    let unmatched_ext: u64 = 0x1122_3344_5566_9999;
+    let enh_frame =
+        build_secured_2015_ext_frame(true, 0x42, coord_ext, unmatched_ext, 1, 55, b"enh-race");
+    let rx_start_b = rx_end + 10_000;
+    let rx_end_b = rx_start_b + 192 + (enh_frame.len() as u64) * 32;
+    rcp.hal_mut().now_us = rx_start_b;
+    let plan_b = rcp
+        .on_header_prefix(&enh_frame[..19], rx_start_b, Some(enh_frame.len()))
+        .expect("BCMATCH must plan Enh-Ack");
+    assert!(plan_b.is_enh_ack);
+    assert!(
+        plan_b.frame_pending,
+        "BCMATCH with src_match_enabled=false on 2015 frame must conservatively plan FP=1"
+    );
+
+    // Host enables MacSrcMatchEnabled = true BEFORE EOF (child is NOT in table -> FP must become 0!).
+    rcp.handle_spinel_frame(&spinel_cmd(
+        Iid::Thread,
+        12,
+        SpinelCmd::PropValueSet,
+        Some(SpinelProp::MacSrcMatchEnabled),
+        &[1],
+    ))
+    .unwrap();
+
+    // EOF arrives -> emitted Enh-Ack MUST have frame_pending == false (no stale FP=1!).
+    rcp.hal_mut().now_us = rx_end_b;
+    match rcp.on_frame_received(&enh_frame, rx_end_b) {
+        RxOutcome::Received {
+            iid,
+            ack_sent: true,
+            ack_was_enh: true,
+            ..
+        } => {
+            assert_eq!(iid, Iid::Thread);
+        }
+        other => panic!("Enh-Ack race (false->true): unexpected RxOutcome {other:?}"),
+    }
+    let enh_ack = &rcp.hal().tx_log.last().unwrap().frame;
+    let parsed_enh = parse_frame(enh_ack).expect("parse Enh-Ack");
+    assert!(
+        !parsed_enh.prefix.fcf.frame_pending,
+        "Enh-Ack MUST have frame_pending == false after MacSrcMatchEnabled toggled true before EOF for unmatched child"
+    );
+
+    // Case C: IEEE 802.15.4-2015 secured Enh-Ack race (unmatched ext child, true -> false).
+    // Currently MacSrcMatchEnabled = true -> BCMATCH plans FP=0 for unmatched child.
+    let enh_frame_c =
+        build_secured_2015_ext_frame(true, 0x43, coord_ext, unmatched_ext, 1, 56, b"enh-race-c");
+    let rx_start_c = rx_end_b + 10_000;
+    let rx_end_c = rx_start_c + 192 + (enh_frame_c.len() as u64) * 32;
+    rcp.hal_mut().now_us = rx_start_c;
+    let plan_c = rcp
+        .on_header_prefix(&enh_frame_c[..19], rx_start_c, Some(enh_frame_c.len()))
+        .expect("BCMATCH must plan Enh-Ack");
+    assert!(!plan_c.frame_pending);
+
+    // Host disables MacSrcMatchEnabled = false BEFORE EOF (per OT spec, 2015 FP must become 1!).
+    rcp.handle_spinel_frame(&spinel_cmd(
+        Iid::Thread,
+        13,
+        SpinelCmd::PropValueSet,
+        Some(SpinelProp::MacSrcMatchEnabled),
+        &[0],
+    ))
+    .unwrap();
+
+    rcp.hal_mut().now_us = rx_end_c;
+    match rcp.on_frame_received(&enh_frame_c, rx_end_c) {
+        RxOutcome::Received {
+            iid,
+            ack_sent: true,
+            ack_was_enh: true,
+            ..
+        } => {
+            assert_eq!(iid, Iid::Thread);
+        }
+        other => panic!("Enh-Ack race (true->false): unexpected RxOutcome {other:?}"),
+    }
+    let enh_ack_c = &rcp.hal().tx_log.last().unwrap().frame;
+    let parsed_enh_c = parse_frame(enh_ack_c).expect("parse Enh-Ack");
+    assert!(
+        parsed_enh_c.prefix.fcf.frame_pending,
+        "Enh-Ack MUST have frame_pending == true after MacSrcMatchEnabled toggled false before EOF"
     );
 }

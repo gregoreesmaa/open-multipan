@@ -101,7 +101,7 @@ static RAIL_HAL_RAMFUNC int8_t rail_hal_clamp_tx_power_dbm(uint8_t channel, int8
     }
     return dbm;
 }
-static int8_t g_last_valid_rssi_dbm = -95;
+static volatile int8_t g_last_valid_rssi_dbm = -95;
 static volatile rail_hal_tx_poll_t g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
 static volatile bool g_ack_tx_in_flight = false;
 static volatile bool g_host_tx_in_flight = false;
@@ -397,7 +397,8 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
      *    (handling RX FIFO wrap across firstPortionData + lastPortionData).
      *    2-stage dynamic BCMATCH: stage 0 fires at 18 B (+1 PHR = 19 B) for
      *    short-addr Thread SED Data Polls; if Extended Dst/Src (mode == 3) needs
-     *    up to 27 B and the frame is long enough, re-arm threshold once (stage 1). */
+     *    up to 37 B (e.g., 29 B for ExtDst+ExtSrc+DstPAN+SrcPAN+6 B Mode-1 AuxSec)
+     *    and the frame is long enough, re-arm threshold once (stage 1). */
     if ((events & RAIL_EVENT_RX_FIFO_ALMOST_FULL) != 0u) {
         (void)RAIL_SetRxFifoThreshold(handle, RAIL_FIFO_THRESHOLD_DISABLED);
         if (!g_bcmatch_fired) {
@@ -405,7 +406,7 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
             if (RAIL_GetRxIncomingPacketInfo(handle, &in_info) == RAIL_STATUS_NO_ERROR
                 && in_info.packetBytes >= 4u
                 && in_info.firstPortionData != NULL) {
-                uint16_t max_copy = 28u; /* 1 B PHR + up to 27 B MHR/AuxSec */
+                uint16_t max_copy = 38u; /* 1 B PHR + up to 37 B MHR/AuxSec */
                 uint16_t copy_len = (in_info.packetBytes > max_copy)
                     ? max_copy
                     : in_info.packetBytes;
@@ -455,8 +456,8 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
                                 /* SecCtrl (1) + FrameCounter (4) + KeyIndex (1) */
                                 needed = (uint16_t)(needed + 6u);
                             }
-                            if (needed > 27u) {
-                                needed = 27u;
+                            if (needed > 37u) {
+                                needed = 37u;
                             }
                             if (needed > RAIL_HAL_BCMATCH_THRESHOLD_BYTES
                                 && phr_psdu_len > (uint8_t)(needed + 2u)
@@ -909,15 +910,18 @@ void rail_hal_set_cca_threshold(int8_t dbm)
     g_cca_threshold_dbm = dbm;
 }
 
-int8_t rail_hal_get_rssi_dbm(void)
+void rail_hal_refresh_ambient_rssi(void)
 {
 #ifdef EFR32MG24_GSDK_PRESENT
-    if (g_rail_handle == NULL) {
-        return g_last_valid_rssi_dbm;
+    if (g_rail_handle == NULL
+        || g_rx_in_progress
+        || g_ack_tx_in_flight
+        || g_host_tx_in_flight) {
+        return;
     }
     int16_t rssi_qdbm = RAIL_GetRssi(g_rail_handle, false);
     if (rssi_qdbm == RAIL_RSSI_INVALID) {
-        return g_last_valid_rssi_dbm;
+        return;
     }
     int16_t dbm = rssi_qdbm / 4;
     if (dbm < -128) {
@@ -926,10 +930,12 @@ int8_t rail_hal_get_rssi_dbm(void)
         dbm = 127;
     }
     g_last_valid_rssi_dbm = (int8_t)dbm;
-    return g_last_valid_rssi_dbm;
-#else
-    return g_last_valid_rssi_dbm;
 #endif
+}
+
+RAIL_HAL_RAMFUNC int8_t rail_hal_get_rssi_dbm(void)
+{
+    return g_last_valid_rssi_dbm;
 }
 
 void rail_hal_abort_tx(void)
@@ -1384,9 +1390,7 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
     bool cal_due = allow_cal
         && g_cal_needed
         && !g_rx_in_progress
-        && !g_bcmatch_fired
-        && (g_cal_retry_after_us == 0ULL
-            || (int32_t)(RAIL_GetTime() - (uint32_t)g_cal_retry_after_us) >= 0);
+        && !g_bcmatch_fired;
     if (g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT
         && !cal_due
         && !g_ack_tx_in_flight

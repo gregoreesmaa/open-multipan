@@ -629,6 +629,27 @@ impl<const N: usize> ByteRing<N> {
         true
     }
 
+    /// Returns a contiguous readable slice starting at `self.head` without
+    /// advancing `self.head` or decrementing `self.len`, so `free_space()`
+    /// continues to protect in-flight DMA bytes from being overwritten.
+    #[inline]
+    fn peek_contiguous(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        let contig = (N - self.head).min(self.len);
+        &self.buf[self.head..self.head + contig]
+    }
+
+    /// Advances `self.head` by `n` (clamped to `self.len`) after a zero-copy
+    /// DMA transfer of a previously peeked slice has completed.
+    #[inline]
+    fn consume(&mut self, n: usize) {
+        let count = n.min(self.len);
+        self.head = (self.head + count) % N;
+        self.len -= count;
+    }
+
     /// Drains up to `out.len()` bytes into `out`, returning the number of bytes copied.
     fn pop_slice(&mut self, out: &mut [u8]) -> usize {
         let count = self.len.min(out.len());
@@ -719,11 +740,105 @@ impl RxSpinelRing {
     }
 }
 
+/// Thread-mode-only cached software `Aes128` key schedule (1 slot per IID:
+/// slot 0 = `Iid::Thread`, slot 1 = `Iid::Zigbee`).
+///
+/// Eliminates 10-round AES key expansion on 99.99% of secured host TX frames
+/// while keeping 0 us ISR blackout and scrubbing key material with volatile
+/// writes on key rotation, clear, and drop.
+struct CachedSwAes {
+    key: [u8; 16],
+    cipher: Aes128,
+}
+
+impl CachedSwAes {
+    #[inline]
+    fn new(key: &[u8; 16]) -> Self {
+        Self {
+            key: *key,
+            cipher: Aes128::new(key),
+        }
+    }
+
+    #[inline]
+    fn matches_key(&self, key: &[u8; 16]) -> bool {
+        let mut diff = 0u8;
+        for i in 0..16 {
+            diff |= self.key[i] ^ key[i];
+        }
+        diff == 0
+    }
+}
+
+impl Drop for CachedSwAes {
+    fn drop(&mut self) {
+        for byte in &mut self.key {
+            // SAFETY: `byte` is a valid, aligned mutable reference to owned memory.
+            unsafe { ptr::write_volatile(byte, 0) };
+        }
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+struct SwAesKeyCache {
+    slots: [Option<CachedSwAes>; 2],
+    #[cfg(test)]
+    expansions: usize,
+}
+
+impl SwAesKeyCache {
+    const fn new() -> Self {
+        Self {
+            slots: [None, None],
+            #[cfg(test)]
+            expansions: 0,
+        }
+    }
+
+    #[inline]
+    fn slot_index(iid: Iid) -> usize {
+        match iid {
+            Iid::Thread => 0,
+            _ => 1,
+        }
+    }
+
+    /// Drops and zeroizes all cached keys and expanded round-key schedules.
+    fn clear(&mut self) {
+        self.slots[0] = None;
+        self.slots[1] = None;
+        #[cfg(test)]
+        {
+            self.expansions = 0;
+        }
+    }
+
+    /// Returns the cached `Aes128` for `(iid, key)`, expanding (and zeroizing
+    /// any previous key) only on cache miss or key rotation.
+    fn get_or_expand(&mut self, iid: Iid, key: &[u8; 16]) -> &Aes128 {
+        let idx = Self::slot_index(iid);
+        let hit = self.slots[idx]
+            .as_ref()
+            .is_some_and(|entry| entry.matches_key(key));
+        if !hit {
+            // Drop old entry first so previous key material is zeroized immediately.
+            self.slots[idx] = None;
+            self.slots[idx] = Some(CachedSwAes::new(key));
+            #[cfg(test)]
+            {
+                self.expansions += 1;
+            }
+        }
+        &self.slots[idx].as_ref().unwrap().cipher
+    }
+}
+
 static RCP_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static RCP_STATE: SyncCell<MaybeUninit<MultipanRcp<Efr32RailHal, Efr32CryptoAccAes>>> =
     SyncCell::new(MaybeUninit::uninit());
 static HDLC_RX_DECODER: SyncCell<MaybeUninit<HdlcDecoder<512>>> =
     SyncCell::new(MaybeUninit::uninit());
+static SW_AES_CACHE: SyncCell<SwAesKeyCache> = SyncCell::new(SwAesKeyCache::new());
 static UART_TX_RING: SyncCell<ByteRing<UART_TX_RING_CAP>> = SyncCell::new(ByteRing::new());
 static RX_SPINEL_RING: RxSpinelRing = RxSpinelRing::new();
 static UART_TX_NON_EMPTY: AtomicBool = AtomicBool::new(false);
@@ -845,6 +960,7 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
         // SAFETY: Exclusive access is guaranteed by the PRIMASK critical section.
         unsafe {
             (*HDLC_RX_DECODER.get()).write(HdlcDecoder::new());
+            (*SW_AES_CACHE.get()).clear();
             (*UART_TX_RING.get()).clear();
             RX_SPINEL_RING.clear();
             UART_TX_NON_EMPTY.store(false, Ordering::Release);
@@ -961,10 +1077,26 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
             let resp = match dispatch {
                 Some(SpinelDispatchOutcome::Immediate(resp)) => resp,
                 Some(SpinelDispatchOutcome::NeedsTxSecurity(mut prepared)) => {
-                    // Run software AES-128 CCM* with Cortex-M33 IRQs ENABLED so hardware
+                    // Run software AES-128 CCM* with Cortex-M33 IRQs ENABLED using the
+                    // thread-mode cached key schedule (1 slot per IID) so hardware
                     // RADIOAES (`sli_ccm_zigbee`) remains 100% exclusively owned by the
-                    // 192 us Enh-Ack ISR (zero thread-vs-ISR RADIOAES reentrancy).
-                    let enc_ok = prepared.encrypt_and_finalize_fcs::<Aes128>(Efr32RailHal::HW_FCS);
+                    // 192 us Enh-Ack ISR and 10-round key expansion is skipped on 99.99%
+                    // of secured host TX frames.
+                    let (iid, _) = prepared.iid_tid();
+                    let enc_ok = if let Some(mut key) = prepared.security_key().copied() {
+                        // SAFETY: `SW_AES_CACHE` is accessed exclusively from thread mode
+                        // (`open_multipan_rcp_feed_uart_bytes` and init).
+                        let cache = unsafe { &mut *SW_AES_CACHE.get() };
+                        let cipher = cache.get_or_expand(iid, &key);
+                        for byte in &mut key {
+                            // SAFETY: `byte` is a valid mutable reference to local stack memory.
+                            unsafe { ptr::write_volatile(byte, 0) };
+                        }
+                        compiler_fence(Ordering::SeqCst);
+                        prepared.encrypt_and_finalize_fcs_with_cipher(cipher, Efr32RailHal::HW_FCS)
+                    } else {
+                        prepared.encrypt_and_finalize_fcs::<Aes128>(Efr32RailHal::HW_FCS)
+                    };
                     with_critical_section(|| {
                         if !RCP_INITIALIZED.load(Ordering::Acquire) {
                             return None;
@@ -1036,6 +1168,66 @@ pub extern "C" fn open_multipan_rcp_poll_uart_tx(out: *mut u8, max_len: usize) -
         TX_POLL_THROTTLED.store(false, Ordering::Release);
     }
     written
+}
+
+/// Zero-copy peek of the next contiguous readable slice in `UART_TX_RING` for
+/// EUSART0 M2P LDMA without advancing `head`, so `free_space()` continues to
+/// protect in-flight DMA bytes until `open_multipan_rcp_consume_uart_tx_chunk`.
+///
+/// Returns `true` and writes `*ptr_out` / `*len_out` when at least 1 byte is
+/// available; returns `false` (writing null / 0) when empty or uninitialized.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn open_multipan_rcp_peek_uart_tx_chunk(
+    ptr_out: *mut *const u8,
+    len_out: *mut usize,
+) -> bool {
+    if ptr_out.is_null() || len_out.is_null() {
+        return false;
+    }
+    if !RCP_INITIALIZED.load(Ordering::Acquire) || !UART_TX_NON_EMPTY.load(Ordering::Acquire) {
+        // SAFETY: Non-null output pointers verified above.
+        unsafe {
+            *ptr_out = ptr::null();
+            *len_out = 0;
+        }
+        return false;
+    }
+    let (ptr, len) = with_critical_section(|| {
+        // SAFETY: BASEPRI critical section serializes access to `UART_TX_RING`.
+        let tx_ring = unsafe { &*UART_TX_RING.get() };
+        let chunk = tx_ring.peek_contiguous();
+        if chunk.is_empty() {
+            UART_TX_NON_EMPTY.store(false, Ordering::Release);
+            (ptr::null(), 0)
+        } else {
+            (chunk.as_ptr(), chunk.len())
+        }
+    });
+    // SAFETY: Non-null output pointers verified above.
+    unsafe {
+        *ptr_out = ptr;
+        *len_out = len;
+    }
+    len > 0
+}
+
+/// Consumes `n` bytes from the head of `UART_TX_RING` after a zero-copy
+/// EUSART0 M2P LDMA transfer of a previously peeked slice has completed.
+/// Clears `TX_POLL_THROTTLED` so `open_multipan_rcp_tick` resumes immediately
+/// if it was throttled on UART backpressure.
+#[no_mangle]
+pub extern "C" fn open_multipan_rcp_consume_uart_tx_chunk(n: usize) {
+    if n == 0 || !RCP_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    with_critical_section(|| {
+        // SAFETY: BASEPRI critical section serializes access to `UART_TX_RING`.
+        let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+        tx_ring.consume(n);
+        UART_TX_NON_EMPTY.store(tx_ring.len > 0, Ordering::Release);
+    });
+    TX_POLL_THROTTLED.store(false, Ordering::Release);
 }
 
 /// Advances the TX arbiter and polls asynchronous RAIL TX completion, pushing
@@ -1247,14 +1439,19 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
     }
     // SAFETY: Caller (RAIL shim ISR) guarantees `psdu` is valid for `psdu_len` bytes.
     let bytes = unsafe { slice::from_raw_parts(psdu, psdu_len) };
-    let outcome = with_critical_section(|| {
+    with_critical_section(|| {
         if !RCP_INITIALIZED.load(Ordering::Acquire) {
-            return None;
+            return;
         }
-        // SAFETY: `RCP_INITIALIZED` is true and nested-safe PRIMASK critical section
+        // SAFETY: `RCP_INITIALIZED` is true and nested-safe BASEPRI critical section
         // serializes access to `RCP_STATE` across multi-priority RAIL IRQs and thread mode.
         let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
-        let outcome = rcp.on_frame_received_with_rssi(bytes, rx_end_us, rssi_dbm, lqi);
+        // Zero-copy sink pushes each completed RX `SpinelPacket` directly into the
+        // lock-free SPSC `RX_SPINEL_RING`, eliminating the ~424 B `RxOutcome` stack
+        // return and ~800 B memcpy per RX EOF ISR.
+        let _ = rcp.on_frame_received_with_sink(bytes, rx_end_us, rssi_dbm, lqi, |pkt| {
+            let _ = RX_SPINEL_RING.push(pkt);
+        });
         let now_ack_wait = rcp.has_pending_ack_wait();
         let had_ack_wait = HAS_PENDING_ACK_WAIT.swap(now_ack_wait, Ordering::AcqRel);
         if had_ack_wait && !now_ack_wait {
@@ -1269,16 +1466,7 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
             TX_POLL_THROTTLED.store(false, Ordering::Release);
         }
         rcp.hal_mut().on_rx_frame_end();
-        Some(outcome)
     });
-    // Push completed RX `SpinelPacket`s into the lock-free SPSC ring so HDLC-Lite
-    // FCS-16 + escaping runs in thread-mode `open_multipan_rcp_tick()`, keeping
-    // the RAIL ISR fast and saving ~800 B of ISR stack.
-    if let Some(outcome) = outcome {
-        for pkt in outcome.iter_packets() {
-            let _ = RX_SPINEL_RING.push(pkt);
-        }
-    }
 }
 
 /// RAIL ISR callback for aborted/corrupted RX frames.
@@ -1289,6 +1477,7 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
 /// `rail_hal_init`. Access to `RCP_STATE` is serialized via `with_critical_section`
 /// (nested-safe BASEPRI) across multi-priority RAIL IRQs and thread mode.
 #[no_mangle]
+#[cfg_attr(target_arch = "arm", link_section = "text_application_ram")]
 pub unsafe extern "C" fn open_multipan_on_rx_abort(_ctx: *mut c_void) {
     RX_IN_PROGRESS.store(false, Ordering::Release);
     TX_POLL_THROTTLED.store(false, Ordering::Release);
@@ -2921,5 +3110,308 @@ mod preemption_watermark_tests {
         MOCK_NOW_US.fetch_add(2_500, Ordering::AcqRel);
         open_multipan_rcp_tick();
         assert_eq!(HOST_TX_LAUNCHED.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn r2_peek_consume_wraparound_and_free_space_protection() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_mock_state();
+
+        // Part 1: Direct ByteRing<16> wraparound + free_space protection while peeked.
+        let mut ring: ByteRing<16> = ByteRing::new();
+        assert!(ring.peek_contiguous().is_empty());
+        assert!(ring.push_raw_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+        assert_eq!(ring.free_space(), 6);
+
+        // Peeking does NOT advance head or free space, protecting in-flight DMA bytes.
+        assert_eq!(ring.peek_contiguous(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(ring.free_space(), 6);
+        assert!(ring.push_raw_slice(&[11, 12, 13, 14, 15, 16]));
+        assert_eq!(ring.free_space(), 0);
+        assert!(!ring.push_raw_slice(&[99]));
+
+        // Consume first 8 bytes (simulating DMA completion) -> head = 8, len = 8.
+        ring.consume(8);
+        assert_eq!(ring.free_space(), 8);
+        assert_eq!(ring.peek_contiguous(), &[9, 10, 11, 12, 13, 14, 15, 16]);
+
+        // Push 6 bytes wrapping into indices 0..6 -> free_space = 2.
+        assert!(ring.push_raw_slice(&[17, 18, 19, 20, 21, 22]));
+        assert_eq!(ring.free_space(), 2);
+        // Contiguous peek stops at buffer end [8..16] (never crosses wrap boundary).
+        assert_eq!(ring.peek_contiguous(), &[9, 10, 11, 12, 13, 14, 15, 16]);
+        // In-flight bytes remain protected: 3-byte push must fail.
+        assert!(!ring.push_raw_slice(&[100, 101, 102]));
+
+        // Consume tail segment -> head wraps to 0; next peek returns wrapped prefix [0..6].
+        ring.consume(8);
+        assert_eq!(ring.free_space(), 10);
+        assert_eq!(ring.peek_contiguous(), &[17, 18, 19, 20, 21, 22]);
+
+        // Consume remaining bytes (even over-consume clamps safely to len).
+        ring.consume(99);
+        assert_eq!(ring.free_space(), 16);
+        assert!(ring.peek_contiguous().is_empty());
+
+        // Part 2: C ABI peek/consume wraparound on global UART_TX_RING + throttle wake.
+        open_multipan_rcp_init();
+        // Null pointer guards.
+        let mut p: *const u8 = ptr::null();
+        let mut l: usize = 123;
+        assert!(!open_multipan_rcp_peek_uart_tx_chunk(
+            ptr::null_mut(),
+            &mut l
+        ));
+        assert!(!open_multipan_rcp_peek_uart_tx_chunk(
+            &mut p,
+            ptr::null_mut()
+        ));
+
+        // Drain initial reset notifications via peek/consume.
+        while open_multipan_rcp_peek_uart_tx_chunk(&mut p, &mut l) {
+            assert!(!p.is_null() && l > 0);
+            open_multipan_rcp_consume_uart_tx_chunk(l);
+        }
+        assert!(!UART_TX_NON_EMPTY.load(Ordering::Acquire));
+        assert!(p.is_null() && l == 0);
+
+        // Advance head near end of 8192 B ring so next push wraps across index 0.
+        with_critical_section(|| {
+            // SAFETY: Single-threaded test holding `TEST_LOCK`.
+            let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+            tx_ring.clear();
+            let pad = std::vec![0x11u8; UART_TX_RING_CAP - 100];
+            assert!(tx_ring.push_raw_slice(&pad));
+            tx_ring.consume(UART_TX_RING_CAP - 100);
+            assert_eq!(tx_ring.head, UART_TX_RING_CAP - 100);
+            assert_eq!(tx_ring.len, 0);
+
+            // Push 250 bytes: 100 bytes at [8092..8192] + 150 bytes wrapped at [0..150].
+            let mut pattern = Vec::with_capacity(250);
+            for i in 0..250u8 {
+                pattern.push(i);
+            }
+            assert!(tx_ring.push_raw_slice(&pattern));
+            UART_TX_NON_EMPTY.store(true, Ordering::Release);
+        });
+
+        // Peek segment 1: exactly 100 bytes before wrap, free_space unchanged.
+        assert!(open_multipan_rcp_peek_uart_tx_chunk(&mut p, &mut l));
+        assert_eq!(l, 100);
+        // SAFETY: `p` points into `UART_TX_RING.buf` for `l` bytes.
+        let seg1 = unsafe { slice::from_raw_parts(p, l) }.to_vec();
+        assert_eq!(seg1, (0..100u8).collect::<Vec<u8>>());
+        with_critical_section(|| {
+            // SAFETY: Single-threaded test holding `TEST_LOCK`.
+            let tx_ring = unsafe { &*UART_TX_RING.get() };
+            assert_eq!(tx_ring.free_space(), UART_TX_RING_CAP - 250);
+        });
+
+        // Consume segment 1 -> clears TX_POLL_THROTTLED and exposes wrapped segment 2.
+        TX_POLL_THROTTLED.store(true, Ordering::Release);
+        open_multipan_rcp_consume_uart_tx_chunk(100);
+        assert!(!TX_POLL_THROTTLED.load(Ordering::Acquire));
+        assert!(UART_TX_NON_EMPTY.load(Ordering::Acquire));
+
+        assert!(open_multipan_rcp_peek_uart_tx_chunk(&mut p, &mut l));
+        assert_eq!(l, 150);
+        // SAFETY: `p` points into `UART_TX_RING.buf` for `l` bytes.
+        let seg2 = unsafe { slice::from_raw_parts(p, l) }.to_vec();
+        assert_eq!(seg2, (100..250u8).collect::<Vec<u8>>());
+
+        open_multipan_rcp_consume_uart_tx_chunk(150);
+        assert!(!UART_TX_NON_EMPTY.load(Ordering::Acquire));
+        assert!(!open_multipan_rcp_peek_uart_tx_chunk(&mut p, &mut l));
+        assert!(p.is_null() && l == 0);
+    }
+
+    #[test]
+    fn r2_cached_sw_aes_key_rotation_and_zeroization() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_mock_state();
+
+        // Part 1: Direct SwAesKeyCache hit/miss, per-IID isolation, rotation, and clear.
+        let key_a1 = [0x11u8; 16];
+        let key_a2 = [0x22u8; 16];
+        let key_b1 = [0x33u8; 16];
+        let mut cache = SwAesKeyCache::new();
+        assert_eq!(cache.expansions, 0);
+
+        let mut blk_cached = [0x5Au8; 16];
+        cache
+            .get_or_expand(Iid::Thread, &key_a1)
+            .encrypt_block(&mut blk_cached);
+        assert_eq!(cache.expansions, 1);
+
+        let mut blk_ref = [0x5Au8; 16];
+        Aes128::new(&key_a1).encrypt_block(&mut blk_ref);
+        assert_eq!(blk_cached, blk_ref);
+
+        // Cache hit on Thread with same key: zero additional expansions.
+        let _ = cache.get_or_expand(Iid::Thread, &key_a1);
+        assert_eq!(cache.expansions, 1);
+
+        // Independent Zigbee slot expands once; Thread slot stays hot.
+        let mut zb_blk = [0xA5u8; 16];
+        cache
+            .get_or_expand(Iid::Zigbee, &key_b1)
+            .encrypt_block(&mut zb_blk);
+        assert_eq!(cache.expansions, 2);
+        let _ = cache.get_or_expand(Iid::Thread, &key_a1);
+        let _ = cache.get_or_expand(Iid::Zigbee, &key_b1);
+        assert_eq!(cache.expansions, 2);
+
+        // Key rotation on Thread invalidates old slot and matches fresh Aes128::new(&key_a2).
+        let mut rot_cached = [0x5Au8; 16];
+        cache
+            .get_or_expand(Iid::Thread, &key_a2)
+            .encrypt_block(&mut rot_cached);
+        assert_eq!(cache.expansions, 3);
+        let mut rot_ref = [0x5Au8; 16];
+        Aes128::new(&key_a2).encrypt_block(&mut rot_ref);
+        assert_eq!(rot_cached, rot_ref);
+        assert_ne!(rot_cached, blk_ref);
+
+        // Clear zeroizes and drops both slots.
+        cache.clear();
+        assert!(cache.slots[0].is_none());
+        assert!(cache.slots[1].is_none());
+        assert_eq!(cache.expansions, 0);
+
+        // Part 2: End-to-end secured host TX via open_multipan_rcp_feed_uart_bytes.
+        open_multipan_rcp_init();
+        let mut cap = UartCapture::new();
+        cap.drain_all_irregular();
+
+        let key1_payload = make_rcp_mac_key_payload(1, &TEST_KEY);
+        let setup_cmds = [
+            encode_spinel_hdlc(
+                Iid::Thread,
+                1,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::PhyChan),
+                &[15],
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                2,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Mac154PanId),
+                &TEST_PAN_ID.to_le_bytes(),
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                3,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Mac154Saddr),
+                &TEST_SHORT_ADDR.to_le_bytes(),
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                4,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Mac154Laddr),
+                &TEST_EXT_ADDR.to_be_bytes(),
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                5,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::RcpMacKey),
+                &key1_payload,
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                6,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::RcpMacFrameCounter),
+                &200u32.to_le_bytes(),
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                7,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::PhyEnabled),
+                &[1],
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                8,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacRawStreamEnabled),
+                &[1],
+            ),
+        ];
+        for cmd in &setup_cmds {
+            feed_hdlc(cmd);
+        }
+        cap.drain_all_irregular();
+
+        let meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: false,
+            is_a_retransmit: false,
+            is_security_processed: false,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let send_secured = |seq: u8, tid: u8| {
+            let psdu = build_host_secured_tx_psdu(seq);
+            let mut raw_payload = [0u8; MAX_SPINEL_PACKET_LEN];
+            let plen = encode_stream_raw_tx(&psdu, &meta, &mut raw_payload).unwrap();
+            let tx_hdlc = encode_spinel_hdlc(
+                Iid::Thread,
+                tid,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::StreamRaw),
+                &raw_payload[..plen],
+            );
+            feed_hdlc(&tx_hdlc);
+            MOCK_NOW_US.fetch_add(1_000, Ordering::AcqRel);
+            open_multipan_rcp_tick();
+            MOCK_NOW_US.fetch_add(1_000, Ordering::AcqRel);
+            open_multipan_rcp_tick();
+        };
+
+        // 3 secured host TX frames with key1 -> exactly 1 key expansion, 0 HW RADIOAES calls.
+        for i in 0..3u8 {
+            send_secured(10 + i, 1 + i);
+        }
+        // SAFETY: Single-threaded test holding `TEST_LOCK`.
+        assert_eq!(unsafe { (*SW_AES_CACHE.get()).expansions }, 1);
+        assert_eq!(RADIOAES_CCM_CALLS.load(Ordering::Acquire), 0);
+
+        // Rotate Thread key to key2 and send 2 more secured frames -> 1 more expansion (total 2).
+        let key2 = [0x99u8; 16];
+        let key2_payload = make_rcp_mac_key_payload(1, &key2);
+        let rot_cmd = encode_spinel_hdlc(
+            Iid::Thread,
+            9,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::RcpMacKey),
+            &key2_payload,
+        );
+        feed_hdlc(&rot_cmd);
+        for i in 0..2u8 {
+            send_secured(20 + i, 4 + i);
+        }
+        // SAFETY: Single-threaded test holding `TEST_LOCK`.
+        assert_eq!(unsafe { (*SW_AES_CACHE.get()).expansions }, 2);
+        assert_eq!(RADIOAES_CCM_CALLS.load(Ordering::Acquire), 0);
+
+        // Re-init clears and zeroizes SW_AES_CACHE.
+        open_multipan_rcp_init_with_reset_cause(SPINEL_STATUS_RESET_POWER_ON);
+        // SAFETY: Single-threaded test holding `TEST_LOCK`.
+        let (s0, s1, exp) = unsafe {
+            let c = &*SW_AES_CACHE.get();
+            (c.slots[0].is_none(), c.slots[1].is_none(), c.expansions)
+        };
+        assert!(
+            s0 && s1 && exp == 0,
+            "init must clear and zeroize SW_AES_CACHE"
+        );
     }
 }

@@ -286,6 +286,79 @@ impl CslWindow {
     };
 }
 
+/// Computes `n % (d as u64)` without emitting software 64-bit division (`__aeabi_uldivmod`).
+#[inline]
+const fn rem_u64_by_u32(n: u64, d: u32) -> u32 {
+    if n <= u32::MAX as u64 {
+        (n as u32) % d
+    } else {
+        let mut rem = ((n >> 32) as u32) % d;
+        let lo = n as u32;
+        if d < (1u32 << 24) {
+            rem = ((rem << 8) | ((lo >> 24) & 0xFF)) % d;
+            rem = ((rem << 8) | ((lo >> 16) & 0xFF)) % d;
+            rem = ((rem << 8) | ((lo >> 8) & 0xFF)) % d;
+            ((rem << 8) | (lo & 0xFF)) % d
+        } else {
+            let d64 = d as u64;
+            let mut r = rem as u64;
+            let mut bit = 32u32;
+            while bit > 0 {
+                bit -= 1;
+                r = (r << 1) | (((lo >> bit) & 1) as u64);
+                if r >= d64 {
+                    r -= d64;
+                }
+            }
+            r as u32
+        }
+    }
+}
+
+/// Periodic Thread CSL RX sample schedule for O(1) overlap protection in [`TxArbiter`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeriodicCslSchedule {
+    /// CSL period in microseconds (`csl_period * 160`).
+    pub period_us: u32,
+    /// Reference CSL sample timestamp in microseconds.
+    pub phase_ref_us: u64,
+    /// Active RX sample window duration in microseconds (e.g., `2_000` us).
+    pub window_us: u64,
+}
+
+impl PeriodicCslSchedule {
+    /// Returns `Some(end_us)` of the latest periodic CSL window `[sample, sample + window_us)`
+    /// overlapping `[start_us, end_us)`, or `None` if no periodic window overlaps.
+    #[inline]
+    pub const fn overlap_end(&self, start_us: u64, end_us: u64) -> Option<u64> {
+        if self.period_us == 0 || self.window_us == 0 || end_us <= start_us {
+            return None;
+        }
+        let t = end_us - 1;
+        let last_sample = if t >= self.phase_ref_us {
+            let rem = rem_u64_by_u32(t - self.phase_ref_us, self.period_us);
+            t - (rem as u64)
+        } else {
+            let rem = rem_u64_by_u32(self.phase_ref_us - t, self.period_us);
+            if rem == 0 {
+                t
+            } else {
+                let back = (self.period_us - rem) as u64;
+                match t.checked_sub(back) {
+                    Some(s) => s,
+                    None => return None,
+                }
+            }
+        };
+        let win_end = last_sample.saturating_add(self.window_us);
+        if win_end > start_us {
+            Some(win_end)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ActiveTx {
     iid: Iid,
@@ -694,6 +767,7 @@ pub struct TxArbiter<const QCAP: usize = DEFAULT_QUEUE_CAP> {
     zigbee_normal: BoundedTxQueue<QCAP>,
     csl_windows: [CslWindow; MAX_CSL_WINDOWS],
     csl_window_count: u8,
+    periodic_csl: Option<PeriodicCslSchedule>,
     active_tx: Option<ActiveTx>,
     active_ack_until_us: u64,
     max_consecutive_thread_tx: u8,
@@ -720,6 +794,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             zigbee_normal: BoundedTxQueue::new(),
             csl_windows: [CslWindow::EMPTY; MAX_CSL_WINDOWS],
             csl_window_count: 0,
+            periodic_csl: None,
             active_tx: None,
             active_ack_until_us: 0,
             max_consecutive_thread_tx,
@@ -774,6 +849,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 csl_ptr.add(i).write(CslWindow::EMPTY);
             }
             core::ptr::addr_of_mut!((*dst).csl_window_count).write(0);
+            core::ptr::addr_of_mut!((*dst).periodic_csl).write(None);
             core::ptr::addr_of_mut!((*dst).active_tx).write(None);
             core::ptr::addr_of_mut!((*dst).active_ack_until_us).write(0);
             core::ptr::addr_of_mut!((*dst).max_consecutive_thread_tx)
@@ -1277,10 +1353,47 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         self.csl_window_count = 0;
     }
 
-    /// Returns `true` if any reserved Thread CSL window overlaps `[start_us, end_us)`.
+    /// Configures a periodic Thread CSL RX sample schedule for O(1) overlap checks in
+    /// [`poll_next`](Self::poll_next) and [`has_csl_window_overlapping`](Self::has_csl_window_overlapping).
+    /// Passing `period_us == 0` or `window_us == 0` clears the periodic schedule.
+    #[inline]
+    pub fn set_periodic_csl(&mut self, period_us: u32, phase_ref_us: u64, window_us: u64) {
+        if period_us == 0 || window_us == 0 {
+            self.periodic_csl = None;
+        } else {
+            self.periodic_csl = Some(PeriodicCslSchedule {
+                period_us,
+                phase_ref_us,
+                window_us,
+            });
+        }
+    }
+
+    /// Clears any configured periodic Thread CSL RX sample schedule.
+    #[inline]
+    pub fn clear_periodic_csl(&mut self) {
+        self.periodic_csl = None;
+    }
+
+    /// Returns the currently configured periodic Thread CSL RX schedule, if any.
+    #[inline]
+    pub const fn periodic_csl(&self) -> Option<PeriodicCslSchedule> {
+        self.periodic_csl
+    }
+
+    /// Returns `true` if any reserved or periodic Thread CSL window overlaps `[start_us, end_us)`.
     #[inline]
     pub fn has_csl_window_overlapping(&self, start_us: u64, end_us: u64) -> bool {
-        if self.csl_window_count == 0 || end_us <= start_us {
+        if end_us <= start_us {
+            return false;
+        }
+        if self
+            .periodic_csl
+            .is_some_and(|p| p.overlap_end(start_us, end_us).is_some())
+        {
+            return true;
+        }
+        if self.csl_window_count == 0 {
             return false;
         }
         for w in &self.csl_windows[..self.csl_window_count as usize] {
@@ -1483,6 +1596,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 self.thread_high.clear();
                 self.thread_normal.clear();
                 self.clear_csl_windows();
+                self.clear_periodic_csl();
                 self.consecutive_thread_tx = 0;
             }
             Iid::Zigbee => {
@@ -1627,9 +1741,13 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
 
         let lead = self.schedule_lead_us;
 
-        // Fast path: no active CSL windows and no High-priority frames — skip all CSL overlap,
-        // airtime, and scheduled-deadline checks.
-        if self.csl_window_count == 0 && self.thread_high.len == 0 && self.zigbee_high.len == 0 {
+        // Fast path: no active CSL windows (one-shot or periodic) and no High-priority frames —
+        // skip all CSL overlap, airtime, and scheduled-deadline checks.
+        if self.csl_window_count == 0
+            && self.periodic_csl.is_none()
+            && self.thread_high.len == 0
+            && self.zigbee_high.len == 0
+        {
             let th_norm_ready = self
                 .thread_normal
                 .peek()
@@ -1980,7 +2098,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     }
 
     /// Returns `Some(end_us)` if a frame of `frame_len` starting at `now_us` (including
-    /// `guard_us`) would overlap any active Thread CSL window.
+    /// `guard_us`) would overlap any active one-shot or periodic Thread CSL window.
     #[inline]
     fn csl_overlap_end_with_guard(
         &self,
@@ -1990,7 +2108,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         is_2015: bool,
         guard_us: u64,
     ) -> Option<u64> {
-        if self.csl_window_count == 0 {
+        if self.csl_window_count == 0 && self.periodic_csl.is_none() {
             return None;
         }
         let tx_end = now_us
@@ -2000,7 +2118,9 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 is_2015,
             ))
             .saturating_add(guard_us);
-        let mut latest_end: Option<u64> = None;
+        let mut latest_end: Option<u64> = self
+            .periodic_csl
+            .and_then(|p| p.overlap_end(now_us, tx_end));
         for w in &self.csl_windows[..self.csl_window_count as usize] {
             if now_us < w.end_us && tx_end > w.start_us {
                 latest_end = Some(match latest_end {
@@ -3106,5 +3226,51 @@ mod tests {
         est.advance(far_future + CHANNEL_LOAD_WINDOW_US);
         assert_eq!(est.busy_pct(), 25);
         assert_eq!(est.recommended_csma(), WIDENED_CSMA_PARAMS);
+    }
+
+    #[test]
+    fn periodic_csl_defers_normal_tx_in_poll_next_and_clears_on_thread_reset() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        // Periodic CSL: period = 160_000 us, ref = 10_000 us, window = 2_000 us.
+        // Windows: [10_000, 12_000), [170_000, 172_000), [330_000, 332_000), ...
+        arb.set_periodic_csl(160_000, 10_000, 2_000);
+        assert!(arb.has_csl_window_overlapping(169_500, 170_500));
+        assert!(arb.has_csl_window_overlapping(170_500, 171_000));
+        assert!(!arb.has_csl_window_overlapping(172_000, 175_000));
+        assert!(!arb.has_csl_window_overlapping(0, 10_000));
+        // > u32::MAX timestamp check (10_000 + 30_000 * 160_000 = 4_800_010_000).
+        let far_win = 10_000u64 + 30_000u64 * 160_000u64;
+        assert!(arb.has_csl_window_overlapping(far_win - 100, far_win + 100));
+        assert!(!arb.has_csl_window_overlapping(far_win + 2_000, far_win + 5_000));
+
+        // 20-byte AckReq=0 frame -> 832 us airtime; no High-priority frames or one-shot windows
+        // so poll_next MUST bypass the fast path when periodic_csl is active.
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &[0x41; 20], None, 1)
+            .unwrap();
+        assert_eq!(
+            arb.poll_next(169_500),
+            ArbiterDecision::DeferredLocal {
+                iid: Iid::Zigbee,
+                retry_after_us: 172_000,
+            }
+        );
+        assert_eq!(
+            arb.poll_next(170_500),
+            ArbiterDecision::DeferredLocal {
+                iid: Iid::Zigbee,
+                retry_after_us: 172_000,
+            }
+        );
+        assert!(matches!(
+            arb.poll_next(172_000),
+            ArbiterDecision::Transmit(req) if req.iid == Iid::Zigbee && req.tid == 1
+        ));
+
+        // Clearing Zigbee preserves periodic CSL; clearing Thread removes it.
+        arb.clear_iid(Iid::Zigbee);
+        assert!(arb.periodic_csl().is_some());
+        arb.clear_iid(Iid::Thread);
+        assert!(arb.periodic_csl().is_none());
+        assert!(!arb.has_csl_window_overlapping(169_500, 170_500));
     }
 }

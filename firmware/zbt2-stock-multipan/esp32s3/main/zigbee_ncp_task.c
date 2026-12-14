@@ -25,6 +25,7 @@
 #include "esp_random.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
+#include "hal/aes_hal.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -68,6 +69,7 @@ static _Atomic bool s_mg24_in_boot = false;
 
 extern void ncp_bridge_notify_usb_tx(void);
 extern void ncp_bridge_notify_uart_tx(void);
+extern void zigbee_ncp_set_znp_tx_batching(ZigbeeNcpHandle *handle, bool enabled);
 
 static zigbee_ncp_usb_tx_fn s_usb_tx_fn = NULL;
 static zigbee_ncp_uart_tx_fn s_uart_tx_fn = NULL;
@@ -82,13 +84,12 @@ static bool s_need_uart_notify = false;
 static uint8_t s_ncp_scratch[SPINEL_HDLC_MAX_FRAME];
 
 /*
- * ESP32-S3 hardware AES-128-ECB accelerator glue for Rust `zigbee-ncp`.
- * Single-threaded (`zigbee_ncp` task only): caches the active 16-byte key so
- * `esp_aes_setkey` only runs when the key actually changes.
+ * ESP32-S3 hardware AES-128 accelerator glue for Rust `zigbee-ncp`.
+ * Uses the direct AES HAL (CPU/typical mode) so multi-block batches and full
+ * CCM* frames acquire the hardware lock, enable clocks, and load the 128-bit
+ * key only once instead of per-block DMA setup/teardown.
  */
-static esp_aes_context s_hw_aes_ctx;
-static uint8_t s_hw_aes_cached_key[16];
-static bool s_hw_aes_key_valid = false;
+static void secure_zero(void *ptr, size_t len);
 
 void esp32s3_hw_aes128_ecb_encrypt(const uint8_t key[16],
                                    const uint8_t input[16],
@@ -97,26 +98,24 @@ void esp32s3_hw_aes128_ecb_encrypt_blocks(const uint8_t key[16],
                                           const uint8_t *in_blocks,
                                           uint8_t *out_blocks,
                                           size_t num_blocks);
-
-static inline void esp32s3_hw_aes128_prepare_key(const uint8_t key[16])
-{
-    if (!s_hw_aes_key_valid) {
-        esp_aes_init(&s_hw_aes_ctx);
-        (void)esp_aes_setkey(&s_hw_aes_ctx, key, 128U);
-        memcpy(s_hw_aes_cached_key, key, 16U);
-        s_hw_aes_key_valid = true;
-    } else if (memcmp(s_hw_aes_cached_key, key, 16U) != 0) {
-        (void)esp_aes_setkey(&s_hw_aes_ctx, key, 128U);
-        memcpy(s_hw_aes_cached_key, key, 16U);
-    }
-}
+void esp32s3_hw_aes128_ccm_star_crypt(const uint8_t key[16],
+                                      const uint8_t nonce[13],
+                                      const uint8_t *aad,
+                                      size_t aad_len,
+                                      uint8_t *buf,
+                                      size_t buf_len,
+                                      uint8_t mic_len,
+                                      bool encrypt,
+                                      uint8_t *mic_out);
 
 void esp32s3_hw_aes128_ecb_encrypt(const uint8_t key[16],
                                    const uint8_t input[16],
                                    uint8_t output[16])
 {
-    esp32s3_hw_aes128_prepare_key(key);
-    (void)esp_aes_crypt_ecb(&s_hw_aes_ctx, ESP_AES_ENCRYPT, input, output);
+    esp_aes_acquire_hardware();
+    (void)aes_hal_setkey(key, AES_128_KEY_BYTES, ESP_AES_ENCRYPT);
+    aes_hal_transform_block(input, output);
+    esp_aes_release_hardware();
 }
 
 void esp32s3_hw_aes128_ecb_encrypt_blocks(const uint8_t key[16],
@@ -127,15 +126,148 @@ void esp32s3_hw_aes128_ecb_encrypt_blocks(const uint8_t key[16],
     if (num_blocks == 0U) {
         return;
     }
-    esp32s3_hw_aes128_prepare_key(key);
+    esp_aes_acquire_hardware();
+    (void)aes_hal_setkey(key, AES_128_KEY_BYTES, ESP_AES_ENCRYPT);
     for (size_t i = 0U; i < num_blocks; i++) {
-        (void)esp_aes_crypt_ecb(
-            &s_hw_aes_ctx,
-            ESP_AES_ENCRYPT,
-            in_blocks + (i * 16U),
-            out_blocks + (i * 16U)
-        );
+        aes_hal_transform_block(in_blocks + (i * 16U), out_blocks + (i * 16U));
     }
+    esp_aes_release_hardware();
+}
+
+static void ccm_star_cbc_mac(const uint8_t nonce[13],
+                             const uint8_t *aad,
+                             size_t aad_len,
+                             const uint8_t *plaintext,
+                             size_t plaintext_len,
+                             uint8_t mic_len,
+                             uint8_t x_out[16])
+{
+    uint8_t b0[16];
+    uint8_t tmp[16];
+    uint8_t m_prime = (mic_len >= 2U) ? (uint8_t)(((mic_len - 2U) >> 1) << 3) : 0U;
+    b0[0] = (uint8_t)(((aad_len > 0U) ? 0x40U : 0x00U) | m_prime | 0x01U);
+    memcpy(&b0[1], nonce, 13U);
+    b0[14] = (uint8_t)((plaintext_len >> 8) & 0xFFU);
+    b0[15] = (uint8_t)(plaintext_len & 0xFFU);
+
+    aes_hal_transform_block(b0, x_out);
+
+    if (aad_len > 0U) {
+        uint8_t la[6];
+        size_t la_len = 0U;
+        if (aad_len < 0xFF00U) {
+            la[0] = (uint8_t)((aad_len >> 8) & 0xFFU);
+            la[1] = (uint8_t)(aad_len & 0xFFU);
+            la_len = 2U;
+        } else {
+            la[0] = 0xFFU;
+            la[1] = 0xFEU;
+            la[2] = (uint8_t)((aad_len >> 24) & 0xFFU);
+            la[3] = (uint8_t)((aad_len >> 16) & 0xFFU);
+            la[4] = (uint8_t)((aad_len >> 8) & 0xFFU);
+            la[5] = (uint8_t)(aad_len & 0xFFU);
+            la_len = 6U;
+        }
+
+        size_t pos = 0U;
+        for (size_t i = 0U; i < la_len; i++) {
+            x_out[pos++] ^= la[i];
+        }
+        for (size_t i = 0U; i < aad_len; i++) {
+            x_out[pos++] ^= aad[i];
+            if (pos == 16U) {
+                aes_hal_transform_block(x_out, tmp);
+                memcpy(x_out, tmp, 16U);
+                pos = 0U;
+            }
+        }
+        if (pos > 0U) {
+            aes_hal_transform_block(x_out, tmp);
+            memcpy(x_out, tmp, 16U);
+        }
+        secure_zero(la, sizeof(la));
+    }
+
+    if (plaintext_len > 0U) {
+        for (size_t off = 0U; off < plaintext_len; off += 16U) {
+            size_t chunk = ((plaintext_len - off) < 16U) ? (plaintext_len - off) : 16U;
+            for (size_t i = 0U; i < chunk; i++) {
+                x_out[i] ^= plaintext[off + i];
+            }
+            aes_hal_transform_block(x_out, tmp);
+            memcpy(x_out, tmp, 16U);
+        }
+    }
+
+    secure_zero(b0, sizeof(b0));
+    secure_zero(tmp, sizeof(tmp));
+}
+
+void esp32s3_hw_aes128_ccm_star_crypt(const uint8_t key[16],
+                                      const uint8_t nonce[13],
+                                      const uint8_t *aad,
+                                      size_t aad_len,
+                                      uint8_t *buf,
+                                      size_t buf_len,
+                                      uint8_t mic_len,
+                                      bool encrypt,
+                                      uint8_t *mic_out)
+{
+    if ((mic_len > 16U) || ((mic_len > 0U) && (mic_out == NULL))) {
+        return;
+    }
+    if ((mic_len == 0U) && (buf_len == 0U)) {
+        return;
+    }
+
+    uint8_t x[16] = {0};
+    uint8_t ctr[16];
+    uint8_t s0[16] = {0};
+    uint8_t ks[16] = {0};
+
+    ctr[0] = 0x01U; /* L' = L - 1 = 1 */
+    memcpy(&ctr[1], nonce, 13U);
+
+    esp_aes_acquire_hardware();
+    (void)aes_hal_setkey(key, AES_128_KEY_BYTES, ESP_AES_ENCRYPT);
+
+    if (encrypt && (mic_len > 0U)) {
+        ccm_star_cbc_mac(nonce, aad, aad_len, buf, buf_len, mic_len, x);
+    }
+
+    if (buf_len > 0U) {
+        uint16_t counter = 1U;
+        for (size_t off = 0U; off < buf_len; off += 16U) {
+            ctr[14] = (uint8_t)(counter >> 8);
+            ctr[15] = (uint8_t)(counter & 0xFFU);
+            aes_hal_transform_block(ctr, ks);
+            size_t chunk = ((buf_len - off) < 16U) ? (buf_len - off) : 16U;
+            for (size_t i = 0U; i < chunk; i++) {
+                buf[off + i] ^= ks[i];
+            }
+            counter++;
+        }
+    }
+
+    if (!encrypt && (mic_len > 0U)) {
+        ccm_star_cbc_mac(nonce, aad, aad_len, buf, buf_len, mic_len, x);
+    }
+
+    if (mic_len > 0U) {
+        ctr[14] = 0x00U;
+        ctr[15] = 0x00U;
+        aes_hal_transform_block(ctr, s0);
+        for (uint8_t i = 0U; i < mic_len; i++) {
+            mic_out[i] = (uint8_t)(x[i] ^ s0[i]);
+        }
+    }
+
+    esp_aes_release_hardware();
+
+    secure_zero(x, sizeof(x));
+    secure_zero(ctr, sizeof(ctr));
+    secure_zero(s0, sizeof(s0));
+    secure_zero(ks, sizeof(ks));
 }
 
 static inline void ncp_flush_tx_notifications(void)
@@ -462,6 +594,7 @@ static void zigbee_ncp_task(void *arg)
     atomic_store_explicit(&s_ncp_task_handle, xTaskGetCurrentTaskHandle(), memory_order_release);
 
     zigbee_ncp_set_ot_stream_raw_meta(handle, true);
+    zigbee_ncp_set_znp_tx_batching(handle, true);
     ncp_flush_tx_notifications();
 
     esp_err_t wdt_err = esp_task_wdt_add(NULL);

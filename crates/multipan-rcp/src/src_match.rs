@@ -255,6 +255,18 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
         self.counts[iid as usize]
     }
 
+    /// Returns the number of occupied short-address entries belonging to `iid`.
+    #[inline]
+    pub const fn count_iid_short(&self, iid: Iid) -> usize {
+        self.short_counts[iid as usize] as usize
+    }
+
+    /// Returns the number of occupied extended-address entries belonging to `iid`.
+    #[inline]
+    pub const fn count_iid_ext(&self, iid: Iid) -> usize {
+        self.ext_counts[iid as usize] as usize
+    }
+
     /// Inserts `(iid, pan_id, addr)` into the table.
     ///
     /// Returns:

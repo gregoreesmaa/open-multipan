@@ -22,12 +22,19 @@
 
 #include "em_device.h"
 #include "rail.h"
+#include "sl_device_dma.h"
+#include "sl_dma_manager.h"
+#include "sl_hal_ldma.h"
 #include "sl_iostream.h"
 #include "sl_iostream_handles.h"
 #include "sl_iostream_uart.h"
 #include "sl_iostream_eusart_vcom_config.h"
 
 #include "rail_hal_shim.h"
+
+extern void rail_hal_refresh_ambient_rssi(void);
+extern bool open_multipan_rcp_peek_uart_tx_chunk(const uint8_t **ptr_out, size_t *len_out);
+extern void open_multipan_rcp_consume_uart_tx_chunk(size_t n);
 
 #define ZBT2_UART_RX_CHUNK_BYTES    256u
 #define ZBT2_UART_RX_MAX_PER_TICK   512u
@@ -45,6 +52,10 @@ static uint8_t g_rx_buf[ZBT2_UART_RX_CHUNK_BYTES];
 static uint8_t g_tx_pending[ZBT2_UART_TX_CHUNK_BYTES];
 static size_t g_tx_pending_pos = 0u;
 static size_t g_tx_pending_len = 0u;
+static bool g_tx_ldma_ready = false;
+static uint8_t g_tx_ldma_channel = 0u;
+static size_t g_tx_ldma_active_len = 0u;
+static sl_hal_ldma_descriptor_t g_tx_ldma_desc;
 static uint32_t g_last_wdog_feed_us = 0u;
 static volatile uint32_t g_eusart_rxof_count = 0u;
 
@@ -89,6 +100,55 @@ static void zbt2_drain_uart_tx_bounded(void)
     }
 }
 
+/**
+ * Zero-copy polled single-descriptor M2P LDMA drain from Rust `UART_TX_RING`
+ * directly into `EUSART0->TXDATA` (`done_ifs = 0`, zero LDMA TX IRQs, zero
+ * `g_tx_pending[]` copy). Falls back cleanly to `zbt2_drain_uart_tx_bounded()`
+ * only if LDMA channel allocation failed in `app_init()`.
+ */
+static void zbt2_drain_uart_tx_dma(void)
+{
+    if (!g_tx_ldma_ready) {
+        zbt2_drain_uart_tx_bounded();
+        return;
+    }
+
+    if (g_tx_ldma_active_len > 0u) {
+        if (!sl_hal_ldma_transfer_is_done(LDMA0, g_tx_ldma_channel)) {
+            return;
+        }
+        size_t completed = g_tx_ldma_active_len;
+        g_tx_ldma_active_len = 0u;
+        open_multipan_rcp_consume_uart_tx_chunk(completed);
+    }
+
+    const uint8_t *chunk_ptr = NULL;
+    size_t chunk_len = 0u;
+    if (!open_multipan_rcp_peek_uart_tx_chunk(&chunk_ptr, &chunk_len)
+        || chunk_ptr == NULL
+        || chunk_len == 0u) {
+        return;
+    }
+
+    if (chunk_len > (size_t)SL_HAL_LDMA_DESCRIPTOR_MAX_XFER_SIZE) {
+        chunk_len = (size_t)SL_HAL_LDMA_DESCRIPTOR_MAX_XFER_SIZE;
+    }
+
+    EUSART_TypeDef *eusart = SL_IOSTREAM_EUSART_VCOM_PERIPHERAL;
+    const sl_hal_ldma_transfer_init_t xfer_cfg =
+        SL_HAL_LDMA_TRANSFER_CFG_PERIPHERAL(*SL_DMA_SIGNAL_EUSART0_TXFL);
+    g_tx_ldma_desc = (sl_hal_ldma_descriptor_t)SL_HAL_LDMA_DESCRIPTOR_SINGLE_M2P(
+        SL_HAL_LDMA_CTRL_SIZE_BYTE,
+        (uint32_t)(uintptr_t)chunk_ptr,
+        (uint32_t)(uintptr_t)&eusart->TXDATA,
+        (uint32_t)chunk_len);
+    g_tx_ldma_desc.xfer.done_ifs = 0u;
+
+    g_tx_ldma_active_len = chunk_len;
+    sl_hal_ldma_init_transfer(LDMA0, g_tx_ldma_channel, &xfer_cfg, &g_tx_ldma_desc);
+    sl_hal_ldma_start_transfer(LDMA0, g_tx_ldma_channel);
+}
+
 static void zbt2_wdog_init(void)
 {
     /* Enable WDOG0 bus clock and select always-on 1 kHz ULFRCO clock source. */
@@ -119,10 +179,11 @@ static void zbt2_wdog_feed(void)
     if ((uint32_t)(now - g_last_wdog_feed_us) < ZBT2_WDOG_FEED_INTERVAL_US) {
         return;
     }
-    /* Keep the 32->64-bit RAIL time extender fresh every ~250 ms so a 71-minute
-     * 32-bit wraparound is never missed even when open_multipan_rcp_tick() takes
-     * the lock-free idle fast path. */
+    /* Keep the 32->64-bit RAIL time extender and cached ambient RSSI fresh every
+     * ~250 ms in thread mode so a 71-minute 32-bit wraparound is never missed and
+     * RX EOF ISRs never invoke Flash RAIL_GetRssi(). */
     (void)rail_hal_now_us();
+    rail_hal_refresh_ambient_rssi();
     /* Guard SYNCBUSY_CMD: issuing WDOG_CMD_CLEAR while a previous clear is still
      * synchronizing into the 1 kHz ULFRCO domain causes a BusFault on EFR32MG24. */
     if ((WDOG0->EN & WDOG_EN_EN) != 0u
@@ -164,6 +225,16 @@ void app_init(void)
     /* Initialize Rust MultipanRcp<Efr32RailHal>, HDLC decoder, TX rings, and RAIL. */
     open_multipan_rcp_init_with_reset_cause(reset_status);
 
+    /* Allocate a dedicated LDMA channel for zero-copy polled M2P EUSART0 TX
+     * (`done_ifs = 0`, zero LDMA TX IRQs). Falls back to polled TXDATA writes
+     * if channel allocation fails. */
+    g_tx_ldma_ready = false;
+    g_tx_ldma_active_len = 0u;
+    if (sl_dma_manager_allocate_channel(NULL, &g_tx_ldma_channel) == SL_STATUS_OK) {
+        sl_hal_ldma_disable_interrupts(LDMA0, 1UL << g_tx_ldma_channel);
+        g_tx_ldma_ready = true;
+    }
+
     /* Arm hardware WDOG0 (~2 s timeout on ULFRCO) after radio/UART init. */
     zbt2_wdog_init();
     g_last_wdog_feed_us = RAIL_GetTime();
@@ -195,6 +266,6 @@ void app_process_action(void)
     /* 2. Advance Multi-PAN TX arbiter and poll async RAIL TX completion. */
     open_multipan_rcp_tick();
 
-    /* 3. Bounded-wait drain of HDLC-encoded TX frames to EUSART0. */
-    zbt2_drain_uart_tx_bounded();
+    /* 3. Zero-copy polled M2P LDMA drain (or bounded-wait fallback) to EUSART0. */
+    zbt2_drain_uart_tx_dma();
 }
