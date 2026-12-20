@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Fetch and SHA-256 verify the prebuilt ESP32-S3 Zigbee 3.0 NCP static library
 # and FFI header from the pinned gregoreesmaa/zigbee-host GitHub Release.
+#
+# Exits 0 on success (or --help), 1 on download/verification failure, 2 on usage error.
 
 set -euo pipefail
 
@@ -12,7 +14,57 @@ ZIGBEE_NCP_SHA256="2512bce5ae9583c89b4414011818d07975bb9fd0c5cca9fea7a36309eca52
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-DEST_DIR="${1:-${REPO_ROOT}/firmware/zbt2-stock-multipan/esp32s3/prebuilt}"
+DEFAULT_DEST_DIR="${REPO_ROOT}/firmware/zbt2-stock-multipan/esp32s3/prebuilt"
+
+usage() {
+    cat <<EOF
+Usage: fetch_zigbee_ncp.sh [DEST_DIR]
+       fetch_zigbee_ncp.sh --help
+
+Download and SHA-256 verify the prebuilt ESP32-S3 Zigbee 3.0 NCP static library
+(libzigbee_ncp.a + zigbee_ncp_ffi.h) for open-multipan from:
+  ${ZIGBEE_NCP_URL}
+
+Arguments:
+  DEST_DIR   Destination directory (default: ${DEFAULT_DEST_DIR})
+
+Options:
+  -h, --help Show this help message and exit.
+
+Exit codes:
+  0  Archive downloaded, verified, and extracted
+  1  Missing dependency (curl/tar/sha256), download error, or SHA-256 mismatch
+  2  Invalid CLI usage
+EOF
+}
+
+if (( $# > 0 )); then
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            echo "ERROR: Unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+fi
+if (( $# > 1 )); then
+    echo "ERROR: Too many arguments (expected at most 1 DEST_DIR)." >&2
+    usage >&2
+    exit 2
+fi
+
+DEST_DIR="${1:-${DEFAULT_DEST_DIR}}"
+
+for cmd in curl tar; do
+    if ! command -v "${cmd}" >/dev/null 2>&1; then
+        echo "ERROR: Required tool '${cmd}' is not installed or not on PATH. Install '${cmd}' and retry." >&2
+        exit 1
+    fi
+done
 
 compute_sha256() {
     local file="$1"
@@ -20,8 +72,12 @@ compute_sha256() {
         sha256sum "${file}" | awk '{print $1}'
     elif command -v shasum >/dev/null 2>&1; then
         shasum -a 256 "${file}" | awk '{print $1}'
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${file}"
+    elif command -v python >/dev/null 2>&1; then
+        python -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${file}"
     else
-        echo "ERROR: neither sha256sum nor shasum is installed" >&2
+        echo "ERROR: No SHA-256 tool found (checked sha256sum, shasum, python3, python)." >&2
         exit 1
     fi
 }
@@ -31,7 +87,10 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 TARBALL="${TMP_DIR}/${ZIGBEE_NCP_ARCHIVE}"
 echo "Downloading ${ZIGBEE_NCP_URL} ..."
-curl -fsSL -o "${TARBALL}" "${ZIGBEE_NCP_URL}"
+if ! curl -fsSL -o "${TARBALL}" "${ZIGBEE_NCP_URL}"; then
+    echo "ERROR: Failed to download ${ZIGBEE_NCP_URL}. Check internet connectivity and retry." >&2
+    exit 1
+fi
 
 ACTUAL_SHA256="$(compute_sha256 "${TARBALL}")"
 if [[ "${ACTUAL_SHA256}" != "${ZIGBEE_NCP_SHA256}" ]]; then

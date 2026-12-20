@@ -120,13 +120,13 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
      bash -euo pipefail -c 'idf.py -B build-ncp -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" set-target esp32s3 && idf.py -B build-ncp -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" build'
    ```
    Output artifacts: `build/zbt2_multipan_bridge.bin` (passthrough) or `build-ncp/zbt2_multipan_bridge.bin` + `build-ncp/ota_data_initial.bin` (onboard NCP), plus `bootloader/bootloader.bin` and `partition_table/partition-table.bin`.
-3. **Flash via `esptool` (`esptool` v5+ or `esptool.py` v4.x, ESP32-S3 ROM Download Bootloader `303a:0009`):**
-   *(Always pass `--flash_size 8MB --after watchdog-reset` so ZBT-2 cleanly re-enumerates from USB-OTG ROM Download Mode `303a:0009` back to `303a:831a` without a physical USB replug.)*
+3. **Flash via `esptool` (ESP32-S3 ROM Download Bootloader `303a:0009`):**
+   *(Always pass `--flash-size 8MB --after watchdog-reset` so ZBT-2 cleanly re-enumerates from USB-OTG ROM Download Mode `303a:0009` back to `303a:831a` without a physical USB replug. Commands below use `esptool` v5 hyphen syntax; `esptool.py` v4.x uses underscores: `--before default_reset --after watchdog_reset write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m`. `--flash-mode dio` is passed for safe boot compatibility while the app switches to QIO at runtime.)*
    - **Onboard `zigbee-ncp` NVS-preserving app upgrade (NEVER erase `0x9000` NVS!):**
      ```bash
      cd firmware/zbt2-stock-multipan/esp32s3
-     esptool --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
-       write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
+     esptool --chip esp32s3 --port <PORT> --before default-reset --after watchdog-reset \
+       write-flash --flash-mode dio --flash-size 8MB --flash-freq 80m \
        0x29000 build-ncp/ota_data_initial.bin \
        0x30000 build-ncp/zbt2_multipan_bridge.bin
      ```
@@ -134,8 +134,8 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
    - **Full initial onboard `zigbee-ncp` flash (bootloader + 8 MB dual-OTA partition table + `otadata` + `ota_0`):**
      ```bash
      cd firmware/zbt2-stock-multipan/esp32s3
-     esptool --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
-       write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
+     esptool --chip esp32s3 --port <PORT> --before default-reset --after watchdog-reset \
+       write-flash --flash-mode dio --flash-size 8MB --flash-freq 80m \
        0x0 build-ncp/bootloader/bootloader.bin \
        0x8000 build-ncp/partition_table/partition-table.bin \
        0x29000 build-ncp/ota_data_initial.bin \
@@ -144,16 +144,16 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
    - **Full initial Spinel passthrough flash (`adapter: zoh`):**
      ```bash
      cd firmware/zbt2-stock-multipan/esp32s3
-     esptool --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
-       write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
+     esptool --chip esp32s3 --port <PORT> --before default-reset --after watchdog-reset \
+       write-flash --flash-mode dio --flash-size 8MB --flash-freq 80m \
        0x0 build/bootloader/bootloader.bin \
        0x8000 build/partition_table/partition-table.bin \
        0x10000 build/zbt2_multipan_bridge.bin
      ```
-4. **Unbrickable `150 -> 300 -> 1200` Magic Baudrate Recovery (`cmd_mode_parser.c`):**
+4. **Software `150 -> 300 -> 1200` Magic Baudrate Recovery (`cmd_mode_parser.c`):**
    - Opening CDC 0 with baudrate sequence **`150 -> 300 -> 1200`** within `5 s` enters command mode without opening the enclosure (at the `460,800 bps` internal UART link; `460800` boot-exit also continues working unchanged):
      - Send `bz` -> holds MG24 `PA06` (`ESP GPIO10`) `LOW` and pulses `RESETn` (`ESP GPIO4`) to drop the EFR32MG24 into XMODEM Gecko Bootloader (`115,200 bps`) for `.gbl` flashing or rollback.
-     - Send `be` -> sets `RTC_CNTL_FORCE_DOWNLOAD_BOOT` and reboots the ESP32-S3 into its **USB-OTG ROM Download Mode (`303a:0009`, 8 MB flash)** for `esptool.py write_flash` recovery.
+     - Send `be` -> sets `RTC_CNTL_FORCE_DOWNLOAD_BOOT` and reboots the ESP32-S3 into its **USB-OTG ROM Download Mode (`303a:0009`, 8 MB flash)** for `esptool write-flash` recovery.
 
 ---
 
@@ -197,7 +197,7 @@ On Home Assistant OS (and standard Linux), install the mandatory [`udev/70-open-
   ```
   - **MultiPAN stability tuning (`adapter_concurrent: 2`, `adapter_delay: 25`):** Bounding Zigbee2MQTT to `2` concurrent adapter transactions with a `25 ms` inter-command pacing delay prevents Zigbee command bursts from saturating the shared single-radio TDM channel and `460,800 bps` Spinel UART, preserving deterministic Thread CSL/Enh-Ack timing.
   - *(HAOS add-on note: the official `45df7312_zigbee2mqtt` Supervisor add-on UI schema regex currently lists `zstack|deconz|zigate|ezsp|ember|zboss` and rejects `zoh` in the add-on UI `serial.adapter` field; configure `serial.adapter: zoh` directly in `/config/zigbee2mqtt/configuration.yaml` instead and leave the add-on UI `serial` override empty — Zigbee2MQTT 2.14.4+ / `zigbee-herdsman 11.3.0+` loads `zoh` cleanly from `configuration.yaml`.)*
-- **ESP32-S3 Recovery PID:** Triggering `150 -> 300 -> 1200` + `'be'` on CDC 0 re-enumerates the dongle as **`303a:0009`** (ESP32-S3 USB-OTG ROM Download Mode, **8 MB** SPI flash) for `esptool.py` recovery without opening the enclosure.
+- **ESP32-S3 Recovery PID:** Triggering `150 -> 300 -> 1200` + `'be'` on CDC 0 re-enumerates the dongle as **`303a:0009`** (ESP32-S3 USB-OTG ROM Download Mode, **8 MB** SPI flash) for `esptool` recovery without opening the enclosure.
 
 ### 3.2 Real ZBT-2 Hardware Lessons Learned (2026-12-05)
 
@@ -218,7 +218,7 @@ Live silicon bring-up on a production ZBT-2 surfaced six hardware/ecosystem deta
 | Live Zigbee Coordinator (**Home Assistant ZHA `radio_type: znp`** on CDC 1 `if02`, Ch 15, e.g. PAN `0x1A2B`) | **Online** (`35/35` physical devices interviewed via zero-re-pair `reuse_settings` from Z2M; `max_concurrent_requests: 8`, `txPower=6 dBm`, ambient `rssi=-106 dBm`) |
 | Matter Over-the-Air `read_attribute` (6 device classes incl. SED) | **6/6 PASS** (`27.8–29.6 ms` warm mains routers; `7.8 s` TIMMERFLOTTE SED) |
 | Matter Bidirectional Thermostat Write-and-Restore (Aqara W500) | **PASS** (`77.5 ms` write + `92.6 ms` verified live readback + exact restore) |
-| Matter `ping_node` (5× W500 + ALPSTUGA + GRILLPLATS + KAJPLATS) | **8/8 PASS** while Zigbee active simultaneously on Ch 15 |
+| Matter `ping_node` (8 Matter-over-Thread devices: thermostats, air sensor, plug, bulb) | **8/8 PASS** while Zigbee active simultaneously on Ch 15 |
 | RF Frame Integrity (`RxErrFcs` / `RxErrSec`) | **0 / 0** |
 | MG24 Crash → Dual-IID Recovery Time | **`< 50 ms`** (proactive dual-IID `LAST_STATUS(RESET_*)` vs `10–30 s` stock timeout) |
 
@@ -309,7 +309,7 @@ The 30-item deep audit ([`DEEP_AUDIT_30_RESOLUTIONS.md`](DEEP_AUDIT_30_RESOLUTIO
    - A single-synthesizer EFR32MG24 cannot run steady-state Thread on Apple's Ch 25 and Zigbee on Ch 15 simultaneously. Whichever PAN activates first sets the dynamic home channel `self.channel` (`11..=26`), `PHY_CHAN_PREFERRED` advertises `[self.channel]` while a sibling IID is active, and off-channel `PhyChan` writes return non-fatal `PropValueIs(PhyChan, &[self.channel])` (preventing OTBR 3.5.0 crashes) while off-channel `PROP_STREAM_RAW` probes (`ot-ctl scan`, Zigbee Touchlink) execute bounded opportunistic micro-hops (`12 ms` listen / `20 ms` ceiling / `150 ms` cooldown, CSL-preemptible) before snapping back to `self.channel`.
    - **Rule:** On single-radio MultiPAN, pin OTBR and Zigbee to the same steady-state home channel (e.g., Ch 15), keep BR-to-BR dataset sync and automatic Matter 1.4 Apple credential adoption disabled, and commission Thread devices strictly to the shared home channel. Whenever Thread must join an Apple HomePod Mini Ch 25 fabric while Zigbee stays on Ch 15, use **separate physical radios** (e.g., ZBT-2 for Thread Ch 25 + dedicated coordinator/bridge for Zigbee Ch 15).
 2. **SRP/mDNS Advertising Proxy Coherency & OTBR TREL (`AUDIT-02`):**
-   - **Rule:** Keep OTBR TREL **disabled** unless all Border Routers are wired Ethernet on a single unified Thread mesh (never across Wi-Fi or split Ch 15 / Ch 25 meshes). Pair on-chip `StormShaper` (`crates/zigbee-host/src/storm_shaper/`) with Z2M reporting/polling interval caps. Monitor `ot-ctl counters mac` (`TxErrCca`, `TxErrNoAck`) and `ot-ctl srp server lease` churn during canary runs; split to a dedicated Thread-only RCP if thresholds trip.
+   - **Rule:** Keep OTBR TREL **disabled** unless all Border Routers are wired Ethernet on a single unified Thread mesh (never across Wi-Fi or split Ch 15 / Ch 25 meshes). Pair on-chip `StormShaper` (maintained in [`gregoreesmaa/zigbee-host`](https://github.com/gregoreesmaa/zigbee-host)) with Z2M reporting/polling interval caps. Monitor `ot-ctl counters mac` (`TxErrCca`, `TxErrNoAck`) and `ot-ctl srp server lease` churn during canary runs; split to a dedicated Thread-only RCP if thresholds trip.
 3. **Wi-Fi (HomePod) vs. Ethernet (OTBR) IPv6 RA/RIO/PREF64 Coexistence (`AUDIT-03`):**
    - **Rule:** On the Raspberry Pi 5 / HAOS uplink, verify `sysctl net.ipv6.conf.<uplink>.accept_ra` == `2` and `accept_ra_rt_info_max_plen` == `64`. Verify AP MLD snooping/M2U does not drop ICMPv6 NS/NA multicast across Wi-Fi DTIM sleep, and confirm via `ip -6 route show` / `rdisc6` that OTBR and HomePod RIOs do not advertise conflicting `PREF64` NAT64 prefixes.
 4. **Philips Hue Green Power (ZGP) `< 20 ms` `RxOffset` Boundary (`AUDIT-05`):**
@@ -353,5 +353,5 @@ Keep the untouched **stock ZBT-2** (or pre-verified stock `.gbl` + `universal-si
    universal-silabs-flasher --device /dev/open-multipan-thread flash \
        --firmware ~/zbt2-backup-*/stock-zbt2-ot-rcp.gbl
    ```
-3. Restore stock ESP32-S3 bridge firmware if changed (`esptool.py write_flash`), replug USB, and restart the add-ons.
+3. Restore stock ESP32-S3 bridge firmware if changed (`esptool write-flash`), replug USB, and restart the add-ons.
 4. Verify Thread `dataset active` matches `thread.datasets` and Zigbee devices respond.

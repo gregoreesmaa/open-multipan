@@ -4,14 +4,17 @@ You can return your **Home Assistant Connect ZBT-2** to 100% official Nabu Casa 
 
 ---
 
-## Why Your ZBT-2 Cannot Be Bricked by Open-MultiPAN
+## Why Your ZBT-2 Is Soft-Recoverable
 
-Two hardware/bootloader safety nets remain intact at all times:
+Two safety nets keep routine recovery possible without opening the enclosure:
 
-1. **Silicon Labs Gecko Bootloader Untouched:** Open-MultiPAN's EFR32MG24 firmware links at `0x08006000+` and never touches the 24 KiB Gecko Bootloader (`0x08000000..0x08005FFF`). XMODEM-CRC `.gbl` flashing over `115,200 bps` always works.
-2. **Unbrickable `150 → 300 → 1200` Magic Baudrate Escape Hatch:** Open-MultiPAN's ESP32-S3 bridge preserves Nabu Casa's `150 → 300 → 1200` command mode on CDC 0 (`if00`):
+1. **Silicon Labs Gecko Bootloader Untouched:** Open-MultiPAN's EFR32MG24 firmware links at `0x08006000+` and never touches the 24 KiB Gecko Bootloader (`0x08000000..0x08005FFF`). XMODEM-CRC `.gbl` flashing over `115,200 bps` remains intact.
+2. **Software `150 → 300 → 1200` Magic Baudrate Escape Hatch:** Open-MultiPAN's ESP32-S3 bridge app preserves Nabu Casa's `150 → 300 → 1200` command mode on CDC 0 (`if00`):
    - Sending **`bz`** resets the EFR32MG24 into its **Gecko Bootloader** for `.gbl` flashing.
    - Sending **`be`** sets `RTC_CNTL_FORCE_DOWNLOAD_BOOT` and reboots the ESP32-S3 into its immutable **USB-OTG ROM Download Mode (`303a:0009`)** for `esptool` flashing.
+
+> [!NOTE]
+> Because `150 → 300 → 1200` is a software escape hatch inside the ESP32-S3 bridge firmware, soft recovery works without opening the case as long as the ESP32-S3 bridge boots. A power loss or interrupted write during a `0x0` ESP32-S3 flash still requires opening the enclosure to trigger physical `BOOT`-pin ROM download recovery.
 
 ---
 
@@ -19,12 +22,13 @@ Two hardware/bootloader safety nets remain intact at all times:
 
 Download the official stock images for **Connect ZBT-2** directly from Nabu Casa:
 
+- **Official Nabu Casa ZBT-2 Web Flasher (easiest once ESP32-S3 is in ROM Download Mode `303a:0009`):**
+  <https://connectzbt2.home-assistant.io/>
 - **Stock EFR32MG24 Radio Firmware (`.gbl` — OpenThread RCP or Zigbee EmberZNet NCP):**
   <https://github.com/NabuCasa/silabs-firmware-builder/releases>
   *(Look for `zbt2_openthread_rcp_*.gbl` for Thread or `zbt2_zigbee_ncp_*.gbl` for Zigbee.)*
 - **Stock ESP32-S3 USB Bridge Firmware (`.bin`):**
   <https://github.com/NabuCasa/zwave-esp-bridge/releases>
-  *(Or use the official Home Assistant / Nabu Casa web flasher once the ESP32-S3 is in ROM Download Mode `303a:0009`.)*
 
 ---
 
@@ -32,13 +36,14 @@ Download the official stock images for **Connect ZBT-2** directly from Nabu Casa
 
 Ensure `universal-silabs-flasher`, `esptool`, and `pyserial` are installed (`pip install universal-silabs-flasher esptool pyserial`).
 
-### Step 1: Stop Home Assistant Add-ons
+### Step 1: Stop Home Assistant Add-ons & Disable ZHA
 
-In Home Assistant, **stop** both:
-- **OpenThread Border Router**
-- **Zigbee2MQTT** (and/or **ZHA**)
+In Home Assistant, release `/dev/serial/by-id/*ZBT-2*` by stopping/disabling your radio stacks:
+- Stop the **OpenThread Border Router** add-on
+- Stop the **Zigbee2MQTT** add-on (if installed)
+- Disable the **ZHA** integration (if configured): **Settings → Devices & services → Zigbee Home Automation → ⋮ → Disable**
 
-so no container holds `/dev/serial/by-id/*ZBT-2*` open. Identify your CDC 0 (`-if00`) port (e.g., `/dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if00` or `/dev/ttyACM0`).
+Identify your CDC 0 (`-if00`) port (e.g., `/dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if00` or `/dev/ttyACM0`).
 
 ### Step 2: Flash Official Stock EFR32MG24 `.gbl` Firmware
 
@@ -49,7 +54,7 @@ universal-silabs-flasher --device /dev/ttyACM0 flash \
   --firmware zbt2_openthread_rcp_official.gbl
 ```
 
-*(If `universal-silabs-flasher` does not auto-trigger the bootloader, send `150 → 300 → 1200` + `b"bz"` to CDC 0 first, then re-run `universal-silabs-flasher --probe-method bootloader`.)*
+*(If `universal-silabs-flasher` does not auto-trigger the bootloader, send `150 → 300 → 1200` + `b"bz"` to CDC 0 first, then re-run `universal-silabs-flasher --device <PORT> --probe-method bootloader flash --firmware zbt2_openthread_rcp_official.gbl`.)*
 
 ### Step 3: Flash Official Stock ESP32-S3 Bridge Firmware
 
@@ -79,13 +84,20 @@ universal-silabs-flasher --device /dev/ttyACM0 flash \
      $sp = New-Object System.IO.Ports.SerialPort $port, 115200, None, 8, One
      $sp.Open(); $sp.Write("be"); Start-Sleep -Milliseconds 200; $sp.Close()
      ```
-2. Wait ~2 seconds for `303a:0009` to appear, then flash the official stock ESP32-S3 merged `.bin` *(use `esptool` on `esptool` v5+, or `esptool.py` on v4.x)*:
+   > [!TIP]
+   > **Cross-Platform Helper Script:** If you cloned this repository, you can skip the inline Python/PowerShell snippets above and use [scripts/zbt2_enter_bootloader.py](../scripts/zbt2_enter_bootloader.py) on Linux, macOS, or Windows:
+   > ```bash
+   > python3 scripts/zbt2_enter_bootloader.py --port <PORT> --mode {mg24|esp32|stats}
+   > ```
+   > Use `--mode esp32` here for ESP32-S3 ROM Download Mode (`--mode mg24` enters the MG24 Gecko Bootloader; `--mode stats` queries live bridge telemetry).
+2. Wait ~2 seconds for `303a:0009` to appear, then flash the official stock ESP32-S3 merged `.bin` (replace `<PORT>` with the ROM download port, e.g. `/dev/ttyACM0`, `/dev/cu.usbmodem*`, or `COM5`):
    ```bash
-   esptool --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
-     write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
+   esptool --chip esp32s3 --port <PORT> --before default-reset --after watchdog-reset \
+     write-flash --flash-mode dio --flash-size 8MB --flash-freq 80m \
      0x0 zbt2_stock_esp32s3_merged.bin
    ```
+   *(Uses `esptool` v5 hyphen syntax; `esptool.py` v4.x uses underscores: `--before default_reset --after watchdog_reset write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m`. `--flash-mode dio` is passed for safe boot compatibility while the app switches to QIO at runtime.)*
 3. With `--after watchdog-reset`, the ZBT-2 automatically re-enumerates as a standard single-port stock **Home Assistant Connect ZBT-2** (unplug and replug if moving it back to your Home Assistant host).
-4. Point your **OTBR** (or **ZHA/Z2M**) add-on back to the stock `/dev/serial/by-id/usb-Nabu_Casa_ZBT-2_*` port and start it. Verify `ot-ctl state` returns `leader` (or your Zigbee coordinator reports online).
+4. Point your **OTBR** or **Zigbee2MQTT** add-on (or re-enabled **ZHA** integration) back to the stock `/dev/serial/by-id/usb-Nabu_Casa_ZBT-2_*` port and start it. Verify `ot-ctl state` returns `leader` (or your Zigbee coordinator reports online).
 
 > **Tip:** Only after completing this revert and reproducing an issue on 100% stock firmware should you open a support ticket with Nabu Casa.

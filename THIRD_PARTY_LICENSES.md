@@ -13,7 +13,7 @@ All original Rust crates (`crates/*`), C shims (`firmware/*`), scripts (`scripts
 
 at your option.
 
-Workspace Rust dependencies are limited to audited `#![no_std]` RustCrypto crates (`aes`, `subtle`, `zeroize`), which are dual-licensed under **MIT / Apache-2.0**.
+Workspace Rust dependencies are limited to well-vetted `#![no_std]` RustCrypto crates (`aes`, `subtle`, `zeroize`) and the external companion crates [`zigbee-host`](https://github.com/gregoreesmaa/zigbee-host) and `ieee802154-core`, all of which are dual-licensed under **MIT / Apache-2.0**.
 
 ---
 
@@ -21,9 +21,9 @@ Workspace Rust dependencies are limited to audited `#![no_std]` RustCrypto crate
 
 Prebuilt `.gbl` binaries for the Silicon Labs `EFR32MG24A420F1536IM40` radio SoC are statically linked against the **Silicon Labs Simplicity SDK** (`simplicity_sdk_2026.6.1`) and **Silicon Labs RAIL (`librail`)**.
 
-- **License:** **Silicon Labs Master Software License Agreement (MSLA)** (proprietary / restricted redistribution).
+- **License:** **Silicon Labs Master Software License Agreement (MSLA)** (proprietary / restricted redistribution; no sublicensing permitted).
 - **Hardware Restriction:** Under the Silicon Labs MSLA, Simplicity SDK and RAIL object code included in `open_multipan_zbt2.gbl` is **licensed solely for execution on genuine Silicon Labs EFR32 hardware** (such as the EFR32MG24 inside the Home Assistant Connect ZBT-2).
-- **Important Distinction:** The MIT / Apache-2.0 licenses in this repository apply **only** to Open-MultiPAN's source code — they do **not** re-license Silicon Labs Simplicity SDK or `librail` binaries.
+- **No Sublicensing / Important Distinction:** The MIT / Apache-2.0 licenses in this repository apply **only** to Open-MultiPAN's source code — they do **not** re-license or sublicense Silicon Labs Simplicity SDK or `librail` binaries in `.gbl` releases.
 - Silicon Labs MSLA text: <https://www.silabs.com/about-us/legal/master-software-license-agreement>
 
 ---

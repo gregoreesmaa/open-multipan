@@ -22,6 +22,11 @@ Offline pre-flash backup validator. Checks:
 
 Manifest filenames recognized (in order):
   SHA256SUMS, sha256sums.txt, firmware.sha256, *.sha256, *.sha256sum
+
+Exit codes:
+  0  All backup checks passed (safe to flash)
+  1  One or more backup checks failed (DO NOT FLASH)
+  2  Invalid CLI usage
 EOF
 }
 
