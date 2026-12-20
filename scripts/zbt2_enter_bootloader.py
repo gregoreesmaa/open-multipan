@@ -172,8 +172,10 @@ def run_command_mode(
                 "status": "ok",
                 "next_step": (
                     "EFR32MG24 Gecko Bootloader passthrough active on this port "
-                    "(115200 8N1, XMODEM-CRC .gbl upload). Reopen at 460800 baud "
-                    "or power-cycle to return to MultiPAN mode."
+                    "(115200 8N1, XMODEM-CRC .gbl upload).\n"
+                    "  Flash MG24: universal-silabs-flasher --device <PORT> "
+                    "--probe-method bootloader flash --firmware open_multipan_zbt2.gbl\n"
+                    "Reopen at 460800 baud or power-cycle to return to MultiPAN mode."
                 ),
             }
 
@@ -187,9 +189,16 @@ def run_command_mode(
                 "command": "be",
                 "status": "ok",
                 "next_step": (
-                    "ESP32-S3 rebooting into USB-OTG ROM Download Mode (303a:0009). "
-                    "Flash with: esptool --chip esp32s3 --port <PORT> "
-                    "--after watchdog-reset write-flash 0x30000 <BIN>"
+                    "ESP32-S3 rebooting into USB-OTG ROM Download Mode (303a:0009).\n"
+                    "  First-time install (0x0):\n"
+                    "    esptool --chip esp32s3 --port <PORT> --after watchdog-reset "
+                    "write-flash --flash-mode dio --flash-size 8MB --flash-freq 80m "
+                    "0x0 zbt2_multipan_bridge_ncp_merged.bin\n"
+                    "  In-place NCP upgrade (preserves NVS):\n"
+                    "    esptool --chip esp32s3 --port <PORT> --after watchdog-reset "
+                    "write-flash --flash-mode dio --flash-size 8MB --flash-freq 80m "
+                    "0x29000 zbt2_multipan_bridge_ncp_ota_data_initial.bin "
+                    "0x30000 zbt2_multipan_bridge_ncp.bin"
                 ),
             }
 
@@ -320,6 +329,10 @@ def run_self_test() -> int:
     assert m_mg24.writes == [b"bz"], f"Unexpected writes: {m_mg24.writes}"
     assert m_mg24.closed and not m_mg24.cmd_mode_active
     assert res_mg24["status"] == "ok"
+    assert (
+        "universal-silabs-flasher --device <PORT> --probe-method bootloader flash --firmware open_multipan_zbt2.gbl"
+        in res_mg24["next_step"]
+    )
 
     # 2. Test esp32 mode (be)
     res_esp32 = run_command_mode(
@@ -334,6 +347,11 @@ def run_self_test() -> int:
     assert m_esp32.writes == [b"be"], f"Unexpected writes: {m_esp32.writes}"
     assert m_esp32.closed and not m_esp32.cmd_mode_active
     assert res_esp32["status"] == "ok"
+    assert (
+        "0x0 zbt2_multipan_bridge_ncp_merged.bin" in res_esp32["next_step"]
+        and "0x29000 zbt2_multipan_bridge_ncp_ota_data_initial.bin 0x30000 zbt2_multipan_bridge_ncp.bin"
+        in res_esp32["next_step"]
+    )
 
     # 3. Test stats mode (i -> s -> x) and telemetry parsing
     res_stats = run_command_mode(
@@ -416,6 +434,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not args.port or not args.mode:
         parser.error("--port and --mode are required (unless --self-test is specified).")
+    if args.step_delay < 0:
+        parser.error("--step-delay must be >= 0.")
+    if args.read_timeout < 0:
+        parser.error("--read-timeout must be >= 0.")
 
     try:
         result = run_command_mode(
@@ -429,6 +451,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     except Exception as exc:
         print(f"ERROR: Failed to communicate with {args.port}: {exc}", file=sys.stderr)
+        print(
+            "Hints:\n"
+            "  - Target ZBT-2 CDC 0 (if00): /dev/open-multipan-thread, /dev/serial/by-id/*-if00, /dev/cu.usbmodem*, or COMx.\n"
+            "  - Stop OTBR, ZHA, Zigbee2MQTT, or any serial monitor currently holding the port.\n"
+            "  - On Linux, check 'dialout'/'uucp' group membership and install udev/70-open-multipan-zbt2.rules.\n"
+            "  - If the ZBT-2 is already in ESP32-S3 ROM Download Mode (303a:0009), flash directly with esptool.",
+            file=sys.stderr,
+        )
         return 1
 
     if args.json:

@@ -1,5 +1,7 @@
 # Open-MultiPAN — 30-Item Deep Shortcomings Resolution Matrix
 
+> **Historical audit ledger:** This matrix records the original 30-item architectural audit verbatim. Paths such as `crates/zigbee-host/` and `extensions/z2m-storm-shaper/` reflect the pre-split monorepo layout prior to extracting [`gregoreesmaa/zigbee-host`](https://github.com/gregoreesmaa/zigbee-host) and [`gregoreesmaa/z2m-storm-shaper`](https://github.com/gregoreesmaa/z2m-storm-shaper) into standalone repositories.
+
 - **Total audited items:** 30
 - **Dispositions:** `ALREADY_MITIGATED`=2, `CODE_FIX`=9, `FIRMWARE_OR_UDEV`=7, `RUNBOOK_OR_BOUNDARY`=12
 
