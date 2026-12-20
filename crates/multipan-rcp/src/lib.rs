@@ -47,11 +47,12 @@ pub use rcp::{
     MICRO_HOP_MAX_TOTAL_US, NCP_VERSION_STRING, PHY_CHANNELS_24GHZ, RCP_API_VERSION,
     RCP_MIN_HOST_API_VERSION, RCP_RADIO_CAPS, SPINEL_CAP_802_15_4_2450MHZ_OQPSK,
     SPINEL_CAP_CONFIG_RADIO, SPINEL_CAP_MAC_RAW, SPINEL_CAP_RCP_API_VERSION,
-    SPINEL_CAP_RCP_MIN_HOST_API_VERSION, SPINEL_INTERFACE_TYPE_802_15_4, SPINEL_RCP_API_VERSION,
-    SPINEL_RESET_STACK, SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_DROPPED, SPINEL_STATUS_FAILURE,
+    SPINEL_CAP_RCP_MIN_HOST_API_VERSION, SPINEL_INTERFACE_TYPE_802_15_4,
+    SPINEL_PROP_PHY_CHAN_MAX_POWER, SPINEL_RCP_API_VERSION, SPINEL_RESET_STACK,
+    SPINEL_STATUS_CCA_FAILURE, SPINEL_STATUS_DROPPED, SPINEL_STATUS_FAILURE,
     SPINEL_STATUS_INVALID_ARGUMENT, SPINEL_STATUS_INVALID_STATE, SPINEL_STATUS_NOMEM,
-    SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK, SPINEL_STATUS_RESET_SOFTWARE,
-    SPINEL_STATUS_UNIMPLEMENTED,
+    SPINEL_STATUS_NO_ACK, SPINEL_STATUS_OK, SPINEL_STATUS_PROP_NOT_FOUND,
+    SPINEL_STATUS_RESET_SOFTWARE, SPINEL_STATUS_UNIMPLEMENTED,
 };
 pub use src_match::{MatchAddr, MatchKey, SourceMatchTable, SrcMatchError, MAX_SRC_MATCH_PER_IID};
 pub use telemetry::{
@@ -2054,7 +2055,7 @@ mod tests {
         );
         assert!(rcp.pan_config(Iid::Thread).unwrap().stream_raw_ot_metadata);
 
-        // 8. Unknown Spinel property MUST return SPINEL_STATUS_UNIMPLEMENTED (never drop!)
+        // 8. Unknown Spinel property MUST return SPINEL_STATUS_PROP_NOT_FOUND (13, never drop or UNIMPLEMENTED!)
         let unk = rcp
             .handle_spinel_frame(&spinel_cmd(
                 Iid::Thread,
@@ -2070,7 +2071,7 @@ mod tests {
         assert_eq!(unk_dec.header.tid, 10);
         assert_eq!(unk_dec.cmd, SpinelCmd::PropValueIs);
         assert_eq!(unk_dec.prop, Some(SpinelProp::LastStatus));
-        assert_eq!(unk_dec.payload, &[SPINEL_STATUS_UNIMPLEMENTED]);
+        assert_eq!(unk_dec.payload, &[SPINEL_STATUS_PROP_NOT_FOUND]);
     }
 
     #[test]
@@ -9562,5 +9563,187 @@ mod tests {
         assert_eq!(rf.cmd, SpinelCmd::PropValueIs);
         assert_eq!(rf.prop, Some(SpinelProp::LastStatus));
         assert_eq!(rf.payload, &[SPINEL_STATUS_RESET_SOFTWARE]);
+    }
+
+    #[test]
+    fn otbr_forward_compat_prop_not_found_chan_max_power_and_submac_tx_done_sanitization() {
+        let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
+
+        // 1. Unknown/unsupported properties across GET, SET, INSERT, REMOVE MUST return
+        //    SPINEL_STATUS_PROP_NOT_FOUND (13) — never UNIMPLEMENTED (2) or FAILURE (1).
+        for (cmd, prop, payload) in [
+            (SpinelCmd::PropValueGet, SpinelProp::Unknown(42), &[][..]), // PHY_FEM_LNA_GAIN
+            (SpinelCmd::PropValueSet, SpinelProp::Unknown(42), &[0u8][..]),
+            (SpinelCmd::PropValueGet, SpinelProp::Unknown(43), &[][..]), // PHY_CHAN_MAX_POWER (write-only)
+            (
+                SpinelCmd::PropValueSet,
+                SpinelProp::Unknown(0x120D), // future PHY_CHAN_TARGET_POWER / calibration
+                &[15u8, 0, 0][..],
+            ),
+            (SpinelCmd::PropValueGet, SpinelProp::Unknown(67), &[][..]),
+            (SpinelCmd::PropValueSet, SpinelProp::Unknown(67), &[3u8][..]),
+            (
+                SpinelCmd::PropValueInsert,
+                SpinelProp::Unknown(0x3FFF),
+                &[1u8][..],
+            ),
+            (
+                SpinelCmd::PropValueRemove,
+                SpinelProp::Unknown(0x3FFF),
+                &[1u8][..],
+            ),
+        ] {
+            let resp = rcp
+                .handle_spinel_frame(&spinel_cmd(Iid::Thread, 2, cmd, Some(prop), payload))
+                .unwrap()
+                .unwrap();
+            let dec = decode_spinel_frame(resp.as_bytes()).unwrap();
+            assert_eq!(dec.cmd, SpinelCmd::PropValueIs);
+            assert_eq!(dec.prop, Some(SpinelProp::LastStatus));
+            assert_eq!(
+                dec.payload,
+                &[SPINEL_STATUS_PROP_NOT_FOUND],
+                "expected PROP_NOT_FOUND (13) for {cmd:?} {prop:?}"
+            );
+        }
+
+        // 2. RCP API version negotiation properties match OpenThread 1.4+ / OTBR 3.5-4.x.
+        let api_v = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                3,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::RcpApiVersion),
+                &[],
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(api_v.as_bytes()).unwrap().payload,
+            &[11u8]
+        );
+        let min_host = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                4,
+                SpinelCmd::PropValueGet,
+                Some(SpinelProp::RcpMinHostApiVersion),
+                &[],
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(min_host.as_bytes()).unwrap().payload,
+            &[4u8]
+        );
+
+        // 3. SPINEL_PROP_PHY_CHAN_MAX_POWER (43 / 0x2B) SET clamps TX power per channel,
+        //    updates active HAL power immediately, and clears cap on 0x7F (i8::MAX).
+        rcp.handle_spinel_frame(&spinel_cmd(
+            Iid::Thread,
+            5,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::PhyTxPower),
+            &[6u8],
+        ))
+        .unwrap();
+        assert_eq!(rcp.effective_tx_power_dbm(Iid::Thread), 6);
+        assert_eq!(rcp.hal().tx_power_dbm, 6);
+
+        let set_cap = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                6,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Unknown(SPINEL_PROP_PHY_CHAN_MAX_POWER)),
+                &[15u8, 2u8],
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(set_cap.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_OK]
+        );
+        assert_eq!(rcp.chan_max_power_dbm(15), Some(2));
+        assert_eq!(rcp.effective_tx_power_dbm(Iid::Thread), 2);
+        assert_eq!(rcp.hal().tx_power_dbm, 2);
+
+        // Clearing channel cap with OT_RADIO_POWER_INVALID (0x7F = i8::MAX) restores 6 dBm.
+        let clear_cap = rcp
+            .handle_spinel_frame(&spinel_cmd(
+                Iid::Thread,
+                7,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Unknown(SPINEL_PROP_PHY_CHAN_MAX_POWER)),
+                &[15u8, i8::MAX as u8],
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_spinel_frame(clear_cap.as_bytes()).unwrap().payload,
+            &[SPINEL_STATUS_OK]
+        );
+        assert_eq!(rcp.effective_tx_power_dbm(Iid::Thread), 6);
+        assert_eq!(rcp.hal().tx_power_dbm, 6);
+
+        // Invalid channel or wrong length rejected with INVALID_ARGUMENT.
+        for bad in [&[10u8, 0u8][..], &[27u8, 0u8][..], &[15u8][..]] {
+            let err = rcp
+                .handle_spinel_frame(&spinel_cmd(
+                    Iid::Thread,
+                    8,
+                    SpinelCmd::PropValueSet,
+                    Some(SpinelProp::Unknown(SPINEL_PROP_PHY_CHAN_MAX_POWER)),
+                    bad,
+                ))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                decode_spinel_frame(err.as_bytes()).unwrap().payload,
+                &[SPINEL_STATUS_INVALID_ARGUMENT]
+            );
+        }
+
+        // 4. OpenThread SubMac::HandleTransmitDone() status sanitization:
+        //    Every disallowed status passed to build_tx_done_spinel / reply_stream_raw_tx_error
+        //    for Iid::Thread MUST map to SPINEL_STATUS_DROPPED (14 = OT_ERROR_ABORT).
+        rcp.pan_config_mut(Iid::Thread)
+            .unwrap()
+            .stream_raw_ot_metadata = true;
+        for disallowed in [
+            SPINEL_STATUS_FAILURE,
+            SPINEL_STATUS_UNIMPLEMENTED,
+            SPINEL_STATUS_INVALID_ARGUMENT,
+            SPINEL_STATUS_INVALID_STATE,
+            SPINEL_STATUS_NOMEM,
+            SPINEL_STATUS_PROP_NOT_FOUND,
+        ] {
+            let pkt = rcp
+                .build_tx_done_spinel(Iid::Thread, 9, disallowed, None, None)
+                .unwrap();
+            let dec = decode_spinel_frame(pkt.as_bytes()).unwrap();
+            assert_eq!(dec.payload, &[SPINEL_STATUS_DROPPED, 0, 0]);
+
+            let sync_err = rcp
+                .reply_stream_raw_tx_error(Iid::Thread, 9, disallowed)
+                .unwrap()
+                .unwrap();
+            let sync_dec = decode_spinel_frame(sync_err.as_bytes()).unwrap();
+            assert_eq!(sync_dec.payload, &[SPINEL_STATUS_DROPPED, 0, 0]);
+        }
+
+        // Allowed SubMac statuses pass through unchanged.
+        for allowed in [
+            SPINEL_STATUS_OK,
+            SPINEL_STATUS_NO_ACK,
+            SPINEL_STATUS_CCA_FAILURE,
+            SPINEL_STATUS_DROPPED,
+        ] {
+            let pkt = rcp
+                .build_tx_done_spinel(Iid::Thread, 10, allowed, None, None)
+                .unwrap();
+            let dec = decode_spinel_frame(pkt.as_bytes()).unwrap();
+            assert_eq!(dec.payload[0], allowed);
+        }
     }
 }

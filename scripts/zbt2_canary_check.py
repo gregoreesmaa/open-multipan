@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
-"""ZBT-2 Tier 3 Canary & Soak Go/No-Go Evaluator.
+"""ZBT-2 Tier 3 Canary, Soak & OTBR Post-Update Go/No-Go Evaluator.
 
-Stdlib-only Python 3 script that parses a soak/canary CSV log (matching
-``docker/run_soak.sh`` output) and evaluates the Tier 3 Go/No-Go thresholds:
-
-  - Thread dropouts : == 0
-  - VmRSS slope     : < 64.0 KB/hr (OLS linear regression)
-  - FD delta        : <= 2 (final - initial open FDs)
-  - p99 RTT         : < 150.0 ms
+Stdlib-only Python 3 script that either:
+  1. Parses a soak/canary CSV log (matching ``docker/run_soak.sh`` output) and
+     evaluates Tier 3 Go/No-Go thresholds:
+       - Thread dropouts     : == 0
+       - VmRSS slope         : < 64.0 KB/hr (OLS linear regression)
+       - FD delta            : <= 2 (final - initial open FDs)
+       - p99 RTT             : < 150.0 ms
+       - Optional OTBR/HW    : otbr_restart_count == 0, spinel_timeouts == 0,
+                               mac_ack_rate_pct >= 99.0%, rx_err_fcs == 0,
+                               rx_err_sec == 0, tx_err_cca_pct < 5.0%
+  2. Runs a live OTBR post-update safety check (``--live-otbr``) against a local
+     or SSH-accessible Docker container and evaluates:
+       - OTBR container      : running & RestartCount == 0
+       - Thread state        : leader or router (not detached/disabled)
+       - Spinel/RCP timeouts : == 0 in OTBR container logs
+       - MAC ACK rate        : >= 99.0% (TxAcked / TxAckRequested)
 
 Exits 0 on GO, 1 on NO-GO, and 2 on CLI usage errors.
 """
@@ -18,8 +27,11 @@ import argparse
 import csv
 import dataclasses
 import datetime as dt
+import json
 import math
 import pathlib
+import re
+import subprocess
 import sys
 import tempfile
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -34,8 +46,15 @@ DEFAULT_MIN_DURATION_S = 0.0
 DEFAULT_MAX_RX_ERR_FCS = 0
 DEFAULT_MAX_RX_ERR_SEC = 0
 DEFAULT_MAX_TX_ERR_CCA_PCT = 5.0
+# OTBR post-update safety thresholds (used in --live-otbr and optional CSV columns)
+DEFAULT_MAX_OTBR_RESTARTS = 0
+DEFAULT_MAX_SPINEL_TIMEOUTS = 0
+DEFAULT_MIN_MAC_ACK_RATE_PCT = 99.0
+DEFAULT_OTBR_CONTAINER = "app_core_openthread_border_router"
+DEFAULT_CMD_TIMEOUT_S = 20.0
 
 HEALTHY_THREAD_STATES = frozenset({"leader", "router", "child"})
+HEALTHY_OTBR_THREAD_STATES = frozenset({"leader", "router"})
 HEALTHY_PING_OK_VALUES = frozenset({"1", "true", "yes", "ok", "pass", "up"})
 
 # Flexible column aliases so the evaluator stays compatible with docker/run_soak.sh
@@ -118,6 +137,43 @@ TX_ERR_CCA_PCT_COLUMNS = (
     "cca_fail_pct",
     "tx_cca_err_pct",
 )
+# Optional OTBR post-update safety columns (backward-compatible: skipped if absent)
+OTBR_RESTART_COUNT_COLUMNS = (
+    "otbr_restart_count",
+    "restart_count",
+    "container_restarts",
+    "otbr_restarts",
+)
+SPINEL_TIMEOUT_COLUMNS = (
+    "spinel_timeouts",
+    "rcp_timeouts",
+    "spinel_rcp_timeouts",
+    "rcp_timeout_count",
+    "spinel_timeout_count",
+)
+MAC_ACK_RATE_PCT_COLUMNS = (
+    "mac_ack_rate_pct",
+    "mac_tx_ack_rate_pct",
+    "ack_rate_pct",
+    "mac_ack_pct",
+)
+
+# Log signatures for Spinel/RCP timeouts & failures in otbr-agent logs.
+# Intentionally avoids matching normal startup "RCP reset: RESET_POWER_ON".
+SPINEL_RCP_TIMEOUT_RE = re.compile(
+    r"(?:"
+    r"wait\s+for\s+response\s+timeout"
+    r"|rcp\s+timeout"
+    r"|spinel[^\n]*timeout"
+    r"|radiospinel[^\n]*timeout"
+    r"|handlercptimeout"
+    r"|recoverfromrcpfailure"
+    r"|rcp\s+failure"
+    r"|failed\s+to\s+communicate\s+with\s+rcp"
+    r"|rcp\s+unresponsive"
+    r")",
+    re.IGNORECASE,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -130,6 +186,9 @@ class Thresholds:
     max_rx_err_fcs: int = DEFAULT_MAX_RX_ERR_FCS
     max_rx_err_sec: int = DEFAULT_MAX_RX_ERR_SEC
     max_tx_err_cca_pct: float = DEFAULT_MAX_TX_ERR_CCA_PCT
+    max_otbr_restarts: int = DEFAULT_MAX_OTBR_RESTARTS
+    max_spinel_timeouts: int = DEFAULT_MAX_SPINEL_TIMEOUTS
+    min_mac_ack_rate_pct: float = DEFAULT_MIN_MAC_ACK_RATE_PCT
 
 
 @dataclasses.dataclass(frozen=True)
@@ -174,6 +233,43 @@ class EvaluationResult:
     rx_err_sec_pass: bool = True
     tx_err_cca_pct: Optional[float] = None
     tx_err_cca_pct_pass: bool = True
+    # Optional OTBR post-update safety gates (None when column absent from CSV)
+    otbr_restarts: Optional[int] = None
+    otbr_restarts_pass: bool = True
+    spinel_timeouts: Optional[int] = None
+    spinel_timeouts_pass: bool = True
+    mac_ack_rate_pct: Optional[float] = None
+    mac_ack_rate_pass: bool = True
+
+
+@dataclasses.dataclass(frozen=True)
+class OtbrSnapshot:
+    target: str
+    container_running: bool
+    container_status: str
+    restart_count: int
+    thread_state: str
+    spinel_timeouts: int
+    spinel_timeout_samples: List[str]
+    mac_tx_ack_requested: Optional[int]
+    mac_tx_acked: Optional[int]
+    mac_rx_err_fcs: Optional[int] = None
+    mac_rx_err_sec: Optional[int] = None
+    mac_tx_err_cca: Optional[int] = None
+    mac_tx_total: Optional[int] = None
+    collection_errors: List[str] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(frozen=True)
+class OtbrCheckResult:
+    snapshot: OtbrSnapshot
+    container_pass: bool
+    state_pass: bool
+    spinel_pass: bool
+    mac_ack_rate_pct: Optional[float]
+    mac_ack_pass: bool
+    go: bool
+    reasons: List[str]
 
 
 def _find_column(fieldnames: Sequence[str], candidates: Sequence[str]) -> Optional[str]:
@@ -354,6 +450,9 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
         rx_err_fcs_col = _find_column(reader.fieldnames, RX_ERR_FCS_COLUMNS)
         rx_err_sec_col = _find_column(reader.fieldnames, RX_ERR_SEC_COLUMNS)
         tx_err_cca_pct_col = _find_column(reader.fieldnames, TX_ERR_CCA_PCT_COLUMNS)
+        otbr_restarts_col = _find_column(reader.fieldnames, OTBR_RESTART_COUNT_COLUMNS)
+        spinel_timeouts_col = _find_column(reader.fieldnames, SPINEL_TIMEOUT_COLUMNS)
+        mac_ack_rate_pct_col = _find_column(reader.fieldnames, MAC_ACK_RATE_PCT_COLUMNS)
 
         timestamps: List[float] = []
         rss_pairs: List[Tuple[float, float]] = []
@@ -363,6 +462,9 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
         rx_err_fcs_values: List[int] = []
         rx_err_sec_values: List[int] = []
         tx_err_cca_pct_values: List[float] = []
+        otbr_restarts_values: List[int] = []
+        spinel_timeouts_values: List[int] = []
+        mac_ack_rate_pct_values: List[float] = []
         unhealthy_state_rows = 0
         ping_fail_rows = 0
         negative_rtt_failures = 0
@@ -501,6 +603,51 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
                         )
                     else:
                         tx_err_cca_pct_values.append(cca_val)
+
+            if otbr_restarts_col is not None:
+                rst_raw = row.get(otbr_restarts_col)
+                rst_val = _parse_optional_int(rst_raw)
+                if _is_malformed_numeric(rst_raw, rst_val):
+                    reasons.append(
+                        f"Row {row_idx}: malformed numeric value {rst_raw!r} in `{otbr_restarts_col}`"
+                    )
+                elif rst_val is not None:
+                    if rst_val < 0:
+                        reasons.append(
+                            f"Row {row_idx}: negative OTBR restart count {rst_val} in `{otbr_restarts_col}`"
+                        )
+                    else:
+                        otbr_restarts_values.append(rst_val)
+
+            if spinel_timeouts_col is not None:
+                sp_raw = row.get(spinel_timeouts_col)
+                sp_val = _parse_optional_int(sp_raw)
+                if _is_malformed_numeric(sp_raw, sp_val):
+                    reasons.append(
+                        f"Row {row_idx}: malformed numeric value {sp_raw!r} in `{spinel_timeouts_col}`"
+                    )
+                elif sp_val is not None:
+                    if sp_val < 0:
+                        reasons.append(
+                            f"Row {row_idx}: negative Spinel/RCP timeout count {sp_val} in `{spinel_timeouts_col}`"
+                        )
+                    else:
+                        spinel_timeouts_values.append(sp_val)
+
+            if mac_ack_rate_pct_col is not None:
+                ack_raw = row.get(mac_ack_rate_pct_col)
+                ack_val = _parse_optional_float(ack_raw)
+                if _is_malformed_numeric(ack_raw, ack_val):
+                    reasons.append(
+                        f"Row {row_idx}: malformed numeric value {ack_raw!r} in `{mac_ack_rate_pct_col}`"
+                    )
+                elif ack_val is not None:
+                    if ack_val < 0.0 or ack_val > 100.0:
+                        reasons.append(
+                            f"Row {row_idx}: out-of-range MAC ACK rate percentage {ack_val} in `{mac_ack_rate_pct_col}`"
+                        )
+                    else:
+                        mac_ack_rate_pct_values.append(ack_val)
 
     if sample_count < 2:
         reasons.append(f"Insufficient samples ({sample_count}; at least 2 required)")
@@ -659,6 +806,45 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
                 f"Hardware TX CCA error rate {tx_err_cca_pct:.2f}% >= {thresholds.max_tx_err_cca_pct:.2f}% (`{tx_err_cca_pct_col}`)"
             )
 
+    # 6. Optional OTBR post-update safety gates (evaluated when columns are present)
+    otbr_restarts: Optional[int] = None
+    otbr_restarts_pass = True
+    if otbr_restarts_col is not None and otbr_restarts_values:
+        is_mono_rst = all(
+            otbr_restarts_values[i] <= otbr_restarts_values[i + 1]
+            for i in range(len(otbr_restarts_values) - 1)
+        )
+        otbr_restarts = otbr_restarts_values[-1] if is_mono_rst else sum(otbr_restarts_values)
+        otbr_restarts_pass = otbr_restarts <= thresholds.max_otbr_restarts
+        if not otbr_restarts_pass:
+            reasons.append(
+                f"OTBR container restarts {otbr_restarts} > {thresholds.max_otbr_restarts} (`{otbr_restarts_col}`)"
+            )
+
+    spinel_timeouts: Optional[int] = None
+    spinel_timeouts_pass = True
+    if spinel_timeouts_col is not None and spinel_timeouts_values:
+        is_mono_sp = all(
+            spinel_timeouts_values[i] <= spinel_timeouts_values[i + 1]
+            for i in range(len(spinel_timeouts_values) - 1)
+        )
+        spinel_timeouts = spinel_timeouts_values[-1] if is_mono_sp else sum(spinel_timeouts_values)
+        spinel_timeouts_pass = spinel_timeouts <= thresholds.max_spinel_timeouts
+        if not spinel_timeouts_pass:
+            reasons.append(
+                f"Spinel/RCP timeouts {spinel_timeouts} > {thresholds.max_spinel_timeouts} (`{spinel_timeouts_col}`)"
+            )
+
+    mac_ack_rate_pct: Optional[float] = None
+    mac_ack_rate_pass = True
+    if mac_ack_rate_pct_col is not None and mac_ack_rate_pct_values:
+        mac_ack_rate_pct = min(mac_ack_rate_pct_values)
+        mac_ack_rate_pass = mac_ack_rate_pct >= thresholds.min_mac_ack_rate_pct
+        if not mac_ack_rate_pass:
+            reasons.append(
+                f"MAC ACK rate {mac_ack_rate_pct:.2f}% < {thresholds.min_mac_ack_rate_pct:.2f}% (`{mac_ack_rate_pct_col}`)"
+            )
+
     go = (
         sample_count >= 2
         and duration_pass
@@ -669,6 +855,9 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
         and rx_err_fcs_pass
         and rx_err_sec_pass
         and tx_err_cca_pct_pass
+        and otbr_restarts_pass
+        and spinel_timeouts_pass
+        and mac_ack_rate_pass
         and not reasons
     )
 
@@ -707,6 +896,12 @@ def evaluate_csv(csv_path: pathlib.Path, thresholds: Thresholds = Thresholds()) 
         rx_err_sec_pass=rx_err_sec_pass,
         tx_err_cca_pct=tx_err_cca_pct,
         tx_err_cca_pct_pass=tx_err_cca_pct_pass,
+        otbr_restarts=otbr_restarts,
+        otbr_restarts_pass=otbr_restarts_pass,
+        spinel_timeouts=spinel_timeouts,
+        spinel_timeouts_pass=spinel_timeouts_pass,
+        mac_ack_rate_pct=mac_ack_rate_pct,
+        mac_ack_rate_pass=mac_ack_rate_pass,
     )
 
 
@@ -758,6 +953,18 @@ def format_markdown_report(result: EvaluationResult, thresholds: Thresholds = Th
         lines.append(
             f"| HW TX CCA error % | `{result.tx_err_cca_pct:.2f}%` | `< {thresholds.max_tx_err_cca_pct:.1f}%` | **{_status(result.tx_err_cca_pct_pass)}** |"
         )
+    if result.otbr_restarts is not None:
+        lines.append(
+            f"| OTBR container restarts | `{result.otbr_restarts}` | `<= {thresholds.max_otbr_restarts}` | **{_status(result.otbr_restarts_pass)}** |"
+        )
+    if result.spinel_timeouts is not None:
+        lines.append(
+            f"| Spinel/RCP timeouts | `{result.spinel_timeouts}` | `<= {thresholds.max_spinel_timeouts}` | **{_status(result.spinel_timeouts_pass)}** |"
+        )
+    if result.mac_ack_rate_pct is not None:
+        lines.append(
+            f"| MAC ACK rate | `{result.mac_ack_rate_pct:.2f}%` | `>= {thresholds.min_mac_ack_rate_pct:.1f}%` | **{_status(result.mac_ack_rate_pass)}** |"
+        )
     lines.extend([
         "",
         "## Telemetry Summary",
@@ -797,6 +1004,295 @@ def _write_csv(path: pathlib.Path, header: Sequence[str], rows: Sequence[Sequenc
         writer = csv.writer(handle)
         writer.writerow(header)
         writer.writerows(rows)
+
+
+def parse_ot_mac_counters(raw: str) -> Dict[str, int]:
+    """Parse ``ot-ctl counters mac`` output into a mapping of counter name -> int."""
+    counters: Dict[str, int] = {}
+    for line in raw.splitlines():
+        match = re.match(r"^\s*([A-Za-z0-9_]+)\s*:\s*(-?\d+)\s*$", line)
+        if match:
+            counters[match.group(1)] = int(match.group(2))
+    return counters
+
+
+def count_spinel_rcp_timeouts(log_text: str, max_samples: int = 5) -> Tuple[int, List[str]]:
+    """Count Spinel/RCP timeout & failure lines in ``otbr-agent`` logs."""
+    count = 0
+    samples: List[str] = []
+    for raw_line in log_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if SPINEL_RCP_TIMEOUT_RE.search(line):
+            count += 1
+            if len(samples) < max_samples:
+                samples.append(line)
+    return count, samples
+
+
+def evaluate_otbr_snapshot(
+    snapshot: OtbrSnapshot,
+    thresholds: Thresholds = Thresholds(),
+    allow_child: bool = False,
+) -> OtbrCheckResult:
+    """Evaluate a live OTBR post-update snapshot against Go/No-Go safety gates."""
+    reasons: List[str] = list(snapshot.collection_errors)
+
+    # 1. OTBR container health (running and RestartCount == 0)
+    container_pass = (
+        snapshot.container_running
+        and snapshot.container_status.strip().lower() == "running"
+        and snapshot.restart_count <= thresholds.max_otbr_restarts
+    )
+    if not snapshot.container_running or snapshot.container_status.strip().lower() != "running":
+        reasons.append(
+            f"OTBR container not running (running={snapshot.container_running}, status={snapshot.container_status!r})"
+        )
+    if snapshot.restart_count > thresholds.max_otbr_restarts:
+        reasons.append(
+            f"OTBR container RestartCount {snapshot.restart_count} > {thresholds.max_otbr_restarts}"
+        )
+
+    # 2. Thread state (router/leader by default; never detached/disabled)
+    allowed_states = HEALTHY_THREAD_STATES if allow_child else HEALTHY_OTBR_THREAD_STATES
+    state_norm = snapshot.thread_state.strip().lower()
+    state_pass = state_norm in allowed_states
+    if not state_pass:
+        expected = "/".join(sorted(allowed_states))
+        reasons.append(
+            f"Thread state {snapshot.thread_state!r} is unhealthy (expected {expected})"
+        )
+
+    # 3. Spinel/RCP timeout count == 0
+    spinel_pass = snapshot.spinel_timeouts <= thresholds.max_spinel_timeouts
+    if not spinel_pass:
+        reasons.append(
+            f"Spinel/RCP timeout count {snapshot.spinel_timeouts} > {thresholds.max_spinel_timeouts}"
+        )
+
+    # 4. MAC ACK rate >= 99.0%
+    mac_ack_rate_pct: Optional[float] = None
+    mac_ack_pass = False
+    req = snapshot.mac_tx_ack_requested
+    acked = snapshot.mac_tx_acked
+    if req is None or acked is None:
+        reasons.append("Missing MAC counters (TxAckRequested / TxAcked)")
+    elif req <= 0:
+        reasons.append(f"No ACK-requested MAC frames observed (TxAckRequested={req})")
+    elif acked < 0 or acked > req:
+        reasons.append(f"Invalid MAC ACK counters (TxAcked={acked}, TxAckRequested={req})")
+    else:
+        mac_ack_rate_pct = (100.0 * acked) / req
+        mac_ack_pass = mac_ack_rate_pct >= thresholds.min_mac_ack_rate_pct
+        if not mac_ack_pass:
+            reasons.append(
+                f"MAC ACK rate {mac_ack_rate_pct:.2f}% ({acked}/{req}) < {thresholds.min_mac_ack_rate_pct:.2f}%"
+            )
+
+    go = container_pass and state_pass and spinel_pass and mac_ack_pass and not reasons
+    return OtbrCheckResult(
+        snapshot=snapshot,
+        container_pass=container_pass,
+        state_pass=state_pass,
+        spinel_pass=spinel_pass,
+        mac_ack_rate_pct=mac_ack_rate_pct,
+        mac_ack_pass=mac_ack_pass,
+        go=go,
+        reasons=reasons,
+    )
+
+
+def _run_docker_cmd(
+    docker_args: Sequence[str],
+    ssh_target: Optional[str],
+    use_sudo: bool,
+    timeout_s: float,
+) -> Tuple[int, str, str]:
+    prefix = ["sudo", "docker"] if use_sudo else ["docker"]
+    full_docker_cmd = prefix + list(docker_args)
+    if ssh_target:
+        # Join tokens cleanly with spaces; caller avoids shell metacharacters.
+        remote_cmd = " ".join(full_docker_cmd)
+        argv = ["ssh", ssh_target, remote_cmd]
+    else:
+        argv = full_docker_cmd
+    try:
+        proc = subprocess.run(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", f"command timed out after {timeout_s:.1f}s: {' '.join(argv)}"
+    except OSError as exc:
+        return 127, "", f"failed to execute {' '.join(argv)}: {exc}"
+
+
+def collect_live_otbr_snapshot(
+    container: str = DEFAULT_OTBR_CONTAINER,
+    ssh_target: Optional[str] = None,
+    use_sudo: bool = False,
+    log_since: Optional[str] = None,
+    timeout_s: float = DEFAULT_CMD_TIMEOUT_S,
+) -> OtbrSnapshot:
+    """Query a live OTBR Docker container (locally or over SSH) for post-update health."""
+    target = f"{ssh_target}:{container}" if ssh_target else f"local:{container}"
+    errors: List[str] = []
+
+    container_running = False
+    container_status = "unknown"
+    restart_count = -1
+
+    rc, out, err = _run_docker_cmd(["inspect", container], ssh_target, use_sudo, timeout_s)
+    if rc != 0:
+        errors.append(f"docker inspect {container} failed (rc={rc}): {err.strip() or out.strip()}")
+    else:
+        try:
+            payload = json.loads(out)
+            if isinstance(payload, list) and payload:
+                info = payload[0]
+                state_obj = info.get("State") or {}
+                container_running = bool(state_obj.get("Running", False))
+                container_status = str(state_obj.get("Status", "unknown"))
+                restart_count = int(info.get("RestartCount", 0))
+            else:
+                errors.append(f"docker inspect {container} returned empty JSON payload")
+        except (ValueError, TypeError, KeyError) as exc:
+            errors.append(f"failed to parse docker inspect JSON: {exc}")
+
+    thread_state = "unknown"
+    rc_st, out_st, err_st = _run_docker_cmd(
+        ["exec", container, "ot-ctl", "state"], ssh_target, use_sudo, timeout_s
+    )
+    if rc_st != 0:
+        errors.append(f"ot-ctl state failed (rc={rc_st}): {err_st.strip() or out_st.strip()}")
+    else:
+        first_line = next((ln.strip() for ln in out_st.splitlines() if ln.strip()), "")
+        thread_state = first_line or "unknown"
+
+    mac_tx_ack_requested: Optional[int] = None
+    mac_tx_acked: Optional[int] = None
+    mac_rx_err_fcs: Optional[int] = None
+    mac_rx_err_sec: Optional[int] = None
+    mac_tx_err_cca: Optional[int] = None
+    mac_tx_total: Optional[int] = None
+    rc_mac, out_mac, err_mac = _run_docker_cmd(
+        ["exec", container, "ot-ctl", "counters", "mac"], ssh_target, use_sudo, timeout_s
+    )
+    if rc_mac != 0:
+        errors.append(
+            f"ot-ctl counters mac failed (rc={rc_mac}): {err_mac.strip() or out_mac.strip()}"
+        )
+    else:
+        counters = parse_ot_mac_counters(out_mac)
+        mac_tx_ack_requested = counters.get("TxAckRequested")
+        mac_tx_acked = counters.get("TxAcked")
+        mac_rx_err_fcs = counters.get("RxErrFcs")
+        mac_rx_err_sec = counters.get("RxErrSec")
+        mac_tx_err_cca = counters.get("TxErrCca")
+        mac_tx_total = counters.get("TxTotal")
+
+    log_args = ["logs"]
+    if log_since:
+        log_args.extend(["--since", log_since])
+    log_args.append(container)
+    spinel_timeouts = 0
+    spinel_samples: List[str] = []
+    rc_log, out_log, err_log = _run_docker_cmd(log_args, ssh_target, use_sudo, timeout_s)
+    if rc_log != 0:
+        errors.append(f"docker logs {container} failed (rc={rc_log}): {err_log.strip() or out_log.strip()}")
+    else:
+        combined_logs = out_log + ("\n" + err_log if err_log else "")
+        spinel_timeouts, spinel_samples = count_spinel_rcp_timeouts(combined_logs)
+
+    return OtbrSnapshot(
+        target=target,
+        container_running=container_running,
+        container_status=container_status,
+        restart_count=restart_count if restart_count >= 0 else 0,
+        thread_state=thread_state,
+        spinel_timeouts=spinel_timeouts,
+        spinel_timeout_samples=spinel_samples,
+        mac_tx_ack_requested=mac_tx_ack_requested,
+        mac_tx_acked=mac_tx_acked,
+        mac_rx_err_fcs=mac_rx_err_fcs,
+        mac_rx_err_sec=mac_rx_err_sec,
+        mac_tx_err_cca=mac_tx_err_cca,
+        mac_tx_total=mac_tx_total,
+        collection_errors=errors,
+    )
+
+
+def format_otbr_markdown_report(
+    result: OtbrCheckResult,
+    thresholds: Thresholds = Thresholds(),
+    allow_child: bool = False,
+) -> str:
+    """Render a crisp GitHub-Flavored Markdown PASS/FAIL report for live OTBR checks."""
+    verdict = "GO" if result.go else "NO-GO"
+    badge = "PASS" if result.go else "FAIL"
+    snap = result.snapshot
+
+    def _status(ok: bool) -> str:
+        return "PASS" if ok else "FAIL"
+
+    expected_states = "leader/router/child" if allow_child else "leader/router"
+    ack_str = (
+        f"{result.mac_ack_rate_pct:.2f}% ({snap.mac_tx_acked}/{snap.mac_tx_ack_requested})"
+        if result.mac_ack_rate_pct is not None
+        else "N/A"
+    )
+    container_obs = f"{snap.container_status}, RestartCount={snap.restart_count}"
+
+    lines = [
+        f"# ZBT-2 OTBR Post-Update Canary Report: {verdict} ({badge})",
+        "",
+        f"- **Target:** `{snap.target}`",
+        "",
+        "## OTBR Post-Update Safety Gates",
+        "",
+        "| Gate | Observed | Threshold | Status |",
+        "| --- | --- | --- | --- |",
+        f"| OTBR container health | `{container_obs}` | `running, RestartCount <= {thresholds.max_otbr_restarts}` | **{_status(result.container_pass)}** |",
+        f"| Thread state | `{snap.thread_state}` | `{expected_states}` | **{_status(result.state_pass)}** |",
+        f"| Spinel/RCP timeouts | `{snap.spinel_timeouts}` | `<= {thresholds.max_spinel_timeouts}` | **{_status(result.spinel_pass)}** |",
+        f"| MAC ACK rate | `{ack_str}` | `>= {thresholds.min_mac_ack_rate_pct:.1f}%` | **{_status(result.mac_ack_pass)}** |",
+        "",
+        "## Telemetry Summary",
+        "",
+    ]
+
+    if snap.mac_tx_total is not None:
+        cca_part = (
+            f", TxErrCca={snap.mac_tx_err_cca}" if snap.mac_tx_err_cca is not None else ""
+        )
+        fcs_part = (
+            f", RxErrFcs={snap.mac_rx_err_fcs}" if snap.mac_rx_err_fcs is not None else ""
+        )
+        sec_part = (
+            f", RxErrSec={snap.mac_rx_err_sec}" if snap.mac_rx_err_sec is not None else ""
+        )
+        lines.append(f"- **MAC counters:** TxTotal={snap.mac_tx_total}{cca_part}{fcs_part}{sec_part}")
+
+    if snap.spinel_timeout_samples:
+        lines.append("- **Sample Spinel/RCP timeout log lines:**")
+        for sample in snap.spinel_timeout_samples:
+            lines.append(f"  - `{sample}`")
+
+    if result.reasons:
+        lines.extend(["", "## Blocking Reasons", ""])
+        for reason in result.reasons:
+            lines.append(f"- {reason}")
+
+    lines.append("")
+    return "\n".join(lines)
 
 
 def run_self_test() -> int:
@@ -1201,6 +1697,159 @@ def run_self_test() -> int:
             f"tx_err_cca_pct={res_hw_cca.tx_err_cca_pct}, reasons={res_hw_cca.reasons}",
         )
 
+        # 26. Optional CSV OTBR post-update safety gates: all healthy (exact 99.0% boundary) -> GO
+        otbr_csv_header = header + ["otbr_restart_count", "spinel_timeouts", "mac_ack_rate_pct"]
+        otbr_csv_rows = [list(r) + [0, 0, "99.0"] for r in rows]
+        otbr_ok_csv = root / "soak_otbr_ok.csv"
+        _write_csv(otbr_ok_csv, otbr_csv_header, otbr_csv_rows)
+        res_otbr_ok = evaluate_csv(otbr_ok_csv)
+        otbr_csv_report = format_markdown_report(res_otbr_ok)
+        check(
+            "go_optional_otbr_csv_gates_boundary_99",
+            res_otbr_ok.go is True
+            and res_otbr_ok.otbr_restarts == 0
+            and res_otbr_ok.otbr_restarts_pass is True
+            and res_otbr_ok.spinel_timeouts == 0
+            and res_otbr_ok.spinel_timeouts_pass is True
+            and res_otbr_ok.mac_ack_rate_pct == 99.0
+            and res_otbr_ok.mac_ack_rate_pass is True
+            and "OTBR container restarts" in otbr_csv_report
+            and "Spinel/RCP timeouts" in otbr_csv_report
+            and "MAC ACK rate" in otbr_csv_report,
+            f"go={res_otbr_ok.go}, reasons={res_otbr_ok.reasons}",
+        )
+
+        # 27. Optional CSV OTBR gates: RestartCount > 0, Spinel timeout > 0, MAC ACK < 99% -> NO-GO
+        otbr_bad_csv = root / "soak_otbr_bad.csv"
+        otbr_bad_rows = [list(r) for r in otbr_csv_rows]
+        otbr_bad_rows[-1][8] = 1
+        otbr_bad_rows[-1][9] = 2
+        otbr_bad_rows[-1][10] = "98.9"
+        _write_csv(otbr_bad_csv, otbr_csv_header, otbr_bad_rows)
+        res_otbr_bad = evaluate_csv(otbr_bad_csv)
+        check(
+            "nogo_optional_otbr_csv_gates_fail",
+            res_otbr_bad.go is False
+            and res_otbr_bad.otbr_restarts_pass is False
+            and res_otbr_bad.spinel_timeouts_pass is False
+            and res_otbr_bad.mac_ack_rate_pass is False,
+            f"reasons={res_otbr_bad.reasons}",
+        )
+
+        # 28. Live OTBR parsers: ot-ctl counters mac & Spinel/RCP timeout log scanner
+        sample_mac_out = (
+            "TxTotal: 1200\n"
+            "    TxUnicast: 1000\n"
+            "    TxBroadcast: 200\n"
+            "    TxAckRequested: 1000\n"
+            "    TxAcked: 995\n"
+            "    TxErrCca: 3\n"
+            "RxErrFcs: 0\n"
+            "RxErrSec: 0\n"
+            "Done\n"
+        )
+        parsed_mac = parse_ot_mac_counters(sample_mac_out)
+        check(
+            "live_otbr_parse_mac_counters",
+            parsed_mac.get("TxAckRequested") == 1000
+            and parsed_mac.get("TxAcked") == 995
+            and parsed_mac.get("TxTotal") == 1200,
+            f"parsed={parsed_mac}",
+        )
+
+        benign_logs = (
+            "[INFO]-RCP-----: RCP reset: RESET_POWER_ON\n"
+            "[NOTE]-MLE-----: Role detached -> leader\n"
+        )
+        benign_cnt, _ = count_spinel_rcp_timeouts(benign_logs)
+        bad_logs = (
+            "[INFO]-RCP-----: RCP reset: RESET_POWER_ON\n"
+            "[WARN]-RCP-----: Wait for response timeout\n"
+            "[CRIT]-RCP-----: RecoverFromRcpFailure() attempting recovery\n"
+        )
+        bad_cnt, bad_samples = count_spinel_rcp_timeouts(bad_logs)
+        check(
+            "live_otbr_spinel_timeout_scanner",
+            benign_cnt == 0 and bad_cnt == 2 and len(bad_samples) == 2,
+            f"benign={benign_cnt}, bad={bad_cnt}",
+        )
+
+        # 29. Live OTBR snapshot evaluation: healthy router/leader -> GO
+        healthy_snap = OtbrSnapshot(
+            target="local:app_core_openthread_border_router",
+            container_running=True,
+            container_status="running",
+            restart_count=0,
+            thread_state="router",
+            spinel_timeouts=0,
+            spinel_timeout_samples=[],
+            mac_tx_ack_requested=1000,
+            mac_tx_acked=990,
+            mac_rx_err_fcs=0,
+            mac_rx_err_sec=0,
+            mac_tx_err_cca=2,
+            mac_tx_total=1200,
+        )
+        res_live_ok = evaluate_otbr_snapshot(healthy_snap)
+        live_report = format_otbr_markdown_report(res_live_ok)
+        check(
+            "live_otbr_healthy_router_go",
+            res_live_ok.go is True
+            and res_live_ok.container_pass is True
+            and res_live_ok.state_pass is True
+            and res_live_ok.spinel_pass is True
+            and res_live_ok.mac_ack_pass is True
+            and "OTBR Post-Update Canary Report: GO (PASS)" in live_report,
+            f"reasons={res_live_ok.reasons}",
+        )
+
+        # 30. Live OTBR snapshot evaluation: RestartCount=1, detached, Spinel timeout, low ACK -> NO-GO
+        unhealthy_snap = OtbrSnapshot(
+            target="local:app_core_openthread_border_router",
+            container_running=True,
+            container_status="running",
+            restart_count=1,
+            thread_state="detached",
+            spinel_timeouts=1,
+            spinel_timeout_samples=["[WARN]-RCP-----: Wait for response timeout"],
+            mac_tx_ack_requested=1000,
+            mac_tx_acked=989,
+        )
+        res_live_fail = evaluate_otbr_snapshot(unhealthy_snap)
+        fail_report = format_otbr_markdown_report(res_live_fail)
+        check(
+            "live_otbr_unhealthy_all_gates_nogo",
+            res_live_fail.go is False
+            and res_live_fail.container_pass is False
+            and res_live_fail.state_pass is False
+            and res_live_fail.spinel_pass is False
+            and res_live_fail.mac_ack_pass is False
+            and "OTBR Post-Update Canary Report: NO-GO (FAIL)" in fail_report,
+            f"reasons={res_live_fail.reasons}",
+        )
+
+        # 31. Live OTBR snapshot evaluation: child rejected by default, allowed with allow_child=True
+        child_snap = dataclasses.replace(healthy_snap, thread_state="child")
+        res_child_strict = evaluate_otbr_snapshot(child_snap, allow_child=False)
+        res_child_allowed = evaluate_otbr_snapshot(child_snap, allow_child=True)
+        check(
+            "live_otbr_child_state_policy",
+            res_child_strict.go is False
+            and res_child_strict.state_pass is False
+            and res_child_allowed.go is True
+            and res_child_allowed.state_pass is True,
+            f"strict={res_child_strict.reasons}, allowed={res_child_allowed.reasons}",
+        )
+
+        # 32. Live OTBR snapshot evaluation: TxAckRequested == 0 fails (idle/dead radio guard)
+        zero_tx_snap = dataclasses.replace(healthy_snap, mac_tx_ack_requested=0, mac_tx_acked=0)
+        res_zero_tx = evaluate_otbr_snapshot(zero_tx_snap)
+        check(
+            "live_otbr_zero_ack_requested_nogo",
+            res_zero_tx.go is False and res_zero_tx.mac_ack_pass is False,
+            f"reasons={res_zero_tx.reasons}",
+        )
+
     if failures:
         print(f"\nSelf-test FAILED ({len(failures)} failure(s)).", file=sys.stderr)
         return 1
@@ -1277,9 +1926,64 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Strict upper bound for hardware TX CCA error %% when column present (default: {DEFAULT_MAX_TX_ERR_CCA_PCT}).",
     )
     parser.add_argument(
+        "--max-otbr-restarts",
+        type=int,
+        default=DEFAULT_MAX_OTBR_RESTARTS,
+        help=f"Maximum allowed OTBR container restarts (default: {DEFAULT_MAX_OTBR_RESTARTS}).",
+    )
+    parser.add_argument(
+        "--max-spinel-timeouts",
+        type=int,
+        default=DEFAULT_MAX_SPINEL_TIMEOUTS,
+        help=f"Maximum allowed Spinel/RCP timeout events (default: {DEFAULT_MAX_SPINEL_TIMEOUTS}).",
+    )
+    parser.add_argument(
+        "--min-mac-ack-rate",
+        type=float,
+        default=DEFAULT_MIN_MAC_ACK_RATE_PCT,
+        help=f"Minimum required MAC ACK rate %% (default: {DEFAULT_MIN_MAC_ACK_RATE_PCT}).",
+    )
+    parser.add_argument(
+        "--live-otbr",
+        action="store_true",
+        help="Run live OTBR post-update safety check against a Docker container instead of parsing a CSV.",
+    )
+    parser.add_argument(
+        "--otbr-container",
+        default=DEFAULT_OTBR_CONTAINER,
+        help=f"OTBR Docker container name for --live-otbr (default: {DEFAULT_OTBR_CONTAINER}).",
+    )
+    parser.add_argument(
+        "--ssh",
+        dest="ssh_target",
+        default=None,
+        help="Optional SSH target (e.g. gregor@homeassistant.local) for --live-otbr.",
+    )
+    parser.add_argument(
+        "--use-sudo",
+        action="store_true",
+        help="Prefix docker commands with sudo in --live-otbr mode (e.g. for HA SSH add-on).",
+    )
+    parser.add_argument(
+        "--log-since",
+        default=None,
+        help="Optional `docker logs --since` duration/timestamp in --live-otbr mode (e.g. 1h).",
+    )
+    parser.add_argument(
+        "--cmd-timeout",
+        type=float,
+        default=DEFAULT_CMD_TIMEOUT_S,
+        help=f"Per-command timeout in seconds for --live-otbr (default: {DEFAULT_CMD_TIMEOUT_S}).",
+    )
+    parser.add_argument(
+        "--allow-child",
+        action="store_true",
+        help="Allow Thread `child` state in --live-otbr mode (default requires `leader` or `router`).",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run built-in self-tests against synthetic GO/NO-GO CSV logs and exit.",
+        help="Run built-in self-tests against synthetic GO/NO-GO CSV logs and OTBR snapshots and exit.",
     )
     return parser
 
@@ -1291,8 +1995,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.self_test:
         return run_self_test()
 
-    if args.csv_file is None:
-        parser.error("csv_file is required unless --self-test is specified")
     if args.min_duration_s < 0:
         parser.error("--min-duration-s must be >= 0")
 
@@ -1305,7 +2007,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_rx_err_fcs=args.max_rx_err_fcs,
         max_rx_err_sec=args.max_rx_err_sec,
         max_tx_err_cca_pct=args.max_tx_err_cca_pct,
+        max_otbr_restarts=args.max_otbr_restarts,
+        max_spinel_timeouts=args.max_spinel_timeouts,
+        min_mac_ack_rate_pct=args.min_mac_ack_rate,
     )
+
+    if args.live_otbr:
+        snapshot = collect_live_otbr_snapshot(
+            container=args.otbr_container,
+            ssh_target=args.ssh_target,
+            use_sudo=args.use_sudo,
+            log_since=args.log_since,
+            timeout_s=args.cmd_timeout,
+        )
+        live_result = evaluate_otbr_snapshot(
+            snapshot, thresholds=thresholds, allow_child=args.allow_child
+        )
+        report = format_otbr_markdown_report(
+            live_result, thresholds=thresholds, allow_child=args.allow_child
+        )
+        sys.stdout.write(report)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            with args.output.open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write(report)
+        return 0 if live_result.go else 1
+
+    if args.csv_file is None:
+        parser.error("csv_file is required unless --self-test or --live-otbr is specified")
+
     result = evaluate_csv(args.csv_file, thresholds)
     report = format_markdown_report(result, thresholds)
     sys.stdout.write(report)

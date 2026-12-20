@@ -104,6 +104,9 @@ impl MicroHopState {
     };
 }
 
+/// Spinel `SPINEL_PROP_PHY_CHAN_MAX_POWER` (`43` / `0x2B`, `SPINEL_PROP_PHY__BEGIN + 11`):
+/// write-only `Cc` (`[channel: u8, max_power_dbm: i8]`), `0x7F` (`i8::MAX`) clears host cap.
+pub const SPINEL_PROP_PHY_CHAN_MAX_POWER: u32 = 43;
 /// Spinel `SPINEL_PROP_MAC_ENERGY_SCAN_RESULT` (`57` / `0x39`): `[channel: u8, max_rssi_dbm: i8]`.
 pub const SPINEL_PROP_MAC_ENERGY_SCAN_RESULT: u32 = 57;
 /// Spinel `SPINEL_SCAN_STATE_IDLE` (`0`).
@@ -174,6 +177,12 @@ pub const SPINEL_STATUS_INVALID_ARGUMENT: u8 = 3;
 pub const SPINEL_STATUS_INVALID_STATE: u8 = 4;
 /// Spinel `SPINEL_STATUS_NOMEM`.
 pub const SPINEL_STATUS_NOMEM: u8 = 11;
+/// Spinel `SPINEL_STATUS_PROP_NOT_FOUND` (`13` / `0x0D`).
+///
+/// OpenThread's `RadioSpinel::Init()` treats `PROP_NOT_FOUND` (`OT_ERROR_NOT_FOUND`)
+/// as "optional property unsupported, skip gracefully", whereas `UNIMPLEMENTED` or
+/// `FAILURE` can abort border router startup.
+pub const SPINEL_STATUS_PROP_NOT_FOUND: u8 = 13;
 /// Spinel `SPINEL_STATUS_DROPPED` (maps to `OT_ERROR_ABORT` in OpenThread).
 pub const SPINEL_STATUS_DROPPED: u8 = 14;
 /// Spinel `SPINEL_STATUS_NO_ACK`.
@@ -1149,6 +1158,7 @@ pub struct MultipanRcp<H: RadioHal, C: KeyedAes128Cipher = Aes128> {
     last_rx_rssi_dbm: i8,
     last_hal_tx_power_dbm: Option<i8>,
     region_code: u16,
+    chan_max_power_dbm: [i8; 16],
     hw_addrs: [u64; 2],
     pans: [PanConfig; 2],
     cached_aes: [Option<CachedCipher<C>>; 2],
@@ -1195,6 +1205,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             last_rx_rssi_dbm: -90,
             last_hal_tx_power_dbm: None,
             region_code: 0,
+            chan_max_power_dbm: [i8::MAX; 16],
             hw_addrs: [0, 0],
             pans: [PanConfig::new(), PanConfig::new()],
             cached_aes: [None, None],
@@ -1253,6 +1264,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             core::ptr::addr_of_mut!((*dst).last_rx_rssi_dbm).write(-90);
             core::ptr::addr_of_mut!((*dst).last_hal_tx_power_dbm).write(None);
             core::ptr::addr_of_mut!((*dst).region_code).write(0);
+            core::ptr::addr_of_mut!((*dst).chan_max_power_dbm).write([i8::MAX; 16]);
             core::ptr::addr_of_mut!((*dst).hw_addrs).write([0, 0]);
             core::ptr::addr_of_mut!((*dst).pans).write([PanConfig::new(), PanConfig::new()]);
             core::ptr::addr_of_mut!((*dst).cached_aes).write([None, None]);
@@ -1821,7 +1833,41 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         }
     }
 
-    /// Returns the effective regulatory-clamped conducted TX power (dBm) for `iid`.
+    /// Returns the host-configured per-channel max TX power cap (`SPINEL_PROP_PHY_CHAN_MAX_POWER`)
+    /// for `channel` (`11..=26`), or `None` if `channel` is out of range. `i8::MAX` (`0x7F`)
+    /// indicates no host cap beyond the regulatory region clamp.
+    #[inline]
+    pub const fn chan_max_power_dbm(&self, channel: u8) -> Option<i8> {
+        if channel >= 11 && channel <= 26 {
+            Some(self.chan_max_power_dbm[(channel - 11) as usize])
+        } else {
+            None
+        }
+    }
+
+    /// Clamps `requested_dbm` for `channel` against both the regulatory region ceiling
+    /// (`clamp_tx_power_for_region`) and any host-configured `SPINEL_PROP_PHY_CHAN_MAX_POWER` cap.
+    #[inline]
+    pub const fn clamp_tx_power_for_channel(&self, channel: u8, requested_dbm: i8) -> i8 {
+        let reg_clamped = Self::clamp_tx_power_for_region(self.region_code, channel, requested_dbm);
+        if channel >= 11 && channel <= 26 {
+            let chan_cap = self.chan_max_power_dbm[(channel - 11) as usize];
+            let capped = if reg_clamped > chan_cap {
+                chan_cap
+            } else {
+                reg_clamped
+            };
+            if capped < -30 {
+                -30
+            } else {
+                capped
+            }
+        } else {
+            reg_clamped
+        }
+    }
+
+    /// Returns the effective regulatory- and channel-cap-clamped conducted TX power (dBm) for `iid`.
     #[inline]
     pub fn effective_tx_power_dbm(&self, iid: Iid) -> i8 {
         let req = self.pan_config(iid).map_or(0, |p| p.tx_power_dbm);
@@ -1830,7 +1876,21 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         } else {
             self.channel
         };
-        Self::clamp_tx_power_for_region(self.region_code, ch, req)
+        self.clamp_tx_power_for_channel(ch, req)
+    }
+
+    /// Clamps a TX-done Spinel status to the exact subset accepted by OpenThread's
+    /// `SubMac::HandleTransmitDone()` without hitting `OT_ASSERT(false)` (`SIGABRT`):
+    /// `OK` (0), `DROPPED` (14 -> `OT_ERROR_ABORT`), `NO_ACK` (17), `CCA_FAILURE` (18).
+    #[inline]
+    const fn sanitize_thread_tx_done_status(status: u8) -> u8 {
+        match status {
+            SPINEL_STATUS_OK
+            | SPINEL_STATUS_NO_ACK
+            | SPINEL_STATUS_CCA_FAILURE
+            | SPINEL_STATUS_DROPPED => status,
+            _ => SPINEL_STATUS_DROPPED,
+        }
     }
 
     /// Returns the RSSI (dBm) of the most recently received valid-FCS frame
@@ -2066,6 +2126,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         timestamp_us: u64,
         header_sec: Option<(u8, u32)>,
     ) -> Option<SpinelPacket> {
+        let status = if iid == Iid::Thread {
+            Self::sanitize_thread_tx_done_status(status)
+        } else {
+            status
+        };
         let mut status_buf = [0u8; 3];
         let status_len = encode_uint21(u32::from(status), &mut status_buf).ok()?;
         let frame_pending = ack_psdu.is_some_and(|ack| ack.len() >= 2 && (ack[0] & (1 << 4)) != 0);
@@ -2477,11 +2542,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 let iid = plan.iid;
                 let plan_frame_pending = plan.frame_pending;
                 let ot_meta = pan.stream_raw_ot_metadata;
-                let pan_tx_power = Self::clamp_tx_power_for_region(
-                    self.region_code,
-                    self.active_radio_channel(),
-                    pan.tx_power_dbm,
-                );
+                let pan_tx_power =
+                    self.clamp_tx_power_for_channel(self.active_radio_channel(), pan.tx_power_dbm);
                 self.set_hal_tx_power_cached(pan_tx_power);
                 let plan = &self.pending_ack;
                 let tx_ok = match transmit_ack_with_fallback(
@@ -2796,8 +2858,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             };
 
             if reuse_pending {
-                let eff_dbm = Self::clamp_tx_power_for_region(
-                    self.region_code,
+                let eff_dbm = self.clamp_tx_power_for_channel(
                     self.active_radio_channel(),
                     self.pans[idx].tx_power_dbm,
                 );
@@ -2860,8 +2921,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     Some(rx_end_us),
                     Some((rssi_dbm, lqi)),
                 ) {
-                    let eff_dbm = Self::clamp_tx_power_for_region(
-                        self.region_code,
+                    let eff_dbm = self.clamp_tx_power_for_channel(
                         self.active_radio_channel(),
                         self.pans[idx].tx_power_dbm,
                     );
@@ -2980,6 +3040,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         if tid == 0 {
             return None;
         }
+        let status = if iid == Iid::Thread {
+            Self::sanitize_thread_tx_done_status(status)
+        } else {
+            status
+        };
         let required_len =
             6 + if status == SPINEL_STATUS_OK {
                 STREAM_RAW_RX_META_OVERHEAD
@@ -3648,11 +3713,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     None
                 };
                 if let Some(pan) = self.pan_config(req.iid) {
-                    let pan_tx_power = Self::clamp_tx_power_for_region(
-                        self.region_code,
-                        self.active_radio_channel(),
-                        pan.tx_power_dbm,
-                    );
+                    let pan_tx_power = self
+                        .clamp_tx_power_for_channel(self.active_radio_channel(), pan.tx_power_dbm);
                     let pan_cca = pan.cca_threshold_dbm;
                     self.set_hal_tx_power_cached(pan_tx_power);
                     let _ = self.hal.set_cca_threshold(pan_cca);
@@ -3873,7 +3935,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             SpinelDispatchOutcome::NeedsTxSecurity(mut prepared) => {
                 if !prepared.encrypt_and_finalize_fcs::<C>(H::HW_FCS) {
                     let (iid, tid) = prepared.iid_tid();
-                    return self.reply_stream_raw_tx_error(iid, tid, SPINEL_STATUS_FAILURE);
+                    return self.reply_stream_raw_tx_error(iid, tid, SPINEL_STATUS_DROPPED);
                 }
                 self.commit_prepared_stream_raw_tx(prepared)
             }
@@ -4082,11 +4144,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 ArbiterError::EmptyFrame
                 | ArbiterError::InvalidFrameLen
                 | ArbiterError::UnsupportedIid,
-            ) => self.reply_stream_raw_tx_error(
-                prepared.iid,
-                prepared.tid,
-                SPINEL_STATUS_INVALID_ARGUMENT,
-            ),
+            ) => self.reply_stream_raw_tx_error(prepared.iid, prepared.tid, SPINEL_STATUS_DROPPED),
             Err(_) => self.reply_stream_raw_tx_error(
                 prepared.iid,
                 prepared.tid,
@@ -4398,7 +4456,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     &buf[..n],
                 )
             }
-            _ => self.reply_status(iid, tid, SPINEL_STATUS_UNIMPLEMENTED),
+            _ => self.reply_status(iid, tid, SPINEL_STATUS_PROP_NOT_FOUND),
         }
     }
 
@@ -4514,7 +4572,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 } else {
                     self.channel
                 };
-                let eff = Self::clamp_tx_power_for_region(self.region_code, ch, dbm);
+                let eff = self.clamp_tx_power_for_channel(ch, dbm);
                 let write_hal = (!self.micro_hop.active || self.micro_hop.requester_iid == iid)
                     && !self.hal.is_tx_in_flight()
                     && !self.arbiter.is_busy(self.hal.now_us());
@@ -5375,6 +5433,31 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_NOMEM),
                 }
             }
+            SpinelProp::Unknown(SPINEL_PROP_PHY_CHAN_MAX_POWER) => {
+                if self.pan_config(iid).is_none() {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                if payload.len() != 2 || !(11..=26).contains(&payload[0]) {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let ch = payload[0];
+                let max_dbm = payload[1] as i8;
+                self.chan_max_power_dbm[(ch - 11) as usize] = max_dbm;
+                if ch == self.active_radio_channel()
+                    && !self.hal.is_tx_in_flight()
+                    && !self.arbiter.is_busy(self.hal.now_us())
+                {
+                    let hal_iid = if self.micro_hop.active {
+                        self.micro_hop.requester_iid
+                    } else {
+                        iid
+                    };
+                    let eff = self.effective_tx_power_dbm(hal_iid);
+                    self.hal.set_tx_power(eff);
+                    self.last_hal_tx_power_dbm = Some(eff);
+                }
+                self.reply_status(iid, tid, SPINEL_STATUS_OK)
+            }
             SpinelProp::Unknown(SPINEL_PROP_RCP_ENH_ACK_PROBING) => {
                 if iid != Iid::Thread {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
@@ -5392,7 +5475,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT),
                 }
             }
-            _ => self.reply_status(iid, tid, SPINEL_STATUS_UNIMPLEMENTED),
+            _ => self.reply_status(iid, tid, SPINEL_STATUS_PROP_NOT_FOUND),
         }
     }
 
@@ -5819,7 +5902,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_NOMEM),
                 }
             }
-            _ => self.reply_status(iid, tid, SPINEL_STATUS_UNIMPLEMENTED),
+            None => self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT),
+            Some(_) => self.reply_status(iid, tid, SPINEL_STATUS_PROP_NOT_FOUND),
         }
     }
 
@@ -5861,7 +5945,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 }
                 self.reply_status(iid, tid, SPINEL_STATUS_OK)
             }
-            _ => self.reply_status(iid, tid, SPINEL_STATUS_UNIMPLEMENTED),
+            None => self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT),
+            Some(_) => self.reply_status(iid, tid, SPINEL_STATUS_PROP_NOT_FOUND),
         }
     }
 
@@ -5907,15 +5992,12 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             .pan_config(iid)
             .is_some_and(|p| p.stream_raw_ot_metadata);
         if ot_meta {
-            let mapped = match status {
-                SPINEL_STATUS_OK
-                | SPINEL_STATUS_NO_ACK
-                | SPINEL_STATUS_CCA_FAILURE
-                | SPINEL_STATUS_DROPPED => status,
-                _ => SPINEL_STATUS_DROPPED,
-            };
+            let mapped = Self::sanitize_thread_tx_done_status(status);
             self.reply_prop(iid, tid, SpinelProp::LastStatus, &[mapped, 0u8, 0u8])
                 .map(Some)
+        } else if iid == Iid::Thread {
+            let mapped = Self::sanitize_thread_tx_done_status(status);
+            self.reply_status(iid, tid, mapped).map(Some)
         } else {
             self.reply_status(iid, tid, status).map(Some)
         }

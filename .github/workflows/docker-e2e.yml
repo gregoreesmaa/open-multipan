@@ -5,7 +5,18 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    # Weekly regression against floating upstream openthread/otbr:latest
+    - cron: "17 4 * * 1"
   workflow_dispatch:
+    inputs:
+      include_zha:
+        description: "Also build and run the ZHA Dual-Host E2E suite (INCLUDE_ZHA=1)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -29,10 +40,28 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Pull and record upstream OTBR image
+        run: |
+          docker pull openthread/otbr:latest
+          OTBR_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' openthread/otbr:latest 2>/dev/null || echo 'unknown')"
+          OTBR_VERSION="$(docker run --rm --entrypoint otbr-agent openthread/otbr:latest --version 2>&1 | head -n 1 || echo 'unknown')"
+          echo "Upstream OTBR image digest: ${OTBR_DIGEST}"
+          echo "Upstream otbr-agent version: ${OTBR_VERSION}"
+          {
+            echo "### Upstream OTBR Under Test"
+            echo "- **Image:** \`openthread/otbr:latest\`"
+            echo "- **Digest:** \`${OTBR_DIGEST}\`"
+            echo "- **Version:** \`${OTBR_VERSION}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
       - name: Run full Docker E2E suite
         env:
           E2E_ARTIFACTS_DIR: ${{ runner.temp }}/e2e-artifacts
+          INCLUDE_ZHA: ${{ inputs.include_zha == true && '1' || '0' }}
         run: bash docker/run_all_e2e.sh
+
+      - name: Run standalone OTBR RCP startup & Zigbee-chaos smoke test
+        run: docker run --rm --privileged open-multipan-otbr-test
 
       - name: Upload failure logs and PCAP artifacts
         if: failure()
