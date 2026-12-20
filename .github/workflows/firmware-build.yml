@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build and run host C99 RAIL HAL shim unit tests
         run: |
@@ -120,7 +120,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Fetch prebuilt onboard Zigbee 3.0 NCP static library
         run: bash scripts/fetch_zigbee_ncp.sh
