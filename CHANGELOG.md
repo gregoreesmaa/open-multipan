@@ -23,15 +23,15 @@ First production-validated release of Open-MultiPAN for the **Nabu Casa Connect 
   - Dual-client compatibility: works out of the box with **Home Assistant ZHA** (`radio_type: znp`) and **Zigbee2MQTT** (`adapter: zstack`), while preserving raw Spinel IID 1 passthrough for host-mode `zoh`.
   - Hardware AES-128-CCM* one-shot acceleration and ZNP TX batching on ESP32-S3.
   - Persistent coordinator NVS state (`0x9000` partition preserved across OTA updates) and live NVS health telemetry (`nvs_writes`, `nvs_max_write_us`).
-- **8 MB Dual-OTA + Automatic Rollback Partition Table**:
-  - Dedicated `otadata` (`0x29000`), `ota_0` (`0x30000`), and `ota_1` (`0x230000`) slots with ESP-IDF boot-confirm rollback protection so bad firmware images automatically revert to the last known-good slot.
+- **Dual-OTA-Ready 8 MB Partition Layout**:
+  - Dedicated `otadata` (`0x29000`), `ota_0` (`0x30000`), and `ota_1` (`0x230000`) slots with the `esp_ota_mark_app_valid_cancel_rollback()` boot-confirm hook (note: standard `esptool` USB upgrades overwrite `ota_0` in place).
 - **Bounded Opportunistic Micro-Hopping (EFR32MG24)**:
   - Concurrent cross-channel Thread + Zigbee operation with strict timing bounds (`12 ms` listen window, `20 ms` hard ceiling, `150 ms` cooldown) and immediate preemption for Thread CSL windows and `thread_high` frames.
 - **Thread 1.2+ Link Metrics & Live 16-Channel Energy Scan**:
   - Enh-Ack Vendor Header IE support for Thread 1.2+ Link Metrics.
   - Live `ot-ctl scan energy` ED scan across IEEE 802.15.4 Channels 11–26.
-- **Unbrickable `150 → 300 → 1200` Escape Hatch**:
-  - Hardware-safe ESP32-S3 command mode triggered via the `150 → 300 → 1200` baud sequence on `if00`:
+- **Soft-Recoverable `150 → 300 → 1200` Escape Hatch**:
+  - Untouched MG24 Gecko Bootloader plus a software escape hatch in the ESP32-S3 bridge (`150 → 300 → 1200` baud sequence on `if00` while the bridge firmware is running):
     - `bz`: Enter EFR32MG24 Gecko Bootloader (XMODEM-CRC `.gbl` flashing)
     - `be`: Enter ESP32-S3 USB-OTG ROM Download Mode (`303a:0009` for `esptool --after watchdog-reset`)
     - `s` / `i`: Live bridge health counters and firmware version
