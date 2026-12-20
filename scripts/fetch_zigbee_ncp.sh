@@ -5,12 +5,10 @@
 set -euo pipefail
 
 ZIGBEE_HOST_REPO="https://github.com/gregoreesmaa/zigbee-host"
-# NOTE: Bump ZIGBEE_HOST_VERSION (and ZIGBEE_NCP_SHA256) past v0.1.1 once the next
-# zigbee-host release (including zigbee_ncp_set_znp_tx_batching & HW AES-CCM*) is tagged.
-ZIGBEE_HOST_VERSION="v0.1.1"
+ZIGBEE_HOST_VERSION="v0.2.1"
 ZIGBEE_NCP_ARCHIVE="zigbee-ncp-esp32s3-${ZIGBEE_HOST_VERSION}.tar.gz"
 ZIGBEE_NCP_URL="${ZIGBEE_HOST_REPO}/releases/download/${ZIGBEE_HOST_VERSION}/${ZIGBEE_NCP_ARCHIVE}"
-ZIGBEE_NCP_SHA256="158f0d05922f4b8e66b6ce7fba09cb4df13926d1e5eed648c3007a75ecb591fe"
+ZIGBEE_NCP_SHA256="9be1ef81c24559afb9bfd33c3dd7f2c1e1fa5dc0a7f98768e6edfeb210f1ddc4"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
