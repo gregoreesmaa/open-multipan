@@ -41,7 +41,7 @@ mpan_otctl "$LEADER_CONT" ifconfig up >/dev/null
 mpan_otctl "$LEADER_CONT" thread start >/dev/null
 mpan_wait_ot_state "$LEADER_CONT" "leader" 25 || mpan_die "Leader did not reach leader state under PHY faults"
 
-DS="$(mpan_otctl "$LEADER_CONT" dataset active -x | head -n 1 | tr -d '[:space:]')"
+DS="$(mpan_otctl "$LEADER_CONT" dataset active -x | sed -n '1p' | tr -d '[:space:]')"
 mpan_otctl "$SED_CONT" dataset set active "$DS" >/dev/null
 mpan_otctl "$SED_CONT" mode - >/dev/null
 mpan_otctl "$SED_CONT" pollperiod 500 >/dev/null

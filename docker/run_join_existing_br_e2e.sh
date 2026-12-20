@@ -54,11 +54,11 @@ mpan_otctl "$EXISTING_CONT" ifconfig up >/dev/null
 mpan_otctl "$EXISTING_CONT" thread start >/dev/null
 mpan_wait_ot_state "$EXISTING_CONT" "leader" 25 || mpan_die "${EXISTING_CONT} failed to become leader"
 
-DATASET_HEX="$(mpan_otctl "$EXISTING_CONT" dataset active -x | head -n 1 | tr -d '[:space:]')"
+DATASET_HEX="$(mpan_otctl "$EXISTING_CONT" dataset active -x | sed -n '1p' | tr -d '[:space:]')"
 [[ -n "$DATASET_HEX" ]] || mpan_die "Failed to read active dataset hex from ${EXISTING_CONT}"
-EXISTING_PARTITION="$(mpan_otctl "$EXISTING_CONT" partitionid | head -n 1 | tr -d '[:space:]')"
-EXISTING_PANID="$(mpan_otctl "$EXISTING_CONT" panid | head -n 1 | tr -d '[:space:]')"
-EXISTING_RLOC16="$(mpan_otctl "$EXISTING_CONT" rloc16 | head -n 1 | tr -d '[:space:]')"
+EXISTING_PARTITION="$(mpan_otctl "$EXISTING_CONT" partitionid | sed -n '1p' | tr -d '[:space:]')"
+EXISTING_PANID="$(mpan_otctl "$EXISTING_CONT" panid | sed -n '1p' | tr -d '[:space:]')"
+EXISTING_RLOC16="$(mpan_otctl "$EXISTING_CONT" rloc16 | sed -n '1p' | tr -d '[:space:]')"
 mpan_log "${EXISTING_CONT} leader ready: partition=${EXISTING_PARTITION} panid=${EXISTING_PANID} rloc16=${EXISTING_RLOC16}"
 
 mpan_log "Joining pre-existing CSL SED (${SED_CONT}) to ${EXISTING_CONT}..."
@@ -99,11 +99,11 @@ start_zoh
 mpan_wait_ot_state "$ZBT2_CONT" "router|child" 30 || mpan_die "${ZBT2_CONT} failed to join existing mesh as child or router"
 mpan_wait_log "$ZOH_CONT" "ZOH_READY" 30 || mpan_die "${ZOH_CONT} failed to reach ZOH_READY"
 
-ZBT2_STATE="$(mpan_otctl "$ZBT2_CONT" state | head -n 1 | tr -d '[:space:]')"
-ZBT2_PARTITION="$(mpan_otctl "$ZBT2_CONT" partitionid | head -n 1 | tr -d '[:space:]')"
-ZBT2_PANID="$(mpan_otctl "$ZBT2_CONT" panid | head -n 1 | tr -d '[:space:]')"
-ZBT2_RLOC16="$(mpan_otctl "$ZBT2_CONT" rloc16 | head -n 1 | tr -d '[:space:]')"
-ZBT2_CH="$(mpan_otctl "$ZBT2_CONT" channel | head -n 1 | tr -d '[:space:]')"
+ZBT2_STATE="$(mpan_otctl "$ZBT2_CONT" state | sed -n '1p' | tr -d '[:space:]')"
+ZBT2_PARTITION="$(mpan_otctl "$ZBT2_CONT" partitionid | sed -n '1p' | tr -d '[:space:]')"
+ZBT2_PANID="$(mpan_otctl "$ZBT2_CONT" panid | sed -n '1p' | tr -d '[:space:]')"
+ZBT2_RLOC16="$(mpan_otctl "$ZBT2_CONT" rloc16 | sed -n '1p' | tr -d '[:space:]')"
+ZBT2_CH="$(mpan_otctl "$ZBT2_CONT" channel | sed -n '1p' | tr -d '[:space:]')"
 ZBT2_IP="$(mpan_get_ot_mleid "$ZBT2_CONT")"
 [[ -n "$ZBT2_IP" ]] || mpan_die "Failed to resolve ${ZBT2_CONT} MLEID"
 

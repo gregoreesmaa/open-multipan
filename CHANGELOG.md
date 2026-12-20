@@ -20,13 +20,13 @@ First production-validated release of Open-MultiPAN for the **Nabu Casa Connect 
 ### Added
 - **Onboard ESP32-S3 Zigbee 3.0 NCP (`zigbee-host v0.2.4` / `84e9ec4`)**:
   - Full Zigbee 3.0 coordinator stack embedded directly on the ZBT-2's ESP32-S3 (`-DZBT2_ZIGBEE_NCP=1`), exposing a standard TI ZNP / Z-Stack interface on USB CDC-ACM 1 (`if02`).
-  - Dual-client compatibility: works out of the box with **Home Assistant ZHA** (`radio_type: znp`) and **Zigbee2MQTT** (`adapter: zstack`), while preserving raw Spinel IID 1 passthrough for host-mode `zoh`.
+  - Dual-client compatibility: works out of the box with **Home Assistant ZHA** (`radio_type: znp`) and **Zigbee2MQTT** (`adapter: zstack`), while preserving raw Spinel IID 1 passthrough for host-mode `zoh` (via the separate passthrough build `zbt2_multipan_bridge_merged.bin`).
   - Hardware AES-128-CCM* one-shot acceleration and ZNP TX batching on ESP32-S3.
   - Persistent coordinator NVS state (`0x9000` partition preserved across OTA updates) and live NVS health telemetry (`nvs_writes`, `nvs_max_write_us`).
 - **Dual-OTA-Ready 8 MB Partition Layout**:
   - Dedicated `otadata` (`0x29000`), `ota_0` (`0x30000`), and `ota_1` (`0x230000`) slots with the `esp_ota_mark_app_valid_cancel_rollback()` boot-confirm hook (note: standard `esptool` USB upgrades overwrite `ota_0` in place).
 - **Bounded Opportunistic Micro-Hopping (EFR32MG24)**:
-  - Concurrent cross-channel Thread + Zigbee operation with strict timing bounds (`12 ms` listen window, `20 ms` hard ceiling, `150 ms` cooldown) and immediate preemption for Thread CSL windows and `thread_high` frames.
+  - Supports transient off-channel scans (`ot-ctl scan` / `ot-ctl scan energy` and Zigbee `touchlink/scan`) on a shared steady-state home channel with strict timing bounds (`12 ms` listen window, `20 ms` hard ceiling, `150 ms` cooldown) and immediate preemption for Thread CSL windows and `thread_high` frames.
 - **Thread 1.2+ Link Metrics & Live 16-Channel Energy Scan**:
   - Enh-Ack Vendor Header IE support for Thread 1.2+ Link Metrics.
   - Live `ot-ctl scan energy` ED scan across IEEE 802.15.4 Channels 11–26.

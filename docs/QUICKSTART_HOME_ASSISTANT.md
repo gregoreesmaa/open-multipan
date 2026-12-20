@@ -5,7 +5,7 @@ This guide walks you through flashing **Open-MultiPAN** onto a **Home Assistant 
 > [!WARNING]
 > **Read Before Starting**
 > - **Same-channel steady-state requirement:** Thread and Zigbee share one **dynamic home channel (`11..=26`)** set by whichever PAN activates first. Brief off-channel scans (`ot-ctl scan`, Zigbee `touchlink/scan`) work automatically via bounded opportunistic micro-hopping, but continuous cross-channel operation (e.g., Apple HomePod Ch `25` + Zigbee Ch `15`) is physically impossible on a single radio.
-> - **Operating envelope:** Single-PHY capacity is governed by **airtime, packet rate, and Wi-Fi overlap** rather than raw device count alone. On a clean, Wi-Fi-free channel (Ch `15`, `20`, or `25`) with on-chip `StormShaper`, expect **~150–200 aggregate Thread + Zigbee devices** comfortably (`< 10–15 pkt/s` combined, `< 5%` CCA fail; verified live on ZBT-2 with **76 devices** at `0.16%` CCA fail and `99.92%` Thread unicast MAC ACK). Split onto two orthogonal radios if sustained CCA failures reach `>= 5%` or 2.4 GHz Wi-Fi overlaps your channel.
+> - **Operating envelope:** Single-PHY capacity is governed by **airtime, packet rate, and Wi-Fi overlap** rather than raw device count alone. On a clean, Wi-Fi-free channel (Ch `15`, `20`, or `25`) with on-chip `StormShaper`, expect **an estimated ~150–200 aggregate Thread + Zigbee devices (extrapolated from 76 live devices + 1-hop sim)** comfortably (`< 10–15 pkt/s` combined, `< 5%` CCA fail; verified live on ZBT-2 with **76 devices** at `0.16%` CCA fail and `99.92%` Thread unicast MAC ACK). Split onto two orthogonal radios if sustained CCA failures reach `>= 5%` or 2.4 GHz Wi-Fi overlaps your channel.
 > - **Unofficial firmware:** Do not open Nabu Casa support tickets while running Open-MultiPAN. You can revert to official stock firmware in `< 60 s` at any time via [REVERT_TO_STOCK.md](REVERT_TO_STOCK.md).
 
 ---
@@ -64,7 +64,7 @@ Before touching your ZBT-2, save both network credentials off-host so you can re
    Download the `v0.1.0` release assets directly from [GitHub Releases (`v0.1.0`)](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0):
    - **EFR32MG24 radio firmware (required for all modes):**
      `https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/open_multipan_zbt2.gbl`
-   - **ESP32-S3 Onboard Zigbee 3.0 NCP (Recommended — dual-OTA-ready 8 MB partition layout with automatic rollback):**
+   - **ESP32-S3 Onboard Zigbee 3.0 NCP (Recommended — dual-OTA-ready 8 MB partition layout; `esptool` USB upgrades overwrite `ota_0` in place, while automatic A/B rollback applies to future OTA updates written to `ota_1`):**
      - First-time install: `https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/zbt2_multipan_bridge_ncp_merged.bin`
      - In-place NVS-preserving upgrade:
        - `https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/zbt2_multipan_bridge_ncp_ota_data_initial.bin`
@@ -112,7 +112,7 @@ universal-silabs-flasher --device /dev/ttyACM0 flash \
 Use the binary you chose in the Step 1 table above.
 
 > [!TIP]
-> **Dual-OTA-Ready 8 MB Partition Layout:** The onboard `zigbee-ncp` image uses a **dual-OTA-ready 8 MB partition layout** (`nvs` at `0x9000` 128 KB, `otadata` at `0x29000` 8 KB, `ota_0` at `0x30000` 2 MB, `ota_1` at `0x230000` 2 MB) with ESP-IDF automatic boot rollback — if a future OTA image fails to boot cleanly, the bootloader automatically rolls back to the previous working slot without losing your Zigbee NVS keys.
+> **Dual-OTA-Ready 8 MB Partition Layout:** The onboard `zigbee-ncp` image uses a **dual-OTA-ready 8 MB partition layout** (`nvs` at `0x9000` 128 KB, `otadata` at `0x29000` 8 KB, `ota_0` at `0x30000` 2 MB, `ota_1` at `0x230000` 2 MB) with ESP-IDF automatic boot rollback — note that `esptool` USB upgrades overwrite `ota_0` in place, whereas automatic A/B rollback applies to future OTA updates written to `ota_1`, rolling back to the previous working slot without losing your Zigbee NVS keys if an OTA image fails to boot cleanly.
 
 1. Put the ESP32-S3 into **USB-OTG ROM Download Mode (`303a:0009`)** using the `150 → 300 → 1200` magic baudrate sequence + `'be'` command (no need to open the case). **Note:** On an already-flashed Open-MultiPAN ZBT-2, `150 → 300 → 1200` command mode works **only on `if00`** (CDC 0), never on `if02`:
    - **Linux / macOS:**

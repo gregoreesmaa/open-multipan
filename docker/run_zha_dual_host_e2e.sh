@@ -25,8 +25,8 @@ trap cleanup EXIT
 
 assert_leader_ch15() {
     local state ch
-    state="$(mpan_otctl "$OTBR_CONT" state | head -n 1 | tr -d '[:space:]')"
-    ch="$(mpan_otctl "$OTBR_CONT" channel | head -n 1 | tr -d '[:space:]')"
+    state="$(mpan_otctl "$OTBR_CONT" state | sed -n '1p' | tr -d '[:space:]')"
+    ch="$(mpan_otctl "$OTBR_CONT" channel | sed -n '1p' | tr -d '[:space:]')"
     if [[ "$state" != "leader" || "$ch" != "15" ]]; then
         mpan_die "Expected ${OTBR_CONT} state=leader channel=15, got state=${state} channel=${ch}"
     fi

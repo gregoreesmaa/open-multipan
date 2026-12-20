@@ -27,3 +27,78 @@ bash scripts/run_all_tests.sh --all
 | **Tier 3** | **Host Tooling & Hygiene** | `zbt2_canary_check.py --self-test` (`29/29`, incl. optional HW telemetry gates), `analyze_mg24_elf.py --self-test` (`7/7`), `verify_backups.sh --self-test` (`11/11`), OSS & ZBT-2 hardware regression gate (`.slcp` incl. `SL_STACK_SIZE=8192`, `sl_iostream_eusart_vcom_config.h`, `udev/70-open-multipan-zbt2.rules`), `bash -n` on all scripts, strict LF (`0` CR bytes) | `ci.yml` |
 | **Tier 4** | **Real Hardware Firmware & ELF Gates** | Cortex-M33 `libefr32mg24_rail_shim.a` + Simplicity SDK `open_multipan_zbt2.gbl` (`170,568 B`, `GBL3Image` CRC32 at `0x08006000`), ELF symbol gates (`0` `__rust_alloc`, `0` `nvm3_`, `0` software AES `fixslice`, `0` `sl_se_aes_crypt_ecb`; required `RAIL_ConfigTxPower`, `RAIL_ConfigCal`, `RAIL_Calibrate`, `RAIL_GetRxTimeFrameEndAlt`, `sl_device_init_emu`, `efr32_cryptoacc_aes128_ecb_encrypt_blocks`, `sli_aes_crypt_ecb_radio`) + `analyze_mg24_elf.py` ISR stack/RAM/Flash budget proof; ESP-IDF v5.4.1 `zbt2_multipan_bridge_ncp.bin` (`766,512 B` with `-DZBT2_ZIGBEE_NCP=1`, dual-OTA-ready 8 MB partition layout, `zigbee-host v0.2.4` / `84e9ec4`) | `firmware-build.yml` |
 | **Tier 5** | **Live Multi-Container Docker E2E & ZBT-2 Silicon** | 9 suites via `docker/run_all_e2e.sh`: parallel image build, fail-loud Wireshark `tshark` oracle (Thread 2015 decrypted + Zigbee), Dual-Host Torture (OTBR + ZoH), 4-Container Mesh + SED + PCAP, Thread Leader Failover + SED, 5-Container Real-World Chaos (RW-07/18/20/36/50), PHY-Faulted ±40ppm Drift + 15% ACK Drop + `u32` Wraparound, Real upstream `universal-silabs-flasher` (`Zbt2Flasher`) bootloader/rollback E2E, and Join-Existing-BR (HomePod-Mini-like) E2E. Live ZBT-2 (`v0.1.0` / `5a1bfd1`, `2026-12-07-microhop`) verified: multi-day production soak with Home Assistant ZHA + OTBR (`99.89%–99.92%` Thread MAC ACK, `0` Spinel/RCP timeouts, `0` FCS errors, `62 ms` post-restart Zigbee unicast), `ot-ctl scan` (Ch 11–26) in `4.92 s` discovering Ch 25 Apple Thread mesh (`0` crashes), `touchlink/scan` (16 ch) in `11.1 s` (`0` OTBR crashes, `160 ms` Ch 15 recovery), and multi-bulb Group 4 rapid slider in `696 ms`. | `docker-e2e.yml` |
+
+---
+
+## Live Connect ZBT-2 Silicon Proof (`v0.1.0` / `5a1bfd1`)
+
+Measured on real Connect ZBT-2 silicon (`open_multipan_zbt2.gbl` `170,568 B` + ESP32-S3 `zbt2_multipan_bridge_ncp.bin` `766,512 B` on a dual-OTA-ready 8 MB partition layout, `zigbee-host v0.2.4` / `84e9ec4`, **`460,800 bps` `FLOW_CTRL_NONE`**) running stock HA **OTBR 3.5.0** (`if00`) + **Matter Server 9.3.0** + **Home Assistant ZHA (`radio_type: znp`)** and **Zigbee2MQTT 2.14.4** (`if02`, onboard `zigbee-ncp` `adapter: zstack` and `adapter: zoh` verified) concurrently on dynamic home Channel 15:
+
+| Metric | Live Measured Result |
+| :--- | :--- |
+| **Firmware Identity (`NCP_VERSION`)** | `OPENTHREAD/0.1.0-open-multipan; EFR32MG24; 2026-12-07-microhop` (`v0.1.0` / `5a1bfd1`) |
+| **Live Multi-Day Production Soak (HA ZHA + OTBR)** | **`99.89%–99.92%` Thread MAC ACK**, **`0` Spinel/RCP timeouts**, **`0` FCS errors**, **`62 ms`** post-restart Zigbee unicast |
+| **Live Production Scale (`2026-12-13`, OTBR + Z2M/ZHA)** | **76 aggregate devices** (42 Thread + 34 Zigbee) on shared Ch 15 @ 6 dBm: **`0.16%` CCA fail**, **`99.92%` Thread unicast MAC ACK**, **`0` Zigbee `APS_NO_ACK` (`0xB7`)**, **`0` RCP resets** — even with `~15 MAC pkt/s` Thread load (~75% broadcast from offline-node retries + 2 chatty power plugs) |
+| **Thread Mesh Health** | **16/16 peer routers** (`LQ In = 3`), **130+ Matter-over-Thread entities** live |
+| **Steady-State Unicast ACK & RF Integrity** | **100%** (8/8 Matter `ping_node`, 6/6 over-the-air `read_attribute` incl. SED, Aqara W500 write+readback), **0 `RxErrFcs`** / **0 `RxErrSec`** |
+| **Live Off-Channel `ot-ctl scan` (Ch 11–26)** | **`4.92 s`** full 16-channel sweep discovering Ch 25 Apple Thread mesh with **`0` crashes** via bounded micro-hopping |
+| **Live Off-Channel Zigbee `touchlink/scan` (16 ch)** | **`11.1 s`** full 16-channel Touchlink sweep with **`0` OTBR crashes** and instant Ch 15 home recovery (**`160 ms`**) |
+| **Live Multi-Bulb Group Actuation** | `Living room` Group 4 rapid slider completed in **`696 ms`** (Two-Gear 9 s BTT `StormShaper`) |
+| **MG24 Crash → Dual-IID Recovery** | **`< 50 ms`** proactive dual-IID `LAST_STATUS(RESET_*)` (vs. `10–30 s` host timeout) |
+| **Verified Test Suite (`v0.1.0`)** | **`815/815`** Rust workspace tests + **`10/10`** RAIL Rust tests + **`35/35`** C99 RAIL tests, **`0` clippy warnings** |
+| **Revert to Official Stock Firmware** | **`< 60 s`** via intact Gecko Bootloader + `150 → 300 → 1200` escape hatch (no soldering or case opening) |
+
+---
+
+## 12 End-to-End Virtual-RF Stress Scenarios (Channel 15)
+
+`virtual-rf-sim` wires `ZigbeeHost (IID 1)` + `SimThreadHost (IID 0)` → `DualCdcBridge` → `MultipanRcp<SimRadioHal>` → `VirtualRfMedium` across **12 deterministic scenarios** (`cargo run --release -p virtual-rf-sim`, from 35-device apartment topologies up to 400-node scale):
+
+1. **Siri 20-Bulb + 10-Thread Burst:** Fires 20 Zigbee `Off` commands and 10 encrypted Thread `Off` commands simultaneously. All **20/20 Zigbee bulbs** collapse into **1 APS Groupcast**; **10/10 Thread nodes** turn off with **10/10 Enh-Acks** and **0 RF collisions**.
+2. **Zigbee Crash & Hot-Restart:** Drops Zigbee USB CDC DTR/RTS mid-Thread traffic. `DualCdcBridge` injects `SoftResetIid`, wiping only Zigbee queues and source-match entries; **Thread loses 0/8 frames** and Zigbee hot-restarts cleanly with monotonic frame counters.
+3. **SED Poll Storm & 192 µs Enh-Ack:** Runs 2006 Imm-Ack and 2015 Enh-Ack sleepy polls plus Thread uplinks. Every ACK lands strictly at `rx_end_us + 192 µs` with **0 FPB mismatches**, **0 CCM\* errors**, and exact IEEE 802.15.4-2015 §7.4.2.3 CSL Phase calculation.
+4. **CSL Window Protection & PCAP Export:** Reserves a Thread CSL window while Zigbee bulk traffic is queued. Zigbee defers locally (`DeferredLocal`) with **0 CSMA retries burned**, Thread transmits cleanly inside the window, and the full on-air trace exports to `target/sim_capture.pcap` (`LINKTYPE_IEEE802_15_4_WITHFCS = 195`) — open it directly in Wireshark.
+5. **Multi-Hop Relay & Hidden-Node:** Blocks direct RF between the RCP (`MAX_END_DEVICE_CHILDREN = 0`) and a distant sleepy sensor so a mains-powered Zigbee router relays the encrypted `ReportAttributes` hop-by-hop with 192 µs MAC Imm-Ack and hop-accurate `short_to_ieee` tracking, then blocks RF between two Thread nodes to reproduce a real hidden-node collision at the RCP.
+6. **Apartment-Door 26-Bulb / 280 ms Apple Home Burst + Verification Sweep:** Replays the 26-command Apple Home burst with a stubborn bulb dropping the unacknowledged Groupcast and verifies staggered post-burst healing converges 100% of bulbs.
+7. **Coordinator Reboot & NV Frame-Counter Persistence:** Persists and restores NWK/APS outgoing and `incoming_frame_counters` across a coordinator reboot with zero anti-replay lockouts.
+8. **Asymmetric RF Matrix & Cross-Protocol Hidden-Node Collisions:** Validates directional RF asymmetry and cross-protocol (Thread ↔ Zigbee) hidden-node collisions at the shared RCP.
+9. **Closed-Apartment-Door DIRIGERA Regression ("Stubborn Desk Lamp"):** End-to-end regression of the original apartment-door desk lamp bug confirming bounded corrective unicasts prevent optimistic-ACK state drift.
+10. **MegaScale-400 (200 Zigbee Bulbs + 200 Encrypted Thread Nodes):** Stress-tests 10 Zigbee room groups (200 bulbs) concurrently with 200 encrypted Thread nodes under 192 µs Enh-Ack and CSL scheduling.
+11. **Adversarial Kitchen-Sink Coexistence:** Combines a concurrent 10-fragment 1280 B Matter 6LoWPAN uplink burst, a 20-bulb Zigbee scene (with 2 wall-switch-offline bulbs + verification sweep), 5 Thread SED polls, and a protected Thread CSL window on shared Channel 15 — asserting **0 missed Enh-Acks**, **0 CSL violations**, **0 RF collisions**, and **100% online bulb delivery** (18/18 OFF) with bounded retry exhaustion for the 2 offline bulbs.
+12. **Matter 200-Light Burst & MRP Coexistence:** Stress-tests a 200-light Matter-over-Thread burst with Message Reliability Protocol (MRP) retransmission dynamics concurrently with active Zigbee traffic on shared Channel 15.
+
+---
+
+## Release-Mode Micro-Benchmarks
+
+Verified via `cargo run --release -p virtual-rf-sim -- --bench` (10% warmup, `std::hint::black_box`):
+
+| Benchmark | Latency | Throughput / Notes |
+| :--- | ---: | :--- |
+| `crc16_ccitt (64B)` | `25.88 ns/op` | `2.47 GB/s` (slice-by-8) |
+| `aes_ccm_encrypt (48B Enh-Ack, pre-expanded)` | `713.8 ns/op` | `1.40M frames/s` (RustCrypto `aes` `Aes128Enc` + `zeroize` + `subtle`, `#![no_std]` constant-time) |
+| `SourceMatchTable::contains (200 entries, 78% load)` | `5.63 ns/op` | 12-byte Robin Hood `PackedSlot` |
+| `BCMATCH -> Enh-Ack ISR path (host CPU)` | `493.2 ns/op` | `2.03M frames/s` |
+| `DualCdcBridge HDLC+SPSC roundtrip (64B)` | `614.3 ns/op` | `1.63M frames/s` |
+| `StormShaper 20-bulb Groupcast burst (16 groups)` | `298.9 ns/burst` | `14.9 ns/cmd` |
+| `VirtualRfMedium 1,000-frame soak (interleaved)` | `0.107 ms/soak` | `9.35M frames/s` |
+| `ZigbeeHost Encrypted NWK+APS+ZCL TX+RX roundtrip` | `1,192.0 ns/op` | `839k ops/s` |
+
+---
+
+## Live Dual-Host Docker Bake-Off CLI
+
+Run stock `otbr-agent` + stock `zigbee-herdsman` (`adapter: zoh`) or Zigbee chaos locally via Docker:
+
+```bash
+# 1. Run the live stock otbr-agent + Zigbee chaos Docker test
+docker build -f docker/Dockerfile.otbr-test -t open-multipan-otbr-test .
+docker run --rm --privileged open-multipan-otbr-test
+
+# 2. Run a live dual-host bake-off (stock otbr-agent + stock zigbee-herdsman zoh)
+docker build -f docker/Dockerfile.zoh-client -t open-multipan-zoh-client .
+# Start otbr-agent with --zigbee-tcp in one terminal, then connect zoh-client over --network=container:
+docker run --rm --privileged --name open-multipan-otbr --entrypoint bash open-multipan-otbr-test -c \
+  'mkdir -p /run/dbus /var/run/dbus && rm -f /run/dbus/pid /var/run/dbus/pid && (dbus-daemon --system --fork || true) && otbr-agent -I wpan0 -v -d 7 "spinel+hdlc+forkpty:///usr/local/bin/otbr_stdio_bridge?forkpty-arg=--trace&forkpty-arg=--zigbee-tcp=127.0.0.1:19999"'
+docker run --rm --network=container:open-multipan-otbr open-multipan-zoh-client
+```

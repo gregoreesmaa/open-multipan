@@ -82,7 +82,7 @@ mpan_otctl "$LEADER_CONT" ifconfig up >/dev/null
 mpan_otctl "$LEADER_CONT" thread start >/dev/null
 mpan_wait_ot_state "$LEADER_CONT" "leader" 25 || mpan_die "${LEADER_CONT} failed to become leader"
 
-DATASET_HEX="$(mpan_otctl "$LEADER_CONT" dataset active -x | head -n 1 | tr -d '[:space:]')"
+DATASET_HEX="$(mpan_otctl "$LEADER_CONT" dataset active -x | sed -n '1p' | tr -d '[:space:]')"
 [[ -n "$DATASET_HEX" ]] || mpan_die "Failed to read active dataset hex from ${LEADER_CONT}"
 
 mpan_log "Joining ${SED1_CONT} as Sleepy End Device (mode -, pollperiod 500)..."
@@ -165,7 +165,7 @@ mpan_log "PASS Scenario 3 (RW-50): Nuclear Zigbee PAN recommission left Thread m
 # Scenario 4 (RW-36): Double Thread keysequence Rotation (0 -> 1 -> 2)
 # ------------------------------------------------------------------------------
 mpan_log "Scenario 4 (RW-36): Double Thread keysequence rotation across Leader + FTD + 2 SEDs..."
-CUR_KEYSEQ="$(mpan_otctl "$LEADER_CONT" keysequence counter | head -n 1 | tr -d '[:space:]')"
+CUR_KEYSEQ="$(mpan_otctl "$LEADER_CONT" keysequence counter | sed -n '1p' | tr -d '[:space:]')"
 KEYSEQ_1=$((CUR_KEYSEQ + 1))
 KEYSEQ_2=$((CUR_KEYSEQ + 2))
 

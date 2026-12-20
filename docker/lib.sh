@@ -86,7 +86,7 @@ mpan_wait_ot_ready() {
     local deadline=$((SECONDS + timeout_s))
     local out
     while (( SECONDS < deadline )); do
-        if out="$(docker exec "$container" ot-ctl state 2>/dev/null | head -n 1 | tr -d '\r[:space:]')"; then
+        if out="$(docker exec "$container" ot-ctl state 2>/dev/null | sed -n '1p' | tr -d '\r[:space:]')"; then
             if [[ -n "$out" ]]; then
                 return 0
             fi
@@ -104,7 +104,7 @@ mpan_wait_ot_state() {
     local deadline=$((SECONDS + timeout_s))
     local state=""
     while (( SECONDS < deadline )); do
-        state="$(docker exec "$container" ot-ctl state 2>/dev/null | head -n 1 | tr -d '\r[:space:]' || true)"
+        state="$(docker exec "$container" ot-ctl state 2>/dev/null | sed -n '1p' | tr -d '\r[:space:]' || true)"
         if [[ "$state" =~ ^(${expected_state})$ ]]; then
             mpan_log "${container} reached state=${state}"
             return 0
@@ -185,7 +185,7 @@ mpan_start_otbr() {
 
 mpan_get_ot_mleid() {
     local container="$1"
-    mpan_otctl "$container" ipaddr mleid | head -n 1 | tr -d '[:space:]'
+    mpan_otctl "$container" ipaddr mleid | sed -n '1p' | tr -d '[:space:]'
 }
 
 mpan_ping_assert() {

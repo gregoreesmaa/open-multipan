@@ -130,7 +130,7 @@ Espressif modernized the CLI in **esptool v5.0+**, replacing underscores with hy
 | Action | `esptool` v5.x (current) | `esptool.py` v4.x (legacy) |
 |---|---|---|
 | Binary name | `esptool` | `esptool.py` |
-| Flash firmware | `esptool --chip esp32s3 --port <PORT> --after watchdog-reset write-flash 0x30000 <BIN>` | `esptool.py --chip esp32s3 --port <PORT> --after watchdog_reset write_flash 0x30000 <BIN>` |
+| Flash firmware | `esptool --chip esp32s3 --port <PORT> --after watchdog-reset write-flash 0x29000 <OTA_DATA> 0x30000 <APP_BIN>` | `esptool.py --chip esp32s3 --port <PORT> --after watchdog_reset write_flash 0x29000 <OTA_DATA> 0x30000 <APP_BIN>` |
 | Read chip ID | `esptool --chip esp32s3 --port <PORT> chip-id` | `esptool.py --chip esp32s3 --port <PORT> chip_id` |
 | Read flash | `esptool --chip esp32s3 --port <PORT> read-flash 0x0 0x800000 backup.bin` | `esptool.py --chip esp32s3 --port <PORT> read_flash 0x0 0x800000 backup.bin` |
 

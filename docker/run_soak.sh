@@ -160,7 +160,7 @@ mpan_otctl "$LEADER_CONT" ifconfig up >/dev/null
 mpan_otctl "$LEADER_CONT" thread start >/dev/null
 mpan_wait_ot_state "$LEADER_CONT" "leader" 25 || mpan_die "${LEADER_CONT} failed to become leader"
 
-DATASET_HEX="$(mpan_otctl "$LEADER_CONT" dataset active -x | head -n 1 | tr -d '[:space:]')"
+DATASET_HEX="$(mpan_otctl "$LEADER_CONT" dataset active -x | sed -n '1p' | tr -d '[:space:]')"
 [[ -n "$DATASET_HEX" ]] || mpan_die "Failed to read active dataset hex from ${LEADER_CONT}"
 
 for sed_cont in "$SED1_CONT" "$SED2_CONT"; do
@@ -231,7 +231,7 @@ while true; do
 
     # 2. Sample leader Thread state
     LEADER_STATE=""
-    if ! LEADER_STATE="$(run_with_timeout "$PROBE_TIMEOUT_S" docker exec "$LEADER_CONT" ot-ctl state 2>/dev/null | head -n 1 | tr -d '\r[:space:]')" || [[ -z "$LEADER_STATE" ]]; then
+    if ! LEADER_STATE="$(run_with_timeout "$PROBE_TIMEOUT_S" docker exec "$LEADER_CONT" ot-ctl state 2>/dev/null | sed -n '1p' | tr -d '\r[:space:]')" || [[ -z "$LEADER_STATE" ]]; then
         DEADLOCK_EVENTS=$((DEADLOCK_EVENTS + 1))
         LEADER_STATE="timeout"
         mpan_log "WARN tick=${TICK}: leader ot-ctl state timed out (deadlocks=${DEADLOCK_EVENTS})"
@@ -277,7 +277,7 @@ while true; do
 
     # 5. Periodic Thread keysequence rotation (exercises Enh-Ack key-index rollover)
     if (( KEYSEQ_ROTATE_INTERVAL_TICKS > 0 && TICK % KEYSEQ_ROTATE_INTERVAL_TICKS == 0 )); then
-        CUR_KEYSEQ="$(mpan_otctl "$LEADER_CONT" keysequence counter | head -n 1 | tr -d '[:space:]')"
+        CUR_KEYSEQ="$(mpan_otctl "$LEADER_CONT" keysequence counter | sed -n '1p' | tr -d '[:space:]')"
         if [[ "$CUR_KEYSEQ" =~ ^[0-9]+$ ]]; then
             NEXT_KEYSEQ=$((CUR_KEYSEQ + 1))
             mpan_log "Chaos tick=${TICK}: rotating Thread keysequence ${CUR_KEYSEQ} -> ${NEXT_KEYSEQ}"
@@ -310,15 +310,15 @@ if (( DEADLOCK_EVENTS != 0 )); then
     mpan_die "Detected ${DEADLOCK_EVENTS} deadlock/hang event(s) during soak"
 fi
 
-FINAL_LEADER_STATE="$(mpan_otctl "$LEADER_CONT" state | head -n 1 | tr -d '[:space:]')"
+FINAL_LEADER_STATE="$(mpan_otctl "$LEADER_CONT" state | sed -n '1p' | tr -d '[:space:]')"
 [[ "$FINAL_LEADER_STATE" == "leader" ]] || \
     mpan_die "Expected ${LEADER_CONT} state=leader at exit, got '${FINAL_LEADER_STATE}'"
 
-FINAL_SED1_STATE="$(mpan_otctl "$SED1_CONT" state | head -n 1 | tr -d '[:space:]')"
+FINAL_SED1_STATE="$(mpan_otctl "$SED1_CONT" state | sed -n '1p' | tr -d '[:space:]')"
 [[ "$FINAL_SED1_STATE" == "child" ]] || \
     mpan_die "Expected ${SED1_CONT} state=child at exit, got '${FINAL_SED1_STATE}'"
 
-FINAL_SED2_STATE="$(mpan_otctl "$SED2_CONT" state | head -n 1 | tr -d '[:space:]')"
+FINAL_SED2_STATE="$(mpan_otctl "$SED2_CONT" state | sed -n '1p' | tr -d '[:space:]')"
 [[ "$FINAL_SED2_STATE" == "child" ]] || \
     mpan_die "Expected ${SED2_CONT} state=child at exit, got '${FINAL_SED2_STATE}'"
 
