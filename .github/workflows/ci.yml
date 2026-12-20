@@ -74,7 +74,9 @@ jobs:
             -Ifirmware/efr32mg24-rail-shim/include \
             -c firmware/efr32mg24-rail-shim/src/rail_hal_shim.c \
             -o /tmp/rail_hal_shim.o
-          test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c ' T ')" -eq 20
+          exported_count="$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c ' T ')"
+          echo "rail_hal_shim.o exported T symbols: ${exported_count}"
+          test "${exported_count}" -eq 25
           cc -std=c99 -Wall -Wextra -Werror \
             -DEFR32MG24_GSDK_PRESENT \
             -DRAIL_HAL_HOST_TEST \

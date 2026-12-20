@@ -60,15 +60,17 @@ BRIDGE_ACT_APPLY_UART_CODING = 1 << 5
 BRIDGE_ACT_EXIT_BOOT_TO_MULTIPAN = 1 << 6
 BRIDGE_ACT_RESET_CMD_PARSER = 1 << 7
 BRIDGE_ACT_RESET_UART_DECODER = 1 << 8
+BRIDGE_ACT_SEND_THREAD_RESET_STACK = 1 << 9
 
 CMD_MODE_EVENT_NONE = 0
 CMD_MODE_EVENT_INFO = 1
-CMD_MODE_EVENT_ESP_BOOTLOADER = 2
-CMD_MODE_EVENT_MG24_BOOTLOADER = 3
-CMD_MODE_EVENT_ESP_REBOOT = 4
-CMD_MODE_EVENT_MG24_REBOOT = 5
-CMD_MODE_EVENT_EXIT = 6
-CMD_MODE_EVENT_UNKNOWN = 7
+CMD_MODE_EVENT_STATS = 2
+CMD_MODE_EVENT_ESP_BOOTLOADER = 3
+CMD_MODE_EVENT_MG24_BOOTLOADER = 4
+CMD_MODE_EVENT_ESP_REBOOT = 5
+CMD_MODE_EVENT_MG24_REBOOT = 6
+CMD_MODE_EVENT_EXIT = 7
+CMD_MODE_EVENT_UNKNOWN = 8
 
 SPINEL_HDLC_MAX_FRAME = 512
 SPINEL_HDLC_FCS_SIZE = 2
@@ -107,6 +109,8 @@ class BridgeCtrlFsm(ctypes.Structure):
         ("cmd_mode_enabled", ctypes.c_bool),
         ("in_boot", ctypes.c_bool),
         ("cdc_prev_dtr", ctypes.c_bool * 2),
+        ("cdc_dtr_has_ts", ctypes.c_bool * 2),
+        ("cdc_dtr_high_since_us", ctypes.c_uint64 * 2),
         ("magic_stage", ctypes.c_uint8),
         ("magic_start_us", ctypes.c_uint64),
         ("default_baud", ctypes.c_uint32),
