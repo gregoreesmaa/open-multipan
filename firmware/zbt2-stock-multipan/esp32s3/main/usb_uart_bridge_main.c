@@ -1415,6 +1415,110 @@ static size_t uart_tx_drain_one_port(uint8_t port_iid)
     return item_size;
 }
 
+static bool uart_tx_drain_once(size_t *thread_byte_budget)
+{
+    bool in_boot = atomic_load_explicit(&s_in_boot, memory_order_acquire);
+
+    /* 1) Flush stale queued frames and drain express atomic reset mailboxes first */
+    bool sent_express = false;
+    for (uint8_t iid = 0U; iid < SPINEL_MUX_NUM_PORTS; iid++) {
+        if (atomic_exchange_explicit(&s_uart_tx_flush_req[iid], false, memory_order_acq_rel)) {
+            uart_tx_flush_ringbuf(iid);
+        }
+        if (atomic_exchange_explicit(&s_pending_reset_stack[iid], false, memory_order_acq_rel)) {
+            uart_tx_flush_ringbuf(iid);
+            if (!in_boot) {
+                uint8_t reset_hdlc[16];
+                size_t enc_len = spinel_mux_build_reset_stack(iid, reset_hdlc, sizeof(reset_hdlc));
+                if (enc_len > 0U) {
+                    uart_tx_write_bytes(reset_hdlc, enc_len);
+                }
+                sent_express = true;
+            }
+        }
+        uint16_t host_rst = atomic_exchange_explicit(
+            &s_pending_host_reset[iid], 0U, memory_order_acq_rel
+        );
+        if (host_rst != 0U) {
+            uart_tx_flush_ringbuf(iid);
+            if (!in_boot) {
+                uint8_t hdr = (uint8_t)(host_rst >> 8);
+                uint8_t reason = (uint8_t)(host_rst & 0xFFU);
+                uint8_t payload[3] = {hdr, SPINEL_CMD_RESET, reason};
+                size_t plen = (reason == 0xFFU) ? 2U : 3U;
+                uint8_t rst_hdlc[16];
+                size_t enc_len = spinel_hdlc_encode(
+                    payload, plen, rst_hdlc, sizeof(rst_hdlc)
+                );
+                if (enc_len > 0U) {
+                    uart_tx_write_bytes(rst_hdlc, enc_len);
+                }
+                sent_express = true;
+            }
+        }
+        uint8_t soft_hdr = atomic_exchange_explicit(
+            &s_pending_soft_reset_hdr[iid], 0U, memory_order_acq_rel
+        );
+        if (soft_hdr != 0U) {
+            uart_tx_flush_ringbuf(iid);
+            if (!in_boot) {
+                uint8_t payload[4] = {
+                    soft_hdr,
+                    SPINEL_CMD_SOFT_RESET_IID_B0,
+                    SPINEL_CMD_SOFT_RESET_IID_B1,
+                    iid,
+                };
+                uint8_t soft_hdlc[16];
+                size_t enc_len = spinel_hdlc_encode(
+                    payload, sizeof(payload), soft_hdlc, sizeof(soft_hdlc)
+                );
+                if (enc_len > 0U) {
+                    uart_tx_write_bytes(soft_hdlc, enc_len);
+                }
+                sent_express = true;
+            }
+        }
+    }
+    if (sent_express) {
+        return true;
+    }
+
+    if (in_boot) {
+        /* Drop any Zigbee IID 1 frames while MG24 is in Gecko Bootloader;
+         * IID 0 carries raw XMODEM-CRC pass-through bytes from CDC 0. */
+        uart_tx_flush_ringbuf(SPINEL_MUX_IID_ZIGBEE);
+        if (uart_tx_drain_one_port(SPINEL_MUX_IID_THREAD) > 0U) {
+            return true;
+        }
+        return false;
+    }
+
+    /* 2) Byte-weighted deficit scheduling (256 B Thread budget per Zigbee turn) */
+    if (*thread_byte_budget > 0U) {
+        size_t sent = uart_tx_drain_one_port(SPINEL_MUX_IID_THREAD);
+        if (sent > 0U) {
+            *thread_byte_budget = (sent >= *thread_byte_budget) ? 0U : (*thread_byte_budget - sent);
+            return true;
+        }
+        *thread_byte_budget = UART_TX_THREAD_BYTE_BUDGET;
+        if (uart_tx_drain_one_port(SPINEL_MUX_IID_ZIGBEE) > 0U) {
+            return true;
+        }
+    } else {
+        *thread_byte_budget = UART_TX_THREAD_BYTE_BUDGET;
+        if (uart_tx_drain_one_port(SPINEL_MUX_IID_ZIGBEE) > 0U) {
+            return true;
+        }
+        size_t sent = uart_tx_drain_one_port(SPINEL_MUX_IID_THREAD);
+        if (sent > 0U) {
+            *thread_byte_budget = (sent >= *thread_byte_budget) ? 0U : (*thread_byte_budget - sent);
+            return true;
+        }
+    }
+
+    return false;
+}
+
 static void uart_tx_task(void *arg)
 {
     (void)arg;
@@ -1428,106 +1532,9 @@ static void uart_tx_task(void *arg)
 
         while (1) {
             (void)esp_task_wdt_reset();
-            bool in_boot = atomic_load_explicit(&s_in_boot, memory_order_acquire);
-
-            /* 1) Flush stale queued frames and drain express atomic reset mailboxes first */
-            bool sent_express = false;
-            for (uint8_t iid = 0U; iid < SPINEL_MUX_NUM_PORTS; iid++) {
-                if (atomic_exchange_explicit(&s_uart_tx_flush_req[iid], false, memory_order_acq_rel)) {
-                    uart_tx_flush_ringbuf(iid);
-                }
-                if (atomic_exchange_explicit(&s_pending_reset_stack[iid], false, memory_order_acq_rel)) {
-                    uart_tx_flush_ringbuf(iid);
-                    if (!in_boot) {
-                        uint8_t reset_hdlc[16];
-                        size_t enc_len = spinel_mux_build_reset_stack(iid, reset_hdlc, sizeof(reset_hdlc));
-                        if (enc_len > 0U) {
-                            uart_tx_write_bytes(reset_hdlc, enc_len);
-                        }
-                        sent_express = true;
-                    }
-                }
-                uint16_t host_rst = atomic_exchange_explicit(
-                    &s_pending_host_reset[iid], 0U, memory_order_acq_rel
-                );
-                if (host_rst != 0U) {
-                    uart_tx_flush_ringbuf(iid);
-                    if (!in_boot) {
-                        uint8_t hdr = (uint8_t)(host_rst >> 8);
-                        uint8_t reason = (uint8_t)(host_rst & 0xFFU);
-                        uint8_t payload[3] = {hdr, SPINEL_CMD_RESET, reason};
-                        size_t plen = (reason == 0xFFU) ? 2U : 3U;
-                        uint8_t rst_hdlc[16];
-                        size_t enc_len = spinel_hdlc_encode(
-                            payload, plen, rst_hdlc, sizeof(rst_hdlc)
-                        );
-                        if (enc_len > 0U) {
-                            uart_tx_write_bytes(rst_hdlc, enc_len);
-                        }
-                        sent_express = true;
-                    }
-                }
-                uint8_t soft_hdr = atomic_exchange_explicit(
-                    &s_pending_soft_reset_hdr[iid], 0U, memory_order_acq_rel
-                );
-                if (soft_hdr != 0U) {
-                    uart_tx_flush_ringbuf(iid);
-                    if (!in_boot) {
-                        uint8_t payload[4] = {
-                            soft_hdr,
-                            SPINEL_CMD_SOFT_RESET_IID_B0,
-                            SPINEL_CMD_SOFT_RESET_IID_B1,
-                            iid,
-                        };
-                        uint8_t soft_hdlc[16];
-                        size_t enc_len = spinel_hdlc_encode(
-                            payload, sizeof(payload), soft_hdlc, sizeof(soft_hdlc)
-                        );
-                        if (enc_len > 0U) {
-                            uart_tx_write_bytes(soft_hdlc, enc_len);
-                        }
-                        sent_express = true;
-                    }
-                }
-            }
-            if (sent_express) {
-                continue;
-            }
-
-            if (in_boot) {
-                /* Drop any Zigbee IID 1 frames while MG24 is in Gecko Bootloader;
-                 * IID 0 carries raw XMODEM-CRC pass-through bytes from CDC 0. */
-                uart_tx_flush_ringbuf(SPINEL_MUX_IID_ZIGBEE);
-                if (uart_tx_drain_one_port(SPINEL_MUX_IID_THREAD) > 0U) {
-                    continue;
-                }
+            if (!uart_tx_drain_once(&thread_byte_budget)) {
                 break;
             }
-
-            /* 2) Byte-weighted deficit scheduling (256 B Thread budget per Zigbee turn) */
-            if (thread_byte_budget > 0U) {
-                size_t sent = uart_tx_drain_one_port(SPINEL_MUX_IID_THREAD);
-                if (sent > 0U) {
-                    thread_byte_budget = (sent >= thread_byte_budget) ? 0U : (thread_byte_budget - sent);
-                    continue;
-                }
-                thread_byte_budget = UART_TX_THREAD_BYTE_BUDGET;
-                if (uart_tx_drain_one_port(SPINEL_MUX_IID_ZIGBEE) > 0U) {
-                    continue;
-                }
-            } else {
-                thread_byte_budget = UART_TX_THREAD_BYTE_BUDGET;
-                if (uart_tx_drain_one_port(SPINEL_MUX_IID_ZIGBEE) > 0U) {
-                    continue;
-                }
-                size_t sent = uart_tx_drain_one_port(SPINEL_MUX_IID_THREAD);
-                if (sent > 0U) {
-                    thread_byte_budget = (sent >= thread_byte_budget) ? 0U : (thread_byte_budget - sent);
-                    continue;
-                }
-            }
-
-            break;
         }
     }
 }
@@ -1584,13 +1591,12 @@ static void bridge_ota_maybe_confirm(void)
     }
     esp_err_t ota_err = esp_ota_mark_app_valid_cancel_rollback();
     if (ota_err == ESP_OK) {
-        ESP_LOGI(TAG, "OTA image confirmed valid (USB mounted%s)",
 #ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
-                 ", Zigbee NCP ready"
+        const char *ncp_suffix = ", Zigbee NCP ready";
 #else
-                 ""
+        const char *ncp_suffix = "";
 #endif
-        );
+        ESP_LOGI(TAG, "OTA image confirmed valid (USB mounted%s)", ncp_suffix);
     } else {
         ESP_LOGW(TAG, "esp_ota_mark_app_valid_cancel_rollback failed: %s",
                  esp_err_to_name(ota_err));
@@ -1885,3 +1891,224 @@ void app_main(void)
     ESP_LOGI(TAG, "ZBT-2 Dual-CDC MultiPAN bridge initialized (CDC0=Thread IID0, CDC1=Zigbee IID1)");
 #endif
 }
+
+#ifdef ESP32S3_HOST_TEST
+/* Host-only test seams (never compiled into ESP-IDF firmware) */
+void bridge_test_reset_state(
+    RingbufHandle_t usb_tx_rb0,
+    RingbufHandle_t usb_tx_rb1,
+    RingbufHandle_t uart_tx_rb0,
+    RingbufHandle_t uart_tx_rb1,
+    QueueHandle_t ctrl_q,
+    TaskHandle_t usb_tx_h0,
+    TaskHandle_t usb_tx_h1,
+    TaskHandle_t usb_rx_h,
+    TaskHandle_t uart_tx_h);
+const bridge_ctrl_fsm_t *bridge_test_get_fsm(void);
+bool bridge_test_get_in_boot(void);
+bool bridge_test_get_cmd_mode(void);
+void bridge_test_set_in_boot(bool in_boot);
+void bridge_test_line_coding_cb(int itf, uint32_t bit_rate, uint8_t stop_bits, uint8_t parity, uint8_t data_bits);
+void bridge_test_line_state_cb(int itf, bool dtr, bool rts);
+void bridge_test_handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size);
+void bridge_test_enter_mg24_bootloader(void);
+void bridge_test_reboot_mg24(void);
+void bridge_test_ota_maybe_confirm(void);
+bool bridge_test_ota_is_confirmed(void);
+void bridge_test_ncp_usb_tx(const uint8_t *data, size_t len);
+void bridge_test_ncp_uart_tx(const uint8_t *hdlc_frame, size_t len);
+bool bridge_test_uart_tx_drain_once(size_t *thread_byte_budget);
+void bridge_test_uart_tx_enqueue_frame(uint8_t port_iid, const uint8_t *data, size_t len);
+void bridge_test_set_pending_reset_stack(uint8_t port_iid, bool pending);
+void bridge_test_set_pending_host_reset(uint8_t port_iid, uint16_t packed);
+void bridge_test_set_pending_soft_reset_hdr(uint8_t port_iid, uint8_t hdr);
+uint32_t bridge_test_get_usb_tx_drops(uint8_t port_iid);
+void bridge_test_set_health_counters(uint32_t usb0, uint32_t usb1, uint32_t uart_tx, uint32_t uart_rx_ovf);
+void bridge_test_set_shutting_down(bool shutting_down);
+int bridge_test_ctrl_action_code_mg24_bootloader(void);
+int bridge_test_ctrl_action_code_mg24_reboot(void);
+
+void bridge_test_reset_state(
+    RingbufHandle_t usb_tx_rb0,
+    RingbufHandle_t usb_tx_rb1,
+    RingbufHandle_t uart_tx_rb0,
+    RingbufHandle_t uart_tx_rb1,
+    QueueHandle_t ctrl_q,
+    TaskHandle_t usb_tx_h0,
+    TaskHandle_t usb_tx_h1,
+    TaskHandle_t usb_rx_h,
+    TaskHandle_t uart_tx_h)
+{
+    s_baud_rate_active = BOARD_UART_DEFAULT_BAUD;
+    s_stop_bits_active = 0U;
+    s_parity_active = 0U;
+    s_data_bits_active = 8U;
+
+    bridge_ctrl_init(&s_ctrl_fsm, BOARD_UART_DEFAULT_BAUD);
+    cmd_mode_parser_init(&s_cmd_parser);
+    spinel_hdlc_decoder_init(&s_cdc_decoders[0]);
+#ifndef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+    spinel_hdlc_decoder_init(&s_cdc_decoders[1]);
+#endif
+    ctrl_fsm_sync_atomics_locked();
+    atomic_store_explicit(&s_reset_uart_decoder, false, memory_order_release);
+    atomic_store_explicit(&s_reset_cmd_parser, false, memory_order_release);
+    atomic_store_explicit(&s_shutting_down, false, memory_order_release);
+    for (uint8_t i = 0U; i < SPINEL_MUX_NUM_PORTS; i++) {
+        atomic_store_explicit(&s_reset_cdc_decoder[i], false, memory_order_release);
+        atomic_store_explicit(&s_cdc_rx_paused[i], false, memory_order_release);
+        atomic_store_explicit(&s_pending_reset_stack[i], false, memory_order_release);
+        atomic_store_explicit(&s_uart_tx_flush_req[i], false, memory_order_release);
+        atomic_store_explicit(&s_pending_soft_reset_hdr[i], 0U, memory_order_release);
+        atomic_store_explicit(&s_pending_host_reset[i], 0U, memory_order_release);
+        atomic_store_explicit(&s_usb_tx_flush_req[i], false, memory_order_release);
+        atomic_store_explicit(&s_health_usb_tx_drops[i], 0U, memory_order_relaxed);
+    }
+    atomic_store_explicit(&s_health_uart_tx_drops, 0U, memory_order_relaxed);
+    atomic_store_explicit(&s_health_uart_rx_ovf, 0U, memory_order_relaxed);
+
+    s_usb_tx_ringbuf[0] = usb_tx_rb0;
+    s_usb_tx_ringbuf[1] = usb_tx_rb1;
+    s_uart_tx_ringbuf[0] = uart_tx_rb0;
+    s_uart_tx_ringbuf[1] = uart_tx_rb1;
+    s_ctrl_action_queue = ctrl_q;
+    s_uart_cfg_mutex = NULL;
+    s_usb_tx_handle[0] = usb_tx_h0;
+    s_usb_tx_handle[1] = usb_tx_h1;
+    s_usb_rx_handle = usb_rx_h;
+    s_uart_tx_handle = uart_tx_h;
+#ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    s_ota_confirmed = false;
+#endif
+}
+
+const bridge_ctrl_fsm_t *bridge_test_get_fsm(void) { return &s_ctrl_fsm; }
+bool bridge_test_get_in_boot(void) { return atomic_load_explicit(&s_in_boot, memory_order_acquire); }
+bool bridge_test_get_cmd_mode(void) { return atomic_load_explicit(&s_cmd_mode_enabled, memory_order_acquire); }
+
+void bridge_test_set_in_boot(bool in_boot)
+{
+    s_ctrl_fsm.in_boot = in_boot;
+    ctrl_fsm_sync_atomics_locked();
+}
+
+void bridge_test_line_coding_cb(int itf, uint32_t bit_rate, uint8_t stop_bits, uint8_t parity, uint8_t data_bits)
+{
+    cdc_line_coding_t coding = {
+        .bit_rate = bit_rate,
+        .stop_bits = stop_bits,
+        .parity = parity,
+        .data_bits = data_bits,
+    };
+    cdcacm_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.line_coding_changed_data.p_line_coding = &coding;
+    tinyusb_cdc_line_coding_changed_callback(itf, &ev);
+}
+
+void bridge_test_line_state_cb(int itf, bool dtr, bool rts)
+{
+    cdcacm_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.line_state_changed_data.dtr = dtr ? 1 : 0;
+    ev.line_state_changed_data.rts = rts ? 1 : 0;
+    tinyusb_cdc_line_state_changed_callback(itf, &ev);
+}
+
+void bridge_test_handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
+{
+    handle_cmd_mode_rx(rx_buf, rx_size);
+}
+
+void bridge_test_enter_mg24_bootloader(void) { enter_mg24_bootloader(); }
+void bridge_test_reboot_mg24(void) { reboot_mg24(); }
+
+void bridge_test_ota_maybe_confirm(void)
+{
+#ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    bridge_ota_maybe_confirm();
+#endif
+}
+
+bool bridge_test_ota_is_confirmed(void)
+{
+#ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    return s_ota_confirmed;
+#else
+    return false;
+#endif
+}
+
+void bridge_test_ncp_usb_tx(const uint8_t *data, size_t len)
+{
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+    ncp_bridge_usb_tx(data, len);
+#else
+    (void)data; (void)len;
+#endif
+}
+
+void bridge_test_ncp_uart_tx(const uint8_t *hdlc_frame, size_t len)
+{
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+    ncp_bridge_uart_tx(hdlc_frame, len);
+#else
+    (void)hdlc_frame; (void)len;
+#endif
+}
+
+bool bridge_test_uart_tx_drain_once(size_t *thread_byte_budget)
+{
+    return uart_tx_drain_once(thread_byte_budget);
+}
+
+void bridge_test_uart_tx_enqueue_frame(uint8_t port_iid, const uint8_t *data, size_t len)
+{
+    uart_tx_enqueue_frame(port_iid, data, len);
+}
+
+void bridge_test_set_pending_reset_stack(uint8_t port_iid, bool pending)
+{
+    if (port_iid < SPINEL_MUX_NUM_PORTS) {
+        atomic_store_explicit(&s_pending_reset_stack[port_iid], pending, memory_order_release);
+    }
+}
+
+void bridge_test_set_pending_host_reset(uint8_t port_iid, uint16_t packed)
+{
+    if (port_iid < SPINEL_MUX_NUM_PORTS) {
+        atomic_store_explicit(&s_pending_host_reset[port_iid], packed, memory_order_release);
+    }
+}
+
+void bridge_test_set_pending_soft_reset_hdr(uint8_t port_iid, uint8_t hdr)
+{
+    if (port_iid < SPINEL_MUX_NUM_PORTS) {
+        atomic_store_explicit(&s_pending_soft_reset_hdr[port_iid], hdr, memory_order_release);
+    }
+}
+
+uint32_t bridge_test_get_usb_tx_drops(uint8_t port_iid)
+{
+    if (port_iid >= SPINEL_MUX_NUM_PORTS) {
+        return 0U;
+    }
+    return atomic_load_explicit(&s_health_usb_tx_drops[port_iid], memory_order_relaxed);
+}
+
+void bridge_test_set_health_counters(uint32_t usb0, uint32_t usb1, uint32_t uart_tx, uint32_t uart_rx_ovf)
+{
+    atomic_store_explicit(&s_health_usb_tx_drops[0], usb0, memory_order_relaxed);
+    atomic_store_explicit(&s_health_usb_tx_drops[1], usb1, memory_order_relaxed);
+    atomic_store_explicit(&s_health_uart_tx_drops, uart_tx, memory_order_relaxed);
+    atomic_store_explicit(&s_health_uart_rx_ovf, uart_rx_ovf, memory_order_relaxed);
+}
+
+void bridge_test_set_shutting_down(bool shutting_down)
+{
+    atomic_store_explicit(&s_shutting_down, shutting_down, memory_order_release);
+}
+
+int bridge_test_ctrl_action_code_mg24_bootloader(void) { return (int)CTRL_ACTION_MG24_BOOTLOADER; }
+int bridge_test_ctrl_action_code_mg24_reboot(void) { return (int)CTRL_ACTION_MG24_REBOOT; }
+#endif /* ESP32S3_HOST_TEST */

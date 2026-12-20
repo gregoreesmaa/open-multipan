@@ -111,6 +111,21 @@ tier2_c99_host() {
                 /workspace/firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
                 /workspace/firmware/zbt2-stock-multipan/esp32s3/tests/test_uart_460800_saturation.c -o /tmp/test_uart_460800_saturation
             /tmp/test_uart_460800_saturation
+            cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 \
+                -DESP32S3_HOST_TEST \
+                -DCONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE \
+                -DCONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP \
+                -I/workspace/firmware/zbt2-stock-multipan/esp32s3/tests/mocks \
+                -I/workspace/firmware/zbt2-stock-multipan/esp32s3/main \
+                -I/workspace/firmware/zbt2-stock-multipan/esp32s3/prebuilt/include \
+                /workspace/firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
+                /workspace/firmware/zbt2-stock-multipan/esp32s3/main/cmd_mode_parser.c \
+                /workspace/firmware/zbt2-stock-multipan/esp32s3/main/bridge_ctrl_fsm.c \
+                /workspace/firmware/zbt2-stock-multipan/esp32s3/main/usb_uart_bridge_main.c \
+                /workspace/firmware/zbt2-stock-multipan/esp32s3/main/zigbee_ncp_task.c \
+                /workspace/firmware/zbt2-stock-multipan/esp32s3/tests/test_esp32s3_audit_regressions.c \
+                -o /tmp/test_esp32s3_audit_regressions
+            /tmp/test_esp32s3_audit_regressions
         '
         return
     fi
@@ -143,6 +158,22 @@ tier2_c99_host() {
         firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
         firmware/zbt2-stock-multipan/esp32s3/tests/test_uart_460800_saturation.c -o "${tmp_dir}/test_uart_460800_saturation"
     "${tmp_dir}/test_uart_460800_saturation"
+
+    "${cc_bin}" -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 \
+        -DESP32S3_HOST_TEST \
+        -DCONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE \
+        -DCONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP \
+        -Ifirmware/zbt2-stock-multipan/esp32s3/tests/mocks \
+        -Ifirmware/zbt2-stock-multipan/esp32s3/main \
+        -Ifirmware/zbt2-stock-multipan/esp32s3/prebuilt/include \
+        firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
+        firmware/zbt2-stock-multipan/esp32s3/main/cmd_mode_parser.c \
+        firmware/zbt2-stock-multipan/esp32s3/main/bridge_ctrl_fsm.c \
+        firmware/zbt2-stock-multipan/esp32s3/main/usb_uart_bridge_main.c \
+        firmware/zbt2-stock-multipan/esp32s3/main/zigbee_ncp_task.c \
+        firmware/zbt2-stock-multipan/esp32s3/tests/test_esp32s3_audit_regressions.c \
+        -o "${tmp_dir}/test_esp32s3_audit_regressions"
+    "${tmp_dir}/test_esp32s3_audit_regressions"
 }
 
 tier3_tooling() {
@@ -192,7 +223,7 @@ tier5_docker_e2e() {
 
 run_gate "Tier 1: Rust Workspace, no_std, small-crc & Sim" tier1_rust
 if [[ "${RUN_TIER2_C99}" -eq 1 ]]; then
-    run_gate "Tier 2: C99 RAIL (25) + ESP32 (24) + UART460k (4) + ABI (19)" tier2_c99_host
+    run_gate "Tier 2: C99 RAIL + ESP32 + Audit (7) + UART460k + ABI" tier2_c99_host
 fi
 run_gate "Tier 3: Z2M (30), Canary (29), Backups (11), ELF/OSS Gate" tier3_tooling
 if [[ "${RUN_TIER4_FIRMWARE}" -eq 1 ]]; then

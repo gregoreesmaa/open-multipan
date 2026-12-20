@@ -939,3 +939,44 @@ bool zigbee_ncp_is_ready(void)
 {
     return atomic_load_explicit(&s_ncp_ready, memory_order_acquire);
 }
+
+#ifdef ESP32S3_HOST_TEST
+/* Host-only test seams (never compiled into ESP-IDF firmware) */
+int32_t ncp_test_nv_read(
+    void *ctx,
+    uint8_t sys_id,
+    uint16_t item_id,
+    uint16_t sub_id,
+    uint8_t *out_buf,
+    size_t out_cap);
+void ncp_test_set_ready(bool ready);
+void ncp_test_set_nvs_health(uint32_t writes, uint32_t max_us);
+bool ncp_test_get_mg24_in_boot(void);
+
+int32_t ncp_test_nv_read(
+    void *ctx,
+    uint8_t sys_id,
+    uint16_t item_id,
+    uint16_t sub_id,
+    uint8_t *out_buf,
+    size_t out_cap)
+{
+    return ncp_nv_read(ctx, sys_id, item_id, sub_id, out_buf, out_cap);
+}
+
+void ncp_test_set_ready(bool ready)
+{
+    atomic_store_explicit(&s_ncp_ready, ready, memory_order_release);
+}
+
+void ncp_test_set_nvs_health(uint32_t writes, uint32_t max_us)
+{
+    atomic_store_explicit(&s_health_nvs_writes, writes, memory_order_relaxed);
+    atomic_store_explicit(&s_health_nvs_max_write_us, max_us, memory_order_relaxed);
+}
+
+bool ncp_test_get_mg24_in_boot(void)
+{
+    return atomic_load_explicit(&s_mg24_in_boot, memory_order_acquire);
+}
+#endif /* ESP32S3_HOST_TEST */
