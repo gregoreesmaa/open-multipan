@@ -187,8 +187,12 @@ jobs:
               fi
               idf.py -B build-ncp -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" set-target esp32s3
               idf.py -B build-ncp -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" build
-              test -s build-ncp/zbt2_multipan_bridge.bin
-              ls -lh build-ncp/zbt2_multipan_bridge.bin
+              cp build-ncp/zbt2_multipan_bridge.bin build-ncp/zbt2_multipan_bridge_ncp.bin
+              test -s build-ncp/zbt2_multipan_bridge_ncp.bin
+              test -s build-ncp/bootloader/bootloader.bin
+              test -s build-ncp/partition_table/partition-table.bin
+              test -s build-ncp/ota_data_initial.bin
+              ls -lh build-ncp/zbt2_multipan_bridge_ncp.bin
             '
 
       - name: Upload zbt2_multipan_bridge.bin artifact
@@ -196,4 +200,15 @@ jobs:
         with:
           name: zbt2_multipan_bridge.bin
           path: firmware/zbt2-stock-multipan/esp32s3/build/zbt2_multipan_bridge.bin
+          if-no-files-found: error
+
+      - name: Upload zbt2_multipan_bridge_ncp.bin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zbt2_multipan_bridge_ncp.bin
+          path: |
+            firmware/zbt2-stock-multipan/esp32s3/build-ncp/zbt2_multipan_bridge_ncp.bin
+            firmware/zbt2-stock-multipan/esp32s3/build-ncp/bootloader/bootloader.bin
+            firmware/zbt2-stock-multipan/esp32s3/build-ncp/partition_table/partition-table.bin
+            firmware/zbt2-stock-multipan/esp32s3/build-ncp/ota_data_initial.bin
           if-no-files-found: error

@@ -14,6 +14,11 @@ pub const MAX_CSL_WINDOWS: usize = 64;
 /// Rolling measurement window duration for [`ChannelLoadEstimator`] (250 ms).
 pub const CHANNEL_LOAD_WINDOW_US: u64 = 250_000;
 
+/// In-window CCA failure burst threshold that immediately activates [`WIDENED_CSMA_PARAMS`]
+/// and elevated pacing without waiting up to [`CHANNEL_LOAD_WINDOW_US`] (250 ms) for EWMA
+/// window rollover (e.g., during simultaneous Thread + Zigbee cold-boot bursts).
+pub const IN_WINDOW_CCA_BURST_THRESHOLD: u16 = 2;
+
 /// Widened IEEE 802.15.4 CSMA-CA parameters recommended under elevated channel load
 /// (`busy_pct >= 18%` or `cca_fail_pct >= 5%`).
 pub const WIDENED_CSMA_PARAMS: CsmaParams = CsmaParams {
@@ -792,14 +797,14 @@ impl ChannelLoadEstimator {
     }
 
     /// Returns the recommended inter-frame TX pacing interval in microseconds:
-    /// - `0` us when `busy_pct < 12` and `cca_fail_pct <= 5`
-    /// - `3_000` us when `12 <= busy_pct < 20` and `cca_fail_pct <= 5`
-    /// - `10_000` us when `busy_pct >= 20` or `cca_fail_pct > 5`
+    /// - `0` us when `busy_pct < 12`, `cca_fail_pct <= 5`, and in-window CCA failures `< 2`
+    /// - `3_000` us when `12 <= busy_pct < 20`, `cca_fail_pct <= 5`, and in-window CCA failures `< 2`
+    /// - `10_000` us when `busy_pct >= 20`, `cca_fail_pct > 5`, or in-window CCA failures `>= 2`
     #[inline]
     pub const fn recommended_pacing_us(&self) -> u32 {
         let busy = self.busy_pct();
         let cca_fail = self.cca_fail_pct();
-        if busy >= 20 || cca_fail > 5 {
+        if busy >= 20 || cca_fail > 5 || self.window_cca_fails >= IN_WINDOW_CCA_BURST_THRESHOLD {
             10_000
         } else if busy >= 12 {
             3_000
@@ -811,10 +816,15 @@ impl ChannelLoadEstimator {
     /// Returns the recommended IEEE 802.15.4 CSMA-CA parameters:
     /// - [`CsmaParams::DEFAULT_802154`] under light load
     /// - [`WIDENED_CSMA_PARAMS`] (`min_be=4, max_be=6, max_backoffs=5`) when
-    ///   `busy_pct >= 18` or `cca_fail_pct >= 5`
+    ///   `busy_pct >= 18`, `cca_fail_pct >= 5`, or in-window CCA failures `>= 2`
+    ///   (fast-react burst protection during cold-boot / sudden contention before
+    ///   the 250 ms EWMA window rolls over)
     #[inline]
     pub const fn recommended_csma(&self) -> CsmaParams {
-        if self.busy_pct() >= 18 || self.cca_fail_pct() >= 5 {
+        if self.busy_pct() >= 18
+            || self.cca_fail_pct() >= 5
+            || self.window_cca_fails >= IN_WINDOW_CCA_BURST_THRESHOLD
+        {
             WIDENED_CSMA_PARAMS
         } else {
             CsmaParams::DEFAULT_802154
@@ -3189,6 +3199,32 @@ mod tests {
         arb.channel_load_mut()
             .advance(t_load + 5 * CHANNEL_LOAD_WINDOW_US);
         assert_eq!(arb.recommended_csma(), CsmaParams::DEFAULT_802154);
+        assert_eq!(arb.effective_csma_guard_us(), 2_500);
+    }
+
+    #[test]
+    fn channel_load_estimator_fast_reacts_to_in_window_cca_burst_without_250ms_lag() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        arb.set_csma_guard_us(2_240);
+
+        // Cold boot: 1 isolated CCA failure inside window 0 does not prematurely widen unrelated frames.
+        arb.record_cca_result(10_000, false);
+        assert_eq!(arb.recommended_csma(), CsmaParams::DEFAULT_802154);
+        assert_eq!(arb.recommended_pacing_us(), 0);
+        assert_eq!(arb.effective_csma_guard_us(), 2_500);
+
+        // 2nd CCA failure within the same 250 ms window immediately widens CSMA, pacing, and CSL guard
+        // without waiting for window rollover.
+        arb.record_cca_result(15_000, false);
+        assert_eq!(arb.recommended_csma(), WIDENED_CSMA_PARAMS);
+        assert_eq!(arb.recommended_pacing_us(), 10_000);
+        assert_eq!(arb.effective_csma_guard_us(), 5_060);
+
+        // Once the burst subsides and idle windows elapse, EWMA decays cleanly back to DEFAULT_802154.
+        arb.channel_load_mut()
+            .advance(10_000 + 6 * CHANNEL_LOAD_WINDOW_US);
+        assert_eq!(arb.recommended_csma(), CsmaParams::DEFAULT_802154);
+        assert_eq!(arb.recommended_pacing_us(), 0);
         assert_eq!(arb.effective_csma_guard_us(), 2_500);
     }
 

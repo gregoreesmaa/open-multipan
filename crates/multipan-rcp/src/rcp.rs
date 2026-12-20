@@ -27,7 +27,7 @@ use zeroize::Zeroize;
 
 use crate::arbiter::{
     ArbiterDecision, ArbiterError, CcaFailureOutcome, TxArbiter, TxPriority, TxRequest,
-    DEFAULT_MAX_CSMA_RETRIES, DEFAULT_QUEUE_CAP,
+    DEFAULT_MAX_CSMA_RETRIES, DEFAULT_QUEUE_CAP, WIDENED_CSMA_PARAMS,
 };
 use crate::hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US};
 use crate::link_metrics::{
@@ -3755,7 +3755,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     }
                 } else {
                     let base_csma = if req.tx_time_us().is_none() {
-                        self.arbiter.recommended_csma()
+                        if req.csma_retries > 0 {
+                            WIDENED_CSMA_PARAMS
+                        } else {
+                            self.arbiter.recommended_csma()
+                        }
                     } else {
                         CsmaParams::DEFAULT_802154
                     };
@@ -9434,6 +9438,166 @@ mod tests {
             rcp.hal().last_csma,
             Some(CsmaParams {
                 max_backoffs: 2,
+                min_be: 3,
+                max_be: 5,
+                cca_enabled: true,
+            })
+        );
+    }
+
+    #[test]
+    fn cold_boot_cca_retry_and_burst_immediately_widen_csma_within_first_window() {
+        use ieee802154_core::spinel::{encode_stream_raw_tx, StreamRawTxMeta};
+
+        struct CsmaSpyHal {
+            now_us: u64,
+            fail_next_cca: bool,
+            last_csma: Option<CsmaParams>,
+        }
+        impl RadioHal for CsmaSpyHal {
+            fn now_us(&self) -> u64 {
+                self.now_us
+            }
+            fn set_channel(&mut self, _channel: u8) {}
+            fn set_tx_power(&mut self, _dbm: i8) {}
+            fn transmit_at(&mut self, _tx_time_us: u64, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn transmit_immediate(&mut self, _frame: &[u8]) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn cca_clear(&mut self) -> bool {
+                true
+            }
+            fn transmit_with_cca(
+                &mut self,
+                _tx_time_us: Option<u64>,
+                _frame: &[u8],
+                csma: CsmaParams,
+            ) -> Result<(), HalError> {
+                self.last_csma = Some(csma);
+                if self.fail_next_cca {
+                    self.fail_next_cca = false;
+                    return Err(HalError::ChannelBusy);
+                }
+                Ok(())
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(CsmaSpyHal {
+            now_us: 10_000,
+            fail_next_cca: false,
+            last_csma: None,
+        });
+        for pan in &mut rcp.pans {
+            pan.enabled = true;
+            pan.phy_enabled = true;
+            pan.stream_raw_ot_metadata = true;
+        }
+
+        let psdu = [0x41u8, 0x88, 0x10, 0x8F, 0xB1, 0xFF, 0xFF, 0x00, 0x00, 0, 0];
+        let unsched_meta = StreamRawTxMeta {
+            channel: 15,
+            max_csma_backoffs: 4,
+            max_frame_retries: 0,
+            csma_ca_enabled: true,
+            is_header_updated: true,
+            is_a_retransmit: false,
+            is_security_processed: true,
+            tx_delay_us: 0,
+            tx_delay_base_time_us: 0,
+        };
+        let enqueue = |rcp: &mut MultipanRcp<CsmaSpyHal>, tid: u8, meta: &StreamRawTxMeta| {
+            let mut sp = [0u8; 64];
+            let mut cmd = [0u8; 96];
+            let sp_len = encode_stream_raw_tx(&psdu, meta, &mut sp).unwrap();
+            let cmd_len = encode_spinel_frame(
+                &SpinelFrame {
+                    header: SpinelHeader::new(Iid::Thread, tid),
+                    cmd: SpinelCmd::PropValueSet,
+                    prop: Some(SpinelProp::StreamRaw),
+                    payload: &sp[..sp_len],
+                },
+                &mut cmd,
+            )
+            .unwrap();
+            rcp.handle_spinel_frame(&cmd[..cmd_len]).unwrap();
+        };
+
+        // 1. Cold-boot first attempt uses DEFAULT_802154 (min_be=3, max_be=5) and fails CCA.
+        rcp.hal_mut().fail_next_cca = true;
+        enqueue(&mut rcp, 1, &unsched_meta);
+        let mut out = [0u8; 128];
+        let (o1, _) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(
+            o1,
+            TxPollOutcome::CcaRetryQueued { retries: 1, .. }
+        ));
+        assert_eq!(
+            rcp.hal().last_csma,
+            Some(CsmaParams {
+                max_backoffs: 4,
+                min_be: 3,
+                max_be: 5,
+                cca_enabled: true,
+            })
+        );
+
+        // 2. Software retry STILL inside the first 250 ms window (only +5 ms elapsed) MUST
+        //    immediately widen to min_be=4, max_be=6 (while preserving host max_backoffs=4).
+        rcp.hal_mut().now_us += 5_000;
+        rcp.hal_mut().fail_next_cca = true; // 2nd CCA failure in same 250 ms window
+        let (o2, _) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(
+            o2,
+            TxPollOutcome::CcaRetryQueued { retries: 2, .. }
+        ));
+        assert_eq!(
+            rcp.hal().last_csma,
+            Some(CsmaParams {
+                max_backoffs: 4,
+                min_be: 4,
+                max_be: 6,
+                cca_enabled: true,
+            })
+        );
+
+        // Complete frame 1 on next poll.
+        rcp.hal_mut().now_us += 20_000;
+        let (o3, _) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(o3, TxPollOutcome::Transmitted { tid: 1, .. }));
+
+        // 3. Brand-new unscheduled frame (`csma_retries == 0`) still inside the SAME 250 ms window
+        //    MUST immediately use widened CSMA (min_be=4, max_be=6) due to the in-window CCA burst.
+        rcp.hal_mut().now_us += 5_000;
+        enqueue(&mut rcp, 2, &unsched_meta);
+        let (o4, _) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(o4, TxPollOutcome::Transmitted { tid: 2, .. }));
+        assert_eq!(
+            rcp.hal().last_csma,
+            Some(CsmaParams {
+                max_backoffs: 4,
+                min_be: 4,
+                max_be: 6,
+                cca_enabled: true,
+            })
+        );
+
+        // 4. Scheduled frame (`tx_time_us.is_some()`) still preserves DEFAULT_802154 (min_be=3, max_be=5).
+        rcp.hal_mut().now_us += 5_000;
+        let now = rcp.hal().now_us;
+        let sched_meta = StreamRawTxMeta {
+            tx_delay_us: 1,
+            tx_delay_base_time_us: (now - 1) as u32,
+            ..unsched_meta
+        };
+        enqueue(&mut rcp, 3, &sched_meta);
+        let (o5, _) = rcp.poll_tx_with_spinel(&mut out);
+        assert!(matches!(o5, TxPollOutcome::Transmitted { tid: 3, .. }));
+        assert_eq!(
+            rcp.hal().last_csma,
+            Some(CsmaParams {
+                max_backoffs: 4,
                 min_be: 3,
                 max_be: 5,
                 cca_enabled: true,
