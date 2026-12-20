@@ -1161,6 +1161,8 @@ def _run_docker_cmd(
         return proc.returncode, proc.stdout, proc.stderr
     except subprocess.TimeoutExpired:
         return 124, "", f"command timed out after {timeout_s:.1f}s: {' '.join(argv)}"
+    except FileNotFoundError:
+        return 127, "", f"'{argv[0]}' not found on PATH — install {argv[0]} and retry"
     except OSError as exc:
         return 127, "", f"failed to execute {' '.join(argv)}: {exc}"
 
@@ -1925,7 +1927,19 @@ def run_self_test() -> int:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Evaluate a ZBT-2 Tier 3 soak/canary CSV against Go/No-Go thresholds."
+        description=(
+            "Evaluate ZBT-2 Tier 3 soak/canary CSV logs or run a live OTBR "
+            "post-update safety check (--live-otbr) against Go/No-Go thresholds."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  CSV soak : python3 scripts/zbt2_canary_check.py soak.csv --min-duration-s 7200\n"
+            "  Local    : python3 scripts/zbt2_canary_check.py --live-otbr --log-since 1h\n"
+            "  HA SSH   : python3 scripts/zbt2_canary_check.py --live-otbr --ssh user@homeassistant.local --use-sudo --log-since 1h\n"
+            "  Self-test: python3 scripts/zbt2_canary_check.py --self-test\n\n"
+            "Exit codes: 0 = GO (PASS), 1 = NO-GO (FAIL), 2 = CLI usage error."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "csv_file",

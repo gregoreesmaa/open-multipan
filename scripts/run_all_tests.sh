@@ -18,6 +18,26 @@ if command -v cygpath >/dev/null 2>&1; then
 fi
 cd "${REPO_ROOT}"
 
+usage() {
+    cat <<'EOF'
+Usage: bash scripts/run_all_tests.sh [OPTIONS]
+
+Unified 5-tier test runner for open-multipan.
+
+Options:
+  --fast       Fast local verification (Tiers 1-3; default)
+  --firmware   Include Tier 4 real hardware builds (EFR32MG24 .gbl + ESP32-S3 .bin)
+  --docker     Include Tier 5 9-suite live Docker E2E
+  --all        Run all 5 tiers end-to-end
+  -h, --help   Show this help message and exit
+
+Exit codes:
+  0  All selected test tiers passed
+  1  One or more test tiers failed
+  2  Invalid CLI usage
+EOF
+}
+
 RUN_TIER2_C99=1
 RUN_TIER4_FIRMWARE=0
 RUN_TIER5_DOCKER=0
@@ -32,11 +52,12 @@ for arg in "$@"; do
             RUN_TIER5_DOCKER=1
             ;;
         -h|--help)
-            sed -n '2,9p' "$0"
+            usage
             exit 0
             ;;
         *)
             echo "Unknown option: $arg" >&2
+            usage >&2
             exit 2
             ;;
     esac
@@ -73,6 +94,10 @@ run_gate() {
 }
 
 tier1_rust() {
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "ERROR: 'cargo' not found on PATH. Install Rust via https://rustup.rs and retry." >&2
+        return 1
+    fi
     cargo fmt --all -- --check
     cargo fmt --manifest-path firmware/efr32mg24-rail-shim/Cargo.toml -- --check
     cargo clippy --workspace --all-targets -- -D warnings
@@ -91,6 +116,10 @@ tier2_c99_host() {
     fi
     local cc_bin="${CC:-cc}"
     if ! command -v "${cc_bin}" >/dev/null 2>&1; then
+        if ! command -v docker >/dev/null 2>&1; then
+            echo "ERROR: Neither host C compiler '${cc_bin}' nor 'docker' was found on PATH. Install gcc/clang or Docker and retry." >&2
+            return 1
+        fi
         echo "No host C compiler (${cc_bin}) found; running Tier 2 inside espressif/idf:v5.4.1..."
         MSYS_NO_PATHCONV=1 docker run --rm -v "${DOCKER_REPO_ROOT}:/workspace" espressif/idf:v5.4.1 bash -euo pipefail -c '
             cc -std=c99 -Wall -Wextra -Werror -Wpedantic -Wstrict-prototypes -Wmissing-prototypes \
@@ -185,6 +214,7 @@ tier3_tooling() {
         py_bin="python3"
     fi
     "${py_bin}" scripts/zbt2_canary_check.py --self-test
+    "${py_bin}" scripts/zbt2_enter_bootloader.py --self-test
     "${py_bin}" scripts/analyze_mg24_elf.py --self-test
     bash scripts/verify_backups.sh --self-test
     for f in docker/*.sh scripts/*.sh firmware/efr32mg24-rail-shim/zbt2_app/build_gbl.sh firmware/zbt2-stock-multipan/efr32mg24/build_mg24_gbl.sh; do
@@ -194,6 +224,14 @@ tier3_tooling() {
 }
 
 tier4_firmware() {
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "ERROR: 'cargo' not found on PATH. Install Rust via https://rustup.rs and retry." >&2
+        return 1
+    fi
+    if ! command -v docker >/dev/null 2>&1; then
+        echo "ERROR: 'docker' not found on PATH. Install Docker to run Tier 4 firmware builds." >&2
+        return 1
+    fi
     cargo build --manifest-path firmware/efr32mg24-rail-shim/Cargo.toml --release --target thumbv8m.main-none-eabihf
     MSYS_NO_PATHCONV=1 docker run --rm --entrypoint bash -v "${DOCKER_REPO_ROOT}:/workspace" -w /workspace \
         ghcr.io/nabucasa/silabs-firmware-builder:latest -euo pipefail -c '
@@ -221,6 +259,10 @@ tier4_firmware() {
 }
 
 tier5_docker_e2e() {
+    if ! command -v docker >/dev/null 2>&1; then
+        echo "ERROR: 'docker' not found on PATH. Install Docker to run Tier 5 E2E tests." >&2
+        return 1
+    fi
     bash docker/run_all_e2e.sh
 }
 
@@ -228,7 +270,7 @@ run_gate "Tier 1: Rust Workspace, no_std, small-crc & Sim" tier1_rust
 if [[ "${RUN_TIER2_C99}" -eq 1 ]]; then
     run_gate "Tier 2: C99 RAIL + ESP32 + Audit (7) + UART460k + ABI" tier2_c99_host
 fi
-run_gate "Tier 3: Z2M (30), Canary (29), Backups (11), ELF/OSS Gate" tier3_tooling
+run_gate "Tier 3: Canary, Bootloader, Backups, ELF & HW Gate" tier3_tooling
 if [[ "${RUN_TIER4_FIRMWARE}" -eq 1 ]]; then
     run_gate "Tier 4: Real Hardware .gbl + ESP32-S3 .bin + ELF Gates" tier4_firmware
 fi

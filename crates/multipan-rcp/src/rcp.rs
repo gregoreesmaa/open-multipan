@@ -6022,7 +6022,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     /// Formats a synchronous `PROP_VALUE_SET(SPINEL_PROP_STREAM_RAW)` TX error reply.
     ///
     /// Per Spinel §3.1, suppresses replies (`Ok(None)`) when `tid == 0`, matching
-    /// [`write_tx_done_status`](Self::write_tx_done_status).
+    /// `write_tx_done_status`.
     ///
     /// When `stream_raw_ot_metadata` is enabled for `iid`, OpenThread's
     /// `RadioSpinel::HandleTransmitDone()` requires a 3-byte `[status, framePending, headerUpdated]`

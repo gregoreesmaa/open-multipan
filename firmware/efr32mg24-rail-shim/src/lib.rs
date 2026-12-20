@@ -498,7 +498,7 @@ impl Aes128BlockCipher for Efr32CryptoAccAes {
 // ---------------------------------------------------------------------------
 
 /// Context passed through [`RailHalRxCallbacks::ctx`] to dispatch RAIL radio
-/// interrupts directly into [`MultipanRcp<Efr32RailHal>`].
+/// interrupts directly into [`MultipanRcp<Efr32RailHal, Efr32CryptoAccAes>`](MultipanRcp).
 ///
 /// The board application must synchronize access to `rcp` between the RAIL ISR
 /// and the main Spinel/TX loop (e.g., via `cortex_m::interrupt::free`, RTIC

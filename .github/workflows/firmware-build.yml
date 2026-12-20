@@ -188,7 +188,7 @@ jobs:
           /tmp/test_esp32s3_audit_regressions
 
       - name: Cache ESP-IDF ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/esp-idf-ccache
           key: esp32s3-ccache-${{ hashFiles('firmware/zbt2-stock-multipan/esp32s3/sdkconfig*', 'firmware/zbt2-stock-multipan/esp32s3/CMakeLists.txt') }}

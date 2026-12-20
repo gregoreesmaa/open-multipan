@@ -628,7 +628,8 @@ def resolve_tool(explicit: Optional[str], default_name: str) -> str:
         return candidate
     raise FileNotFoundError(
         f"Could not locate '{default_name}' on PATH or in {DOCKER_TOOLCHAIN_BIN}. "
-        f"Pass --{default_name.split('-')[-1]} explicitly."
+        f"Install gcc-arm-none-eabi, pass --{default_name.split('-')[-1]} explicitly, "
+        f"or run inside ghcr.io/nabucasa/silabs-firmware-builder:latest."
     )
 
 
@@ -1129,7 +1130,16 @@ def run_self_test() -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Exact Cortex-M33 ISR stack-depth, cycle-count, and Flash/RAM budget analyzer."
+        description="Exact Cortex-M33 ISR stack-depth, cycle-count, and Flash/RAM budget analyzer.",
+        epilog=(
+            "Examples:\n"
+            "  Analyze ELF : python3 scripts/analyze_mg24_elf.py firmware/efr32mg24-rail-shim/zbt2_app/dist/open_multipan_zbt2.elf\n"
+            "  JSON output : python3 scripts/analyze_mg24_elf.py open_multipan_zbt2.elf --json\n"
+            "  Self-test   : python3 scripts/analyze_mg24_elf.py --self-test\n\n"
+            "Requires arm-none-eabi-{objdump,nm,size} for ELF analysis (not needed for --self-test).\n"
+            "Exit codes: 0 = all budget gates PASS, 1 = gate FAIL or tool/file error, 2 = CLI usage error."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "elf",
@@ -1180,20 +1190,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.elf:
         parser.error("the following arguments are required: elf (or pass --self-test)")
 
-    objdump_bin = resolve_tool(args.objdump, "arm-none-eabi-objdump")
-    size_bin = resolve_tool(args.size, "arm-none-eabi-size")
-    nm_bin = resolve_tool(args.nm, "arm-none-eabi-nm")
+    try:
+        objdump_bin = resolve_tool(args.objdump, "arm-none-eabi-objdump")
+        size_bin = resolve_tool(args.size, "arm-none-eabi-size")
+        nm_bin = resolve_tool(args.nm, "arm-none-eabi-nm")
 
-    report, all_passed = analyze_elf(
-        elf_path=args.elf,
-        objdump_bin=objdump_bin,
-        size_bin=size_bin,
-        nm_bin=nm_bin,
-        max_isr_stack=args.max_isr_stack,
-        max_combined_stack=args.max_combined_stack,
-        max_ram=args.max_ram,
-        max_flash=args.max_flash,
-    )
+        report, all_passed = analyze_elf(
+            elf_path=args.elf,
+            objdump_bin=objdump_bin,
+            size_bin=size_bin,
+            nm_bin=nm_bin,
+            max_isr_stack=args.max_isr_stack,
+            max_combined_stack=args.max_combined_stack,
+            max_ram=args.max_ram,
+            max_flash=args.max_flash,
+        )
+    except (FileNotFoundError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     if args.json:
         print(json.dumps(report, indent=2))

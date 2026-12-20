@@ -9,6 +9,12 @@
 //!   frame-boundary scheduling, anti-starvation, and local-deferral vs CCA-failure separation
 //! - [`rcp::MultipanRcp`]: Promiscuous same-channel RX with `BCMATCH` pre-EOF Imm-Ack /
 //!   encrypted Thread 2015 Enh-Ack generation and Multi-IID Spinel command handling
+//! - [`link_metrics::LinkMetricsTable`]: Thread 1.2+ Link Metrics Enh-Ack Probing table and
+//!   Vendor Header IE encoder (`SPINEL_PROP_RCP_ENH_ACK_PROBING`)
+//! - [`telemetry`]: Compact, versioned binary telemetry encoder/decoder for live Multi-PAN
+//!   diagnostics over Spinel (`SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY`)
+//! - `hal_conformance` (enabled with `feature = "conformance"` or `cfg(test)`): Reusable
+//!   `#![no_std]` [`hal::RadioHal`] contract conformance test suite
 
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
