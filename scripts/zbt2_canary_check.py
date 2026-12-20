@@ -2023,7 +2023,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--ssh",
         dest="ssh_target",
         default=None,
-        help="Optional SSH target (e.g. gregor@homeassistant.local) for --live-otbr.",
+        help="Optional SSH target (e.g. user@homeassistant.local) for --live-otbr.",
     )
     parser.add_argument(
         "--use-sudo",

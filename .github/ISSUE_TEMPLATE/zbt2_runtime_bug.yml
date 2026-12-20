@@ -31,9 +31,21 @@ body:
   - type: input
     id: host_versions
     attributes:
-      label: Home Assistant / OTBR / Zigbee2MQTT Versions
-      description: Host OS (e.g., HAOS on Pi 5), OTBR add-on version, and Zigbee2MQTT + `zigbee-herdsman` (`zoh`) version.
-      placeholder: "HAOS 15.x (Pi 5), OTBR 3.5.0, Z2M 2.14.4 (zoh)"
+      label: Home Assistant / OTBR / Zigbee Integration Versions
+      description: Host OS (e.g., HAOS on Pi 5), OTBR add-on version, and ZHA or Zigbee2MQTT version.
+      placeholder: "HAOS 15.x (Pi 5), OTBR 3.5.0, ZHA (zigpy-znp 1.1.2) or Z2M 2.14.4"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: zigbee_mode
+    attributes:
+      label: Zigbee Mode
+      description: Which Zigbee host integration and transport mode are you running on `if02`?
+      options:
+        - "Home Assistant ZHA (radio_type: znp)"
+        - "Zigbee2MQTT (adapter: zstack / onboard NCP)"
+        - "Zigbee2MQTT (adapter: zoh / Spinel passthrough)"
     validations:
       required: true
 
@@ -43,9 +55,9 @@ body:
       label: Same-Channel & Operating Envelope Confirmation
       description: Confirm your setup meets the required same-channel and hardware invariants.
       options:
-        - label: Both OTBR (Thread) and Zigbee2MQTT/ZHA are configured on the **exact same IEEE 802.15.4 channel** (e.g., both Ch 15).
+        - label: Both OTBR (Thread) and ZHA / Zigbee2MQTT are configured on the **exact same IEEE 802.15.4 channel** (e.g., both Ch 15).
           required: true
-        - label: Total aggregate Thread + Zigbee device count is within the supported `< 35-40` device envelope (or state exact count below).
+        - label: Aggregate Thread + Zigbee device count and airtime utilization are noted below (include Thread vs. Zigbee router/end-device counts).
           required: false
         - label: ZBT-2 is connected via a shielded USB 2.0 extension cable to a USB 2.0 port (away from USB 3.0 SSDs / Wi-Fi APs).
           required: false
@@ -83,8 +95,8 @@ body:
       description: Paste your Z2M `serial:` and `advanced:` blocks from `configuration.yaml` (redact network keys/secrets!) plus recent `zigbee2mqtt/bridge/health` or relevant Z2M logs.
       placeholder: |
         serial:
-          port: /dev/serial/by-id/usb-Nabu_Casa_ZBT-2_MultiPAN_...-if02
-          adapter: zoh
+          port: /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_...-if02
+          adapter: zstack
           baudrate: 460800
           rtscts: false
         advanced:

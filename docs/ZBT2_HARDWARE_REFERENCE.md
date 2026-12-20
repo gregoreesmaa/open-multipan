@@ -4,7 +4,7 @@
 > - `NabuCasa/silabs-firmware-builder` (`manifests/nabucasa/zbt2/zbt2_{bootloader,openthread_rcp,zigbee_ncp}.yaml`, `src/openthread_rcp/sdk_patches/`)
 > - `NabuCasa/zwave-esp-bridge` (`puddly/zbt2-final` & `puddly/flow-control` branches)
 >
-> **WARNING (No Spare Dongle):** Never flash custom firmware onto your only ZBT-2 without first verifying the ESP32-S3 RTS/CTS pin numbers (see Open Item below) and keeping the `150 → 300 → 1200` magic baudrate bootloader escape hatch active!
+> **Safety Note:** Always keep the `150 → 300 → 1200` magic baudrate bootloader escape hatch active on CDC 0 so you can always re-enter Gecko Bootloader (`bz`) or ESP32-S3 USB-OTG ROM Download Mode (`be`) without opening the enclosure.
 
 ---
 
@@ -29,13 +29,13 @@
 | --- | --- | --- | --- | --- | --- |
 | **MG24 TX → ESP RX** | **`PA08`** | `EUSART0` (runtime) / `USART0` (btl) | **`GPIO13`** | `UART_NUM_1` RXD | **`460,800 bps`** (`FLOW_CTRL_NONE`, matching stock ZBT-2; 16 B MG24 EUSART0 RX FIFO without HW RTS/CTS requires `<= 460,800 bps` so the `347 µs` FIFO fill time stays well above `~150 µs` RAIL ISR latency), `115,200 bps` Gecko Bootloader |
 | **MG24 RX ← ESP TX** | **`PA07`** | `EUSART0` (runtime) / `USART0` (btl) | **`GPIO14`** | `UART_NUM_1` TXD | **`460,800 bps`** (`FLOW_CTRL_NONE`, `2048 B` single-LDMA RX ring = `44.4 ms` stall survival at `460,800 bps`), `115,200 bps` Gecko Bootloader |
-| **MG24 CTS ← ESP RTS** | **`PA05`** | `EUSART0` CTS / `USART0` CTS | **UNVERIFIED — CHECK PCB/KCONFIG** | `UART_NUM_1` RTS | Must verify exact ESP32-S3 GPIO before enabling HW flow control on ESP32-S3! |
-| **MG24 RTS → ESP CTS** | **`PA00`** | `EUSART0` RTS / `USART0` RTS | **UNVERIFIED — CHECK PCB/KCONFIG** | `UART_NUM_1` CTS | Must verify exact ESP32-S3 GPIO before enabling HW flow control on ESP32-S3! |
+| **MG24 CTS ← ESP RTS** | **`PA05`** | `EUSART0` CTS / `USART0` CTS | **Not used (`-1`)** | `UART_HW_FLOWCTRL_DISABLE` | Unused in stock `puddly/zbt2-final` and Open-MultiPAN production (`FLOW_CTRL_NONE` @ `460,800 bps`) |
+| **MG24 RTS → ESP CTS** | **`PA00`** | `EUSART0` RTS / `USART0` RTS | **Not used (`-1`)** | `UART_HW_FLOWCTRL_DISABLE` | Unused in stock `puddly/zbt2-final` and Open-MultiPAN production (`FLOW_CTRL_NONE` @ `460,800 bps`) |
 | **MG24 nRESET** | **`RESETn`** | Hardware pull-up | **`GPIO4`** | **Open-Drain Output** (`GPIO_MODE_OUTPUT_OD`, init `1`) | **MUST be open-drain** so SWD debugger is not fought |
 | **MG24 Bootloader** | **`PA06`** | `SL_BTL_BUTTON` (**active LOW**) | **`GPIO10`** | Output w/ pull-up (init `1`) | Hold `LOW` while releasing `GPIO4` to enter Gecko Bootloader |
 
-> **CRITICAL OPEN ITEM BEFORE FLASHING:**
-> `NabuCasa/zwave-esp-bridge`'s `puddly/zbt2-final` branch uses `GPIO14` (TX), `GPIO13` (RX), `GPIO4` (nRESET), `GPIO10` (BTL), and leaves RTS/CTS at `-1` (`UART_HW_FLOWCTRL_DISABLE`) in `Kconfig.projbuild`. Before enabling hardware RTS/CTS on the ESP32-S3 side, confirm the exact ESP32-S3 GPIOs wired to MG24 `PA05` (CTS) and `PA00` (RTS) by inspecting the exposed ZBT-2 silkscreen / continuity check (the ZBT-2 enclosure opens with zero glue or clips), OR run without ESP32-S3 HW flow control only if MG24 `PA05` is pulled low / `EUSART0` flow control is matched.
+> **Verified Production UART Configuration (Hardware-Verified on Live ZBT-2):**
+> Open-MultiPAN runs the inter-chip `ESP32-S3 ↔ EFR32MG24` `UART_NUM_1` / `EUSART0` link at **`460,800 bps`, 8N1, `FLOW_CTRL_NONE` (`UART_HW_FLOWCTRL_DISABLE`)** on `GPIO14` (TX) / `GPIO13` (RX) — matching stock `NabuCasa/zwave-esp-bridge` (`puddly/zbt2-final`, which leaves RTS/CTS at `-1`). This configuration is hardware-verified on live ZBT-2 silicon under simultaneous OTBR + Zigbee load: the 16-byte MG24 EUSART0 RX FIFO fill time at `460,800 bps` (`347 µs`) stays well above `~150 µs` RAIL ISR latency, and the `2048 B` single-LDMA RX ring absorbs `44.4 ms` of stall with zero framing errors.
 
 ### 2.1 EFR32MG24 NVIC Priority Hierarchy (Open-MultiPAN)
 

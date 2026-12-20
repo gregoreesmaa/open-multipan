@@ -3,17 +3,21 @@ description: Report a protocol, simulation, or firmware bug in Open-MultiPAN
 title: "[bug]: "
 labels: ["bug"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Note:** Issues in the standalone Zigbee 3.0 stack or ZNP NCP crates (`ieee802154-core`, `zigbee-host`, `zigbee-znp`, `zigbee-ncp`) belong in [gregoreesmaa/zigbee-host](https://github.com/gregoreesmaa/zigbee-host/issues).
+
   - type: dropdown
     id: crate
     attributes:
       label: Affected Crate
-      description: Which workspace crate exhibits the issue?
+      description: Which local workspace crate (or firmware target) exhibits the issue?
       options:
-        - ieee802154-core
         - multipan-rcp
         - esp32s3-bridge
-        - zigbee-host
         - virtual-rf-sim
+        - Firmware (EFR32MG24 / ESP32-S3)
         - Multiple / Workspace
     validations:
       required: true

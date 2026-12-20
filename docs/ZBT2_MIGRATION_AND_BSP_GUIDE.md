@@ -49,7 +49,7 @@ IEEE 802.15.4 mandates `A_TURNAROUND_TIME_US = 192 us` (`MAX_ACK_GEN_BUDGET_US =
 2. In the high-priority radio ISR (NVIC priority `1`, preempting LDMA/EUSART at priority `4`), peek the header prefix and call `MultipanRcp::on_header_prefix(...)`. This performs O(1) `SourceMatchTable` FPB lookup and pre-builds + encrypts the full Enh-Ack (including CSL Phase IE) into `PendingAckPlan` while the rest of the RX payload is still arriving over the air.
 3. **Hardware AES acceleration (single-shot DMA `RADIOAES` CCM\* via `sli_ccm_zigbee` / `sli_aes_crypt_ecb_radio`):** On EFR32MG24 (78 MHz Cortex-M33), RustCrypto's `#![no_std]` `Aes128Enc` already fits inside `152 us` for a 48-byte Enh-Ack, and binding the on-chip DMA `RADIOAES` peripheral directly (zero `sl_se_` Secure Engine mailbox latency/overhead, with `SL_RAIL_UTIL_PA_VOLTAGE_MV = 3300` for the PA) cuts Enh-Ack CCM\* encryption to `< 10 us` and frees ISR margin for back-to-back SED polls.
 4. On `RAIL_EVENT_RX_PACKET_RECEIVED`, verify CRC/FCS and immediately call `MultipanRcp::on_frame_received(...)`, which submits `PendingAckPlan` via `transmit_at(rx_end_us + 192, ...)`.
-5. **RAIL Shim Hardening (`c874015`, 35/35 C99 + 10/10 Rust tests):** Enforces atomic channel & TX-power synchronization across micro-hops, automatic FCC/ETSI Channel 26 `0 dBm` enforcement and home-channel power restore, deferred RX FIFO overflow reset (never resetting inside an active ISR), preempted calibration RX recovery, and stuck ACK / host TX watchdogs.
+5. **RAIL Shim Hardening (`v0.1.0`, 35/35 C99 + 10/10 Rust tests):** Enforces atomic channel & TX-power synchronization across micro-hops, automatic FCC/ETSI Channel 26 `0 dBm` enforcement and home-channel power restore, deferred RX FIFO overflow reset (never resetting inside an active ISR), preempted calibration RX recovery, and stuck ACK / host TX watchdogs.
 6. Run the `multipan-rcp` HAL conformance suite (`crates/multipan-rcp/src/hal_conformance.rs`) against the hardware shim before enabling live traffic.
 
 ### 2.3 Gecko Bootloader `0x08006000+` & `.gbl` Flash Safety
@@ -102,7 +102,7 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
    - Multiplexes both host ports over HDLC-Lite Multi-IID Spinel onto `UART1` (`GPIO14` TX / `GPIO13` RX, **`460,800 bps`** internal PCB baud, 8N1, `FLOW_CTRL_NONE` / `UART_HW_FLOWCTRL_DISABLE`, matching stock ZBT-2 pinout — see [`ZBT2_HARDWARE_REFERENCE.md`](ZBT2_HARDWARE_REFERENCE.md)). The EFR32MG24 EUSART0 has a 16-byte RX FIFO without hardware RTS/CTS, which requires **`<= 460,800 bps`** so the `347 us` FIFO fill time (`16 B × 10 bits / 460,800 bps`) remains safely above `~150 us` RAIL ISR latency and prevents RX FIFO overruns during concurrent 802.15.4 Enh-Ack interrupts. Host USB CDC baud is also **`460800`**.
    - **Dual-Core Low-Latency Pipeline:** Core 0 services `UART1`/Spinel (`UART_TX_BUF_SIZE=512`, `rx_full=32`, `rx_tout=2`, `UART_ISR_IN_IRAM`) while Core 1 services TinyUSB (`CFG_TUD_CDC_TX_EPSIZE=512`), eliminating ~44 ms UART TX bufferbloat.
    - **Stack-Isolated Crash Recovery (`bridge_ctrl_fsm.c`):** Watches CDC control-line `DTR`/`RTS` transitions so a disconnect of the Zigbee host (`IID 1`) injects `SPINEL_CMD_RESET` (`SPINEL_RESET_STACK = 0x02`) for `IID 1` only, leaving Thread (`IID 0`) uninterrupted. On MG24 reset/crash, the bridge proactively injects dual-IID `LAST_STATUS(RESET_*)` for `< 50 ms` recovery (vs. 10–30 s host timeouts).
-   - **Onboard Zigbee 3.0 NCP Mode (`-DZBT2_ZIGBEE_NCP=1` / `sdkconfig.ncp.defaults`):** Links `libzigbee_ncp.a` (`zigbee-ncp` + `zigbee-znp` + `zigbee-host` @ `4bbedda`) onto Core 1 so CDC 1 (`if02`) exposes dual-client TI Z-Stack 3.30 ZNP to both stock **Zigbee2MQTT (`adapter: zstack`)** and stock **Home Assistant ZHA (`zigpy-znp`, `radio_type: znp`)**, with `partitions_ncp.csv` (`nvs` at `0x9000` / `128 KB`, `factory` app at `0x30000` / `1.81 MB`) and 30× NOR flash wear reduction.
+   - **Onboard Zigbee 3.0 NCP Mode (`-DZBT2_ZIGBEE_NCP=1` / `sdkconfig.ncp.defaults`):** Links `libzigbee_ncp.a` (`zigbee-ncp` + `zigbee-znp` + `zigbee-host v0.2.4` / `84e9ec4`) onto Core 1 so CDC 1 (`if02`) exposes dual-client TI Z-Stack 3.30 ZNP to both stock **Home Assistant ZHA (`zigpy-znp`, `radio_type: znp`)** and stock **Zigbee2MQTT (`adapter: zstack`)**, with `partitions_ncp.csv` (**8 MB dual-OTA + automatic rollback**: `nvs` `0x9000` / `128 KB`, `otadata` `0x29000` / `8 KB`, `phy_init` `0x2B000` / `4 KB`, `ota_0` `0x30000` / `2 MB`, `ota_1` `0x230000` / `2 MB`) and 30× NOR flash wear reduction.
 2. **Build (`espressif/idf:v5.4.1`):**
    ```bash
    # Spinel passthrough mode (adapter: zoh):
@@ -112,26 +112,39 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
      espressif/idf:v5.4.1 \
      bash -euo pipefail -c 'idf.py set-target esp32s3 && idf.py build'
 
-   # Onboard Zigbee 3.0 NCP mode (adapter: zstack; requires prebuilt/libzigbee_ncp.a):
+   # Onboard Zigbee 3.0 NCP mode (ZHA znp / Z2M zstack; requires prebuilt/libzigbee_ncp.a):
    docker run --rm \
      -v "$PWD:/workspace" \
      -w /workspace/firmware/zbt2-stock-multipan/esp32s3 \
      espressif/idf:v5.4.1 \
-     bash -euo pipefail -c 'idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" set-target esp32s3 && idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" build'
+     bash -euo pipefail -c 'idf.py -B build-ncp -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" set-target esp32s3 && idf.py -B build-ncp -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" build'
    ```
-   Output artifact: `firmware/zbt2-stock-multipan/esp32s3/build/zbt2_multipan_bridge.bin` (plus `build/bootloader/bootloader.bin` and `build/partition_table/partition-table.bin`).
-3. **Flash via `esptool.py` (ESP32-S3 ROM Download Bootloader):**
+   Output artifacts: `build/zbt2_multipan_bridge.bin` (passthrough) or `build-ncp/zbt2_multipan_bridge.bin` + `build-ncp/ota_data_initial.bin` (onboard NCP), plus `bootloader/bootloader.bin` and `partition_table/partition-table.bin`.
+3. **Flash via `esptool` (`esptool` v5+ or `esptool.py` v4.x, ESP32-S3 ROM Download Bootloader `303a:0009`):**
+   *(Always pass `--flash_size 8MB --after watchdog-reset` so ZBT-2 cleanly re-enumerates from USB-OTG ROM Download Mode `303a:0009` back to `303a:831a` without a physical USB replug.)*
    - **Onboard `zigbee-ncp` NVS-preserving app upgrade (NEVER erase `0x9000` NVS!):**
      ```bash
      cd firmware/zbt2-stock-multipan/esp32s3
-     esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
-       write_flash --flash_mode dio --flash_size 2MB --flash_freq 80m \
-       0x30000 build/zbt2_multipan_bridge.bin
+     esptool --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
+       write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
+       0x29000 build-ncp/ota_data_initial.bin \
+       0x30000 build-ncp/zbt2_multipan_bridge.bin
      ```
-   - **Full initial passthrough flash (bootloader + partition table + app):**
+     *(When flashing `v0.1.0` GitHub Release assets directly, use `0x29000 zbt2_multipan_bridge_ncp_ota_data_initial.bin` and `0x30000 zbt2_multipan_bridge_ncp.bin`.)*
+   - **Full initial onboard `zigbee-ncp` flash (bootloader + 8 MB dual-OTA partition table + `otadata` + `ota_0`):**
      ```bash
      cd firmware/zbt2-stock-multipan/esp32s3
-     esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
+     esptool --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
+       write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
+       0x0 build-ncp/bootloader/bootloader.bin \
+       0x8000 build-ncp/partition_table/partition-table.bin \
+       0x29000 build-ncp/ota_data_initial.bin \
+       0x30000 build-ncp/zbt2_multipan_bridge.bin
+     ```
+   - **Full initial Spinel passthrough flash (`adapter: zoh`):**
+     ```bash
+     cd firmware/zbt2-stock-multipan/esp32s3
+     esptool --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
        write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
        0x0 build/bootloader/bootloader.bin \
        0x8000 build/partition_table/partition-table.bin \
@@ -197,29 +210,29 @@ Live silicon bring-up on a production ZBT-2 surfaced six hardware/ecosystem deta
 5. **CSMA-Backoff ACK Preemption:** When an incoming frame requiring a 192 µs Imm-Ack/Enh-Ack arrives while `multipan-rcp` is waiting in a CSMA-CA backoff window, the ACK must preempt the pending backoff TX immediately (`RAIL_HAL_TX_COMPLETE_PREEMPTED` -> `RadioBusy` front-requeue) rather than dropping the ACK.
 6. **HAOS Zigbee2MQTT Add-on Schema for `zoh`:** Configure `serial.adapter: zoh` in `/config/zigbee2mqtt/configuration.yaml` (not the Supervisor add-on UI schema field, which omits `zoh` from its regex).
 
-#### Live Production ZBT-2 Verification (2026-12-05, Simultaneous OTBR 3.5.0 + Matter 9.3.0 + Zigbee2MQTT 2.14.4 `zoh` on Channel 15)
+#### Live Production ZBT-2 Verification (`v0.1.0`, Simultaneous OTBR 3.5.0 + Matter 9.3.0 + Home Assistant ZHA `radio_type: znp` on Channel 15)
 
-| Metric | Live Measured (Wave 2, `460,800 bps` Internal UART) |
+| Metric | Live Measured (`460,800 bps` Internal UART, Onboard `zigbee-ncp` / `zigbee-host v0.2.4`) |
 | :--- | :---: |
-| Thread Mesh (`otbr-agent` on CDC 0, Ch 15, PAN `0xb18f`) | **16/16 peer routers** (`LQ In = 3`), **32/43** Matter-over-Thread nodes online |
-| Live Zigbee Coordinator (`Zigbee2MQTT 2.14.4` `zoh` on CDC 1, Ch 15) | **Online** (`PAN 0x6c69`, `txPower=10dBm`, live ambient `rssi=-106dBm`, `rxSensitivity=-105dBm`) |
+| Thread Mesh (`otbr-agent` on CDC 0 `if00`, Ch 15, e.g. PAN `0xB100`) | **16/16 peer routers** (`LQ In = 3`), **32/43** Matter-over-Thread nodes online |
+| Live Zigbee Coordinator (**Home Assistant ZHA `radio_type: znp`** on CDC 1 `if02`, Ch 15, e.g. PAN `0x1A2B`) | **Online** (`35/35` physical devices interviewed via zero-re-pair `reuse_settings` from Z2M; `max_concurrent_requests: 8`, `txPower=6 dBm`, ambient `rssi=-106 dBm`) |
 | Matter Over-the-Air `read_attribute` (6 device classes incl. SED) | **6/6 PASS** (`27.8–29.6 ms` warm mains routers; `7.8 s` TIMMERFLOTTE SED) |
 | Matter Bidirectional Thermostat Write-and-Restore (Aqara W500) | **PASS** (`77.5 ms` write + `92.6 ms` verified live readback + exact restore) |
-| Matter `ping_node` (5× W500 + ALPSTUGA + GRILLPLATS + KAJPLATS) | **8/8 PASS** while Zigbee2MQTT active simultaneously on Ch 15 |
+| Matter `ping_node` (5× W500 + ALPSTUGA + GRILLPLATS + KAJPLATS) | **8/8 PASS** while Zigbee active simultaneously on Ch 15 |
 | RF Frame Integrity (`RxErrFcs` / `RxErrSec`) | **0 / 0** |
 | MG24 Crash → Dual-IID Recovery Time | **`< 50 ms`** (proactive dual-IID `LAST_STATUS(RESET_*)` vs `10–30 s` stock timeout) |
 
-#### Live Production ZBT-2 Flash #2 Verification (`2026-12-07-microhop` @ `c874015`)
+#### Live Production ZBT-2 Release `v0.1.0` Verification (`2026-12-07-microhop` + `zigbee-host v0.2.4`)
 
 | Metric | Live Measured Result |
 | :--- | :---: |
-| MG24 `.gbl` / ESP32-S3 `.bin` Footprint | `open_multipan_zbt2.gbl` **`148,172 B`** / `zbt2_multipan_bridge.bin` **`597,856 B`** (69% app free, `280,352 B` DIRAM free) |
+| MG24 `.gbl` / ESP32-S3 NCP `.bin` Footprint (`v0.1.0`) | `open_multipan_zbt2.gbl` **`170,568 B`** / `zbt2_multipan_bridge_ncp.bin` **`766,512 B`** (`8 MB` dual-OTA `2 MB` slots + automatic rollback) |
 | Live Off-Channel `ot-ctl scan` (Ch 11–26) | **`4.92 s`** discovering Ch 25 Apple Thread mesh, **`0` crashes** |
 | Live Off-Channel Zigbee `touchlink/scan` (16 ch) | **`11.1 s`**, **`0` OTBR crashes**, **`160 ms`** instant Ch 15 home recovery |
-| Live `Living room` Group 4 Rapid Slider | **`696 ms`** end-to-end (Two-Gear 9 s BTT `StormShaper`) |
+| Live Group Rapid Slider (On-Chip `StormShaper`) | **`696 ms`** end-to-end (Two-Gear 9 s BTT `StormShaper`) |
 | Workspace & RAIL Verification Gates | **`815/815`** Rust workspace + **`10/10`** RAIL Rust + **`35/35`** C99 RAIL tests, **`0` clippy warnings** |
 
-#### Live Production ZBT-2 Scale & Coexistence Telemetry (`2026-12-13`, OTBR + Onboard `zigbee-ncp` / Z2M on Channel 15)
+#### Live Production ZBT-2 Scale & Coexistence Telemetry (OTBR + Onboard `zigbee-ncp` / ZHA on Channel 15)
 
 | Metric | Live Measured Result |
 | :--- | :---: |

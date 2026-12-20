@@ -7,7 +7,7 @@ Thank you for your interest in contributing to Open-MultiPAN. This workspace is 
 ## Core Engineering Rules
 
 1. **Minimal, Audited `#![no_std]` Dependencies Only**: `esp32s3-bridge` is strictly zero-dependency pure Rust; across the rest of the workspace, only audited `#![no_std]` RustCrypto primitives (`aes`, `subtle`, `zeroize`) are permitted. Do not add other third-party crates to `Cargo.toml`.
-2. **Strict `#![no_std]` & Zero Heap Allocation**: `ieee802154-core`, `esp32s3-bridge`, and `multipan-rcp` must compile cleanly with `--no-default-features` and without `alloc`. Keep static SRAM footprints bounded and explicit.
+2. **Strict `#![no_std]` & Zero Heap Allocation**: `esp32s3-bridge` and `multipan-rcp` (along with external `ieee802154-core` from `gregoreesmaa/zigbee-host`) must compile cleanly with `--no-default-features` and without `alloc`. Keep static SRAM footprints bounded and explicit.
 3. **Zero Warnings**: Every crate and test target must build cleanly under `RUSTFLAGS="-D warnings"`.
 4. **Minimal, Justified `unsafe`**: Prefer safe Rust. Any `unsafe` block must include a concise `// SAFETY:` comment proving soundness and upholding `Send`/`!Sync` and bounds invariants.
 5. **Preserve Cryptographic & Timing Guarantees**: Do not introduce secret-dependent branches into AES-128/CCM* code, and never violate the `<192 us` IEEE 802.15.4 ACK turnaround budget (`MAX_ACK_GEN_BUDGET_US = 152`).
@@ -26,8 +26,8 @@ cargo fmt --all -- --check
 RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings
 
 # 3. Embedded no_std verification (with warnings as errors)
+# Note: ieee802154-core, zigbee-host, and zigbee-ncp live in gregoreesmaa/zigbee-host.
 RUSTFLAGS="-D warnings" cargo check \
-  -p ieee802154-core \
   -p esp32s3-bridge \
   -p multipan-rcp \
   --no-default-features

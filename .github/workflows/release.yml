@@ -246,7 +246,27 @@ jobs:
 
           cat > dist-release/esp-web-tools-manifest.json <<EOF
           {
-            "name": "Open-MultiPAN ZBT-2 Dual-CDC Bridge",
+            "name": "Open-MultiPAN ZBT-2 Onboard Zigbee 3.0 NCP",
+            "version": "${{ steps.meta.outputs.tag }}",
+            "home_assistant_domain": "openthread",
+            "new_install_prompt_erase": false,
+            "builds": [
+              {
+                "chipFamily": "ESP32-S3",
+                "parts": [
+                  {
+                    "path": "zbt2_multipan_bridge_ncp_merged.bin",
+                    "offset": 0
+                  }
+                ]
+              }
+            ]
+          }
+          EOF
+
+          cat > dist-release/esp-web-tools-manifest-passthrough.json <<EOF
+          {
+            "name": "Open-MultiPAN ZBT-2 Dual-CDC Bridge (Passthrough)",
             "version": "${{ steps.meta.outputs.tag }}",
             "home_assistant_domain": "openthread",
             "new_install_prompt_erase": false,
@@ -274,6 +294,7 @@ jobs:
               zbt2_multipan_bridge_ncp.bin \
               zbt2_multipan_bridge_ncp_ota_data_initial.bin \
               esp-web-tools-manifest.json \
+              esp-web-tools-manifest-passthrough.json \
               70-open-multipan-zbt2.rules \
               THIRD_PARTY_LICENSES.md \
               > SHA256SUMS.txt
@@ -308,8 +329,8 @@ jobs:
           | **Thread Host (CDC 0 / `if00` / `IID 0`)** | Stock Home Assistant OTBR `3.5.0+` (`baudrate: "460800"`, `flow_control: false`) |
           | **Zigbee Host — Onboard NCP (CDC 1 / `if02`)** | Home Assistant ZHA (`radio_type: znp`) or Zigbee2MQTT (`adapter: zstack`), zero host daemon required |
           | **Zigbee Host — Dual-CDC Bridge (CDC 1 / `if02` / `IID 1`)** | Stock Zigbee2MQTT `2.14.4+` (`zigbee-herdsman 11.3.0+`, `adapter: zoh` in `configuration.yaml`, `adapter_concurrent: 2`, `adapter_delay: 25`) |
-          | **Channel Constraint** | **Same-channel only** (Thread and Zigbee must share one IEEE 802.15.4 channel, e.g., Ch 15) |
-          | **Operating Envelope** | `< 35–40` aggregate Thread + Zigbee devices |
+          | **Channel Policy** | Dynamic home channel (`11..=26`) + bounded opportunistic micro-hopping (`12 ms` listen / `20 ms` ceiling / `150 ms` cooldown) for off-channel OTBR `ot-ctl scan` & Zigbee `touchlink/scan` (steady-state Thread + Zigbee share one channel) |
+          | **Operating Envelope** | `~150–200` airtime-bounded aggregate Thread + Zigbee devices on a clean channel (`76` aggregate devices — 42 Thread + 34 Zigbee — live-verified on ZBT-2 at `0.16%` CCA fail / `99.92%` Thread unicast MAC ACK) |
 
           ### Included Assets
           - `open_multipan_zbt2.gbl` — EFR32MG24 Multi-PAN RCP firmware (Gecko Bootloader at `0x08000000..0x08005FFF` untouched)
@@ -318,7 +339,8 @@ jobs:
           - `zbt2_multipan_bridge_ncp_merged.bin` — ESP32-S3 Onboard Zigbee 3.0 NCP merged factory image (8 MB dual-OTA layout, flash at `0x0`; **first-time/factory install only — erases NVS at `0x9000`!**)
           - `zbt2_multipan_bridge_ncp.bin` — ESP32-S3 Onboard Zigbee 3.0 NCP app-only image (offset `0x30000`, preserves NVS at `0x9000`)
           - `zbt2_multipan_bridge_ncp_ota_data_initial.bin` — ESP32-S3 Onboard Zigbee 3.0 NCP initial `otadata` image (offset `0x29000`); for NVS-preserving upgrades, flash `0x29000 zbt2_multipan_bridge_ncp_ota_data_initial.bin` + `0x30000 zbt2_multipan_bridge_ncp.bin` so Zigbee coordinator NVS at `0x9000` is untouched
-          - `esp-web-tools-manifest.json` — ESP Web Tools manifest for `zbt2_multipan_bridge_merged.bin`
+          - `esp-web-tools-manifest.json` — ESP Web Tools manifest for `zbt2_multipan_bridge_ncp_merged.bin` (recommended Onboard Zigbee 3.0 NCP)
+          - `esp-web-tools-manifest-passthrough.json` — ESP Web Tools manifest for `zbt2_multipan_bridge_merged.bin` (Dual-CDC Spinel passthrough)
           - `70-open-multipan-zbt2.rules` — Linux / HAOS udev rules (`ID_MM_DEVICE_IGNORE=1` + stable symlinks)
           - `THIRD_PARTY_LICENSES.md` — Source vs. prebuilt binary licensing & attributions
           - `SHA256SUMS.txt` — SHA-256 checksums for all release assets
@@ -346,6 +368,7 @@ jobs:
             dist-release/zbt2_multipan_bridge_ncp.bin
             dist-release/zbt2_multipan_bridge_ncp_ota_data_initial.bin
             dist-release/esp-web-tools-manifest.json
+            dist-release/esp-web-tools-manifest-passthrough.json
             dist-release/70-open-multipan-zbt2.rules
             dist-release/THIRD_PARTY_LICENSES.md
             dist-release/SHA256SUMS.txt

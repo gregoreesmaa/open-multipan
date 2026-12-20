@@ -4,7 +4,7 @@ ESP-IDF firmware for the Nabu Casa **Home Assistant Connect ZBT-2** ESP32-S3 USB
 
 - **CDC 0 (`TINYUSB_CDC_ACM_0`) — Thread (Spinel IID 0)**: Connects directly to stock `otbr-agent` (no `cpcd`, no `multipan` add-on required). Also owns the unbrickable `150 -> 300 -> 1200` magic command mode and MG24 XMODEM-CRC Gecko Bootloader pass-through.
 - **CDC 1 (`TINYUSB_CDC_ACM_1`) — Zigbee (Spinel IID 1 or Onboard `zigbee-ncp` ZNP)**:
-  - **Onboard Zigbee 3.0 NCP mode (`-DZBT2_ZIGBEE_NCP=1` / `CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP=y`):** Runs `zigbee-ncp` + `zigbee-znp` + `zigbee-host` (`@ c2b76f7`: Two-Gear 9 s BTT `StormShaper`, Touchlink per-frame channel metadata, Green Power, direct SED restore/hardening, cold-boot/failover `MTORR`, 30× NOR flash wear reduction) onboard the ESP32-S3, exposing standard TI Z-Stack ZNP over CDC 1 for stock Zigbee2MQTT (`adapter: zstack`) with NVS persistence at `0x9000` (`128 KB`). Verified `zbt2_multipan_bridge.bin` = **`597,856 B`** (69% app partition free, **`280,352 B`** DIRAM free).
+  - **Onboard Zigbee 3.0 NCP mode (`-DZBT2_ZIGBEE_NCP=1` / `CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP=y`):** Runs `zigbee-ncp` + `zigbee-znp` + `zigbee-host` (`v0.2.4` / `84e9ec4`: Two-Gear 9 s BTT `StormShaper`, Touchlink per-frame channel metadata, Green Power, direct SED restore/hardening, cold-boot/failover `MTORR`, 30× NOR flash wear reduction) onboard the ESP32-S3, exposing dual-client TI Z-Stack 3.30 ZNP over CDC 1 for stock **Home Assistant ZHA (`radio_type: znp`)** and stock **Zigbee2MQTT (`adapter: zstack`)** with NVS persistence at `0x9000` (`128 KB`). Verified `v0.1.0` (`5a1bfd1`) `zbt2_multipan_bridge_ncp.bin` = **`766,512 B`** (8 MB dual-OTA + automatic rollback).
   - **Spinel passthrough mode (default):** Connects directly to stock `zigbee-herdsman` (`adapter: zoh` / Spinel). Isolated from Thread:
     - Every host->RCP frame on CDC 1 is stamped with IID 1 (`bits 5..4`).
     - Any Zigbee `CMD_RESET` (`0x01`) is normalized to `RESET_STACK` (`0x02`) so Zigbee can never trigger a chip-wide hardware reset of Thread.
@@ -55,7 +55,7 @@ cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 -Imain \
 idf.py set-target esp32s3
 idf.py build
 
-# Onboard Zigbee 3.0 NCP mode (adapter: zstack; fetch prebuilt libzigbee_ncp.a + zigbee_ncp_ffi.h first):
+# Onboard Zigbee 3.0 NCP mode (ZHA radio_type: znp or Z2M adapter: zstack; fetch prebuilt libzigbee_ncp.a + zigbee_ncp_ffi.h first):
 bash ../../../scripts/fetch_zigbee_ncp.sh
 idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" set-target esp32s3
 idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" build
@@ -63,7 +63,7 @@ idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" build
 
 ### NVS-Preserving Flashing (Onboard `zigbee-ncp` Mode)
 
-`partitions_ncp.csv` places the `128 KB` Zigbee NVS partition at **`0x9000`**, `otadata` at **`0x29000`**, and `ota_0` at **`0x30000`**. When updating firmware on an existing onboard `zigbee-ncp` device, **never erase `0x9000` NVS** — flash only `ota_data_initial.bin` (`0x29000`) and the app binary (`0x30000`):
+`partitions_ncp.csv` places the `128 KB` Zigbee NVS partition at **`0x9000`**, `otadata` at **`0x29000`**, `ota_0` at **`0x30000`**, and `ota_1` at **`0x230000`** (8 MB dual-OTA + automatic rollback). When updating firmware on an existing onboard `zigbee-ncp` device, **never erase `0x9000` NVS** — flash only `ota_data_initial.bin` (`0x29000`) and the app binary (`0x30000`):
 
 ```sh
 esptool.py --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \

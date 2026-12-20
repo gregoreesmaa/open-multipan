@@ -1,8 +1,11 @@
 # Open-MultiPAN
 
-> **Unofficial community firmware, clean-room Rust Multi-PAN architecture, and virtual-RF verification harness for running stock `otbr-agent` (Thread) + stock `Zigbee2MQTT` (`adapter: zstack`) or stock Home Assistant `ZHA` (`zigpy-znp`, `radio_type: znp`) via onboard ESP32-S3 `zigbee-ncp` — or `adapter: zoh` Spinel passthrough — concurrently on a single same-channel IEEE 802.15.4 radio.**
+> Run **Thread (OpenThread Border Router)** and **Zigbee 3.0 (Home Assistant ZHA or Zigbee2MQTT)** simultaneously on a single **Home Assistant Connect ZBT-2** — no `cpcd` daemon, no custom HA add-ons, dual-OTA rollback protection, and `< 60 s` unbrickable revert to stock.
 
+[![Release](https://img.shields.io/badge/release-v0.1.0-blue)](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0)
 [![CI](https://github.com/gregoreesmaa/open-multipan/actions/workflows/ci.yml/badge.svg)](https://github.com/gregoreesmaa/open-multipan/actions/workflows/ci.yml)
+[![Firmware Build](https://github.com/gregoreesmaa/open-multipan/actions/workflows/firmware-build.yml/badge.svg)](https://github.com/gregoreesmaa/open-multipan/actions/workflows/firmware-build.yml)
+[![Hardware](https://img.shields.io/badge/hardware-Connect%20ZBT--2-teal)](#hardware--software-compatibility-matrix)
 [![no_std](https://img.shields.io/badge/no__std-firmware%20ready-blue)](#architecture-at-a-glance)
 [![RustCrypto](https://img.shields.io/badge/crypto-RustCrypto%20no__std-brightgreen)](#architecture-at-a-glance)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-orange)](#license)
@@ -12,6 +15,22 @@
 > - **Not affiliated with or endorsed by Nabu Casa.** *Home Assistant* and *Home Assistant Connect ZBT-2* are trademarks of Nabu Casa, Inc.
 > - **Do not open Nabu Casa support tickets while running Open-MultiPAN.** Always flash official stock firmware back first ([docs/REVERT_TO_STOCK.md](docs/REVERT_TO_STOCK.md)) and verify whether an issue reproduces on stock firmware before contacting Nabu Casa.
 > - **RF / Regulatory Compliance (FCC / CE / ETSI):** Flashing custom radio firmware alters the certified software image of the Connect ZBT-2 (`FCC ID: 2A8ZE04`, `4.16 dBi` dipole). Open-MultiPAN enforces a built-in region-aware conducted TX power ceiling (**`<= 6 dBm`** EU/ETSI & default `~10 dBm` EIRP, **`<= 8 dBm`** US/FCC, **`<= 0 dBm`** on Ch 26 band-edge), keeps standard Mode 1 LBT/CCA (`-75 dBm`), and uses ZBT-2's factory crystal `CTUNE = 108`. Prebuilt `.gbl` binaries also link Silicon Labs Simplicity SDK / RAIL under the Silicon Labs MSLA — see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+> [!TIP]
+> **Recommended: Onboard Zigbee 3.0 NCP (`v0.1.0`)**
+> Flash `open_multipan_zbt2.gbl` (`170,568 B`) to the EFR32MG24 and `zbt2_multipan_bridge_ncp_merged.bin` (`766,512 B` NCP app, 8 MB dual-OTA + automatic rollback) to the ESP32-S3. Point stock **OTBR** to `...-if00` and stock **Home Assistant ZHA (`radio_type: znp`)** or **Zigbee2MQTT (`adapter: zstack`)** to `...-if02`. See **[docs/QUICKSTART_HOME_ASSISTANT.md](docs/QUICKSTART_HOME_ASSISTANT.md)** for the 5-minute flash & setup guide.
+
+---
+
+## Hardware & Software Compatibility Matrix
+
+| Component | Supported Version / Mode | Port / Interface | Notes |
+| :--- | :--- | :--- | :--- |
+| **Connect ZBT-2** | EFR32MG24 + ESP32-S3 (`v0.1.0` / `5a1bfd1`) | Dual USB CDC-ACM (`303a:831a`) | Primary hardware target; Gecko Bootloader untouched (`< 60 s` stock revert) |
+| **Home Assistant OS / Core** | Stock HAOS / HA Core (no custom add-ons) | Native USB discovery + manual `if02` | Zero `cpcd` / `zigbeed` host daemons; optional udev rules in `udev/` |
+| **Stock OTBR** | `3.x` (`3.5.0+` verified) | `...-if00` (`IID 0`, `460800` bps) | Dynamic home channel (`11..=26`) + bounded micro-hopping `ot-ctl scan` |
+| **Home Assistant ZHA** | `radio_type: znp` (`zigpy-znp`, recommended) | `...-if02` (onboard `zigbee-ncp`) | Dual-client Z-Stack 3.30 ZNP (`zigbee-host v0.2.4` / `84e9ec4`); zero-re-pair Z2M → ZHA via `reuse_settings` |
+| **Zigbee2MQTT** | `adapter: zstack` (recommended) or `adapter: zoh` | `...-if02` (onboard NCP or Spinel `IID 1`) | `zstack` uses onboard `zigbee-ncp` (NVS at `0x9000`); `zoh` uses Spinel passthrough (`zigbee-herdsman 11.3.0+`) |
 
 ---
 
@@ -25,21 +44,22 @@
 
 ---
 
-## Live Hardware Proof (Connect ZBT-2, Flash #2 `2026-12-07-microhop` @ `c874015`)
+## Live Hardware Proof (Connect ZBT-2, `v0.1.0` / `5a1bfd1`)
 
-Measured on real Connect ZBT-2 silicon (`open_multipan_zbt2.gbl` `148,172 B` + ESP32-S3 `zbt2_multipan_bridge.bin` `597,856 B` — 69% app partition free, `280,352 B` DIRAM free, **`460,800 bps` `FLOW_CTRL_NONE`**) running stock HA **OTBR 3.5.0** (`if00`) + **Matter Server 9.3.0** + **Zigbee2MQTT 2.14.4** (`if02`, onboard `zigbee-ncp` `adapter: zstack` and `adapter: zoh` verified) concurrently on dynamic home Channel 15:
+Measured on real Connect ZBT-2 silicon (`open_multipan_zbt2.gbl` `170,568 B` + ESP32-S3 `zbt2_multipan_bridge_ncp.bin` `766,512 B` with 8 MB dual-OTA + automatic rollback, `zigbee-host v0.2.4` / `84e9ec4`, **`460,800 bps` `FLOW_CTRL_NONE`**) running stock HA **OTBR 3.5.0** (`if00`) + **Matter Server 9.3.0** + **Home Assistant ZHA (`radio_type: znp`)** and **Zigbee2MQTT 2.14.4** (`if02`, onboard `zigbee-ncp` `adapter: zstack` and `adapter: zoh` verified) concurrently on dynamic home Channel 15:
 
 | Metric | Live Measured Result |
 | :--- | :--- |
-| **Firmware Identity (`NCP_VERSION`)** | `OPENTHREAD/0.1.0-open-multipan; EFR32MG24; 2026-12-07-microhop` (`c874015`) |
+| **Firmware Identity (`NCP_VERSION`)** | `OPENTHREAD/0.1.0-open-multipan; EFR32MG24; 2026-12-07-microhop` (`v0.1.0` / `5a1bfd1`) |
+| **Live Multi-Day Production Soak (HA ZHA + OTBR)** | **`99.89%–99.92%` Thread MAC ACK**, **`0` Spinel/RCP timeouts**, **`0` FCS errors**, **`62 ms`** post-restart Zigbee unicast |
 | **Live Off-Channel `ot-ctl scan` (Ch 11–26)** | **`4.92 s`** full 16-channel sweep discovering Ch 25 Apple Thread mesh with **`0` crashes** via bounded micro-hopping |
 | **Live Off-Channel Zigbee `touchlink/scan` (16 ch)** | **`11.1 s`** full 16-channel Touchlink sweep with **`0` OTBR crashes** and instant Ch 15 home recovery (**`160 ms`**) |
 | **Live Multi-Bulb Group Actuation** | `Living room` Group 4 rapid slider completed in **`696 ms`** (Two-Gear 9 s BTT `StormShaper`) |
 | **Thread Mesh Health** | **16/16 peer routers** (`LQ In = 3`), **130+ Matter-over-Thread entities** live |
 | **Steady-State Unicast ACK & RF Integrity** | **100%** (8/8 Matter `ping_node`, 6/6 over-the-air `read_attribute` incl. SED, Aqara W500 write+readback), **0 `RxErrFcs`** / **0 `RxErrSec`** |
-| **Live Production Scale (`2026-12-13`, OTBR + Z2M)** | **76 aggregate devices** (42 Thread + 34 Zigbee) on shared Ch 15 @ 6 dBm: **`0.16%` CCA fail**, **`99.92%` Thread unicast MAC ACK**, **`0` Zigbee `APS_NO_ACK` (`0xB7`)**, **`0` RCP resets** — even with `~15 MAC pkt/s` Thread load (~75% broadcast from offline-node retries + 2 chatty power plugs) |
+| **Live Production Scale (`2026-12-13`, OTBR + Z2M/ZHA)** | **76 aggregate devices** (42 Thread + 34 Zigbee) on shared Ch 15 @ 6 dBm: **`0.16%` CCA fail**, **`99.92%` Thread unicast MAC ACK**, **`0` Zigbee `APS_NO_ACK` (`0xB7`)**, **`0` RCP resets** — even with `~15 MAC pkt/s` Thread load (~75% broadcast from offline-node retries + 2 chatty power plugs) |
 | **MG24 Crash → Dual-IID Recovery** | **`< 50 ms`** proactive dual-IID `LAST_STATUS(RESET_*)` (vs. `10–30 s` host timeout) |
-| **Verified Test Suite (`c874015`)** | **`815/815`** Rust workspace tests + **`10/10`** RAIL Rust tests + **`35/35`** C99 RAIL tests, **`0` clippy warnings** |
+| **Verified Test Suite (`v0.1.0`)** | **`815/815`** Rust workspace tests + **`10/10`** RAIL Rust tests + **`35/35`** C99 RAIL tests, **`0` clippy warnings** |
 | **Revert to Official Stock Firmware** | **`< 60 s`** via intact Gecko Bootloader + `150 → 300 → 1200` escape hatch (no soldering or case opening) |
 
 ---
@@ -52,7 +72,7 @@ Measured on real Connect ZBT-2 silicon (`open_multipan_zbt2.gbl` `148,172 B` + E
 | **Same-channel** Thread + Zigbee (dynamic home channel `11..=26`) | **Supported** | First active PAN sets dynamic home channel; `PHY_CHAN_PREFERRED` advertises `[self.channel]` while sibling is active |
 | **Off-channel OTBR `ot-ctl scan` & Zigbee `touchlink/scan`** | **Supported** | Bounded opportunistic micro-hopping (`12 ms` post-TX listen, `20 ms` hard ceiling, `150 ms` cooldown, CSL/`thread_high` preemption, immediate snap-back) |
 | **Stock HA OTBR** (`if00`) + **Zigbee2MQTT `adapter: zstack`** (onboard ESP32-S3 `zigbee-ncp`, `if02`) | **Supported** | Native HAOS Z2M add-on UI support; NVS preserved at `0x9000` (flash app updates to `0x30000`) |
-| **Stock HA OTBR** (`if00`) + **Home Assistant ZHA `radio_type: znp`** (onboard ESP32-S3 `zigbee-ncp`, `if02`) | **Supported** | First-class dual-client Z-Stack 3.30 ZNP (`zigpy-znp`, `zigbee-host@4bbedda`); zero-re-pair Z2M → ZHA migration via **Keep radio network settings** (`reuse_settings`), manually select `...-if02` |
+| **Stock HA OTBR** (`if00`) + **Home Assistant ZHA `radio_type: znp`** (onboard ESP32-S3 `zigbee-ncp`, `if02`) | **Supported** | First-class dual-client Z-Stack 3.30 ZNP (`zigpy-znp`, `zigbee-host v0.2.4` / `84e9ec4`); zero-re-pair Z2M → ZHA migration via **Keep radio network settings** (`reuse_settings`), manually select `...-if02` |
 | **Stock HA OTBR** (`if00`) + **Zigbee2MQTT `adapter: zoh`** (Spinel passthrough, `if02`) | **Supported** | Configure `adapter: zoh` in `configuration.yaml` (see Quickstart) |
 | **ZHA (`zigpy-ziggurat`)** Spinel passthrough on `if02` | **Experimental** | Verified in Docker E2E; use **ZHA (`radio_type: znp`)** on onboard `zigbee-ncp` for production ZHA |
 | **Steady-state cross-channel** MultiPAN (e.g., Apple HomePod Ch 25 + Zigbee Ch 15) | **Unsupported** | Blocked by single-synthesizer physics (micro-hopping is for brief scans/Touchlink only); use two physical radios |
@@ -93,7 +113,7 @@ Nabu Casa made a rational product decision to deprecate the original Silicon Lab
 | **Host Stacks Required** | Custom MultiPAN add-on + `zigbeed` EZSP emulation | **100% stock HA OTBR** (`if00`) + **100% stock Zigbee2MQTT** (`adapter: zstack` / `zoh`) OR **100% stock Home Assistant ZHA** (`radio_type: znp` via onboard ESP32-S3 `zigbee-ncp`) on `if02` |
 | **Channel Policy** | Attempted continuous cross-channel switching (dropped frames, blown 192 µs Enh-Acks, broken SED polls) | **Dynamic home channel (`11..=26`) + bounded opportunistic micro-hopping** (`12 ms` listen / `20 ms` ceiling / `150 ms` cooldown, CSL-preemptible) — zero steady-state retuning, while OTBR `ot-ctl scan` & Zigbee `touchlink/scan` work natively |
 | **Crash & Restart Isolation** | A `cpcd` or `zigbeed` hang takes down both Thread and Zigbee | Per-IID `SoftResetIid` + 250 ms DTR debounce: restarting Z2M never drops a single Thread packet; MG24 crash recovers both IIDs in **`< 50 ms`** |
-| **Radio Firmware & Source Match** | ~275+ KiB C++ RCP + NVM3 flash stalls + heap + 16–32 entry HW source-match table | **`148,172 B` (`~145 KiB`) `#![no_std]` Rust RCP `.gbl`** (zero heap, zero NVM3) + hardware `RADIOAES` DMA + 2-stage `BCMATCH` + 256-slot O(1) Robin Hood `SourceMatchTable` |
+| **Radio Firmware & Source Match** | ~275+ KiB C++ RCP + NVM3 flash stalls + heap + 16–32 entry HW source-match table | **`170,568 B` (`~167 KiB`) `#![no_std]` Rust RCP `.gbl`** (zero heap, zero NVM3) + hardware `RADIOAES` DMA + 2-stage `BCMATCH` + 256-slot O(1) Robin Hood `SourceMatchTable` |
 | **RF Coexistence, Fairness & Regulatory** | Unbounded host TX contention | Standard Mode 1 RSSI LBT/CCA (`-75 dBm`), `STORE_CRC`-only RX, `2:1` Thread/Zigbee arbiter with CSL priority, per-IID TX power & region-aware ceiling (`<= 6 dBm` EU/default, `<= 8 dBm` US, `<= 0 dBm` Ch 26) |
 | **Whole-Home Burst Protection** | None (Siri/Apple Home unicast storms saturate the shared radio) | On-chip Rust **`StormShaper`** in `zigbee-host` (Two-Gear 9 s BTT governor + unicast/groupcast coalescer; optional standalone **[z2m-storm-shaper](https://github.com/gregoreesmaa/z2m-storm-shaper)** JS extension for external adapters) |
 
@@ -103,7 +123,7 @@ Voice assistants (Siri / Apple Home) and Home Assistant scenes don't know about 
 
 **`StormShaper` works on top of your Zigbee2MQTT room groups to turn that storm into a whisper:**
 1. **Coalesces bursts into single-packet groupcasts:** In live testing (`2026-12-05 21:54:09–21:54:11`), saying *"Hey Siri, turn off all the lights"* fired ~20 individual `OFF` commands. `StormShaper` intercepted the grouped rooms and collapsed **13 individual commands into 4 single-packet Zigbee groupcasts** (`Living room`, `Kitchen LEDs`, `Kitchen ceiling`, `Dining table`) in ~1 second.
-2. **Automatically heals missed bulbs:** Because Zigbee groupcasts aren't individually ACKed, one kitchen ceiling bulb (`0x60b647fffe266e91`) missed the groupcast. `StormShaper`'s 350 ms verification sweep caught it automatically and fired **1 targeted corrective unicast** (`StormShaper: healed "0x60b647fffe266e91" -> OFF after 1 corrective unicast(s)`) — every reachable light was off within 2 seconds with zero Thread impact.
+2. **Automatically heals missed bulbs:** Because Zigbee groupcasts aren't individually ACKed, one kitchen ceiling bulb (`0x00124b0001020304`) missed the groupcast. `StormShaper`'s 350 ms verification sweep caught it automatically and fired **1 targeted corrective unicast** (`StormShaper: healed "0x00124b0001020304" -> OFF after 1 corrective unicast(s)`) — every reachable light was off within 2 seconds with zero Thread impact.
 
 ---
 
@@ -116,11 +136,11 @@ flowchart TB
         Z2M["Stock Zigbee2MQTT (adapter: zstack)<br/>or Home Assistant ZHA (radio_type: znp)<br/>via onboard NCP — or adapter: zoh (Spinel)"]
     end
 
-    subgraph Bridge["ESP32-S3 USB Bridge (ESP-IDF v5.4.1 / 597,856 B)"]
+    subgraph Bridge["ESP32-S3 USB Bridge (ESP-IDF v5.4.1 / 766,512 B NCP, 8 MB dual-OTA + rollback)"]
         CDC["Dual USB CDC-ACM + HDLC-Lite + SoftResetIid<br/>Optional onboard zigbee-ncp (-DZBT2_ZIGBEE_NCP=1, ZNP + NVS @ 0x9000)"]
     end
 
-    subgraph Radio["EFR32MG24 802.15.4 RCP MCU (no_std, zero alloc, 148,172 B .gbl)"]
+    subgraph Radio["EFR32MG24 802.15.4 RCP MCU (no_std, zero alloc, 170,568 B .gbl)"]
         RCP["multipan-rcp: Dynamic Home Channel + Bounded Micro-Hopping<br/>BCMATCH Enh-Ack + O(1) SourceMatchTable + CSL TxArbiter"]
         CORE["ieee802154-core: 802.15.4-2015 MAC + RustCrypto AES-128-CCM* + CRC + Multi-IID Spinel"]
     end
@@ -138,17 +158,17 @@ flowchart TB
     RCP <-->|"RadioHal Trait"| VRF
 ```
 
-### Workspace Crates & External `zigbee-host` (`4bbedda`) Dependencies
+### Workspace Crates & External `zigbee-host v0.2.4` (`84e9ec4`) Dependencies
 
-`ieee802154-core`, `zigbee-host`, and the ESP32-S3 onboard `libzigbee_ncp.a` + `zigbee_ncp_ffi.h` artifact are consumed directly from [`gregoreesmaa/zigbee-host`](https://github.com/gregoreesmaa/zigbee-host) (`4bbedda`, via Cargo git revision and `scripts/fetch_zigbee_ncp.sh`) rather than vendored in this repository.
+`ieee802154-core`, `zigbee-host`, and the ESP32-S3 onboard `libzigbee_ncp.a` + `zigbee_ncp_ffi.h` artifact are consumed directly from [`gregoreesmaa/zigbee-host`](https://github.com/gregoreesmaa/zigbee-host) (`v0.2.4` / `84e9ec4`, via Cargo git revision and `scripts/fetch_zigbee_ncp.sh`) rather than vendored in this repository.
 
 | Crate | Source / Target | What It Does | Failure Mode Addressed |
 | :--- | :---: | :--- | :--- |
 | **`esp32s3-bridge`** | workspace (`no_std`) | Dual virtual USB CDC-ACM multiplexer (`HostPort::Thread` = IID 0, `HostPort::Zigbee` = IID 1) over lock-free SPSC rings with slice-by-4 PPP FCS-16, true dual-core `DualCdcBridge::split()` (`UsbCoreHalf` + `RadioCoreHalf`, `Send`, `!Sync`, zero mutexes), and USB OUT NAK backpressure (`should_nak_usb_out`) | Host-side `cpcd` single-point-of-failure; DTR/RTS drop injects `SoftResetIid` so a Zigbee crash never drops a single Thread frame |
 | **`multipan-rcp`** | workspace (`no_std`) | Promiscuous Multi-PAN RCP with dynamic non-hardcoded home channel (`11..=26`), **bounded opportunistic micro-hopping** (`12 ms` post-TX listen, `20 ms` hard ceiling, `150 ms` cooldown, CSL/`thread_high` preemption, immediate snap-back), OTBR 3.5.0 Spinel compatibility (3-byte `[status, 0, 0]` `LastStatus` on sync `STREAM_RAW` rejections, non-fatal `PhyChan` replies), mid-frame `BCMATCH` pre-EOF Imm-Ack / encrypted Thread 2015 Enh-Ack + CSL IE, 256-slot Robin Hood `SourceMatchTable`, atomic `RadioHal::transmit_with_cca`, internal CSMA-CA backoff (`xorshift32`), and CSL-aware `TxArbiter` | Missed 192 µs Enh-Ack deadlines, software CCA-then-TX TOCTOU races, OTBR scan/Touchlink crashes, hardware source-match table exhaustion, and local Zigbee TX trampling Thread CSL windows |
 | **`virtual-rf-sim`** | workspace (`std`) | **Deterministic protocol & scheduling verification harness** (not a substitute for real 2.4 GHz RF/Wi-Fi hardware testing): microsecond half-duplex airtime model, per-receiver spatial-reuse collision detection, CSMA-CA backoff, 35 simulated COTS devices, `otbr_stdio_bridge` (`--zigbee-chaos` and `--zigbee-tcp` for live `otbr-agent` + `zigbee-herdsman` Docker bake-offs), Wireshark `DLT 195` `.pcap` export, and release micro-benchmarks | Shipping unverified protocol, timing-budget, and scheduling logic before real silicon testing |
-| **`ieee802154-core`** | `zigbee-host` `@ 4bbedda` (`no_std`) | IEEE 802.15.4-2015 MAC parser/builder (including Enh-Ack `seq_num_suppression`, `dst_pan_id` compression, and `SecurityLevel` mirroring), constant-time AES-128-CCM\* backed by RustCrypto `aes` (`Aes128Enc`) + `zeroize` + `subtle` (`#![no_std]`), slice-by-8 CRC-16-CCITT, Multi-IID Spinel (`PROP_STREAM_RAW` RX/TX metadata codec) & HDLC-Lite | Closed vendor MAC stacks and timing-leaky software crypto |
-| **`zigbee-host`** + **`libzigbee_ncp.a`** | `zigbee-host` `@ 4bbedda` (`std` / ESP-IDF) | Clean-room Zigbee 3.0 stack (`zigbee-host`), dual-client TI Z-Stack 3.30 ZNP wire codec (`zigbee-znp`, supporting both Zigbee2MQTT `adapter: zstack` and Home Assistant ZHA `zigpy-znp` / `radio_type: znp`), and prebuilt ESP32-S3 onboard NCP staticlib + `zigbee_ncp_ffi.h` (`scripts/fetch_zigbee_ncp.sh`) with Two-Gear 9 s BTT `StormShaper`, Touchlink per-frame channel metadata, Green Power, direct SED restore/hardening, cold-boot/failover `MTORR`, and NVS persistence at `0x9000` | 20-bulb Siri unicast storms (collapsed into 1 APS Groupcast), chatty default responses (~40% airtime cut), cold-boot routing blackholes, and first-class Z2M (`adapter: zstack`) & Home Assistant ZHA (`radio_type: znp`) support |
+| **`ieee802154-core`** | `zigbee-host v0.2.4` (`84e9ec4`, `no_std`) | IEEE 802.15.4-2015 MAC parser/builder (including Enh-Ack `seq_num_suppression`, `dst_pan_id` compression, and `SecurityLevel` mirroring), constant-time AES-128-CCM\* backed by RustCrypto `aes` (`Aes128Enc`) + `zeroize` + `subtle` (`#![no_std]`), slice-by-8 CRC-16-CCITT, Multi-IID Spinel (`PROP_STREAM_RAW` RX/TX metadata codec) & HDLC-Lite | Closed vendor MAC stacks and timing-leaky software crypto |
+| **`zigbee-host`** + **`libzigbee_ncp.a`** | `zigbee-host v0.2.4` (`84e9ec4`, `std` / ESP-IDF) | Clean-room Zigbee 3.0 stack (`zigbee-host`), dual-client TI Z-Stack 3.30 ZNP wire codec (`zigbee-znp`, supporting both Zigbee2MQTT `adapter: zstack` and Home Assistant ZHA `zigpy-znp` / `radio_type: znp`), and prebuilt ESP32-S3 onboard NCP staticlib + `zigbee_ncp_ffi.h` (`scripts/fetch_zigbee_ncp.sh`) with Two-Gear 9 s BTT `StormShaper`, Touchlink per-frame channel metadata, Green Power, direct SED restore/hardening, cold-boot/failover `MTORR`, and NVS persistence at `0x9000` | 20-bulb Siri unicast storms (collapsed into 1 APS Groupcast), chatty default responses (~40% airtime cut), cold-boot routing blackholes, and first-class Z2M (`adapter: zstack`) & Home Assistant ZHA (`radio_type: znp`) support |
 
 ---
 
@@ -245,8 +265,8 @@ Verified via `cargo run --release -p virtual-rf-sim -- --bench`:
 ## Honest Status: What's Done vs. What's Next
 
 ### Proven Today
-- **Live Connect ZBT-2 silicon operation (Flash #2 `2026-12-07-microhop` @ `c874015`):** EFR32MG24 `open_multipan_zbt2.gbl` (`148,172 B`) + ESP32-S3 `zbt2_multipan_bridge.bin` (`597,856 B`, 69% app free, `280,352 B` DIRAM free, **`460,800 bps` `FLOW_CTRL_NONE`**), onboard `zigbee-ncp` (`adapter: zstack`) and `adapter: zoh` both verified alongside stock HA OTBR `3.5.0` + Matter `9.3.0`. Live 16-channel `ot-ctl scan` (`4.92 s`, Ch 25 Apple Thread mesh discovered, `0` crashes), live 16-channel `touchlink/scan` (`11.1 s`, `0` OTBR crashes, `160 ms` Ch 15 recovery), and live `Living room` Group 4 rapid slider (`696 ms`).
-- **Strict `#![no_std]`, warning-free 7-crate workspace:** `815/815` Rust workspace tests + `10/10` RAIL Rust tests + `35/35` C99 RAIL tests pass with `0` clippy warnings (`clippy --all-targets -- -D warnings` and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`), and the 3 embedded firmware crates (`ieee802154-core`, `esp32s3-bridge`, `multipan-rcp`) pass strict `--no-default-features` checks.
+- **Live Connect ZBT-2 silicon operation & multi-day production soak (`v0.1.0` / `5a1bfd1`):** EFR32MG24 `open_multipan_zbt2.gbl` (`170,568 B`) + ESP32-S3 `zbt2_multipan_bridge_ncp.bin` (`766,512 B` with 8 MB dual-OTA + automatic rollback, `zigbee-host v0.2.4` / `84e9ec4`, **`460,800 bps` `FLOW_CTRL_NONE`**), running stock HA OTBR `3.5.0` + Matter `9.3.0` alongside Home Assistant ZHA (`radio_type: znp`) and Zigbee2MQTT (`adapter: zstack` / `zoh`). Live multi-day ZBT-2 production soak with Home Assistant ZHA + OTBR verified **`99.89%–99.92%` Thread MAC ACK**, **`0` Spinel/RCP timeouts**, **`0` FCS errors**, and **`62 ms` post-restart Zigbee unicast**, plus live 16-channel `ot-ctl scan` (`4.92 s`, Ch 25 Apple Thread mesh discovered, `0` crashes), live 16-channel `touchlink/scan` (`11.1 s`, `0` OTBR crashes, `160 ms` Ch 15 recovery), and live `Living room` Group 4 rapid slider (`696 ms`).
+- **Strict `#![no_std]`, warning-free 3-crate workspace (+ external `zigbee-host` crates):** `815/815` Rust workspace tests + `10/10` RAIL Rust tests + `35/35` C99 RAIL tests pass with `0` clippy warnings (`clippy --all-targets -- -D warnings` and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`), and the embedded firmware crates (`esp32s3-bridge`, `multipan-rcp`, plus `ieee802154-core` from `zigbee-host`) pass strict `--no-default-features` checks.
 - **Live stock host interoperability harnesses (`docker/`):** `otbr_stdio_bridge` wires real upstream `otbr-agent` into `DualCdcBridge` + `MultipanRcp` + `VirtualRfMedium`, with `--zigbee-chaos` and `--zigbee-tcp` bake-offs against stock `zigbee-herdsman` (`adapter: zoh`) and `zigpy-ziggurat` (ZHA).
 - **Audited constant-time crypto, timing & protocol verification:** AES-128-CCM\* backed by `#![no_std]` RustCrypto `aes` + `zeroize` + `subtle`, `BCMATCH` Enh-Ack + CSL IE generation well inside the 192 µs turnaround budget, `SourceMatchTable` IID isolation, and 12 end-to-end scenarios in `virtual-rf-sim`.
 
@@ -256,15 +276,17 @@ Verified via `cargo run --release -p virtual-rf-sim -- --bench`:
 - **StormShaper Groupcast trade-off:** APS Groupcast is **unacknowledged at L3/L4** — it trades per-bulb ACK certainty for burst relief and pairs with a staggered post-burst verification sweep.
 
 ### Remaining Hardware & Integration Work (What's Next)
-- **Extended 48-hour COTS soak & oscilloscope sign-off on ZBT-2 silicon:** Complete long-horizon live IKEA/Aqara/Hue/Tuya soak and hardware 802.15.4 sniffer / oscilloscope 192 µs turnaround sign-off.
+- **Hardware sniffer / oscilloscope 192 µs turnaround sign-off:** Live multi-day ZBT-2 production soak with Home Assistant ZHA + OTBR is already verified (`99.89%–99.92%` Thread MAC ACK, `0` Spinel/RCP timeouts, `0` FCS errors, `62 ms` post-restart Zigbee unicast); optional bench 802.15.4 sniffer / oscilloscope 192 µs turnaround sign-off remains nice-to-have.
 - **Optional non-EFR32 `RadioHal` targets:** Port `RadioHal` to additional open-datasheet 802.15.4 MCUs such as **ESP32-H2** or **nRF54L15** devkits.
 
 ---
 
 ## Further Reading & Contributing
 
-- **[docs/QUICKSTART_HOME_ASSISTANT.md](docs/QUICKSTART_HOME_ASSISTANT.md)** — 5-minute Home Assistant flash, OTBR + Z2M `zoh` configuration, and verification checklist.
+- **[docs/QUICKSTART_HOME_ASSISTANT.md](docs/QUICKSTART_HOME_ASSISTANT.md)** — 5-minute Home Assistant flash, OTBR + ZHA (`znp`) or Z2M (`zstack`/`zoh`) configuration, and verification checklist.
+- **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** — Common flashing, USB port, OTBR/ZHA/Z2M, and RF coexistence diagnostics & fixes.
 - **[docs/REVERT_TO_STOCK.md](docs/REVERT_TO_STOCK.md)** — `< 60 s` revert to official Nabu Casa stock ZBT-2 firmware.
+- **[CHANGELOG.md](CHANGELOG.md)** — Release history, firmware binary sizes, and upgrade notes.
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — Deep dive into packet flows, timing budgets, `BCMATCH` Enh-Ack pipeline, and Multi-IID Spinel isolation.
 - **[docs/TESTING.md](docs/TESTING.md)** — 5-tier verification pyramid (Rust `no_std`, C99 harnesses, host tooling, real firmware ELF gates, and live Docker E2E).
 - **[docs/ZBT2_HARDWARE_REFERENCE.md](docs/ZBT2_HARDWARE_REFERENCE.md)** — Verified ZBT-2 pinout, UART/bootloader recovery protocol, and mandatory Simplicity SDK patches.

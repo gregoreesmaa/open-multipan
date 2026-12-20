@@ -6,7 +6,7 @@ This document clarifies the licensing boundary between **Open-MultiPAN's own sou
 
 ## 1. Open-MultiPAN Source Code (Dual-Licensed MIT / Apache-2.0)
 
-All original Rust crates (`crates/*`), C shims (`firmware/*`), scripts (`scripts/*`), Zigbee2MQTT extensions (`extensions/*`), udev rules (`udev/*`), and documentation in this repository are dual-licensed under either:
+All original Rust crates (`crates/*`), C shims (`firmware/*`), scripts (`scripts/*`), udev rules (`udev/*`), and documentation in this repository are dual-licensed under either:
 
 - **MIT License** ([LICENSE-MIT](LICENSE-MIT))
 - **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
@@ -28,9 +28,9 @@ Prebuilt `.gbl` binaries for the Silicon Labs `EFR32MG24A420F1536IM40` radio SoC
 
 ---
 
-## 3. Prebuilt ESP32-S3 Bridge Binaries (`zbt2_multipan_bridge_merged.bin` / `zbt2_multipan_bridge.bin`)
+## 3. Prebuilt ESP32-S3 Bridge Binaries (`zbt2_multipan_bridge_ncp*.bin` / `zbt2_multipan_bridge_merged.bin` / `zbt2_multipan_bridge.bin`)
 
-Prebuilt `.bin` binaries for the Espressif `ESP32-S3` dual-CDC USB bridge are built with **ESP-IDF v5.4.1** and **TinyUSB**:
+Prebuilt `.bin` binaries for the Espressif `ESP32-S3` dual-CDC USB bridge (including the onboard Zigbee 3.0 NCP images linking `zigbee-host v0.2.4` / `84e9ec4`) are built with **ESP-IDF v5.4.1** and **TinyUSB**:
 
 | Component | Upstream Repository | License |
 | :--- | :--- | :--- |

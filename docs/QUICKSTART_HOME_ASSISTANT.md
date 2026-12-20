@@ -46,15 +46,32 @@ Before touching your ZBT-2, save both network credentials off-host so you can re
    - Also copy `/config/.storage/thread.datasets` from Home Assistant.
    - Note your active **Thread channel** (`ot-ctl channel`, e.g., `15`) — your Zigbee network must use this same channel.
 2. **Zigbee Network Backup (`coordinator_backup.json`):**
+   - **Migrating from Home Assistant ZHA:** Go to **Settings → Devices & services → Zigbee Home Automation → Configure → Download backup** (saves the network backup JSON) and also copy `/config/zigbee.db`.
    - **Migrating from Zigbee2MQTT:** Copy `/config/zigbee2mqtt/coordinator_backup.json` and `/config/zigbee2mqtt/database.db`.
-   - **Fresh Zigbee network:** No prior Zigbee backup needed; Z2M will create one on first boot.
-3. **Download Release Assets:**
-   Download the latest release from [GitHub Releases](https://github.com/gregoreesmaa/open-multipan/releases):
-   - `open_multipan_zbt2.gbl` (EFR32MG24 radio firmware)
-   - `zbt2_multipan_bridge_merged.bin` (ESP32-S3 merged factory dual-CDC bridge firmware)
-   - `70-open-multipan-zbt2.rules` (udev rules)
-   - `storm_shaper.mjs` (optional Zigbee2MQTT burst-shaping extension)
-   - `SHA256SUMS.txt` (verify with `sha256sum -c SHA256SUMS.txt`)
+   - **Fresh Zigbee network:** No prior Zigbee backup needed; ZHA or Z2M will create one on first boot.
+3. **Choose Your ESP32-S3 Firmware & Download `v0.1.0` Release Assets:**
+
+   Pick **one** ESP32-S3 firmware flavor from the table below:
+
+   | Mode | Zigbee Controller | First-Time Flash (at `0x0`) | In-Place Upgrade (Preserves NVS at `0x9000`) |
+   | :--- | :--- | :--- | :--- |
+   | **Recommended — Onboard Zigbee 3.0 NCP** | Home Assistant **ZHA (`radio_type: znp`)** or **Zigbee2MQTT (`adapter: zstack`)** | `0x0` [`zbt2_multipan_bridge_ncp_merged.bin`](https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/zbt2_multipan_bridge_ncp_merged.bin) | `0x29000` [`zbt2_multipan_bridge_ncp_ota_data_initial.bin`](https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/zbt2_multipan_bridge_ncp_ota_data_initial.bin) + `0x30000` [`zbt2_multipan_bridge_ncp.bin`](https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/zbt2_multipan_bridge_ncp.bin) |
+   | **Optional — Spinel Passthrough** | **Zigbee2MQTT (`adapter: zoh`)** | `0x0` [`zbt2_multipan_bridge_merged.bin`](https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/zbt2_multipan_bridge_merged.bin) | `0x0` [`zbt2_multipan_bridge_merged.bin`](https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/zbt2_multipan_bridge_merged.bin) *(no onboard NVS)* |
+
+   Download the `v0.1.0` release assets directly from [GitHub Releases (`v0.1.0`)](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0):
+   - **EFR32MG24 radio firmware (required for all modes):**
+     `https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/open_multipan_zbt2.gbl`
+   - **ESP32-S3 Onboard Zigbee 3.0 NCP (Recommended — 8 MB dual-OTA + automatic rollback):**
+     - First-time install: `https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/zbt2_multipan_bridge_ncp_merged.bin`
+     - In-place NVS-preserving upgrade:
+       - `https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/zbt2_multipan_bridge_ncp_ota_data_initial.bin`
+       - `https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/zbt2_multipan_bridge_ncp.bin`
+   - **ESP32-S3 Spinel Passthrough (Optional — `zoh` only):**
+     `https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/zbt2_multipan_bridge_merged.bin`
+   - **Linux / HAOS udev rules:**
+     `https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/70-open-multipan-zbt2.rules`
+   - **Checksums:**
+     `https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/SHA256SUMS.txt` *(verify downloaded files with `sha256sum --ignore-missing -c SHA256SUMS.txt`)*
 
 ---
 
@@ -68,9 +85,16 @@ Install the standard flashing tools once:
 pip install universal-silabs-flasher esptool pyserial
 ```
 
+> [!NOTE]
+> **Cross-Platform Serial Ports & `esptool` CLI:**
+> - **Linux:** `/dev/ttyACM0` (or `/dev/serial/by-id/...`)
+> - **macOS:** `/dev/cu.usbmodem*`
+> - **Windows:** `COMx` (check *Device Manager → Ports (COM & LPT)*; run the Python snippet in PowerShell with `python -c "..."` using double quotes around the script and single quotes inside, e.g. `port = 'COM5'`).
+> - **`esptool` v5+ vs `esptool.py`:** `esptool` v5+ installs the `esptool` command (`esptool.py` is deprecated in v5+ but still used on v4.x). Substitute `esptool.py` if you are on `esptool` v4.x.
+
 ### Phase 1: Flash EFR32MG24 Radio Firmware (`open_multipan_zbt2.gbl`)
 
-While the ZBT-2 is still running stock ESP32-S3 bridge firmware (single port, e.g. `/dev/ttyACM0` or `COMx`), flash the MG24 `.gbl` through the intact Silicon Labs Gecko Bootloader:
+While the ZBT-2 is still running stock ESP32-S3 bridge firmware (single port, e.g. `/dev/ttyACM0`, `/dev/cu.usbmodem*`, or `COM5`), flash the MG24 `.gbl` through the intact Silicon Labs Gecko Bootloader:
 
 ```bash
 universal-silabs-flasher --device /dev/ttyACM0 flash \
@@ -79,45 +103,64 @@ universal-silabs-flasher --device /dev/ttyACM0 flash \
 
 *(The Gecko Bootloader at `0x08000000..0x08005FFF` is never modified.)*
 
-### Phase 2: Flash ESP32-S3 Dual-CDC Bridge (`zbt2_multipan_bridge_merged.bin`)
+### Phase 2: Flash ESP32-S3 Firmware (Onboard Zigbee 3.0 NCP or Spinel Passthrough)
+
+| Mode | Zigbee Controller | First-Time Flash (at `0x0`) | In-Place Upgrade (Preserves NVS at `0x9000`) |
+| :--- | :--- | :--- | :--- |
+| **Recommended — Onboard Zigbee 3.0 NCP** | Home Assistant **ZHA (`radio_type: znp`)** or **Zigbee2MQTT (`adapter: zstack`)** | `0x0 zbt2_multipan_bridge_ncp_merged.bin` | `0x29000 zbt2_multipan_bridge_ncp_ota_data_initial.bin` + `0x30000 zbt2_multipan_bridge_ncp.bin` |
+| **Optional — Spinel Passthrough** | **Zigbee2MQTT (`adapter: zoh`)** | `0x0 zbt2_multipan_bridge_merged.bin` | `0x0 zbt2_multipan_bridge_merged.bin` |
+
+> [!TIP]
+> **8 MB Dual-OTA + Automatic Rollback Safety:** The onboard `zigbee-ncp` image uses an **8 MB dual-OTA partition layout** (`nvs` at `0x9000` 128 KB, `otadata` at `0x29000` 8 KB, `ota_0` at `0x30000` 2 MB, `ota_1` at `0x230000` 2 MB) with ESP-IDF automatic boot rollback — if a future OTA image fails to boot cleanly, the bootloader automatically rolls back to the previous working slot without losing your Zigbee NVS keys.
 
 1. Put the ESP32-S3 into **USB-OTG ROM Download Mode (`303a:0009`)** using the `150 → 300 → 1200` magic baudrate sequence + `'be'` command (no need to open the case):
-   ```bash
-   python3 -c '
-   import serial, time
-   port = "/dev/ttyACM0"  # replace with your port (e.g. COM5 on Windows)
-   for baud in (150, 300, 1200):
-       s = serial.Serial(port, baudrate=baud)
-       time.sleep(0.15)
-       s.close()
-       time.sleep(0.15)
-   with serial.Serial(port, baudrate=115200, timeout=1) as s:
-       s.write(b"be")
-       time.sleep(0.2)
-   '
-   ```
-2. Wait ~2 seconds for the ZBT-2 to re-enumerate as **`303a:0009`** (ESP32-S3 ROM Download Mode), then flash:
-   - **First-time install (merged factory image at `0x0`):**
+   - **Linux / macOS:**
      ```bash
-     esptool.py --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
+     python3 -c '
+     import serial, time
+     port = "/dev/ttyACM0"  # macOS: /dev/cu.usbmodem*
+     for baud in (150, 300, 1200):
+         s = serial.Serial(port, baudrate=baud)
+         time.sleep(0.15)
+         s.close()
+         time.sleep(0.15)
+     with serial.Serial(port, baudrate=115200, timeout=1) as s:
+         s.write(b"be")
+         time.sleep(0.2)
+     '
+     ```
+   - **Windows (PowerShell):**
+     ```powershell
+     python -c "import serial, time; port='COM5'; [((s:=serial.Serial(port, b)), time.sleep(0.15), s.close(), time.sleep(0.15)) for b in (150,300,1200)]; s=serial.Serial(port, 115200, timeout=1); s.write(b'be'); time.sleep(0.2); s.close()"
+     ```
+2. Wait ~2 seconds for the ZBT-2 to re-enumerate as **`303a:0009`** (ESP32-S3 ROM Download Mode), then flash your chosen binary. Always pass **`--after watchdog-reset`** — because the ZBT-2 uses the ESP32-S3 USB-OTG peripheral (`303a:0009`), a standard `hard_reset` leaves it stuck in ROM download mode, whereas `--after watchdog-reset` triggers a clean chip reset so the ZBT-2 re-enumerates straight to **`303a:831a`** with no physical USB replug required:
+   - **Recommended — First-time Onboard Zigbee 3.0 NCP install (merged factory image at `0x0`):**
+     ```bash
+     esptool --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
+       write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
+       0x0 zbt2_multipan_bridge_ncp_merged.bin
+     ```
+   - **Recommended — In-place Onboard Zigbee 3.0 NCP upgrade (preserves Zigbee NVS at `0x9000`):**
+     > [!CAUTION]
+     > **NEVER erase or overwrite `0x9000` (NVS)** when upgrading an existing onboard `zigbee-ncp` installation — `0x9000..0x28FFF` stores your Zigbee network keys, frame counters, and device table. Flash only `zbt2_multipan_bridge_ncp_ota_data_initial.bin` (`0x29000`) and `zbt2_multipan_bridge_ncp.bin` (`0x30000`):
+     ```bash
+     esptool --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
+       write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
+       0x29000 zbt2_multipan_bridge_ncp_ota_data_initial.bin \
+       0x30000 zbt2_multipan_bridge_ncp.bin
+     ```
+   - **Optional — Spinel Passthrough install (`adapter: zoh` only, merged factory image at `0x0`):**
+     ```bash
+     esptool --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
        write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
        0x0 zbt2_multipan_bridge_merged.bin
      ```
-   - **In-place app upgrade for onboard `zigbee-ncp` (`-DZBT2_ZIGBEE_NCP=1`, preserves Zigbee NVS at `0x9000`):**
-     > [!CAUTION]
-     > **NEVER erase or overwrite `0x9000` (NVS)** when upgrading an existing onboard `zigbee-ncp` installation — `0x9000..0x28FFF` stores your Zigbee network keys, frame counters, and device table. Flash only `ota_data_initial.bin` (`0x29000`) and the app binary (`0x30000`):
-     ```bash
-     esptool.py --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
-       write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
-       0x29000 build/ota_data_initial.bin \
-       0x30000 zbt2_multipan_bridge.bin
-     ```
-3. Unplug and replug the ZBT-2 (using a **1.5–2 m shielded USB 2.0 extension cable** plugged into a **USB 2.0 black port** on Raspberry Pi 5 to avoid USB 3.0 2.4 GHz EMI). Verify two USB CDC interfaces appear:
+3. With `--after watchdog-reset`, the ZBT-2 automatically re-enumerates as **`303a:831a`** without a physical replug. When connecting it to your Home Assistant host, use a **1.5–2 m shielded USB 2.0 extension cable** plugged into a **USB 2.0 black port** on Raspberry Pi 5 to avoid USB 3.0 2.4 GHz EMI, and verify two USB CDC interfaces appear:
    ```bash
    ls -l /dev/serial/by-id/*ZBT-2_Open-MultiPAN*
    # Expect:
    #   ...-if00  -> Thread (OTBR, Spinel IID 0)
-   #   ...-if02  -> Zigbee (onboard zigbee-ncp ZNP for Z2M zstack / ZHA znp, or Spinel IID 1 for zoh)
+   #   ...-if02  -> Zigbee (onboard zigbee-ncp ZNP for ZHA znp / Z2M zstack, or Spinel IID 1 for zoh)
    ```
 
 *(Recommended: install `70-open-multipan-zbt2.rules` to block ModemManager `AT\r` probing — on HAOS, copy it to `CONFIG/udev/70-open-multipan-zbt2.rules` on a FAT32 USB stick labeled `CONFIG`, run **Settings → System → Hardware → Import from USB**, and reboot.)*
@@ -140,11 +183,11 @@ Start the **OTBR** add-on first and confirm your Thread mesh comes online on you
 
 ## Step 4: Configure Zigbee on `if02` (Zigbee2MQTT or Home Assistant ZHA)
 
-Open-MultiPAN supports **Home Assistant ZHA (`radio_type: znp`)** and **Zigbee2MQTT (`adapter: zstack`)** as first-class controllers on `if02` via the onboard ESP32-S3 `zigbee-ncp` (`zigbee-host@4bbedda`), plus Spinel passthrough (`adapter: zoh`). Run **only one** Zigbee controller at a time against `if02`.
+Open-MultiPAN supports **Home Assistant ZHA (`radio_type: znp`)** and **Zigbee2MQTT (`adapter: zstack`)** as first-class controllers on `if02` via the onboard ESP32-S3 `zigbee-ncp` (`zigbee-host v0.2.4` / `84e9ec4`), plus Spinel passthrough (`adapter: zoh`). Run **only one** Zigbee controller at a time against `if02`.
 
 ### Option A: Onboard ESP32-S3 `zigbee-ncp` — Home Assistant ZHA (`radio_type: znp`)
 
-When running the onboard `zigbee-ncp` firmware (`-DZBT2_ZIGBEE_NCP=1` / `CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP=y`, `zigbee-host@4bbedda`), the ESP32-S3 speaks TI Z-Stack 3.30 ZNP natively on `if02` for stock Home Assistant ZHA (`zigpy-znp`):
+When running the onboard `zigbee-ncp` firmware (`-DZBT2_ZIGBEE_NCP=1` / `CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP=y`, `zigbee-host v0.2.4` / `84e9ec4`), the ESP32-S3 speaks TI Z-Stack 3.30 ZNP natively on `if02` for stock Home Assistant ZHA (`zigpy-znp`):
 
 1. **Add recommended ZHA settings to `/config/configuration.yaml`** and restart Home Assistant before adding ZHA:
    ```yaml
