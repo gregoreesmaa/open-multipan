@@ -108,7 +108,7 @@ jobs:
             '
 
       - name: Upload open_multipan_zbt2.gbl artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: open_multipan_zbt2.gbl
           path: firmware/efr32mg24-rail-shim/zbt2_app/dist/open_multipan_zbt2.gbl
@@ -226,14 +226,14 @@ jobs:
             '
 
       - name: Upload zbt2_multipan_bridge.bin artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zbt2_multipan_bridge.bin
           path: firmware/zbt2-stock-multipan/esp32s3/build/zbt2_multipan_bridge.bin
           if-no-files-found: error
 
       - name: Upload zbt2_multipan_bridge_ncp.bin artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zbt2_multipan_bridge_ncp.bin
           path: |

@@ -93,7 +93,7 @@ jobs:
             '
 
       - name: Upload EFR32MG24 GBL artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-mg24
           path: firmware/efr32mg24-rail-shim/zbt2_app/dist/open_multipan_zbt2.gbl
@@ -193,7 +193,7 @@ jobs:
             '
 
       - name: Upload ESP32-S3 merged binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-esp32s3
           path: |
@@ -202,7 +202,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload ESP32-S3 onboard Zigbee NCP binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-esp32s3-ncp
           path: |
