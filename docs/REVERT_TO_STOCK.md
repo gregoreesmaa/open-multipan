@@ -70,7 +70,7 @@ universal-silabs-flasher --device /dev/ttyACM0 flash \
    ```
 2. Wait ~2 seconds for `303a:0009` to appear, then flash the official stock ESP32-S3 merged `.bin`:
    ```bash
-   esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
+   esptool.py --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
      write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
      0x0 zbt2_stock_esp32s3_merged.bin
    ```

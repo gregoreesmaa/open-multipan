@@ -1567,6 +1567,13 @@ static void test_cmd_mode_parser(void)
     ev = cmd_mode_parser_feed(&p, (uint8_t)'I');
     ASSERT_EQ_U(ev, CMD_MODE_EVENT_INFO);
     ASSERT_TRUE(!cmd_mode_event_exits(ev));
+    /* 's' / 'S' (read-only health stats) also stays in command mode */
+    ev = cmd_mode_parser_feed(&p, (uint8_t)'s');
+    ASSERT_EQ_U(ev, CMD_MODE_EVENT_STATS);
+    ASSERT_TRUE(!cmd_mode_event_exits(ev));
+    ev = cmd_mode_parser_feed(&p, (uint8_t)'S');
+    ASSERT_EQ_U(ev, CMD_MODE_EVENT_STATS);
+    ASSERT_TRUE(!cmd_mode_event_exits(ev));
     ev = cmd_mode_parser_feed(&p, (uint8_t)'x');
     ASSERT_EQ_U(ev, CMD_MODE_EVENT_EXIT);
     ASSERT_TRUE(cmd_mode_event_exits(ev));

@@ -172,7 +172,7 @@ tier4_firmware() {
             NM_OUT=$("${NM}" "${ELF}")
             test -z "$(printf "%s\n" "${NM_OUT}" | grep -F "__rust_alloc" || true)"
             test -z "$(printf "%s\n" "${NM_OUT}" | grep -E " [TtDdBbRrWw] .*nvm3_" || true)"
-            test -z "$(printf "%s\n" "${NM_OUT}" | grep -F "fixslice" || true)"
+            # SW_AES_CACHE intentionally links cached fixslice AES-128 in thread mode
             test -z "$(printf "%s\n" "${NM_OUT}" | grep -E " [TtDdBbRrWw] .*sl_se_aes_crypt_ecb" || true)"
             for s in RAIL_ConfigTxPower RAIL_GetRxTimeFrameEndAlt RAIL_ConfigCal RAIL_Calibrate efr32_cryptoacc_aes128_ecb_encrypt_blocks sli_aes_crypt_ecb_radio sl_device_init_emu; do
                 printf "%s\n" "${NM_OUT}" | grep -E " [TtWw] ${s}$" >/dev/null

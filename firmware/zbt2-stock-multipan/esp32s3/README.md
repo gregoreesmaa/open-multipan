@@ -29,6 +29,7 @@ Derived directly from Nabu Casa's `zwave-esp-bridge` (`puddly/zbt2-final`):
 Open CDC 0 sequentially at `150` -> `300` -> `1200` baud within 5 seconds to receive the `cmd> ` prompt:
 
 - `i` — Print bridge version string (`USB2UART bridge\r\nversion <ver>\r\n`), stay in command mode.
+- `s` — Print read-only bridge health counters (`usb_tx_drops`, `uart_tx_drops`, `uart_rx_ovf`, `nvs_writes`, `nvs_max_write_us`, `min_free_heap`, `reset_reason`), stay in command mode.
 - `be` — Reboot ESP32-S3 into ROM USB Download Bootloader (`esptool` / `universal-silabs-flasher`).
 - `bz` — Switch UART to `115200`, enter MG24 Gecko Bootloader via `GPIO4`/`GPIO10`, and enable raw XMODEM pass-through on CDC 0.
 - `re` — Reboot ESP32-S3.
@@ -62,10 +63,11 @@ idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" build
 
 ### NVS-Preserving Flashing (Onboard `zigbee-ncp` Mode)
 
-`partitions_ncp.csv` places the `128 KB` Zigbee NVS partition at **`0x9000`** and the factory app at **`0x30000`**. When updating firmware on an existing onboard `zigbee-ncp` device, **never erase `0x9000` NVS** — flash only the app binary at `0x30000`:
+`partitions_ncp.csv` places the `128 KB` Zigbee NVS partition at **`0x9000`**, `otadata` at **`0x29000`**, and `ota_0` at **`0x30000`**. When updating firmware on an existing onboard `zigbee-ncp` device, **never erase `0x9000` NVS** — flash only `ota_data_initial.bin` (`0x29000`) and the app binary (`0x30000`):
 
 ```sh
-esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
-  write_flash --flash_mode dio --flash_size 2MB --flash_freq 80m \
+esptool.py --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
+  write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
+  0x29000 build/ota_data_initial.bin \
   0x30000 build/zbt2_multipan_bridge.bin
 ```

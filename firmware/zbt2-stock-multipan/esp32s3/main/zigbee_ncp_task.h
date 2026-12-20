@@ -48,6 +48,9 @@ void zigbee_ncp_notify_host_disconnect(void);
 /* Gate periodic zigbee_ncp_tick() while the MG24 is in Gecko Bootloader mode. */
 void zigbee_ncp_set_mg24_bootloader(bool in_boot);
 
+/* Return true once zigbee_ncp_create() succeeded and the NCP task is ready. */
+bool zigbee_ncp_is_ready(void);
+
 #ifdef __cplusplus
 }
 #endif

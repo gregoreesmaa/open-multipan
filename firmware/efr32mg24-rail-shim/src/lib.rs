@@ -24,11 +24,11 @@ use core::slice;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use ieee802154_core::aes_ccm::{Aes128, Aes128BlockCipher, KeyedAes128Cipher, SecurityLevel};
-use ieee802154_core::spinel::{encode_hdlc, HdlcDecoder, Iid};
+use ieee802154_core::spinel::{decode_spinel_frame, encode_hdlc, HdlcDecoder, Iid, SpinelCmd};
 use multipan_rcp::{
-    CsmaParams, HalError, MultipanRcp, RadioHal, RailDiagCounters, RxOutcome,
-    SpinelDispatchOutcome, SpinelPacket, TxPollOutcome, MAX_SPINEL_PACKET_LEN,
-    SPINEL_STATUS_CCA_FAILURE,
+    CsmaParams, HalError, MultipanRcp, PendingEnergySample, PollTxSplitOutcome, RadioHal,
+    RailDiagCounters, RxOutcome, SpinelDispatchOutcome, SpinelPacket, TxPollOutcome,
+    MAX_SPINEL_PACKET_LEN, SPINEL_STATUS_CCA_FAILURE,
 };
 
 #[cfg(not(test))]
@@ -444,9 +444,15 @@ impl Aes128BlockCipher for Efr32CryptoAccAes {
     #[inline]
     fn encrypt_block(&self, block: &mut [u8; 16]) {
         // SAFETY: `self.key` is 16 bytes and `block` is 16 bytes (1 block).
-        let _ = unsafe {
+        let st = unsafe {
             efr32_cryptoacc_aes128_ecb_encrypt_blocks(self.key.as_ptr(), block.as_mut_ptr(), 1)
         };
+        if st != RailHalStatus::Ok {
+            // MP-13: Never leave plaintext unmodified if hardware RADIOAES fails;
+            // fall back to software AES-128 so encryption/MIC still succeeds.
+            let sw = Aes128::new(&self.key);
+            sw.encrypt_block(block);
+        }
     }
 
     #[inline]
@@ -805,8 +811,8 @@ impl CachedSwAes {
     #[inline]
     fn matches_key(&self, key: &[u8; 16]) -> bool {
         let mut diff = 0u8;
-        for i in 0..16 {
-            diff |= self.key[i] ^ key[i];
+        for (&a, &b) in self.key.iter().zip(key.iter()) {
+            diff |= a ^ b;
         }
         diff == 0
     }
@@ -855,6 +861,12 @@ impl SwAesKeyCache {
         }
     }
 
+    /// Drops and zeroizes the cached key and expanded round-key schedule for `iid` (W6-05).
+    fn clear_iid(&mut self, iid: Iid) {
+        let idx = Self::slot_index(iid);
+        self.slots[idx] = None;
+    }
+
     /// Returns the cached `Aes128` for `(iid, key)`, expanding (and zeroizing
     /// any previous key) only on cache miss or key rotation.
     fn get_or_expand(&mut self, iid: Iid, key: &[u8; 16]) -> &Aes128 {
@@ -890,6 +902,32 @@ static TX_POLL_NEEDED: AtomicBool = AtomicBool::new(false);
 static TX_POLL_THROTTLED: AtomicBool = AtomicBool::new(false);
 static NEXT_POLL_DUE_US: AtomicU32 = AtomicU32::new(0);
 static RX_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// Monotonic drop counters always tracked in firmware (MP-05).
+static RX_SPINEL_RING_DROPS: AtomicU32 = AtomicU32::new(0);
+static UART_RX_WATERMARK_DROPS: AtomicU32 = AtomicU32::new(0);
+static UART_TX_RING_DROPS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(test)]
+static CRIT_SECTION_DEPTH: AtomicU32 = AtomicU32::new(0);
+
+/// Returns the number of RX Spinel packets dropped because `RX_SPINEL_RING` was full.
+#[inline]
+pub fn rx_spinel_ring_drops() -> u32 {
+    RX_SPINEL_RING_DROPS.load(Ordering::Relaxed)
+}
+
+/// Returns the number of RX Spinel frames dropped at `UART_RX_TX_WATERMARK`.
+#[inline]
+pub fn uart_rx_watermark_drops() -> u32 {
+    UART_RX_WATERMARK_DROPS.load(Ordering::Relaxed)
+}
+
+/// Returns the number of control/LastStatus frames dropped because `UART_TX_RING` was full.
+#[inline]
+pub fn uart_tx_ring_drops() -> u32 {
+    UART_TX_RING_DROPS.load(Ordering::Relaxed)
+}
 
 /// Executes `f` inside a nested-safe Cortex-M33 `BASEPRI` critical section
 /// (`BASEPRI = 1 << 4 = 0x10`, matching `CORE_ATOMIC_BASE_PRIORITY_LEVEL = 1`
@@ -932,6 +970,19 @@ fn with_critical_section<R>(f: impl FnOnce() -> R) -> R {
     }
     #[cfg(not(target_arch = "arm"))]
     {
+        #[cfg(test)]
+        struct CritGuard;
+        #[cfg(test)]
+        impl Drop for CritGuard {
+            fn drop(&mut self) {
+                CRIT_SECTION_DEPTH.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        #[cfg(test)]
+        let _crit_guard = {
+            CRIT_SECTION_DEPTH.fetch_add(1, Ordering::SeqCst);
+            CritGuard
+        };
         compiler_fence(Ordering::SeqCst);
         let result = f();
         compiler_fence(Ordering::SeqCst);
@@ -960,6 +1011,7 @@ fn drain_rx_spinel_ring_to_uart_tx() {
                 {
                     UART_TX_NON_EMPTY.store(true, Ordering::Release);
                 } else {
+                    UART_RX_WATERMARK_DROPS.fetch_add(1, Ordering::Relaxed);
                     #[cfg(test)]
                     preemption_watermark_tests::note_rx_watermark_drop();
                 }
@@ -989,6 +1041,8 @@ fn enqueue_spinel_hdlc_thread_mode(spinel_frame: &[u8]) {
         let tx_ring = unsafe { &mut *UART_TX_RING.get() };
         if tx_ring.push_raw_slice(&hdlc_buf[..encoded_len]) {
             UART_TX_NON_EMPTY.store(true, Ordering::Release);
+        } else {
+            UART_TX_RING_DROPS.fetch_add(1, Ordering::Relaxed);
         }
     });
 }
@@ -1013,6 +1067,9 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
             NEXT_POLL_DUE_US.store(0, Ordering::Release);
             RX_IN_PROGRESS.store(false, Ordering::Release);
             LAST_TX_POLL.store(RailHalTxPoll::InFlight as u8, Ordering::Release);
+            RX_SPINEL_RING_DROPS.store(0, Ordering::Release);
+            UART_RX_WATERMARK_DROPS.store(0, Ordering::Release);
+            UART_TX_RING_DROPS.store(0, Ordering::Release);
 
             let rcp_slot = RCP_STATE.get();
             if RCP_INITIALIZED.load(Ordering::Acquire) {
@@ -1049,7 +1106,7 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
                 }
             }
 
-            RCP_INITIALIZED.store(true, Ordering::Release);
+            // Leave `RCP_INITIALIZED` false until `rail_hal_init()` succeeds (W6-06).
         }
     });
 
@@ -1063,7 +1120,14 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
     // SAFETY: `RCP_STATE` is now initialized and `callbacks` points to static
     // `extern "C"` ISR functions valid for the entire firmware lifetime.
     // Boot at +10 dBm (instead of 0 dBm) for immediate mesh link margin.
-    let _ = unsafe { rail_hal_init(&callbacks, 15, 10) };
+    let init_status = unsafe { rail_hal_init(&callbacks, 15, 10) };
+    if init_status != RailHalStatus::Ok {
+        #[cfg(target_arch = "arm")]
+        panic!("rail_hal_init failed");
+        #[cfg(not(target_arch = "arm"))]
+        return;
+    }
+    RCP_INITIALIZED.store(true, Ordering::Release);
 }
 
 /// Initializes the static `MultipanRcp<Efr32RailHal>`, `HdlcDecoder<512>`, UART TX rings,
@@ -1096,6 +1160,21 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
         offset += consumed;
 
         if let Some(Ok(spinel_frame)) = result {
+            // W6-05: Zeroize the per-IID software AES key cache on Reset / SoftResetIid.
+            if let Ok(decoded) = decode_spinel_frame(spinel_frame) {
+                let clear_cache = match decoded.cmd {
+                    SpinelCmd::Reset => true,
+                    SpinelCmd::SoftResetIid => {
+                        decoded.payload.is_empty() || decoded.payload[0] == decoded.header.iid as u8
+                    }
+                    _ => false,
+                };
+                if clear_cache {
+                    // SAFETY: `SW_AES_CACHE` is accessed exclusively from thread mode
+                    // (`open_multipan_rcp_feed_uart_bytes` and init).
+                    unsafe { (*SW_AES_CACHE.get()).clear_iid(decoded.header.iid) };
+                }
+            }
             // Found on real ZBT-2 hardware (2026-12-05): Split secured PROP_STREAM_RAW TX
             // so software AES-128 CCM* (`Aes128`) runs OUTSIDE `PRIMASK` (`cpsid i`),
             // keeping IRQ blackout <5 us so 192 us SIFS Enh-Ack ISRs are never delayed
@@ -1156,6 +1235,7 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
                             let (iid, tid) = prepared.iid_tid();
                             rcp.reply_stream_raw_tx_error(iid, tid, SPINEL_STATUS_CCA_FAILURE)
                                 .ok()
+                                .flatten()
                         };
                         let ack_wait = rcp.has_pending_ack_wait();
                         HAS_PENDING_ACK_WAIT.store(ack_wait, Ordering::Release);
@@ -1340,6 +1420,11 @@ pub extern "C" fn open_multipan_rcp_tick() {
         TX_POLL_THROTTLED.store(false, Ordering::Release);
     }
 
+    enum TickStep {
+        Done(Option<usize>),
+        NeedsEnergySample(PendingEnergySample),
+    }
+
     let mut spinel_buf = [0u8; MAX_SPINEL_PACKET_LEN];
     for _ in 0..2 {
         let has_tx_completion = LAST_TX_POLL.load(Ordering::Acquire)
@@ -1352,9 +1437,9 @@ pub extern "C" fn open_multipan_rcp_tick() {
         if RX_IN_PROGRESS.load(Ordering::Acquire) && !has_tx_completion {
             break;
         }
-        let maybe_len = with_critical_section(|| {
+        let step = with_critical_section(|| {
             if !RCP_INITIALIZED.load(Ordering::Acquire) {
-                return None;
+                return TickStep::Done(None);
             }
             // SAFETY: `RCP_INITIALIZED` is true and BASEPRI critical section
             // serializes access to `UART_TX_RING` and `RCP_STATE` against RAIL ISRs.
@@ -1372,38 +1457,86 @@ pub extern "C" fn open_multipan_rcp_tick() {
                     Ordering::Release,
                 );
                 TX_POLL_THROTTLED.store(true, Ordering::Release);
-                return None;
+                return TickStep::Done(None);
             }
-            let (outcome, maybe_len) = rcp.poll_tx_with_spinel(&mut spinel_buf);
-            HAS_PENDING_TX_DONE.store(false, Ordering::Release);
-            let ack_wait = rcp.has_pending_ack_wait();
-            HAS_PENDING_ACK_WAIT.store(ack_wait, Ordering::Release);
-            if matches!(outcome, TxPollOutcome::Idle)
-                && maybe_len.is_none()
-                && rcp.arbiter().total_pending() == 0
-                && !ack_wait
-                && !rcp.micro_hop_state().active
-                && !rcp.has_active_energy_scan()
-            {
-                TX_POLL_NEEDED.store(false, Ordering::Release);
-                TX_POLL_THROTTLED.store(false, Ordering::Release);
-            } else if maybe_len.is_none() {
-                NEXT_POLL_DUE_US.store(
-                    (now_us as u32).wrapping_add(TX_POLL_THROTTLE_US),
-                    Ordering::Release,
-                );
-                TX_POLL_THROTTLED.store(true, Ordering::Release);
+            match rcp.poll_tx_with_spinel_split(&mut spinel_buf) {
+                PollTxSplitOutcome::Done(outcome, maybe_len) => {
+                    HAS_PENDING_TX_DONE.store(false, Ordering::Release);
+                    let ack_wait = rcp.has_pending_ack_wait();
+                    HAS_PENDING_ACK_WAIT.store(ack_wait, Ordering::Release);
+                    if matches!(outcome, TxPollOutcome::Idle)
+                        && maybe_len.is_none()
+                        && rcp.arbiter().total_pending() == 0
+                        && !ack_wait
+                        && !rcp.micro_hop_state().active
+                        && !rcp.has_active_energy_scan()
+                    {
+                        TX_POLL_NEEDED.store(false, Ordering::Release);
+                        TX_POLL_THROTTLED.store(false, Ordering::Release);
+                    } else if maybe_len.is_none() {
+                        NEXT_POLL_DUE_US.store(
+                            (now_us as u32).wrapping_add(TX_POLL_THROTTLE_US),
+                            Ordering::Release,
+                        );
+                        TX_POLL_THROTTLED.store(true, Ordering::Release);
+                    }
+                    TickStep::Done(maybe_len)
+                }
+                PollTxSplitOutcome::NeedsEnergySample { outcome: _, sample } => {
+                    HAS_PENDING_TX_DONE.store(false, Ordering::Release);
+                    let ack_wait = rcp.has_pending_ack_wait();
+                    HAS_PENDING_ACK_WAIT.store(ack_wait, Ordering::Release);
+                    TX_POLL_NEEDED.store(true, Ordering::Release);
+                    TX_POLL_THROTTLED.store(false, Ordering::Release);
+                    TickStep::NeedsEnergySample(sample)
+                }
             }
-            maybe_len
         });
-        // Service any RX watchdog abort armed by `transmit_*` inside `poll_tx_with_spinel`
+        // Service any RX watchdog abort armed by `transmit_*` inside `poll_tx_with_spinel_split`
         // right after releasing the `&mut MultipanRcp` borrow.
         // SAFETY: Thread-mode context with no live `&mut MultipanRcp` borrow.
         unsafe { rail_hal_service_rx_watchdog() };
-        if let Some(n) = maybe_len {
-            enqueue_spinel_hdlc_thread_mode(&spinel_buf[..n]);
-        } else {
-            break;
+        match step {
+            TickStep::Done(Some(n)) => {
+                enqueue_spinel_hdlc_thread_mode(&spinel_buf[..n]);
+            }
+            TickStep::Done(None) => {
+                break;
+            }
+            TickStep::NeedsEnergySample(sample) => {
+                // MP-01: Run blocking hardware ED RSSI sampling OUTSIDE `with_critical_section()`
+                // with IRQs unmasked so 192 us Enh-Ack ISRs and EUSART0 LDMA never see blackout.
+                // SAFETY: Thread-mode context with IRQs enabled and no live `&mut MultipanRcp` borrow.
+                let rssi_dbm =
+                    unsafe { rail_hal_sample_energy_dbm(sample.channel, sample.duration_us) };
+                let maybe_len = with_critical_section(|| {
+                    if !RCP_INITIALIZED.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    // SAFETY: `RCP_INITIALIZED` is true and BASEPRI critical section
+                    // serializes access to `RCP_STATE` against RAIL ISRs.
+                    let rcp = unsafe { (*RCP_STATE.get()).assume_init_mut() };
+                    let written = rcp.commit_energy_sample(sample, rssi_dbm, &mut spinel_buf);
+                    let ack_wait = rcp.has_pending_ack_wait();
+                    HAS_PENDING_ACK_WAIT.store(ack_wait, Ordering::Release);
+                    if rcp.has_active_energy_scan()
+                        || ack_wait
+                        || rcp.arbiter().total_pending() > 0
+                        || rcp.micro_hop_state().active
+                    {
+                        TX_POLL_NEEDED.store(true, Ordering::Release);
+                        TX_POLL_THROTTLED.store(false, Ordering::Release);
+                    } else {
+                        TX_POLL_NEEDED.store(false, Ordering::Release);
+                        TX_POLL_THROTTLED.store(false, Ordering::Release);
+                    }
+                    written
+                });
+                if let Some(n) = maybe_len {
+                    enqueue_spinel_hdlc_thread_mode(&spinel_buf[..n]);
+                }
+                break;
+            }
         }
     }
 }
@@ -1498,7 +1631,9 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
         // lock-free SPSC `RX_SPINEL_RING`, eliminating the ~424 B `RxOutcome` stack
         // return and ~800 B memcpy per RX EOF ISR.
         let _ = rcp.on_frame_received_with_sink(bytes, rx_end_us, rssi_dbm, lqi, |pkt| {
-            let _ = RX_SPINEL_RING.push(pkt);
+            if !RX_SPINEL_RING.push(pkt) {
+                RX_SPINEL_RING_DROPS.fetch_add(1, Ordering::Relaxed);
+            }
         });
         let now_ack_wait = rcp.has_pending_ack_wait();
         let had_ack_wait = HAS_PENDING_ACK_WAIT.swap(now_ack_wait, Ordering::AcqRel);
@@ -1591,6 +1726,9 @@ mod preemption_watermark_tests {
     static LAST_ALLOW_CAL: AtomicBool = AtomicBool::new(true);
     static MOCK_CHANNEL: AtomicU8 = AtomicU8::new(15);
     static MOCK_RADIO_TX_BUSY: AtomicBool = AtomicBool::new(false);
+    static MOCK_RAIL_INIT_FAIL: AtomicBool = AtomicBool::new(false);
+    static MOCK_ECB_FAIL: AtomicBool = AtomicBool::new(false);
+    static SAMPLE_ENERGY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     pub(super) fn note_rx_watermark_drop() {
         RX_DROPPED_AT_WATERMARK.fetch_add(1, Ordering::Relaxed);
@@ -1612,6 +1750,9 @@ mod preemption_watermark_tests {
         LAST_ALLOW_CAL.store(true, Ordering::SeqCst);
         MOCK_CHANNEL.store(15, Ordering::SeqCst);
         MOCK_RADIO_TX_BUSY.store(false, Ordering::SeqCst);
+        MOCK_RAIL_INIT_FAIL.store(false, Ordering::SeqCst);
+        MOCK_ECB_FAIL.store(false, Ordering::SeqCst);
+        SAMPLE_ENERGY_CALLS.store(0, Ordering::SeqCst);
     }
 
     fn inject_isr_enh_ack_and_rx_storm() {
@@ -1731,7 +1872,11 @@ mod preemption_watermark_tests {
         _initial_channel: u8,
         _initial_tx_power_dbm: i8,
     ) -> RailHalStatus {
-        RailHalStatus::Ok
+        if MOCK_RAIL_INIT_FAIL.load(Ordering::Acquire) {
+            RailHalStatus::HardwareFault
+        } else {
+            RailHalStatus::Ok
+        }
     }
 
     #[no_mangle]
@@ -1765,6 +1910,12 @@ mod preemption_watermark_tests {
 
     #[no_mangle]
     extern "C" fn rail_hal_sample_energy_dbm(_channel: u8, _duration_us: u32) -> i8 {
+        assert_eq!(
+            CRIT_SECTION_DEPTH.load(Ordering::SeqCst),
+            0,
+            "TEST-02 / MP-01: blocking rail_hal_sample_energy_dbm must NEVER run inside with_critical_section()"
+        );
+        SAMPLE_ENERGY_CALLS.fetch_add(1, Ordering::Relaxed);
         -90
     }
 
@@ -1838,6 +1989,11 @@ mod preemption_watermark_tests {
 
     #[no_mangle]
     extern "C" fn rail_hal_poll_tx_complete_ex(allow_cal: bool) -> RailHalTxPoll {
+        assert_eq!(
+            CRIT_SECTION_DEPTH.load(Ordering::SeqCst),
+            0,
+            "TEST-02: rail_hal_poll_tx_complete_ex must run outside with_critical_section()"
+        );
         LAST_ALLOW_CAL.store(allow_cal, Ordering::Release);
         let v = MOCK_TX_PENDING.swap(RailHalTxPoll::InFlight as u8, Ordering::AcqRel);
         if v != RailHalTxPoll::InFlight as u8 {
@@ -1853,7 +2009,13 @@ mod preemption_watermark_tests {
     }
 
     #[no_mangle]
-    extern "C" fn rail_hal_service_rx_watchdog() {}
+    extern "C" fn rail_hal_service_rx_watchdog() {
+        assert_eq!(
+            CRIT_SECTION_DEPTH.load(Ordering::SeqCst),
+            0,
+            "TEST-02: rail_hal_service_rx_watchdog must run outside with_critical_section()"
+        );
+    }
 
     static MOCK_DIAG_PREEMPT: AtomicU32 = AtomicU32::new(0);
     static MOCK_DIAG_LATE_FALLBACK: AtomicU32 = AtomicU32::new(0);
@@ -1882,6 +2044,9 @@ mod preemption_watermark_tests {
         blocks: *mut u8,
         num_blocks: usize,
     ) -> RailHalStatus {
+        if MOCK_ECB_FAIL.load(Ordering::Acquire) {
+            return RailHalStatus::HardwareFault;
+        }
         if key.is_null() || (blocks.is_null() && num_blocks > 0) {
             return RailHalStatus::HardwareFault;
         }
@@ -3514,5 +3679,307 @@ mod preemption_watermark_tests {
         MOCK_DIAG_LATE_FALLBACK.store(0, Ordering::Relaxed);
         MOCK_DIAG_WATCHDOG_RESET.store(0, Ordering::Relaxed);
         MOCK_DIAG_RX_FIFO_OVERFLOW.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn mp13_cryptoacc_ecb_error_falls_back_to_sw_aes128() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_mock_state();
+        let key = TEST_KEY;
+        let plaintext = [
+            0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
+            0xEE, 0xFF,
+        ];
+        let mut expected = plaintext;
+        Aes128::new(&key).encrypt_block(&mut expected);
+
+        MOCK_ECB_FAIL.store(true, Ordering::Release);
+        let hw = Efr32CryptoAccAes::new(&key);
+        let mut actual = plaintext;
+        hw.encrypt_block(&mut actual);
+        MOCK_ECB_FAIL.store(false, Ordering::Release);
+
+        assert_ne!(
+            actual, plaintext,
+            "MP-13: failed HW ECB must never leave plaintext unmodified"
+        );
+        assert_eq!(
+            actual, expected,
+            "MP-13: failed HW ECB must fall back to valid software Aes128 ciphertext"
+        );
+    }
+
+    #[test]
+    fn w6_05_reset_and_soft_reset_iid_clear_only_target_sw_aes_cache_slot() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_mock_state();
+        open_multipan_rcp_init();
+
+        // Populate both Thread (slot 0) and Zigbee (slot 1) in SW_AES_CACHE.
+        let key_t = [0x11u8; 16];
+        let key_z = [0x22u8; 16];
+        // SAFETY: Single-threaded test holding `TEST_LOCK`.
+        unsafe {
+            let cache = &mut *SW_AES_CACHE.get();
+            let _ = cache.get_or_expand(Iid::Thread, &key_t);
+            let _ = cache.get_or_expand(Iid::Zigbee, &key_z);
+            assert!(cache.slots[0].is_some());
+            assert!(cache.slots[1].is_some());
+        }
+
+        // Cross-IID SoftResetIid from Zigbee targeting Thread (0) must NOT clear either slot.
+        let bad_soft_reset = encode_spinel_hdlc(
+            Iid::Zigbee,
+            1,
+            SpinelCmd::SoftResetIid,
+            None,
+            &[Iid::Thread as u8],
+        );
+        feed_hdlc(&bad_soft_reset);
+        // SAFETY: Single-threaded test holding `TEST_LOCK`.
+        unsafe {
+            let cache = &*SW_AES_CACHE.get();
+            assert!(cache.slots[0].is_some());
+            assert!(cache.slots[1].is_some());
+        }
+
+        // Valid same-IID SoftResetIid for Zigbee clears only slot 1; Thread slot 0 survives.
+        let zb_soft_reset = encode_spinel_hdlc(
+            Iid::Zigbee,
+            2,
+            SpinelCmd::SoftResetIid,
+            None,
+            &[Iid::Zigbee as u8],
+        );
+        feed_hdlc(&zb_soft_reset);
+        // SAFETY: Single-threaded test holding `TEST_LOCK`.
+        unsafe {
+            let cache = &*SW_AES_CACHE.get();
+            assert!(
+                cache.slots[0].is_some(),
+                "Thread key cache must survive Zigbee SoftResetIid"
+            );
+            assert!(
+                cache.slots[1].is_none(),
+                "Zigbee key cache must be cleared on SoftResetIid"
+            );
+        }
+
+        // SpinelCmd::Reset on Thread clears slot 0.
+        let th_reset = encode_spinel_hdlc(Iid::Thread, 3, SpinelCmd::Reset, None, &[]);
+        feed_hdlc(&th_reset);
+        // SAFETY: Single-threaded test holding `TEST_LOCK`.
+        unsafe {
+            let cache = &*SW_AES_CACHE.get();
+            assert!(
+                cache.slots[0].is_none(),
+                "Thread key cache must be cleared on Reset"
+            );
+        }
+    }
+
+    #[test]
+    fn w6_06_rail_hal_init_failure_leaves_rcp_uninitialized() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_mock_state();
+        MOCK_RAIL_INIT_FAIL.store(true, Ordering::Release);
+
+        open_multipan_rcp_init();
+        assert!(
+            !RCP_INITIALIZED.load(Ordering::Acquire),
+            "W6-06: failed rail_hal_init must leave RCP_INITIALIZED == false"
+        );
+
+        MOCK_RAIL_INIT_FAIL.store(false, Ordering::Release);
+        open_multipan_rcp_init();
+        assert!(
+            RCP_INITIALIZED.load(Ordering::Acquire),
+            "W6-06: successful rail_hal_init must set RCP_INITIALIZED == true"
+        );
+    }
+
+    #[test]
+    fn mp05_drop_counters_track_rx_ring_watermark_and_uart_tx_ring_overflows() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_mock_state();
+        open_multipan_rcp_init();
+        assert_eq!(rx_spinel_ring_drops(), 0);
+        assert_eq!(uart_rx_watermark_drops(), 0);
+        assert_eq!(uart_tx_ring_drops(), 0);
+
+        // Configure Thread RX so frames push into RX_SPINEL_RING.
+        let setup_cmds = [
+            encode_spinel_hdlc(
+                Iid::Thread,
+                1,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::PhyChan),
+                &[15],
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                2,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Mac154PanId),
+                &TEST_PAN_ID.to_le_bytes(),
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                3,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::PhyEnabled),
+                &[1],
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                4,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacRawStreamEnabled),
+                &[1],
+            ),
+        ];
+        for cmd in &setup_cmds {
+            feed_hdlc(cmd);
+        }
+
+        // 1. Overflow RX_SPINEL_RING (cap 16) by injecting 20 RX frames without ticking.
+        for k in 0..20u8 {
+            let storm = build_rx_storm_frame(k.wrapping_add(1));
+            // SAFETY: `storm` is a valid slice.
+            unsafe {
+                open_multipan_on_frame_received(
+                    ptr::null_mut(),
+                    storm.as_ptr(),
+                    storm.len(),
+                    100_000 + (k as u64) * 50,
+                    -60,
+                    200,
+                );
+            }
+        }
+        assert!(
+            rx_spinel_ring_drops() >= 4,
+            "MP-05: RX_SPINEL_RING overflow must increment rx_spinel_ring_drops()"
+        );
+
+        // 2. Fill UART_TX_RING past UART_RX_TX_WATERMARK (6144 B) -> watermark drops increment.
+        let fill = [0x42u8; UART_RX_TX_WATERMARK];
+        with_critical_section(|| {
+            // SAFETY: Single-threaded test holding `TEST_LOCK`.
+            let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+            tx_ring.clear();
+            assert!(tx_ring.push_raw_slice(&fill));
+        });
+        open_multipan_rcp_tick();
+        assert!(
+            uart_rx_watermark_drops() > 0,
+            "MP-05: watermark rejection must increment uart_rx_watermark_drops()"
+        );
+
+        // 3. Fill UART_TX_RING completely (8192 B) -> enqueue_spinel_hdlc_thread_mode drops increment.
+        with_critical_section(|| {
+            // SAFETY: Single-threaded test holding `TEST_LOCK`.
+            let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+            let rem = tx_ring.free_space();
+            let pad = std::vec![0x55u8; rem];
+            assert!(tx_ring.push_raw_slice(&pad));
+        });
+        enqueue_spinel_hdlc_thread_mode(&[0x81, 0x06, 0x00, 0x00]);
+        assert_eq!(
+            uart_tx_ring_drops(),
+            1,
+            "MP-05: full UART_TX_RING must increment uart_tx_ring_drops()"
+        );
+    }
+
+    #[test]
+    fn test02_critical_section_depth_tracks_nesting_and_guards_blocking_hal() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_mock_state();
+        assert_eq!(CRIT_SECTION_DEPTH.load(Ordering::SeqCst), 0);
+
+        // Calling blocking `sample_energy_dbm` outside critical section succeeds.
+        let mut hal = Efr32RailHal { _private: () };
+        assert_eq!(hal.sample_energy_dbm(15, 1000), -90);
+
+        // Nested `with_critical_section` tracks exact depth and unwinds cleanly.
+        with_critical_section(|| {
+            assert_eq!(CRIT_SECTION_DEPTH.load(Ordering::SeqCst), 1);
+            with_critical_section(|| {
+                assert_eq!(CRIT_SECTION_DEPTH.load(Ordering::SeqCst), 2);
+            });
+            assert_eq!(CRIT_SECTION_DEPTH.load(Ordering::SeqCst), 1);
+        });
+        assert_eq!(CRIT_SECTION_DEPTH.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn mp01_ed_scan_runs_rail_hal_sample_energy_dbm_outside_critical_section() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_mock_state();
+        open_multipan_rcp_init();
+
+        // Drain initial boot notifications.
+        let mut cap = UartCapture::new();
+        cap.drain_all_irregular();
+
+        // Configure Thread PHY + start a 2-channel ED scan (channels 15 and 20).
+        let cmds = [
+            encode_spinel_hdlc(
+                Iid::Thread,
+                1,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::PhyChan),
+                &[15],
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                2,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::PhyEnabled),
+                &[1],
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                3,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacScanMask),
+                &[15, 20],
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                4,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacScanPeriod),
+                &2u16.to_le_bytes(),
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                5,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacScanState),
+                &[2], // SPINEL_SCAN_STATE_ENERGY
+            ),
+        ];
+        for cmd in &cmds {
+            feed_hdlc(cmd);
+        }
+        cap.drain_all_irregular();
+
+        // Advance through the ED scan; each tick must invoke `rail_hal_sample_energy_dbm`
+        // with `CRIT_SECTION_DEPTH == 0` (asserted inside the mock!).
+        for _ in 0..8 {
+            MOCK_NOW_US.fetch_add(200_000, Ordering::AcqRel);
+            open_multipan_rcp_tick();
+        }
+        assert!(
+            SAMPLE_ENERGY_CALLS.load(Ordering::Acquire) >= 2,
+            "MP-01: ED scan must invoke rail_hal_sample_energy_dbm for both scanned channels outside critical section"
+        );
+        assert_eq!(CRIT_SECTION_DEPTH.load(Ordering::SeqCst), 0);
+
+        // Drain emitted Spinel frames and confirm 0 HDLC errors.
+        cap.drain_all_irregular();
+        assert_eq!(cap.hdlc_errors, 0);
     }
 }

@@ -121,7 +121,9 @@ static uint16_t mock_get_rx_time_frame_end_last_total_bytes = 0u;
 static uint32_t mock_rx_time_frame_end_offset_us = 320u;
 static uint32_t mock_rx_isr_latency_us = 20u;
 static RAIL_Status_t mock_rx_time_frame_end_ret = RAIL_STATUS_NO_ERROR;
+static RAIL_Status_t mock_get_rx_packet_details_ret = RAIL_STATUS_NO_ERROR;
 static int mock_copy_rx_packet_calls = 0;
+static void (*mock_on_copy_rx_packet)(void) = NULL;
 static int mock_release_rx_packet_calls = 0;
 static bool mock_rx_single_released = false;
 
@@ -147,6 +149,7 @@ static uint16_t mock_rx_pkt_len = 0u;
 static uint16_t mock_rx_pkt_first_portion = 0u; /* 0 = contiguous (equal to mock_rx_pkt_len) */
 static RAIL_RxPacketStatus_t mock_rx_pkt_status = RAIL_RX_PACKET_READY_SUCCESS;
 
+static int cb_rx_frame_start_calls = 0;
 static int cb_header_prefix_calls = 0;
 static uint8_t cb_header_prefix_last[64];
 static size_t cb_header_prefix_last_len = 0u;
@@ -334,7 +337,9 @@ static void reset_mocks(void)
     mock_rx_time_frame_end_offset_us = 320u;
     mock_rx_isr_latency_us = 20u;
     mock_rx_time_frame_end_ret = RAIL_STATUS_NO_ERROR;
+    mock_get_rx_packet_details_ret = RAIL_STATUS_NO_ERROR;
     mock_copy_rx_packet_calls = 0;
+    mock_on_copy_rx_packet = NULL;
     mock_release_rx_packet_calls = 0;
     mock_rx_single_released = false;
     memset(mock_rx_queue, 0, sizeof(mock_rx_queue));
@@ -349,6 +354,7 @@ static void reset_mocks(void)
     mock_rx_pkt_first_portion = 0u;
     mock_rx_pkt_status = RAIL_RX_PACKET_READY_SUCCESS;
 
+    cb_rx_frame_start_calls = 0;
     cb_header_prefix_calls = 0;
     memset(cb_header_prefix_last, 0, sizeof(cb_header_prefix_last));
     cb_header_prefix_last_len = 0u;
@@ -755,6 +761,9 @@ RAIL_Status_t RAIL_GetRxPacketDetailsAlt(
 {
     (void)handle;
     (void)packetHandle;
+    if (mock_get_rx_packet_details_ret != RAIL_STATUS_NO_ERROR) {
+        return mock_get_rx_packet_details_ret;
+    }
     /* Simulate real RAIL_GetRxPacketDetailsAlt overwriting timeReceived with raw sync timestamp
      * (offset by both frame duration and ISR dispatch latency relative to mock_time_us). */
     pPacketDetails->timeReceived.totalPacketBytes = 0u;
@@ -794,6 +803,9 @@ void RAIL_CopyRxPacket(uint8_t *pDest, const RAIL_RxPacketInfo_t *pPacketInfo)
     memcpy(pDest, pPacketInfo->firstPortionData, first);
     if (first < pPacketInfo->packetBytes && pPacketInfo->lastPortionData != NULL) {
         memcpy(pDest + first, pPacketInfo->lastPortionData, pPacketInfo->packetBytes - first);
+    }
+    if (mock_on_copy_rx_packet != NULL) {
+        mock_on_copy_rx_packet();
     }
 }
 
@@ -880,6 +892,12 @@ static void on_test_frame_received(
     }
 }
 
+static void on_test_rx_frame_start(void *ctx)
+{
+    (void)ctx;
+    cb_rx_frame_start_calls++;
+}
+
 static void on_test_rx_abort(void *ctx)
 {
     (void)ctx;
@@ -891,6 +909,7 @@ static rail_hal_rx_callbacks_t make_test_callbacks(void)
 {
     rail_hal_rx_callbacks_t cbs;
     memset(&cbs, 0, sizeof(cbs));
+    cbs.on_rx_frame_start = on_test_rx_frame_start;
     cbs.on_header_prefix = on_test_header_prefix;
     cbs.on_frame_received = on_test_frame_received;
     cbs.on_rx_abort = on_test_rx_abort;
@@ -1679,6 +1698,7 @@ static void test_r_bcmatch_incoming_wrapped_and_2stage_extended(void)
     assert(g_bcmatch_stage == 0u);
 
     /* Also verify v2015 (Ext, Ext, pan_compress=0) keeps Dst PAN -> needed = 27 B (threshold = 28 B). */
+    cb_rx_frame_start_calls = 0;
     cb_header_prefix_calls = 0;
     mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
     mock_peek_buf[0] = 45u;
@@ -3733,6 +3753,156 @@ static void test_al_r5_sample_energy_dbm_unmasked_irqs_and_early_preemption_bail
     printf("[PASS] test_al_r5_sample_energy_dbm_unmasked_irqs_and_early_preemption_bailout\n");
 }
 
+static bool test_am_nested_bcmatch_fired = false;
+
+static void test_am_inject_nested_bcmatch(void)
+{
+    if (test_am_nested_bcmatch_fired) {
+        return;
+    }
+    test_am_nested_bcmatch_fired = true;
+    /* Simulate a higher-priority RAIL BCMATCH IRQ firing right after
+     * RAIL_CopyRxPacket() populated g_rx_scratch during wrapped RX EOF. */
+    mock_peek_buf[0] = 22u; /* PHR */
+    mock_peek_buf[1] = 0x61u; /* FCF low: Data, short/short */
+    mock_peek_buf[2] = 0x88u; /* FCF high */
+    for (uint8_t i = 3u; i < 19u; i++) {
+        mock_peek_buf[i] = 0xCCu;
+    }
+    mock_peek_len = 19u;
+    mock_peek_first_portion = 0u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_ALMOST_FULL);
+}
+
+static void test_am_mp03_mp06_mp07_mp08_details_err_coalesced_rx_nested_bcmatch_and_cal_backoff(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
+
+    /* (a) MP-07: RAIL_GetRxPacketDetailsAlt != RAIL_STATUS_NO_ERROR must reject
+     *     the packet (on_rx_abort + RAIL_ReleaseRxPacket), never delivering 0 dBm / 0 LQI. */
+    mock_rx_pkt_buf[0] = 5u;
+    mock_rx_pkt_buf[1] = 0x02u;
+    mock_rx_pkt_buf[2] = 0x00u;
+    mock_rx_pkt_buf[3] = 0x55u;
+    mock_rx_pkt_buf[4] = 0x11u;
+    mock_rx_pkt_buf[5] = 0x22u;
+    mock_rx_pkt_len = 6u;
+    mock_rx_pkt_status = RAIL_RX_PACKET_READY_SUCCESS;
+    mock_get_rx_packet_details_ret = RAIL_STATUS_INVALID_CALL;
+    mock_release_rx_packet_calls = 0;
+    cb_rx_received_calls = 0;
+    cb_rx_abort_calls = 0;
+
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+    assert(cb_rx_received_calls == 0);
+    assert(cb_rx_abort_calls == 1);
+    assert(mock_release_rx_packet_calls == 1);
+    assert(mock_atomic_depth == 0);
+    mock_get_rx_packet_details_ret = RAIL_STATUS_NO_ERROR;
+
+    /* (b1) MP-06: Same-packet coalesced RX_SYNC1_DETECT | RX_PACKET_RECEIVED
+     *      (no new incoming packet in FIFO) must NOT wedge g_rx_in_progress = true. */
+    mock_peek_len = 0u;
+    mock_rx_single_released = false;
+    cb_rx_received_calls = 0;
+    cb_rx_frame_start_calls = 0;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT | RAIL_EVENT_RX_PACKET_RECEIVED);
+    assert(cb_rx_received_calls == 1);
+    assert(g_rx_in_progress == false);
+    assert(cb_rx_frame_start_calls == 1);
+    assert(mock_atomic_depth == 0);
+
+    /* (b2) MP-06: Back-to-back coalesced RX_SYNC1_DETECT | RX_PACKET_RECEIVED
+     *      where Packet 1 completed and Packet 2 is actively receiving must restore
+     *      g_rx_in_progress = true and invoke on_rx_frame_start after draining Packet 1. */
+    mock_peek_buf[0] = 20u;
+    mock_peek_buf[1] = 0x61u;
+    mock_peek_buf[2] = 0x88u;
+    mock_peek_len = 10u; /* Active incoming Packet 2 */
+    mock_rx_single_released = false;
+    cb_rx_received_calls = 0;
+    cb_rx_frame_start_calls = 0;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT | RAIL_EVENT_RX_PACKET_RECEIVED);
+    assert(cb_rx_received_calls == 1);
+    assert(g_rx_in_progress == true);
+    assert(cb_rx_frame_start_calls == 2);
+    assert(mock_atomic_depth == 0);
+
+    /* Packet 2 completes with no further incoming packet -> g_rx_in_progress clears. */
+    mock_peek_len = 0u;
+    mock_rx_single_released = false;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+    assert(cb_rx_received_calls == 2);
+    assert(g_rx_in_progress == false);
+    assert(mock_atomic_depth == 0);
+
+    /* (c) MP-03: Nested RAIL IRQ re-entrancy (BCMATCH preempting wrapped RX EOF)
+     *     must not corrupt g_rx_scratch because BCMATCH uses a stack-local buffer. */
+    mock_rx_pkt_buf[0] = 10u; /* PHR */
+    for (uint8_t i = 1u; i < 11u; i++) {
+        mock_rx_pkt_buf[i] = 0xAAu;
+    }
+    mock_rx_pkt_len = 11u;
+    mock_rx_pkt_first_portion = 5u; /* Force wrapped RX FIFO -> RAIL_CopyRxPacket(g_rx_scratch) */
+    mock_rx_pkt_status = RAIL_RX_PACKET_READY_SUCCESS;
+    mock_rx_single_released = false;
+    cb_rx_received_calls = 0;
+    cb_header_prefix_calls = 0;
+    test_am_nested_bcmatch_fired = false;
+    mock_on_copy_rx_packet = test_am_inject_nested_bcmatch;
+
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+    mock_on_copy_rx_packet = NULL;
+    assert(test_am_nested_bcmatch_fired == true);
+    assert(cb_header_prefix_calls == 1);
+    assert(cb_header_prefix_last_len == 18u);
+    assert(cb_header_prefix_last[0] == 0x61u);
+    assert(cb_header_prefix_last[2] == 0xCCu);
+    assert(cb_rx_received_calls == 1);
+    assert(cb_rx_last_len == 10u);
+    for (size_t i = 0u; i < 10u; i++) {
+        assert(cb_rx_last_psdu[i] == 0xAAu);
+    }
+    assert(mock_atomic_depth == 0);
+    mock_peek_len = 0u;
+
+    /* (d) MP-08: Calibration retry backoff gates lock-free fast-path cal_due using
+     *     32-bit g_cal_retry_after_32 + g_cal_retry_backoff_active. */
+    g_rx_in_progress = false;
+    g_bcmatch_fired = false;
+    mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
+    mock_time_us = 200000u;
+    (void)rail_hal_now_us();
+    mock_calibrate_calls = 0;
+    mock_calibrate_ret = RAIL_STATUS_INVALID_STATE;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_CAL_NEEDED);
+    assert(rail_hal_poll_tx_complete_ex(true) == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_calibrate_calls == 1);
+    assert(g_cal_needed == true);
+    assert(g_cal_retry_backoff_active == true);
+    assert(g_cal_retry_after_32 == (uint32_t)g_cal_retry_after_us);
+
+    /* During the 1 s backoff, fast-path must short-circuit with 0 RAIL_GetRadioState calls. */
+    int rstate_before = mock_get_radio_state_calls;
+    mock_time_us += 500000u;
+    assert(rail_hal_poll_tx_complete_ex(true) == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_get_radio_state_calls == rstate_before);
+    assert(mock_calibrate_calls == 1);
+
+    /* Once backoff expires, calibration retries and clears backoff state on success. */
+    mock_calibrate_ret = RAIL_STATUS_NO_ERROR;
+    mock_time_us += 500000u;
+    assert(rail_hal_poll_tx_complete_ex(true) == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_calibrate_calls == 2);
+    assert(g_cal_needed == false);
+    assert(g_cal_retry_backoff_active == false);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_am_mp03_mp06_mp07_mp08_details_err_coalesced_rx_nested_bcmatch_and_cal_backoff\n");
+}
+
 int main(void)
 {
     test_a_init_configures_pa_and_tx_power();
@@ -3773,6 +3943,7 @@ int main(void)
     test_aj_rx_isr_drains_back_to_back_completed_packets_in_order();
     test_ak_r1_mp2_cal_due_64bit_bcmatch_29b_and_cached_ambient_rssi();
     test_al_r5_sample_energy_dbm_unmasked_irqs_and_early_preemption_bailout();
-    printf("ALL 38 C99 REGRESSION TESTS PASSED\n");
+    test_am_mp03_mp06_mp07_mp08_details_err_coalesced_rx_nested_bcmatch_and_cal_backoff();
+    printf("ALL 39 C99 REGRESSION TESTS PASSED\n");
     return 0;
 }

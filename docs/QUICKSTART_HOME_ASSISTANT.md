@@ -99,16 +99,17 @@ universal-silabs-flasher --device /dev/ttyACM0 flash \
 2. Wait ~2 seconds for the ZBT-2 to re-enumerate as **`303a:0009`** (ESP32-S3 ROM Download Mode), then flash:
    - **First-time install (merged factory image at `0x0`):**
      ```bash
-     esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
+     esptool.py --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
        write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
        0x0 zbt2_multipan_bridge_merged.bin
      ```
    - **In-place app upgrade for onboard `zigbee-ncp` (`-DZBT2_ZIGBEE_NCP=1`, preserves Zigbee NVS at `0x9000`):**
      > [!CAUTION]
-     > **NEVER erase or overwrite `0x9000` (NVS)** when upgrading an existing onboard `zigbee-ncp` installation — `0x9000..0x28FFF` stores your Zigbee network keys, frame counters, and device table. Flash only the factory app binary to **`0x30000`**:
+     > **NEVER erase or overwrite `0x9000` (NVS)** when upgrading an existing onboard `zigbee-ncp` installation — `0x9000..0x28FFF` stores your Zigbee network keys, frame counters, and device table. Flash only `ota_data_initial.bin` (`0x29000`) and the app binary (`0x30000`):
      ```bash
-     esptool.py --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
-       write_flash --flash_mode dio --flash_size 2MB --flash_freq 80m \
+     esptool.py --chip esp32s3 -b 460800 --before default_reset --after watchdog-reset \
+       write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
+       0x29000 build/ota_data_initial.bin \
        0x30000 zbt2_multipan_bridge.bin
      ```
 3. Unplug and replug the ZBT-2 (using a **1.5–2 m shielded USB 2.0 extension cable** plugged into a **USB 2.0 black port** on Raspberry Pi 5 to avoid USB 3.0 2.4 GHz EMI). Verify two USB CDC interfaces appear:

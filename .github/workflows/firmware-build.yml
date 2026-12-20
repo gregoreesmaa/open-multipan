@@ -104,7 +104,7 @@ jobs:
 
               /opt/venv/bin/python3 scripts/analyze_mg24_elf.py "${ELF}"
 
-              echo "Verified: ${GBL} exists, 0 __rust_alloc, 0 nvm3_, 0 soft-AES fixslice, 0 sl_se_aes_crypt_ecb, PA/Cal/FrameEnd/RADIOAES/EMU symbols & stack/RAM/Flash budgets present."
+              echo "Verified: ${GBL} exists, 0 __rust_alloc, 0 nvm3_, 0 sl_se_aes_crypt_ecb, PA/Cal/FrameEnd/RADIOAES/EMU symbols & stack/RAM/Flash budgets present."
             '
 
       - name: Upload open_multipan_zbt2.gbl artifact
@@ -161,6 +161,18 @@ jobs:
               idf.py set-target esp32s3 && idf.py build
               test -s build/zbt2_multipan_bridge.bin
               ls -lh build/zbt2_multipan_bridge.bin
+
+              # Onboard Zigbee 3.0 NCP overlay build (sdkconfig.ncp.defaults):
+              # Run automatically when prebuilt/libzigbee_ncp.a is present (e.g. once
+              # scripts/fetch_zigbee_ncp.sh is bumped past v0.1.1 after the next zigbee-host tag).
+              if [ -s prebuilt/libzigbee_ncp.a ]; then
+                idf.py -B build-ncp -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" set-target esp32s3
+                idf.py -B build-ncp -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" build
+                test -s build-ncp/zbt2_multipan_bridge.bin
+                ls -lh build-ncp/zbt2_multipan_bridge.bin
+              else
+                echo "Skipping onboard zigbee-ncp overlay build (prebuilt/libzigbee_ncp.a not present)"
+              fi
             '
 
       - name: Upload zbt2_multipan_bridge.bin artifact

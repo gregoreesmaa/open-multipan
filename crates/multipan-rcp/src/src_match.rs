@@ -138,6 +138,10 @@ impl PackedSlot {
     }
 }
 
+/// Default per-IID slot ceiling in MultiPAN mode (`128` out of `256` total slots),
+/// guaranteeing that neither Thread nor Zigbee can exhaust the sibling IID's FPB entries.
+pub const MAX_SRC_MATCH_PER_IID: usize = 128;
+
 /// Zero-allocation O(1) Robin Hood open-addressing hash table for IEEE 802.15.4 source matching.
 ///
 /// Uses compact 12-byte slots with 1-indexed probe distance packed into the top byte of `meta`,
@@ -151,17 +155,25 @@ pub struct SourceMatchTable<const CAP: usize = 256> {
     short_counts: [u16; 4],
     ext_counts: [u16; 4],
     total_len: usize,
+    max_per_iid: usize,
 }
 
 impl<const CAP: usize> SourceMatchTable<CAP> {
-    /// Creates an empty source-match table in static SRAM.
+    /// Creates an empty source-match table in static SRAM with per-IID limit equal to `CAP`.
     pub const fn new() -> Self {
+        Self::with_max_per_iid(CAP)
+    }
+
+    /// Creates an empty source-match table in static SRAM enforcing a per-IID slot ceiling
+    /// (clamped to `CAP`).
+    pub const fn with_max_per_iid(max_per_iid: usize) -> Self {
         Self {
             slots: [PackedSlot::EMPTY; CAP],
             counts: [0; 4],
             short_counts: [0; 4],
             ext_counts: [0; 4],
             total_len: 0,
+            max_per_iid: if max_per_iid > CAP { CAP } else { max_per_iid },
         }
     }
 
@@ -174,6 +186,21 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
     /// - `dst` must point to uninitialized or already-dropped memory.
     pub unsafe fn init_in_place(dst: *mut Self) {
         // SAFETY: Caller guarantees `dst` is valid for writes, properly aligned, and points to
+        // uninitialized or already-dropped memory.
+        unsafe {
+            Self::init_in_place_with_max_per_iid(dst, CAP);
+        }
+    }
+
+    /// Initializes an empty [`SourceMatchTable`] in place at `dst` with a per-IID slot ceiling
+    /// (clamped to `CAP`) without placing `[PackedSlot; CAP]` on the stack.
+    ///
+    /// # Safety
+    ///
+    /// - `dst` must be valid for writes and properly aligned for `SourceMatchTable<CAP>`.
+    /// - `dst` must point to uninitialized or already-dropped memory.
+    pub unsafe fn init_in_place_with_max_per_iid(dst: *mut Self, max_per_iid: usize) {
+        // SAFETY: Caller guarantees `dst` is valid for writes, properly aligned, and points to
         // uninitialized or already-dropped memory. Each field is initialized exactly once via
         // `addr_of_mut!` without materializing `[PackedSlot; CAP]` on the stack.
         unsafe {
@@ -185,6 +212,11 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
             core::ptr::addr_of_mut!((*dst).short_counts).write([0; 4]);
             core::ptr::addr_of_mut!((*dst).ext_counts).write([0; 4]);
             core::ptr::addr_of_mut!((*dst).total_len).write(0);
+            core::ptr::addr_of_mut!((*dst).max_per_iid).write(if max_per_iid > CAP {
+                CAP
+            } else {
+                max_per_iid
+            });
         }
     }
 
@@ -237,6 +269,12 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
         CAP
     }
 
+    /// Returns the maximum number of entries permitted for any single IID.
+    #[inline]
+    pub const fn max_per_iid(&self) -> usize {
+        self.max_per_iid
+    }
+
     /// Returns total occupied entries across all IIDs.
     #[inline]
     pub const fn len(&self) -> usize {
@@ -282,7 +320,7 @@ impl<const CAP: usize> SourceMatchTable<CAP> {
         if CAP == 0 {
             return Err(SrcMatchError::TableFull);
         }
-        if self.total_len == CAP {
+        if self.total_len == CAP || self.counts[iid as usize] >= self.max_per_iid {
             return if self.contains(iid, pan_id, addr) {
                 Ok(false)
             } else {
@@ -1027,5 +1065,45 @@ mod tests {
         for &(iid, pan_id, addr) in &live {
             assert!(tbl.contains(iid, pan_id, addr));
         }
+    }
+
+    #[test]
+    fn mp11_per_iid_ceiling_128_protects_sibling_iid() {
+        let mut tbl: SourceMatchTable<256> =
+            SourceMatchTable::with_max_per_iid(MAX_SRC_MATCH_PER_IID);
+        assert_eq!(tbl.max_per_iid(), 128);
+
+        // Thread fills its 128-entry quota.
+        for i in 0..128u16 {
+            assert_eq!(
+                tbl.insert(Iid::Thread, 0xB18F, MatchAddr::Short(i)),
+                Ok(true)
+            );
+        }
+        // Idempotent re-insert of existing Thread entry succeeds with Ok(false).
+        assert_eq!(
+            tbl.insert(Iid::Thread, 0xB18F, MatchAddr::Short(0)),
+            Ok(false)
+        );
+        // 129th distinct Thread entry is rejected with TableFull even though 128 global slots are free.
+        assert_eq!(
+            tbl.insert(Iid::Thread, 0xB18F, MatchAddr::Short(128)),
+            Err(SrcMatchError::TableFull)
+        );
+        assert_eq!(tbl.count_iid(Iid::Thread), 128);
+
+        // Sibling Zigbee IID still gets all 128 of its own slots.
+        for i in 0..128u16 {
+            assert_eq!(
+                tbl.insert(Iid::Zigbee, 0x1234, MatchAddr::Short(i)),
+                Ok(true)
+            );
+        }
+        assert_eq!(tbl.count_iid(Iid::Zigbee), 128);
+        assert_eq!(tbl.len(), 256);
+        assert_eq!(
+            tbl.insert(Iid::Zigbee, 0x1234, MatchAddr::Short(128)),
+            Err(SrcMatchError::TableFull)
+        );
     }
 }

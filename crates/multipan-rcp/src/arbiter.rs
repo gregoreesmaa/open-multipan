@@ -27,6 +27,12 @@ pub const WIDENED_CSMA_PARAMS: CsmaParams = CsmaParams {
 /// Zigbee has pending traffic before yielding a slot to Zigbee.
 pub const DEFAULT_MAX_CONSECUTIVE_THREAD_TX: u8 = 2;
 
+/// Bounded consecutive distinct CSL deferral escape cap: if a ready frame is locally
+/// deferred across this many distinct consecutive CSL windows without any deferred-eligible
+/// TX succeeding, the arbiter escapes deferral once outside an active CSL window so
+/// `DeferredLocal` can never livelock (e.g., when frame airtime exceeds `period_us - window_us`).
+pub const DEFAULT_MAX_CONSECUTIVE_CSL_DEFERRALS: u8 = 4;
+
 /// Default IEEE 802.15.4 `macMaxCSMABackoffs` retry limit.
 pub const DEFAULT_MAX_CSMA_RETRIES: u8 = 4;
 
@@ -331,7 +337,11 @@ impl PeriodicCslSchedule {
     /// overlapping `[start_us, end_us)`, or `None` if no periodic window overlaps.
     #[inline]
     pub const fn overlap_end(&self, start_us: u64, end_us: u64) -> Option<u64> {
-        if self.period_us == 0 || self.window_us == 0 || end_us <= start_us {
+        if self.period_us == 0
+            || self.window_us == 0
+            || (self.period_us as u64) <= self.window_us
+            || end_us <= start_us
+        {
             return None;
         }
         let t = end_us - 1;
@@ -560,6 +570,65 @@ impl<const N: usize> BoundedTxQueue<N> {
         Some(item)
     }
 
+    /// Returns `true` if any entry in the queue is ready at `now_us` with `lead_us`.
+    #[inline]
+    fn has_ready(&self, now_us: u64, lead_us: u64) -> bool {
+        for i in 0..self.len {
+            let idx = Self::wrap(self.head + i);
+            if self.slots[idx].is_ready_at_with_lead(now_us, lead_us) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Scans the queue from front to back, removes and returns the first element matching
+    /// `pred`, preserving the relative FIFO/EDF order of all remaining elements.
+    fn pop_first_matching<F>(&mut self, mut pred: F) -> Option<TxRequest>
+    where
+        F: FnMut(&TxRequest) -> bool,
+    {
+        for i in 0..self.len {
+            let idx = Self::wrap(self.head + i);
+            if pred(&self.slots[idx]) {
+                let item = self.slots[idx];
+                if i == 0 {
+                    self.head = Self::wrap(self.head + 1);
+                } else {
+                    for j in i..(self.len - 1) {
+                        let dst = Self::wrap(self.head + j);
+                        let src = Self::wrap(self.head + j + 1);
+                        self.slots[dst] = self.slots[src];
+                    }
+                }
+                self.len -= 1;
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    /// Scans the queue for the earliest future `ready_time_us() > now_us` among entries
+    /// matching `pred`.
+    fn earliest_future_ready_matching<F>(&self, now_us: u64, mut pred: F) -> Option<u64>
+    where
+        F: FnMut(&TxRequest) -> bool,
+    {
+        let mut earliest: Option<u64> = None;
+        for i in 0..self.len {
+            let idx = Self::wrap(self.head + i);
+            let r = &self.slots[idx];
+            if pred(r) {
+                if let Some(ts) = r.ready_time_us() {
+                    if now_us < ts && earliest.is_none_or(|e| ts < e) {
+                        earliest = Some(ts);
+                    }
+                }
+            }
+        }
+        earliest
+    }
+
     #[inline]
     fn clear(&mut self) {
         self.head = 0;
@@ -772,6 +841,8 @@ pub struct TxArbiter<const QCAP: usize = DEFAULT_QUEUE_CAP> {
     active_ack_until_us: u64,
     max_consecutive_thread_tx: u8,
     consecutive_thread_tx: u8,
+    consecutive_csl_deferrals: u8,
+    last_csl_defer_until_us: u64,
     backoff_until_us: u64,
     rng_state: u32,
     csma_guard_us: u64,
@@ -799,6 +870,8 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             active_ack_until_us: 0,
             max_consecutive_thread_tx,
             consecutive_thread_tx: 0,
+            consecutive_csl_deferrals: 0,
+            last_csl_defer_until_us: 0,
             backoff_until_us: 0,
             rng_state: DEFAULT_RNG_SEED,
             csma_guard_us: 0,
@@ -855,6 +928,8 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             core::ptr::addr_of_mut!((*dst).max_consecutive_thread_tx)
                 .write(max_consecutive_thread_tx);
             core::ptr::addr_of_mut!((*dst).consecutive_thread_tx).write(0);
+            core::ptr::addr_of_mut!((*dst).consecutive_csl_deferrals).write(0);
+            core::ptr::addr_of_mut!((*dst).last_csl_defer_until_us).write(0);
             core::ptr::addr_of_mut!((*dst).backoff_until_us).write(0);
             core::ptr::addr_of_mut!((*dst).rng_state).write(DEFAULT_RNG_SEED);
             core::ptr::addr_of_mut!((*dst).csma_guard_us).write(0);
@@ -1351,14 +1426,16 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     #[inline]
     pub fn clear_csl_windows(&mut self) {
         self.csl_window_count = 0;
+        self.consecutive_csl_deferrals = 0;
+        self.last_csl_defer_until_us = 0;
     }
 
     /// Configures a periodic Thread CSL RX sample schedule for O(1) overlap checks in
     /// [`poll_next`](Self::poll_next) and [`has_csl_window_overlapping`](Self::has_csl_window_overlapping).
-    /// Passing `period_us == 0` or `window_us == 0` clears the periodic schedule.
+    /// Passing `period_us == 0`, `window_us == 0`, or `period_us <= window_us` clears the periodic schedule.
     #[inline]
     pub fn set_periodic_csl(&mut self, period_us: u32, phase_ref_us: u64, window_us: u64) {
-        if period_us == 0 || window_us == 0 {
+        if period_us == 0 || window_us == 0 || u64::from(period_us) <= window_us {
             self.periodic_csl = None;
         } else {
             self.periodic_csl = Some(PeriodicCslSchedule {
@@ -1367,12 +1444,16 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 window_us,
             });
         }
+        self.consecutive_csl_deferrals = 0;
+        self.last_csl_defer_until_us = 0;
     }
 
     /// Clears any configured periodic Thread CSL RX sample schedule.
     #[inline]
     pub fn clear_periodic_csl(&mut self) {
         self.periodic_csl = None;
+        self.consecutive_csl_deferrals = 0;
+        self.last_csl_defer_until_us = 0;
     }
 
     /// Returns the currently configured periodic Thread CSL RX schedule, if any.
@@ -1451,11 +1532,9 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             Iid::Zigbee => (&mut self.zigbee_high, &mut self.zigbee_normal),
             _ => return ArbiterDecision::Idle,
         };
-        if high_q
-            .peek()
-            .is_some_and(|r| r.channel == target_channel && r.is_ready_at_with_lead(now_us, lead))
-        {
-            let req = high_q.pop_front().unwrap();
+        if let Some(req) = high_q.pop_first_matching(|r| {
+            r.channel == target_channel && r.is_ready_at_with_lead(now_us, lead)
+        }) {
             match iid {
                 Iid::Thread => {
                     if zb_any_pending {
@@ -1471,11 +1550,9 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             }
             return ArbiterDecision::Transmit(req);
         }
-        if norm_q
-            .peek()
-            .is_some_and(|r| r.channel == target_channel && r.is_ready_at_with_lead(now_us, lead))
-        {
-            let req = norm_q.pop_front().unwrap();
+        if let Some(req) = norm_q.pop_first_matching(|r| {
+            r.channel == target_channel && r.is_ready_at_with_lead(now_us, lead)
+        }) {
             match iid {
                 Iid::Thread => {
                     if zb_any_pending {
@@ -1491,16 +1568,10 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             }
             return ArbiterDecision::Transmit(req);
         }
-        let high_wait = high_q
-            .peek()
-            .filter(|r| r.channel == target_channel)
-            .and_then(|r| r.ready_time_us())
-            .filter(|&ts| now_us < ts);
-        let norm_wait = norm_q
-            .peek()
-            .filter(|r| r.channel == target_channel)
-            .and_then(|r| r.ready_time_us())
-            .filter(|&ts| now_us < ts);
+        let high_wait =
+            high_q.earliest_future_ready_matching(now_us, |r| r.channel == target_channel);
+        let norm_wait =
+            norm_q.earliest_future_ready_matching(now_us, |r| r.channel == target_channel);
         match (high_wait, norm_wait) {
             (Some(a), Some(b)) => ArbiterDecision::ScheduledWait {
                 iid,
@@ -1813,10 +1884,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             };
         }
 
-        let th_high_ready = self
-            .thread_high
-            .peek()
-            .is_some_and(|r| r.is_ready_at_with_lead(now_us, lead));
+        let th_high_ready = self.thread_high.has_ready(now_us, lead);
         let th_norm_ready = self
             .thread_normal
             .peek()
@@ -1833,16 +1901,22 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         let zb_any_pending = (self.zigbee_high.len | self.zigbee_normal.len) != 0;
 
         let th_high_sched: Option<u64> = (0..self.thread_high.len)
-            .find_map(|i| {
+            .filter_map(|i| {
                 let idx = BoundedTxQueue::<QCAP>::wrap(self.thread_high.head + i);
                 self.thread_high.slots[idx].tx_time_us()
             })
+            .min()
             .map(|ts| ts.saturating_sub(lead));
 
         let yield_to_zigbee =
             zb_any_ready && self.consecutive_thread_tx >= self.max_consecutive_thread_tx;
         let starvation_ceiling = self.max_consecutive_thread_tx.saturating_mul(2).max(1);
         let starvation_escape = zb_any_ready && self.consecutive_thread_tx >= starvation_ceiling;
+        let csl_deferral_escape = (self.consecutive_csl_deferrals
+            >= DEFAULT_MAX_CONSECUTIVE_CSL_DEFERRALS
+            && !self.has_csl_window_overlapping(now_us, now_us.saturating_add(1)))
+            || self.consecutive_csl_deferrals
+                >= DEFAULT_MAX_CONSECUTIVE_CSL_DEFERRALS.saturating_mul(2);
 
         // 3. Anti-starvation yield to Zigbee (preferring `zigbee_high` over `zigbee_normal`,
         //    only when Zigbee is ready now, does not violate a CSL window, and fits before any
@@ -1869,14 +1943,18 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 } else {
                     0
                 };
-                let csl_end = self.csl_overlap_end_with_guard(
-                    now_us,
-                    zb_head.len as usize,
-                    zb_head.ack_requested(),
-                    zb_head.is_2015_frame(),
-                    zb_guard,
-                );
-                if !starvation_escape {
+                let csl_end = if csl_deferral_escape {
+                    None
+                } else {
+                    self.csl_overlap_end_with_guard(
+                        now_us,
+                        zb_head.len as usize,
+                        zb_head.ack_requested(),
+                        zb_head.is_2015_frame(),
+                        zb_guard,
+                    )
+                };
+                if !starvation_escape && !csl_deferral_escape {
                     zb_high_csl_overlap_cached = Some(csl_end);
                 }
                 if csl_end.is_none()
@@ -1884,6 +1962,8 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 {
                     let req = self.zigbee_high.pop_front().unwrap();
                     self.consecutive_thread_tx = 0;
+                    self.consecutive_csl_deferrals = 0;
+                    self.last_csl_defer_until_us = 0;
                     return ArbiterDecision::Transmit(req);
                 }
             }
@@ -1894,14 +1974,18 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 } else {
                     0
                 };
-                let csl_end = self.csl_overlap_end_with_guard(
-                    now_us,
-                    zb_head.len as usize,
-                    zb_head.ack_requested(),
-                    zb_head.is_2015_frame(),
-                    zb_guard,
-                );
-                if !starvation_escape {
+                let csl_end = if csl_deferral_escape {
+                    None
+                } else {
+                    self.csl_overlap_end_with_guard(
+                        now_us,
+                        zb_head.len as usize,
+                        zb_head.ack_requested(),
+                        zb_head.is_2015_frame(),
+                        zb_guard,
+                    )
+                };
+                if !starvation_escape && !csl_deferral_escape {
                     zb_norm_csl_overlap_cached = Some(csl_end);
                 }
                 if csl_end.is_none()
@@ -1909,14 +1993,20 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 {
                     let req = self.zigbee_normal.pop_front().unwrap();
                     self.consecutive_thread_tx = 0;
+                    self.consecutive_csl_deferrals = 0;
+                    self.last_csl_defer_until_us = 0;
                     return ArbiterDecision::Transmit(req);
                 }
             }
         }
 
-        // 4. Thread high-priority / CSL frames ready now.
+        // 4. Thread high-priority / CSL frames ready now (scan past any backed-off head retry
+        //    so a scheduled CSL frame behind it is never HOL-blocked).
         if th_high_ready {
-            let req = self.thread_high.pop_front().unwrap();
+            let req = self
+                .thread_high
+                .pop_first_matching(|r| r.is_ready_at_with_lead(now_us, lead))
+                .unwrap();
             if zb_any_pending {
                 self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
             } else {
@@ -1931,15 +2021,19 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         let mut zb_deferred_retry_after: Option<u64> = None;
         if zb_high_ready {
             let zb_head = self.zigbee_high.peek().unwrap();
-            let csl_end = match zb_high_csl_overlap_cached {
-                Some(cached) => cached,
-                None => self.csl_overlap_end(
-                    now_us,
-                    zb_head.len as usize,
-                    zb_head.ack_requested(),
-                    zb_head.is_2015_frame(),
-                    zb_head.csma_ca_enabled,
-                ),
+            let csl_end = if csl_deferral_escape {
+                None
+            } else {
+                match zb_high_csl_overlap_cached {
+                    Some(cached) => cached,
+                    None => self.csl_overlap_end(
+                        now_us,
+                        zb_head.len as usize,
+                        zb_head.ack_requested(),
+                        zb_head.is_2015_frame(),
+                        zb_head.csma_ca_enabled,
+                    ),
+                }
             };
             let zb_guard = if zb_head.csma_ca_enabled {
                 self.effective_csma_guard_us()
@@ -1951,6 +2045,8 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             } else if Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard) {
                 let req = self.zigbee_high.pop_front().unwrap();
                 self.consecutive_thread_tx = 0;
+                self.consecutive_csl_deferrals = 0;
+                self.last_csl_defer_until_us = 0;
                 return ArbiterDecision::Transmit(req);
             }
         }
@@ -1960,13 +2056,17 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         let mut th_norm_deferred_retry_after: Option<u64> = None;
         if th_norm_ready {
             let th_norm_head = self.thread_normal.peek().unwrap();
-            let csl_end = self.csl_overlap_end(
-                now_us,
-                th_norm_head.len as usize,
-                th_norm_head.ack_requested(),
-                th_norm_head.is_2015_frame(),
-                th_norm_head.csma_ca_enabled,
-            );
+            let csl_end = if csl_deferral_escape {
+                None
+            } else {
+                self.csl_overlap_end(
+                    now_us,
+                    th_norm_head.len as usize,
+                    th_norm_head.ack_requested(),
+                    th_norm_head.is_2015_frame(),
+                    th_norm_head.csma_ca_enabled,
+                )
+            };
             if let Some(end_us) = csl_end {
                 th_norm_deferred_retry_after = Some(end_us);
             } else if Self::fits_before_sched(
@@ -1985,6 +2085,8 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 } else {
                     self.consecutive_thread_tx = 0;
                 }
+                self.consecutive_csl_deferrals = 0;
+                self.last_csl_defer_until_us = 0;
                 return ArbiterDecision::Transmit(req);
             }
         }
@@ -1993,15 +2095,19 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         //    scheduled Thread High deadlines).
         if zb_norm_ready {
             let zb_head = self.zigbee_normal.peek().unwrap();
-            let csl_end = match zb_norm_csl_overlap_cached {
-                Some(cached) => cached,
-                None => self.csl_overlap_end(
-                    now_us,
-                    zb_head.len as usize,
-                    zb_head.ack_requested(),
-                    zb_head.is_2015_frame(),
-                    zb_head.csma_ca_enabled,
-                ),
+            let csl_end = if csl_deferral_escape {
+                None
+            } else {
+                match zb_norm_csl_overlap_cached {
+                    Some(cached) => cached,
+                    None => self.csl_overlap_end(
+                        now_us,
+                        zb_head.len as usize,
+                        zb_head.ack_requested(),
+                        zb_head.is_2015_frame(),
+                        zb_head.csma_ca_enabled,
+                    ),
+                }
             };
             let zb_guard = if zb_head.csma_ca_enabled {
                 self.effective_csma_guard_us()
@@ -2016,6 +2122,8 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             } else if Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard) {
                 let req = self.zigbee_normal.pop_front().unwrap();
                 self.consecutive_thread_tx = 0;
+                self.consecutive_csl_deferrals = 0;
+                self.last_csl_defer_until_us = 0;
                 return ArbiterDecision::Transmit(req);
             }
         }
@@ -2023,19 +2131,30 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         // 8. Fallback when no queue could transmit now: pick earliest upcoming ScheduledWait
         //    across all 4 queues (scheduled TX or CSMA-CA backoff), preferring it over
         //    DeferredLocal if it occurs sooner.
+        let th_high_earliest = self
+            .thread_high
+            .earliest_future_ready_matching(now_us, |_| true)
+            .map(|ts| (Iid::Thread, ts));
         let earliest_sched = [
-            self.thread_high.peek(),
-            self.thread_normal.peek(),
-            self.zigbee_high.peek(),
-            self.zigbee_normal.peek(),
+            th_high_earliest,
+            self.thread_normal.peek().and_then(|r| {
+                r.ready_time_us()
+                    .filter(|&ts| now_us < ts)
+                    .map(|ts| (r.iid, ts))
+            }),
+            self.zigbee_high.peek().and_then(|r| {
+                r.ready_time_us()
+                    .filter(|&ts| now_us < ts)
+                    .map(|ts| (r.iid, ts))
+            }),
+            self.zigbee_normal.peek().and_then(|r| {
+                r.ready_time_us()
+                    .filter(|&ts| now_us < ts)
+                    .map(|ts| (r.iid, ts))
+            }),
         ]
         .into_iter()
         .flatten()
-        .filter_map(|r| {
-            r.ready_time_us()
-                .filter(|&ts| now_us < ts)
-                .map(|ts| (r.iid, ts))
-        })
         .min_by_key(|&(_, ts)| ts);
 
         let earliest_deferred = match (th_norm_deferred_retry_after, zb_deferred_retry_after) {
@@ -2059,6 +2178,10 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                         tx_time_us: ts,
                     };
                 }
+            }
+            if retry_after_us != self.last_csl_defer_until_us {
+                self.last_csl_defer_until_us = retry_after_us;
+                self.consecutive_csl_deferrals = self.consecutive_csl_deferrals.saturating_add(1);
             }
             return ArbiterDecision::DeferredLocal {
                 iid: def_iid,
@@ -2111,13 +2234,20 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         if self.csl_window_count == 0 && self.periodic_csl.is_none() {
             return None;
         }
+        let airtime = Self::airtime_us_for_frame(frame_len, ack_requested, is_2015);
+        let effective_guard = if let Some(p) = self.periodic_csl {
+            let gap = u64::from(p.period_us).saturating_sub(p.window_us);
+            if gap < airtime.saturating_add(guard_us) {
+                0
+            } else {
+                guard_us
+            }
+        } else {
+            guard_us
+        };
         let tx_end = now_us
-            .saturating_add(Self::airtime_us_for_frame(
-                frame_len,
-                ack_requested,
-                is_2015,
-            ))
-            .saturating_add(guard_us);
+            .saturating_add(airtime)
+            .saturating_add(effective_guard);
         let mut latest_end: Option<u64> = self
             .periodic_csl
             .and_then(|p| p.overlap_end(now_us, tx_end));
@@ -3272,5 +3402,190 @@ mod tests {
         arb.clear_iid(Iid::Thread);
         assert!(arb.periodic_csl().is_none());
         assert!(!arb.has_csl_window_overlapping(169_500, 170_500));
+    }
+
+    #[test]
+    fn mp04_csl_guard_fallback_and_bounded_deferral_escape_prevent_livelock() {
+        // 1. Guard fallback: period = 6_400 us, window = 2_000 us -> gap = 4_400 us.
+        //    20-byte AckReq=0 frame has airtime 832 us; with csma_guard_us = 4_000 us,
+        //    airtime + guard = 4_832 us > gap (4_400 us), so csl_overlap_end_with_guard
+        //    MUST fall back guard to 0 so the frame transmits in the gap!
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        arb.set_csma_guard_us(4_000);
+        arb.set_periodic_csl(6_400, 10_000, 2_000);
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &[0x41; 20], None, 1)
+            .unwrap();
+        // Right after window [10_000, 12_000) ends, gap is [12_000, 16_400).
+        // With guard fallback to 0, tx_end = 12_832 <= 16_400 -> transmits immediately!
+        assert!(matches!(
+            arb.poll_next(12_000),
+            ArbiterDecision::Transmit(req) if req.iid == Iid::Zigbee && req.tid == 1
+        ));
+
+        // 2. Degenerate period <= window is cleared / never overlaps.
+        arb.set_periodic_csl(2_000, 10_000, 2_000);
+        assert!(arb.periodic_csl().is_none());
+        let deg = PeriodicCslSchedule {
+            period_us: 1_600,
+            phase_ref_us: 10_000,
+            window_us: 2_000,
+        };
+        assert_eq!(deg.overlap_end(10_000, 11_000), None);
+
+        // 3. Bounded consecutive deferral escape: 127-byte AckReq=1 2015 frame has airtime
+        //    192 + 127*32 + 1792 = 6_048 us > gap (4_400 us for period=6_400, window=2_000).
+        //    Must defer for DEFAULT_MAX_CONSECUTIVE_CSL_DEFERRALS distinct windows and then
+        //    escape outside a CSL window rather than livelocking forever!
+        let mut arb2: TxArbiter<4> = TxArbiter::new();
+        arb2.set_periodic_csl(6_400, 10_000, 2_000);
+        let mut big = [0u8; 127];
+        big[0] = 0x61; // Data, AckReq=1
+        big[1] = 0x20; // IEEE 2015
+        arb2.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &big, None, 2)
+            .unwrap();
+
+        let mut now = 12_000u64;
+        let mut deferrals = 0u8;
+        let mut transmitted = false;
+        for _ in 0..16 {
+            match arb2.poll_next(now) {
+                ArbiterDecision::DeferredLocal { retry_after_us, .. } => {
+                    deferrals += 1;
+                    now = retry_after_us;
+                }
+                ArbiterDecision::Transmit(req) => {
+                    assert_eq!(req.tid, 2);
+                    transmitted = true;
+                    break;
+                }
+                other => panic!("unexpected decision {other:?}"),
+            }
+        }
+        assert!(transmitted, "must escape DeferredLocal livelock");
+        assert_eq!(deferrals, DEFAULT_MAX_CONSECUTIVE_CSL_DEFERRALS);
+    }
+
+    #[test]
+    fn mp09_poll_next_for_iid_scans_past_home_channel_head_preserving_order() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        // Enqueue 2 home-channel (channel=0) Zigbee frames followed by an off-channel (channel=20)
+        // frame, then another home-channel frame.
+        arb.enqueue_raw_with_meta_retries_and_channel(
+            Iid::Zigbee,
+            TxPriority::Normal,
+            &[0x41; 12],
+            None,
+            1,
+            true,
+            4,
+            0,
+            false,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        arb.enqueue_raw_with_meta_retries_and_channel(
+            Iid::Zigbee,
+            TxPriority::Normal,
+            &[0x41; 12],
+            None,
+            2,
+            true,
+            4,
+            0,
+            false,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        arb.enqueue_raw_with_meta_retries_and_channel(
+            Iid::Zigbee,
+            TxPriority::Normal,
+            &[0x41; 12],
+            None,
+            3,
+            true,
+            4,
+            0,
+            false,
+            0,
+            0,
+            20,
+        )
+        .unwrap();
+        arb.enqueue_raw_with_meta_retries_and_channel(
+            Iid::Zigbee,
+            TxPriority::Normal,
+            &[0x41; 12],
+            None,
+            4,
+            true,
+            4,
+            0,
+            false,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+
+        // Polling for off-channel 20 must pop tid=3 without being HOL-blocked by tid=1/2!
+        match arb.poll_next_for_iid(Iid::Zigbee, 20, 10_000) {
+            ArbiterDecision::Transmit(req) => {
+                assert_eq!(req.tid, 3);
+                assert_eq!(req.channel, 20);
+            }
+            other => panic!("expected Transmit(tid=3), got {other:?}"),
+        }
+        // Remaining home-channel frames must drain in exact FIFO order: 1, 2, 4.
+        for expected_tid in [1u8, 2, 4] {
+            match arb.poll_next(10_000) {
+                ArbiterDecision::Transmit(req) => assert_eq!(req.tid, expected_tid),
+                other => panic!("expected tid={expected_tid}, got {other:?}"),
+            }
+        }
+        assert_eq!(arb.poll_next(10_000), ArbiterDecision::Idle);
+    }
+
+    #[test]
+    fn mp12_backed_off_thread_high_retry_does_not_hol_block_ready_csl_frame() {
+        let mut arb: TxArbiter<2> = TxArbiter::new();
+        // Fill thread_normal completely (cap=2) so CCA retry cannot demote to thread_normal.
+        arb.enqueue_raw(Iid::Thread, TxPriority::Normal, &[0x41; 10], None, 10)
+            .unwrap();
+        arb.enqueue_raw(Iid::Thread, TxPriority::Normal, &[0x41; 10], None, 11)
+            .unwrap();
+
+        // Enqueue an immediate Thread High frame (tid=1) and a scheduled CSL frame (tid=2) at t=10_100.
+        arb.enqueue_raw(Iid::Thread, TxPriority::High, &[0x41; 10], None, 1)
+            .unwrap();
+        arb.enqueue_raw(Iid::Thread, TxPriority::High, &[0x41; 10], Some(10_100), 2)
+            .unwrap();
+
+        // Pop tid=1 at t=10_000 and report CCA failure -> stays at front of thread_high with backoff > 10_100.
+        let req1 = match arb.poll_next(10_000) {
+            ArbiterDecision::Transmit(r) => r,
+            other => panic!("expected tid=1, got {other:?}"),
+        };
+        assert_eq!(req1.tid, 1);
+        assert!(matches!(
+            arb.on_cca_failure_at(req1, 10_000),
+            CcaFailureOutcome::RetryQueued { retries: 1 }
+        ));
+        let backoff_until = arb.backoff_until_us();
+        assert!(backoff_until >= 10_320);
+
+        // At t=10_100 (before tid=1's backoff expires), scheduled CSL tid=2 IS ready and MUST transmit!
+        match arb.poll_next(10_100) {
+            ArbiterDecision::Transmit(req) => {
+                assert_eq!(
+                    req.tid, 2,
+                    "ready scheduled CSL frame must bypass backed-off retry"
+                );
+            }
+            other => panic!("expected Transmit(tid=2), got {other:?}"),
+        }
     }
 }

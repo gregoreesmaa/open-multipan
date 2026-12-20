@@ -56,6 +56,10 @@ cmd_mode_event_t cmd_mode_parser_feed(cmd_mode_parser_t *parser, uint8_t ch)
         case (uint8_t)'i':
             return CMD_MODE_EVENT_INFO;
 
+        case (uint8_t)'S':
+        case (uint8_t)'s':
+            return CMD_MODE_EVENT_STATS;
+
         case (uint8_t)'B':
         case (uint8_t)'b':
         case (uint8_t)'R':
@@ -74,5 +78,7 @@ cmd_mode_event_t cmd_mode_parser_feed(cmd_mode_parser_t *parser, uint8_t ch)
 
 bool cmd_mode_event_exits(cmd_mode_event_t ev)
 {
-    return (ev != CMD_MODE_EVENT_NONE) && (ev != CMD_MODE_EVENT_INFO);
+    return (ev != CMD_MODE_EVENT_NONE) &&
+           (ev != CMD_MODE_EVENT_INFO) &&
+           (ev != CMD_MODE_EVENT_STATS);
 }

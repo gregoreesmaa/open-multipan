@@ -23,6 +23,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "hal/aes_hal.h"
@@ -66,11 +67,11 @@ static RingbufHandle_t s_ncp_spinel_rx_ringbuf = NULL;
 static _Atomic TaskHandle_t s_ncp_task_handle = NULL;
 static _Atomic bool s_host_disconnect_pending = false;
 static _Atomic bool s_mg24_in_boot = false;
+static _Atomic bool s_ncp_ready = false;
 
 extern void ncp_bridge_notify_usb_tx(void);
 extern void ncp_bridge_notify_uart_tx(void);
 extern void ncp_bridge_maybe_resume_usb_rx(void);
-extern void zigbee_ncp_set_znp_tx_batching(ZigbeeNcpHandle *handle, bool enabled);
 
 static zigbee_ncp_usb_tx_fn s_usb_tx_fn = NULL;
 static zigbee_ncp_uart_tx_fn s_uart_tx_fn = NULL;
@@ -261,7 +262,12 @@ void esp32s3_hw_aes128_ccm_star_crypt(const uint8_t key[16],
                                       bool encrypt,
                                       uint8_t *mic_out)
 {
-    if ((mic_len > 16U) || ((mic_len > 0U) && (mic_out == NULL))) {
+    if ((key == NULL) || (nonce == NULL) ||
+        ((aad_len > 0U) && (aad == NULL)) ||
+        ((buf_len > 0U) && (buf == NULL)) ||
+        (buf_len > 0xFFFFU) ||
+        (mic_len > 16U) || ((mic_len & 1U) != 0U) ||
+        ((mic_len > 0U) && (mic_out == NULL))) {
         return;
     }
     if ((mic_len == 0U) && (buf_len == 0U)) {
@@ -400,24 +406,7 @@ static int32_t ncp_nv_read(void *ctx,
         return -1;
     }
     if (err == ESP_ERR_NVS_INVALID_LENGTH) {
-        if ((out_buf == NULL) || (out_cap == 0U)) {
-            return -2;
-        }
-        size_t full_len = 0U;
-        if ((nvs_get_blob(nvs, key, NULL, &full_len) == ESP_OK) &&
-            (full_len <= sizeof(s_ncp_scratch))) {
-            size_t rlen = sizeof(s_ncp_scratch);
-            esp_err_t read_err = nvs_get_blob(nvs, key, s_ncp_scratch, &rlen);
-            if (read_err == ESP_OK) {
-                size_t copy_len = (rlen < out_cap) ? rlen : out_cap;
-                memcpy(out_buf, s_ncp_scratch, copy_len);
-                if (rlen > 0U) {
-                    size_t zero_len = (rlen < sizeof(s_ncp_scratch)) ? rlen : sizeof(s_ncp_scratch);
-                    secure_zero(s_ncp_scratch, zero_len);
-                }
-                return (int32_t)copy_len;
-            }
-        }
+        ESP_LOGW(TAG, "NVS read %s buffer too small (cap=%u)", key, (unsigned)out_cap);
         return -2;
     }
     ESP_LOGW(TAG, "NVS read %s failed: %s", key, esp_err_to_name(err));
@@ -637,11 +626,11 @@ static void zigbee_ncp_task(void *arg)
     );
     secure_zero(tclk_seed, sizeof(tclk_seed));
     if (handle == NULL) {
-        ESP_LOGE(TAG, "zigbee_ncp_create() returned NULL; parking zigbee_ncp task");
+        ESP_LOGE(TAG, "zigbee_ncp_create() returned NULL; restarting for OTA rollback/recovery");
         atomic_store_explicit(&s_ncp_task_handle, NULL, memory_order_release);
-        for (;;) {
-            vTaskSuspend(NULL);
-        }
+        atomic_store_explicit(&s_ncp_ready, false, memory_order_release);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        esp_restart();
     }
     atomic_store_explicit(&s_ncp_task_handle, xTaskGetCurrentTaskHandle(), memory_order_release);
 
@@ -653,6 +642,7 @@ static void zigbee_ncp_task(void *arg)
     if (wdt_err != ESP_OK) {
         ESP_LOGW(TAG, "esp_task_wdt_add() failed: %s", esp_err_to_name(wdt_err));
     }
+    atomic_store_explicit(&s_ncp_ready, true, memory_order_release);
 
     ESP_LOGI(TAG, "Onboard Zigbee 3.0 ZNP NCP started (IEEE=0x%016" PRIx64 ", core=%d, stack_hwm=%u B)",
              coordinator_ieee,
@@ -943,4 +933,9 @@ void zigbee_ncp_notify_host_disconnect(void)
 void zigbee_ncp_set_mg24_bootloader(bool in_boot)
 {
     atomic_store_explicit(&s_mg24_in_boot, in_boot, memory_order_release);
+}
+
+bool zigbee_ncp_is_ready(void)
+{
+    return atomic_load_explicit(&s_ncp_ready, memory_order_acquire);
 }

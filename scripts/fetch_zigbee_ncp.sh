@@ -5,6 +5,8 @@
 set -euo pipefail
 
 ZIGBEE_HOST_REPO="https://github.com/gregoreesmaa/zigbee-host"
+# NOTE: Bump ZIGBEE_HOST_VERSION (and ZIGBEE_NCP_SHA256) past v0.1.1 once the next
+# zigbee-host release (including zigbee_ncp_set_znp_tx_batching & HW AES-CCM*) is tagged.
 ZIGBEE_HOST_VERSION="v0.1.1"
 ZIGBEE_NCP_ARCHIVE="zigbee-ncp-esp32s3-${ZIGBEE_HOST_VERSION}.tar.gz"
 ZIGBEE_NCP_URL="${ZIGBEE_HOST_REPO}/releases/download/${ZIGBEE_HOST_VERSION}/${ZIGBEE_NCP_ARCHIVE}"

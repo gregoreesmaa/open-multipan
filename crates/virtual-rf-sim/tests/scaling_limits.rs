@@ -702,22 +702,23 @@ fn test_hard_firmware_source_match_table_256_limit() {
     h.rcp.src_match_mut().clear_iid(Iid::Zigbee);
 
     assert_eq!(h.rcp.src_match().capacity(), 256);
+    assert_eq!(h.rcp.src_match().max_per_iid(), 128);
 
-    // Fill all 256 slots (e.g., 256 Thread direct SEDs; Zigbee uses 0 due to MAX_END_DEVICE_CHILDREN=0).
-    for i in 0u64..256 {
+    // Fill Thread's 128-slot per-IID quota (MP-11 protects the sibling IID from exhaustion).
+    for i in 0u64..128 {
         let ext = 0xAA00_0000_0000_0001 + i;
         assert!(
             h.rcp
                 .src_match_mut()
                 .insert(Iid::Thread, THREAD_PAN_ID, MatchAddr::Ext(ext))
                 .is_ok(),
-            "slot {i} must fit in SourceMatchTable<256>"
+            "Thread slot {i} must fit in per-IID quota of 128"
         );
     }
-    assert_eq!(h.rcp.src_match().len(), 256);
+    assert_eq!(h.rcp.src_match().count_iid(Iid::Thread), 128);
     assert_eq!(h.rcp.src_match().count_iid(Iid::Zigbee), 0);
 
-    // The 257th direct sleepy child MUST fail with TableFull.
+    // The 129th Thread entry MUST fail with TableFull even though 128 Zigbee slots remain free.
     let err = h
         .rcp
         .src_match_mut()
@@ -725,6 +726,32 @@ fn test_hard_firmware_source_match_table_256_limit() {
             Iid::Thread,
             THREAD_PAN_ID,
             MatchAddr::Ext(0xAA00_0000_0000_FFFF),
+        )
+        .unwrap_err();
+    assert_eq!(err, SrcMatchError::TableFull);
+
+    // Sibling Zigbee IID still gets all 128 of its own slots, filling the 256-slot table.
+    for i in 0u64..128 {
+        let ext = 0xBB00_0000_0000_0001 + i;
+        assert!(
+            h.rcp
+                .src_match_mut()
+                .insert(Iid::Zigbee, ZIGBEE_PAN_ID, MatchAddr::Ext(ext))
+                .is_ok(),
+            "Zigbee slot {i} must fit in per-IID quota of 128"
+        );
+    }
+    assert_eq!(h.rcp.src_match().count_iid(Iid::Zigbee), 128);
+    assert_eq!(h.rcp.src_match().len(), 256);
+
+    // The 257th overall (129th Zigbee) entry MUST fail with TableFull.
+    let err = h
+        .rcp
+        .src_match_mut()
+        .insert(
+            Iid::Zigbee,
+            ZIGBEE_PAN_ID,
+            MatchAddr::Ext(0xBB00_0000_0000_FFFF),
         )
         .unwrap_err();
     assert_eq!(err, SrcMatchError::TableFull);

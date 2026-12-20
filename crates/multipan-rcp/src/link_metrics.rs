@@ -373,8 +373,8 @@ impl LinkMetricsEntry {
             return false;
         }
         if let Some(ext) = ext_addr {
-            if ext != 0 && self.ext_addr == ext {
-                return true;
+            if ext != 0 && self.ext_addr != 0 {
+                return self.ext_addr == ext;
             }
         }
         if let Some(short) = short_addr {
@@ -474,29 +474,45 @@ impl<const N: usize> LinkMetricsTable<N> {
         }
 
         // First scan for an existing matching peer to update in place (preventing duplicates).
+        let mut matched_idx: Option<usize> = None;
         let mut free_idx: Option<usize> = None;
-        for (idx, slot) in self.entries.iter_mut().enumerate() {
-            if slot.matches_pair(short_opt, ext_opt) {
-                slot.short_addr = short_addr;
-                slot.ext_addr = ext_addr;
-                slot.flags = flags;
-                return Ok(false);
-            }
-            if !slot.is_occupied() && free_idx.is_none() {
+        for (idx, slot) in self.entries.iter().enumerate() {
+            if matched_idx.is_none() && slot.matches_pair(short_opt, ext_opt) {
+                matched_idx = Some(idx);
+            } else if !slot.is_occupied() && free_idx.is_none() {
                 free_idx = Some(idx);
             }
         }
 
-        let Some(idx) = free_idx else {
-            return Err(LinkMetricsError::TableFull);
+        let (target_idx, inserted) = if let Some(idx) = matched_idx {
+            self.entries[idx].short_addr = short_addr;
+            self.entries[idx].ext_addr = ext_addr;
+            self.entries[idx].flags = flags;
+            (idx, false)
+        } else {
+            let Some(idx) = free_idx else {
+                return Err(LinkMetricsError::TableFull);
+            };
+            self.entries[idx] = LinkMetricsEntry {
+                ext_addr,
+                short_addr,
+                flags,
+            };
+            self.count += 1;
+            (idx, true)
         };
-        self.entries[idx] = LinkMetricsEntry {
-            ext_addr,
-            short_addr,
-            flags,
-        };
-        self.count += 1;
-        Ok(true)
+
+        // Scrub any reassigned unicast short_addr from other occupied slots so
+        // short-address lookups never collide with a stale peer.
+        if let Some(short) = short_opt {
+            for (idx, slot) in self.entries.iter_mut().enumerate() {
+                if idx != target_idx && slot.is_occupied() && slot.short_addr == short {
+                    slot.short_addr = SHORT_ADDR_INVALID;
+                }
+            }
+        }
+
+        Ok(inserted)
     }
 
     /// Parse and apply a raw `SPINEL_PROP_RCP_ENH_ACK_PROBING` `PROP_VALUE_SET` payload.
@@ -845,6 +861,68 @@ mod tests {
         assert_eq!(
             encode_enh_ack_probing_ie(LinkMetricsFlags::PDU_COUNT, sample, &mut buf),
             Err(LinkMetricsError::UnsupportedMetric)
+        );
+    }
+
+    #[test]
+    fn w6_02_strict_ext_addr_match_and_reassigned_short_addr_scrub() {
+        let mut tbl: LinkMetricsTable<8> = LinkMetricsTable::new();
+        let peer_a_ext = 0x1111_2222_3333_4444u64;
+        let peer_b_ext = 0x5555_6666_7777_8888u64;
+
+        // Peer A registered with short 0x1001 + ext A.
+        assert_eq!(
+            tbl.configure(0x1001, peer_a_ext, LinkMetricsFlags::RSSI),
+            Ok(true)
+        );
+        assert_eq!(tbl.len(), 1);
+
+        // Peer B gets reassigned short 0x1001 with distinct ext B:
+        // MUST insert a new entry (not overwrite Peer A!) and scrub 0x1001 from Peer A.
+        assert_eq!(
+            tbl.configure(0x1001, peer_b_ext, LinkMetricsFlags::LQI),
+            Ok(true)
+        );
+        assert_eq!(tbl.len(), 2);
+
+        // Short-only lookup for 0x1001 must resolve strictly to Peer B (LQI), not Peer A.
+        assert_eq!(tbl.lookup(Some(0x1001), None), Some(LinkMetricsFlags::LQI));
+        // Extended lookup for Peer A still resolves to Peer A (RSSI).
+        assert_eq!(
+            tbl.lookup(None, Some(peer_a_ext)),
+            Some(LinkMetricsFlags::RSSI)
+        );
+        // Pair lookup with Peer A's ext and reassigned short 0x1001 matches strictly on ext A.
+        assert_eq!(
+            tbl.lookup(Some(0x1001), Some(peer_a_ext)),
+            Some(LinkMetricsFlags::RSSI)
+        );
+        // Clearing Peer B by (0x1001, peer_b_ext) removes only Peer B, leaving Peer A intact.
+        assert_eq!(
+            tbl.configure(0x1001, peer_b_ext, LinkMetricsFlags::EMPTY),
+            Ok(true)
+        );
+        assert_eq!(tbl.len(), 1);
+        assert_eq!(tbl.lookup(Some(0x1001), None), None);
+        assert_eq!(
+            tbl.lookup(None, Some(peer_a_ext)),
+            Some(LinkMetricsFlags::RSSI)
+        );
+
+        // Updating an existing peer's short address also scrubs that short from another peer.
+        let peer_c_ext = 0x9999_AAAA_BBBB_CCCCu64;
+        assert_eq!(
+            tbl.configure(0x2002, peer_c_ext, LinkMetricsFlags::LINK_MARGIN),
+            Ok(true)
+        );
+        assert_eq!(
+            tbl.configure(0x2002, peer_a_ext, LinkMetricsFlags::RSSI),
+            Ok(false)
+        );
+        assert_eq!(tbl.lookup(Some(0x2002), None), Some(LinkMetricsFlags::RSSI));
+        assert_eq!(
+            tbl.lookup(None, Some(peer_c_ext)),
+            Some(LinkMetricsFlags::LINK_MARGIN)
         );
     }
 }

@@ -66,7 +66,9 @@ jobs:
 
               NM_OUT=$("${NM}" "${ELF}")
 
-              for forbidden in "__rust_alloc" "fixslice"; do
+              # Note: SW_AES_CACHE intentionally links cached fixslice AES-128 in thread mode
+              # for zero-ISR-blackout secured host TX encryption, while RADIOAES handles RX ISR Enh-Ack.
+              for forbidden in "__rust_alloc"; do
                 if printf "%s\n" "${NM_OUT}" | grep -F "${forbidden}" >/dev/null; then
                   echo "ERROR: Unexpected ${forbidden} symbol found in ${ELF}" >&2
                   exit 1

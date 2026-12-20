@@ -633,6 +633,24 @@ fn fuzz_multipan_rcp_handle_spinel_frame_all_properties() {
     let mut rng = XorShift64::new(0x4D50_5243_0004_0004);
     let mut rcp = MultipanRcp::new(FuzzRadioHal::new(10_000));
 
+    // TEST-04: Seed an active Thread PAN + security key + OT metadata so StreamRaw
+    // fuzzing exercises TX security stamping, AES-128-CCM*, and micro-hop paths.
+    rcp.set_stream_raw_ot_metadata(Iid::Thread, true);
+    {
+        let tpan = rcp.pan_config_mut(Iid::Thread).unwrap();
+        tpan.pan_id = 0xB18F;
+        tpan.short_addr = 0x0400;
+        tpan.ext_addr = 0xDEAD_BEEF_CAFE_0001;
+        tpan.enabled = true;
+        tpan.phy_enabled = true;
+        tpan.security_key = Some([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ]);
+        tpan.key_index = 1;
+        tpan.frame_counter = 100;
+    }
+
     // 1. 1,000 pure random raw bytes directly to handle_spinel_frame
     for _ in 0..1_000 {
         let raw = rng.rand_vec(180);
@@ -730,6 +748,96 @@ fn fuzz_multipan_rcp_handle_spinel_frame_all_properties() {
             rcp.hal_mut().now_us = rcp.hal().now_us.saturating_add(5_000);
             let _ = rcp.poll_tx();
         }
+    }
+
+    // 3. TEST-04: Dedicated StreamRaw TX fuzzer with seeded active Thread PAN + security key
+    //    so malformed/mutated secured 2015 PSDUs exercise TX security & FC allocation without
+    //    being wiped by random Reset/MacSecurityKey commands.
+    let mut rcp_sec = MultipanRcp::new(FuzzRadioHal::new(100_000));
+    rcp_sec.set_stream_raw_ot_metadata(Iid::Thread, true);
+    {
+        let tpan = rcp_sec.pan_config_mut(Iid::Thread).unwrap();
+        tpan.pan_id = 0xB18F;
+        tpan.short_addr = 0x0400;
+        tpan.ext_addr = 0xDEAD_BEEF_CAFE_0001;
+        tpan.enabled = true;
+        tpan.phy_enabled = true;
+        tpan.security_key = Some([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ]);
+        tpan.key_index = 1;
+        tpan.frame_counter = 100;
+    }
+    let mut seed_tx_psdu = [0u8; MAX_PSDU_LEN];
+    let seed_tx_len = build_frame(
+        &FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: true,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Extended,
+                frame_version: FrameVersion::Ieee2015,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(0x11),
+            dst_pan_id: None,
+            dst_addr: Addr::Extended(0x1122_3344_5566_7788),
+            src_pan_id: None,
+            src_addr: Addr::Extended(0xDEAD_BEEF_CAFE_0001),
+            aux_security: Some(AuxSecurityHeader {
+                sec_level: SecurityLevel::EncMic32,
+                key_id: KeyIdentifier::KeyIndex(1),
+                frame_counter: Some(0),
+                asn_in_nonce: false,
+            }),
+            header_ies: &[],
+            payload: b"stream-raw-fuzz-seed",
+        },
+        &mut seed_tx_psdu,
+    )
+    .unwrap();
+    let mut tx_pl_buf = [0u8; 256];
+    let mut out_spinel = [0u8; 256];
+    for iter in 0..1_000 {
+        let psdu = match iter % 3 {
+            0 => seed_tx_psdu[..seed_tx_len].to_vec(),
+            1 => mutate_bytes(&mut rng, &seed_tx_psdu[..seed_tx_len]),
+            _ => rng.rand_vec(MAX_PSDU_LEN),
+        };
+        let meta = StreamRawTxMeta {
+            channel: if rng.next_bool() { 15 } else { rng.next_u8() },
+            max_csma_backoffs: rng.gen_range(6) as u8,
+            max_frame_retries: rng.gen_range(4) as u8,
+            csma_ca_enabled: rng.next_bool(),
+            is_header_updated: rng.next_bool(),
+            is_a_retransmit: rng.next_bool(),
+            is_security_processed: rng.next_bool(),
+            tx_delay_us: if rng.gen_range(4) == 0 {
+                rng.gen_range(50_000) as u32
+            } else {
+                0
+            },
+            tx_delay_base_time_us: rcp_sec.hal().now_us as u32,
+        };
+        if let Ok(pl_n) = encode_stream_raw_tx(&psdu, &meta, &mut tx_pl_buf) {
+            let tid = (iter % 16) as u8;
+            let frame = SpinelFrame {
+                header: SpinelHeader::new(Iid::Thread, tid),
+                cmd: SpinelCmd::PropValueSet,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &tx_pl_buf[..pl_n],
+            };
+            if let Ok(sp_n) = encode_spinel_frame(&frame, &mut sp_buf) {
+                let _ = rcp_sec.handle_spinel_frame(&sp_buf[..sp_n]);
+            }
+        }
+        rcp_sec.hal_mut().now_us = rcp_sec.hal().now_us.saturating_add(10_000);
+        let _ = rcp_sec.poll_tx_with_spinel(&mut out_spinel);
     }
 }
 
