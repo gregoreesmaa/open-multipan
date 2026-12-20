@@ -110,6 +110,36 @@ jobs:
       - name: Fetch prebuilt onboard Zigbee 3.0 NCP static library
         run: bash scripts/fetch_zigbee_ncp.sh
 
+      - name: Verify prebuilt Zigbee NCP commit matches Cargo.toml pins
+        run: |
+          PREBUILT_REV="$(sed -n '2p' firmware/zbt2-stock-multipan/esp32s3/prebuilt/VERSION | tr -d '[:space:]')"
+          if ! printf '%s\n' "${PREBUILT_REV}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "ERROR: Failed to parse 40-char commit SHA from firmware/zbt2-stock-multipan/esp32s3/prebuilt/VERSION (got '${PREBUILT_REV}')" >&2
+            exit 1
+          fi
+
+          check_pin() {
+            local manifest="$1"
+            local dep="$2"
+            local cargo_rev
+            cargo_rev="$(sed -n "s/^${dep}[[:space:]]*=[[:space:]]*{.*rev[[:space:]]*=[[:space:]]*\"\([0-9a-f]\{40\}\)\".*/\1/p" "${manifest}" | head -n 1)"
+            if [ -z "${cargo_rev}" ]; then
+              echo "ERROR: Failed to parse ${dep} commit SHA from ${manifest}" >&2
+              return 1
+            fi
+            if [ "${PREBUILT_REV}" != "${cargo_rev}" ]; then
+              echo "ERROR: prebuilt/VERSION commit (${PREBUILT_REV}) drifted from ${manifest} ${dep} rev (${cargo_rev})" >&2
+              return 1
+            fi
+            echo "Verified prebuilt/VERSION matches ${manifest} ${dep} rev: ${PREBUILT_REV}"
+          }
+
+          FAILED=0
+          check_pin "Cargo.toml" "zigbee-host" || FAILED=1
+          check_pin "Cargo.toml" "ieee802154-core" || FAILED=1
+          check_pin "firmware/efr32mg24-rail-shim/Cargo.toml" "ieee802154-core" || FAILED=1
+          exit "${FAILED}"
+
       - name: Cache ESP-IDF ccache
         uses: actions/cache@v4
         with:
@@ -148,6 +178,7 @@ jobs:
               idf.py -B build-ncp -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" set-target esp32s3
               idf.py -B build-ncp -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" build
               cp build-ncp/zbt2_multipan_bridge.bin build-ncp/zbt2_multipan_bridge_ncp.bin
+              cp build-ncp/ota_data_initial.bin build-ncp/zbt2_multipan_bridge_ncp_ota_data_initial.bin
               esptool.py --chip esp32s3 merge_bin \
                 -o build-ncp/zbt2_multipan_bridge_ncp_merged.bin \
                 --flash_mode dio --flash_size 8MB --flash_freq 80m \
@@ -157,7 +188,8 @@ jobs:
                 0x30000 build-ncp/zbt2_multipan_bridge_ncp.bin
               test -s build-ncp/zbt2_multipan_bridge_ncp.bin
               test -s build-ncp/zbt2_multipan_bridge_ncp_merged.bin
-              ls -lh build-ncp/zbt2_multipan_bridge_ncp.bin build-ncp/zbt2_multipan_bridge_ncp_merged.bin
+              test -s build-ncp/zbt2_multipan_bridge_ncp_ota_data_initial.bin
+              ls -lh build-ncp/zbt2_multipan_bridge_ncp.bin build-ncp/zbt2_multipan_bridge_ncp_merged.bin build-ncp/zbt2_multipan_bridge_ncp_ota_data_initial.bin
             '
 
       - name: Upload ESP32-S3 merged binary artifact
@@ -176,6 +208,7 @@ jobs:
           path: |
             firmware/zbt2-stock-multipan/esp32s3/build-ncp/zbt2_multipan_bridge_ncp_merged.bin
             firmware/zbt2-stock-multipan/esp32s3/build-ncp/zbt2_multipan_bridge_ncp.bin
+            firmware/zbt2-stock-multipan/esp32s3/build-ncp/zbt2_multipan_bridge_ncp_ota_data_initial.bin
           if-no-files-found: error
 
   publish-release:
@@ -207,6 +240,7 @@ jobs:
           cp release-stage/zbt2_multipan_bridge.bin dist-release/
           cp release-stage/zbt2_multipan_bridge_ncp_merged.bin dist-release/
           cp release-stage/zbt2_multipan_bridge_ncp.bin dist-release/
+          cp release-stage/zbt2_multipan_bridge_ncp_ota_data_initial.bin dist-release/
           cp udev/70-open-multipan-zbt2.rules dist-release/
           cp THIRD_PARTY_LICENSES.md dist-release/
 
@@ -238,6 +272,7 @@ jobs:
               zbt2_multipan_bridge.bin \
               zbt2_multipan_bridge_ncp_merged.bin \
               zbt2_multipan_bridge_ncp.bin \
+              zbt2_multipan_bridge_ncp_ota_data_initial.bin \
               esp-web-tools-manifest.json \
               70-open-multipan-zbt2.rules \
               THIRD_PARTY_LICENSES.md \
@@ -254,6 +289,7 @@ jobs:
             dist-release/zbt2_multipan_bridge.bin
             dist-release/zbt2_multipan_bridge_ncp_merged.bin
             dist-release/zbt2_multipan_bridge_ncp.bin
+            dist-release/zbt2_multipan_bridge_ncp_ota_data_initial.bin
             dist-release/SHA256SUMS.txt
 
       - name: Generate release notes
@@ -270,7 +306,8 @@ jobs:
           | **Target Hardware** | Home Assistant Connect ZBT-2 (`EFR32MG24A420F1536IM40` + `ESP32-S3`, 8 MB flash) |
           | **Internal MG24 ↔ ESP32-S3 UART** | `460,800 bps` (`FLOW_CTRL_NONE`, matches host USB CDC `460800`) |
           | **Thread Host (CDC 0 / `if00` / `IID 0`)** | Stock Home Assistant OTBR `3.5.0+` (`baudrate: "460800"`, `flow_control: false`) |
-          | **Zigbee Host (CDC 1 / `if02` / `IID 1`)** | Stock Zigbee2MQTT `2.14.4+` (`zigbee-herdsman 11.3.0+`, `adapter: zoh` in `configuration.yaml`, `adapter_concurrent: 2`, `adapter_delay: 25`) |
+          | **Zigbee Host — Onboard NCP (CDC 1 / `if02`)** | Home Assistant ZHA (`radio_type: znp`) or Zigbee2MQTT (`adapter: zstack`), zero host daemon required |
+          | **Zigbee Host — Dual-CDC Bridge (CDC 1 / `if02` / `IID 1`)** | Stock Zigbee2MQTT `2.14.4+` (`zigbee-herdsman 11.3.0+`, `adapter: zoh` in `configuration.yaml`, `adapter_concurrent: 2`, `adapter_delay: 25`) |
           | **Channel Constraint** | **Same-channel only** (Thread and Zigbee must share one IEEE 802.15.4 channel, e.g., Ch 15) |
           | **Operating Envelope** | `< 35–40` aggregate Thread + Zigbee devices |
 
@@ -278,8 +315,9 @@ jobs:
           - `open_multipan_zbt2.gbl` — EFR32MG24 Multi-PAN RCP firmware (Gecko Bootloader at `0x08000000..0x08005FFF` untouched)
           - `zbt2_multipan_bridge_merged.bin` — ESP32-S3 Dual-CDC Bridge merged factory image (flash at `0x0`)
           - `zbt2_multipan_bridge.bin` — ESP32-S3 app-only image (offset `0x10000`)
-          - `zbt2_multipan_bridge_ncp_merged.bin` — ESP32-S3 Onboard Zigbee 3.0 NCP merged factory image (8 MB dual-OTA layout, flash at `0x0`)
+          - `zbt2_multipan_bridge_ncp_merged.bin` — ESP32-S3 Onboard Zigbee 3.0 NCP merged factory image (8 MB dual-OTA layout, flash at `0x0`; **first-time/factory install only — erases NVS at `0x9000`!**)
           - `zbt2_multipan_bridge_ncp.bin` — ESP32-S3 Onboard Zigbee 3.0 NCP app-only image (offset `0x30000`, preserves NVS at `0x9000`)
+          - `zbt2_multipan_bridge_ncp_ota_data_initial.bin` — ESP32-S3 Onboard Zigbee 3.0 NCP initial `otadata` image (offset `0x29000`); for NVS-preserving upgrades, flash `0x29000 zbt2_multipan_bridge_ncp_ota_data_initial.bin` + `0x30000 zbt2_multipan_bridge_ncp.bin` so Zigbee coordinator NVS at `0x9000` is untouched
           - `esp-web-tools-manifest.json` — ESP Web Tools manifest for `zbt2_multipan_bridge_merged.bin`
           - `70-open-multipan-zbt2.rules` — Linux / HAOS udev rules (`ID_MM_DEVICE_IGNORE=1` + stable symlinks)
           - `THIRD_PARTY_LICENSES.md` — Source vs. prebuilt binary licensing & attributions
@@ -306,6 +344,7 @@ jobs:
             dist-release/zbt2_multipan_bridge.bin
             dist-release/zbt2_multipan_bridge_ncp_merged.bin
             dist-release/zbt2_multipan_bridge_ncp.bin
+            dist-release/zbt2_multipan_bridge_ncp_ota_data_initial.bin
             dist-release/esp-web-tools-manifest.json
             dist-release/70-open-multipan-zbt2.rules
             dist-release/THIRD_PARTY_LICENSES.md

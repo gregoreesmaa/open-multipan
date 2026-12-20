@@ -124,7 +124,7 @@ static volatile uint32_t g_diag_rx_fifo_overflow_count = 0u;
 #define RAIL_HAL_ACK_LATE_FALLBACK_WINDOW_US 320ULL
 /* Found on real ZBT-2 hardware (2026-12-05), updated for Rev2-5 widened CSMA:
  * Keep host TX watchdog (95 ms) strictly above worst-case 5-try widened
- * IEEE 802.15.4 CSMA burst (~80.1 ms at min_be=4, max_be=6, max_backoffs=5)
+ * IEEE 802.15.4 CSMA burst (~80.1 ms at min_be=4, max_be=6, max_backoffs=4)
  * and strictly below MultipanRcp's ASYNC_TX_PRE_CSMA_DEADLINE_US (110 ms),
  * so RAIL always resolves/clears g_host_tx_in_flight before pending_ack_wait
  * can ever expire and orphan an in-flight TX. */
@@ -1475,7 +1475,13 @@ rail_hal_status_t rail_hal_transmit_with_cca(
         if (min_be == 0u && max_be > 0u) {
             min_be = 1u;
         }
-        uint16_t tries = (uint16_t)csma->max_backoffs + 1u;
+        uint8_t max_backoffs = csma->max_backoffs;
+        if (max_be >= 6u && max_backoffs > 4u) {
+            /* Keep 5-try widened CSMA burst (<= 80.1 ms at max_be=6) strictly
+             * inside RAIL_HAL_HOST_TX_WATCHDOG_US (95 ms). */
+            max_backoffs = 4u;
+        }
+        uint16_t tries = (uint16_t)max_backoffs + 1u;
         if (tries < 1u) {
             tries = 1u;
         } else if (tries > RAIL_MAX_LBT_TRIES) {

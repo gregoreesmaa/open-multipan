@@ -125,6 +125,36 @@ jobs:
       - name: Fetch prebuilt onboard Zigbee 3.0 NCP static library
         run: bash scripts/fetch_zigbee_ncp.sh
 
+      - name: Verify prebuilt Zigbee NCP commit matches Cargo.toml pins
+        run: |
+          PREBUILT_REV="$(sed -n '2p' firmware/zbt2-stock-multipan/esp32s3/prebuilt/VERSION | tr -d '[:space:]')"
+          if ! printf '%s\n' "${PREBUILT_REV}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "ERROR: Failed to parse 40-char commit SHA from firmware/zbt2-stock-multipan/esp32s3/prebuilt/VERSION (got '${PREBUILT_REV}')" >&2
+            exit 1
+          fi
+
+          check_pin() {
+            local manifest="$1"
+            local dep="$2"
+            local cargo_rev
+            cargo_rev="$(sed -n "s/^${dep}[[:space:]]*=[[:space:]]*{.*rev[[:space:]]*=[[:space:]]*\"\([0-9a-f]\{40\}\)\".*/\1/p" "${manifest}" | head -n 1)"
+            if [ -z "${cargo_rev}" ]; then
+              echo "ERROR: Failed to parse ${dep} commit SHA from ${manifest}" >&2
+              return 1
+            fi
+            if [ "${PREBUILT_REV}" != "${cargo_rev}" ]; then
+              echo "ERROR: prebuilt/VERSION commit (${PREBUILT_REV}) drifted from ${manifest} ${dep} rev (${cargo_rev})" >&2
+              return 1
+            fi
+            echo "Verified prebuilt/VERSION matches ${manifest} ${dep} rev: ${PREBUILT_REV}"
+          }
+
+          FAILED=0
+          check_pin "Cargo.toml" "zigbee-host" || FAILED=1
+          check_pin "Cargo.toml" "ieee802154-core" || FAILED=1
+          check_pin "firmware/efr32mg24-rail-shim/Cargo.toml" "ieee802154-core" || FAILED=1
+          exit "${FAILED}"
+
       - name: Build and run host C99 spinel_iid_mux, UART saturation, and audit regression unit tests
         run: |
           cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 \

@@ -1366,6 +1366,15 @@ static void test_j_p1_1_csma_clamping_and_wraparound(void)
     assert(mock_last_csma_cfg.csmaMaxBoExp == 0u);
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
 
+    /* Case 4: max_backoffs=5 with max_be=6 clamps to max_backoffs=4 (csmaTries=5)
+     * so 5-try widened CSMA stays strictly inside RAIL_HAL_HOST_TX_WATCHDOG_US (95 ms). */
+    const rail_hal_csma_t c4 = { .max_backoffs = 5u, .min_be = 4u, .max_be = 6u, .cca_enabled = true };
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &c4) == RAIL_HAL_OK);
+    assert(mock_last_csma_cfg.csmaTries == 5u);
+    assert(mock_last_csma_cfg.csmaMinBoExp == 4u);
+    assert(mock_last_csma_cfg.csmaMaxBoExp == 6u);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
     printf("[PASS] test_j_p1_1_csma_clamping_and_wraparound\n");
 }
 
