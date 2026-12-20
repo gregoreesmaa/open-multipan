@@ -15,9 +15,11 @@ Single source of truth invoked by both scripts/run_all_tests.sh and
 
 from __future__ import annotations
 
+import argparse
 import pathlib
 import re
 import sys
+from typing import Optional, Sequence
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -303,7 +305,29 @@ def check_tx_watchdog_vs_deadline() -> None:
         )
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
+    return argparse.ArgumentParser(
+        description=(
+            "Enforce open-multipan ZBT-2 hardware, UART physics, udev, "
+            "RAIL static-ban, and LF-hygiene regression invariants."
+        ),
+        epilog=(
+            "Checks performed:\n"
+            "  1. Strict LF (zero CR) hygiene across scripts, workflows, udev, and SLCP/YAML\n"
+            "  2. SLCP & VCOM header hardware config + Simplicity SDK version sync\n"
+            "  3. Cross-file UART baudrate equality (SLCP, VCOM, ESP32 Kconfig, bridge_ctrl_fsm.h)\n"
+            "  4. Hardware FIFO physics: baud <= 460800 OR (MG24 CTS_RTS AND ESP32 CTS_RTS)\n"
+            "  5. udev rule invariants (303a:831a ZBT-2, 303a:0009 ROM download mode, etc.)\n"
+            "  6. Static bans on unsafe RAIL CCA/RX2RX/IRQ-priority overrides\n"
+            "  7. TX watchdog ordering: RAIL_HAL_HOST_TX_WATCHDOG_US < ASYNC_TX_PRE_CSMA_DEADLINE_US\n\n"
+            "Exit codes: 0 = PASS, 1 = invariant violation, 2 = CLI usage error."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    build_arg_parser().parse_args(argv)
     check_lf_hygiene()
     check_slcp_vcom_and_uart_physics()
     check_udev_rules()

@@ -8,6 +8,8 @@
 //! - [`medium::VirtualRfMedium`] (half-duplex TX-blinds-RX, RF collision detection, CCA, 192 us ACK timing)
 //! - 35 simulated COTS devices (20 IKEA Zigbee bulbs, 10 Thread KAJPLATS nodes, 5 Sleepy End Devices)
 //! - [`pcap::PcapWriter`] (`LINKTYPE_IEEE802_15_4_WITHFCS = 195`)
+//! - [`scenarios`]: End-to-end MultiPAN simulation harness ([`scenarios::SimHarness`]) and stress-test scenarios
+//! - [`bench`](mod@bench): Self-contained release-mode micro-benchmark suite for Open-MultiPAN hot paths (`--bench`)
 
 pub mod bench;
 pub mod devices;
