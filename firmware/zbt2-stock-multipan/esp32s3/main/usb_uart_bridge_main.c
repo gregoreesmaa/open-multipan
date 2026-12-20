@@ -200,6 +200,7 @@ static spinel_hdlc_decoder_t s_cdc_decoders[1];
 static spinel_hdlc_decoder_t s_cdc_decoders[SPINEL_MUX_NUM_PORTS];
 #endif
 static bridge_ctrl_fsm_t s_ctrl_fsm;
+static bool s_mg24_reboot_pending = false;
 static cmd_mode_parser_t s_cmd_parser;
 
 static bool board_mg24_reset_gpio_init(void)
@@ -245,21 +246,23 @@ static bool board_mg24_reset_gpio_init(void)
     return true;
 }
 
-static void usb_tx_ringbuf_push(uint8_t port_iid, const uint8_t *data, size_t len)
+static bool usb_tx_ringbuf_push(uint8_t port_iid, const uint8_t *data, size_t len)
 {
     if (atomic_load_explicit(&s_shutting_down, memory_order_acquire) ||
         (port_iid >= SPINEL_MUX_NUM_PORTS) || (len == 0U)) {
-        return;
+        return false;
     }
     BaseType_t res = xRingbufferSend(s_usb_tx_ringbuf[port_iid], data, len, 0);
-    if (res != pdTRUE) {
-        atomic_fetch_add_explicit(&s_health_usb_tx_drops[port_iid], 1U, memory_order_relaxed);
-        uint32_t suppressed = 0U;
-        if (log_rate_limit_allow(&s_rl_usb_tx_rb[port_iid], &suppressed)) {
-            ESP_LOGW(TAG, "CDC%u TX ringbuf full, dropped %u bytes (suppressed %" PRIu32 ")",
-                     (unsigned)port_iid, (unsigned)len, suppressed);
-        }
+    if (res == pdTRUE) {
+        return true;
     }
+    atomic_fetch_add_explicit(&s_health_usb_tx_drops[port_iid], 1U, memory_order_relaxed);
+    uint32_t suppressed = 0U;
+    if (log_rate_limit_allow(&s_rl_usb_tx_rb[port_iid], &suppressed)) {
+        ESP_LOGW(TAG, "CDC%u TX ringbuf full, dropped %u bytes (suppressed %" PRIu32 ")",
+                 (unsigned)port_iid, (unsigned)len, suppressed);
+    }
+    return false;
 }
 
 static void usb_tx_enqueue(uint8_t port_iid, const uint8_t *data, size_t len)
@@ -268,7 +271,7 @@ static void usb_tx_enqueue(uint8_t port_iid, const uint8_t *data, size_t len)
         (port_iid >= SPINEL_MUX_NUM_PORTS) || (len == 0U)) {
         return;
     }
-    usb_tx_ringbuf_push(port_iid, data, len);
+    (void)usb_tx_ringbuf_push(port_iid, data, len);
     if (s_usb_tx_handle[port_iid] != NULL) {
         xTaskNotifyGive(s_usb_tx_handle[port_iid]);
     }
@@ -336,23 +339,26 @@ static void bridge_wdt_register_current_task(const char *task_name)
 static inline void ctrl_fsm_sync_atomics_locked(void)
 {
     atomic_store_explicit(&s_cmd_mode_enabled, s_ctrl_fsm.cmd_mode_enabled, memory_order_release);
-    atomic_store_explicit(&s_in_boot, s_ctrl_fsm.in_boot, memory_order_release);
+    atomic_store_explicit(&s_in_boot, s_ctrl_fsm.in_boot || s_mg24_reboot_pending, memory_order_release);
 }
 
-static void post_ctrl_action(ctrl_action_t action)
+static bool post_ctrl_action(ctrl_action_t action)
 {
-    if (s_ctrl_action_queue != NULL) {
-        ctrl_action_msg_t msg = {
-            .action = action,
-            .baud = 0U,
-            .stop_bits = 0U,
-            .parity = 0U,
-            .data_bits = 0U,
-        };
-        if (xQueueSend(s_ctrl_action_queue, &msg, 0) != pdTRUE) {
-            ESP_LOGW(TAG, "Control action queue full, dropped action %d", (int)action);
-        }
+    if (s_ctrl_action_queue == NULL) {
+        return false;
     }
+    ctrl_action_msg_t msg = {
+        .action = action,
+        .baud = 0U,
+        .stop_bits = 0U,
+        .parity = 0U,
+        .data_bits = 0U,
+    };
+    if (xQueueSend(s_ctrl_action_queue, &msg, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Control action queue full, dropped action %d", (int)action);
+        return false;
+    }
+    return true;
 }
 
 static void post_ctrl_uart_coding(uint32_t baud, uint8_t stop_bits, uint8_t parity, uint8_t data_bits)
@@ -508,6 +514,7 @@ static void enter_mg24_bootloader(void)
     ESP_LOGW(TAG, "Invoking MG24 Gecko Bootloader (115200 8N1, raw pass-through)");
     portENTER_CRITICAL(&s_ctrl_fsm_mux);
     s_ctrl_fsm.in_boot = true;
+    s_mg24_reboot_pending = false;
     ctrl_fsm_sync_atomics_locked();
     portEXIT_CRITICAL(&s_ctrl_fsm_mux);
     notify_mg24_in_boot_changed(true);
@@ -553,6 +560,7 @@ static void reboot_mg24(void)
     atomic_store_explicit(&s_reset_uart_decoder, true, memory_order_release);
     portENTER_CRITICAL(&s_ctrl_fsm_mux);
     s_ctrl_fsm.in_boot = false;
+    s_mg24_reboot_pending = false;
     ctrl_fsm_sync_atomics_locked();
     portEXIT_CRITICAL(&s_ctrl_fsm_mux);
     notify_mg24_in_boot_changed(false);
@@ -681,6 +689,7 @@ static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
                 break;
             case CMD_MODE_EVENT_MG24_BOOTLOADER: {
                 portENTER_CRITICAL(&s_ctrl_fsm_mux);
+                bool was_in_boot = s_ctrl_fsm.in_boot;
                 uint32_t act = bridge_ctrl_enter_boot(&s_ctrl_fsm);
                 ctrl_fsm_sync_atomics_locked();
                 portEXIT_CRITICAL(&s_ctrl_fsm_mux);
@@ -688,7 +697,13 @@ static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
                     cmd_mode_parser_init(&s_cmd_parser);
                 }
                 notify_mg24_in_boot_changed(true);
-                post_ctrl_action(CTRL_ACTION_MG24_BOOTLOADER);
+                if (!post_ctrl_action(CTRL_ACTION_MG24_BOOTLOADER)) {
+                    portENTER_CRITICAL(&s_ctrl_fsm_mux);
+                    s_ctrl_fsm.in_boot = was_in_boot;
+                    ctrl_fsm_sync_atomics_locked();
+                    portEXIT_CRITICAL(&s_ctrl_fsm_mux);
+                    notify_mg24_in_boot_changed(was_in_boot);
+                }
                 ESP_LOGW(TAG, "Exited command mode");
                 return;
             }
@@ -697,9 +712,14 @@ static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
                 post_ctrl_action(CTRL_ACTION_ESP_REBOOT);
                 break;
             case CMD_MODE_EVENT_MG24_REBOOT: {
-                /* Reset CDC decoders in usb_rx_task context before deferring GPIO reset */
+                /* Reset CDC decoders in usb_rx_task context before deferring GPIO reset.
+                 * Keep s_in_boot = true (via s_mg24_reboot_pending) until reboot_mg24() on
+                 * bootloader_reset_task has asserted MG24_RESET = 0, restored default baud,
+                 * and flushed UART TX/RX. */
                 portENTER_CRITICAL(&s_ctrl_fsm_mux);
+                bool was_in_boot = s_ctrl_fsm.in_boot;
                 uint32_t act = bridge_ctrl_exit_boot(&s_ctrl_fsm);
+                s_mg24_reboot_pending = true;
                 ctrl_fsm_sync_atomics_locked();
                 portEXIT_CRITICAL(&s_ctrl_fsm_mux);
                 if ((act & BRIDGE_ACT_RESET_CDC0_DECODER) != 0U) {
@@ -715,7 +735,13 @@ static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
                 if ((act & BRIDGE_ACT_RESET_CMD_PARSER) != 0U) {
                     cmd_mode_parser_init(&s_cmd_parser);
                 }
-                post_ctrl_action(CTRL_ACTION_MG24_REBOOT);
+                if (!post_ctrl_action(CTRL_ACTION_MG24_REBOOT)) {
+                    portENTER_CRITICAL(&s_ctrl_fsm_mux);
+                    s_ctrl_fsm.in_boot = was_in_boot;
+                    s_mg24_reboot_pending = false;
+                    ctrl_fsm_sync_atomics_locked();
+                    portEXIT_CRITICAL(&s_ctrl_fsm_mux);
+                }
                 ESP_LOGW(TAG, "Exited command mode");
                 return;
             }
@@ -1018,6 +1044,12 @@ static void tinyusb_cdc_line_coding_changed_callback(int itf, cdcacm_event_t *ev
     uint32_t act = bridge_ctrl_on_line_coding(
         &s_ctrl_fsm, (uint8_t)itf, bit_rate, (uint64_t)esp_timer_get_time()
     );
+    if ((act & BRIDGE_ACT_EXIT_BOOT_TO_MULTIPAN) != 0U) {
+        /* Keep s_in_boot = true (via s_mg24_reboot_pending) until reboot_mg24() on
+         * bootloader_reset_task has asserted MG24_RESET = 0, restored default baud,
+         * and flushed UART TX/RX. */
+        s_mg24_reboot_pending = true;
+    }
     ctrl_fsm_sync_atomics_locked();
     portEXIT_CRITICAL(&s_ctrl_fsm_mux);
 
@@ -1059,7 +1091,13 @@ static void tinyusb_cdc_line_coding_changed_callback(int itf, cdcacm_event_t *ev
         }
         /* Defer GPIO MG24 reboot + UART baud restore + flushes to Core 0 so tusb_task never blocks
          * and MG24 is never stranded in Gecko Bootloader. */
-        post_ctrl_action(CTRL_ACTION_MG24_REBOOT);
+        if (!post_ctrl_action(CTRL_ACTION_MG24_REBOOT)) {
+            portENTER_CRITICAL(&s_ctrl_fsm_mux);
+            s_ctrl_fsm.in_boot = true;
+            s_mg24_reboot_pending = false;
+            ctrl_fsm_sync_atomics_locked();
+            portEXIT_CRITICAL(&s_ctrl_fsm_mux);
+        }
         return;
     }
 
@@ -1256,7 +1294,7 @@ static void on_uart_rx_frame(uint8_t *frame, size_t len, void *ctx)
             frame, stripped_len, c->encoded_frame, c->encoded_cap
         );
         if (enc_len > 0U) {
-            usb_tx_ringbuf_push(port_iid, c->encoded_frame, enc_len);
+            (void)usb_tx_ringbuf_push(port_iid, c->encoded_frame, enc_len);
             c->notify_mask |= (uint8_t)(1U << port_iid);
         }
     }
@@ -1675,14 +1713,37 @@ static void ncp_bridge_usb_tx(const uint8_t *data, size_t len)
     }
     /* Push each ZNP frame/batch atomically into RINGBUF_TYPE_NOSPLIT so backpressure
      * drops cleanly at frame boundaries without mid-frame corruption. */
-    if (len <= (size_t)CONFIG_TINYUSB_CDC_TX_BUFSIZE) {
-        usb_tx_ringbuf_push(TINYUSB_CDC_ACM_1, data, len);
+    const size_t max_chunk = (size_t)CONFIG_TINYUSB_CDC_TX_BUFSIZE;
+    if (len <= max_chunk) {
+        (void)usb_tx_ringbuf_push(TINYUSB_CDC_ACM_1, data, len);
         return;
     }
     size_t offset = 0U;
     while (offset < len) {
-        size_t chunk = MIN(len - offset, (size_t)CONFIG_TINYUSB_CDC_TX_BUFSIZE);
-        usb_tx_ringbuf_push(TINYUSB_CDC_ACM_1, data + offset, chunk);
+        size_t batch_end = offset;
+        while (batch_end < len) {
+            /* ZNP MT frame: SOF (0xFE) + LEN (1 B) + CMD0 (1 B) + CMD1 (1 B) + PAYLOAD (LEN B) + FCS (1 B) */
+            if ((data[batch_end] != 0xFEU) || ((len - batch_end) < 5U)) {
+                break;
+            }
+            size_t frame_len = 5U + (size_t)data[batch_end + 1U];
+            if ((len - batch_end) < frame_len) {
+                break;
+            }
+            if ((batch_end > offset) && (((batch_end - offset) + frame_len) > max_chunk)) {
+                break;
+            }
+            if (frame_len > max_chunk) {
+                break;
+            }
+            batch_end += frame_len;
+        }
+        size_t chunk = (batch_end > offset)
+            ? (batch_end - offset)
+            : MIN(len - offset, max_chunk);
+        if (!usb_tx_ringbuf_push(TINYUSB_CDC_ACM_1, data + offset, chunk)) {
+            break;
+        }
         offset += chunk;
     }
 }
@@ -1724,6 +1785,8 @@ void app_main(void)
     spinel_hdlc_decoder_init(&s_cdc_decoders[SPINEL_MUX_IID_ZIGBEE]);
 #endif
     bridge_ctrl_init(&s_ctrl_fsm, BOARD_UART_DEFAULT_BAUD);
+    s_mg24_reboot_pending = false;
+    ctrl_fsm_sync_atomics_locked();
     cmd_mode_parser_init(&s_cmd_parser);
 
     uart_config_t uart_config = {
@@ -1927,6 +1990,7 @@ void bridge_test_set_health_counters(uint32_t usb0, uint32_t usb1, uint32_t uart
 void bridge_test_set_shutting_down(bool shutting_down);
 int bridge_test_ctrl_action_code_mg24_bootloader(void);
 int bridge_test_ctrl_action_code_mg24_reboot(void);
+size_t bridge_test_ctrl_action_msg_size(void);
 
 void bridge_test_reset_state(
     RingbufHandle_t usb_tx_rb0,
@@ -1945,6 +2009,7 @@ void bridge_test_reset_state(
     s_data_bits_active = 8U;
 
     bridge_ctrl_init(&s_ctrl_fsm, BOARD_UART_DEFAULT_BAUD);
+    s_mg24_reboot_pending = false;
     cmd_mode_parser_init(&s_cmd_parser);
     spinel_hdlc_decoder_init(&s_cdc_decoders[0]);
 #ifndef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
@@ -2111,4 +2176,5 @@ void bridge_test_set_shutting_down(bool shutting_down)
 
 int bridge_test_ctrl_action_code_mg24_bootloader(void) { return (int)CTRL_ACTION_MG24_BOOTLOADER; }
 int bridge_test_ctrl_action_code_mg24_reboot(void) { return (int)CTRL_ACTION_MG24_REBOOT; }
+size_t bridge_test_ctrl_action_msg_size(void) { return sizeof(ctrl_action_msg_t); }
 #endif /* ESP32S3_HOST_TEST */

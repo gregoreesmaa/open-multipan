@@ -143,6 +143,7 @@ static volatile bool g_bcmatch_fired = false;
 static volatile uint8_t g_bcmatch_stage = 0u;
 static volatile bool g_rx_in_progress = false;
 static volatile uint64_t g_rx_start_us = 0u;
+static volatile uint32_t g_rx_frame_epoch = 0u;
 static volatile bool g_cal_needed = false;
 static volatile uint64_t g_cal_retry_after_us = 0ULL;
 static volatile uint32_t g_cal_retry_after_32 = 0u;
@@ -182,6 +183,7 @@ static inline void rail_hal_check_rx_watchdog_locked(uint64_t now)
         g_rx_in_progress = false;
         g_bcmatch_fired = false;
         g_bcmatch_stage = 0u;
+        g_rx_frame_epoch++;
         g_diag_rx_watchdog_reset_count++;
         g_rx_watchdog_abort_pending = true;
     }
@@ -389,6 +391,7 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
             g_rx_watchdog_abort_pending = false;
             g_bcmatch_fired = false;
             g_bcmatch_stage = 0u;
+            g_rx_frame_epoch++;
             (void)RAIL_SetRxFifoThreshold(handle, RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u);
             CORE_EXIT_ATOMIC();
         }
@@ -414,12 +417,14 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
         bool bcmatch_ready = false;
         uint8_t bcmatch_stage = 0u;
         uint64_t rx_start_us = 0ULL;
+        uint32_t rx_epoch = 0u;
         {
             CORE_DECLARE_IRQ_STATE;
             CORE_ENTER_ATOMIC();
             bcmatch_ready = !g_bcmatch_fired;
             bcmatch_stage = g_bcmatch_stage;
             rx_start_us = g_rx_start_us;
+            rx_epoch = g_rx_frame_epoch;
             CORE_EXIT_ATOMIC();
         }
         if (bcmatch_ready) {
@@ -486,8 +491,10 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
                                 && avail < (uint16_t)(needed + 1u)) {
                                 CORE_DECLARE_IRQ_STATE;
                                 CORE_ENTER_ATOMIC();
-                                g_bcmatch_stage = 1u;
-                                (void)RAIL_SetRxFifoThreshold(handle, (uint16_t)(needed + 1u));
+                                if (g_rx_frame_epoch == rx_epoch && !g_bcmatch_fired) {
+                                    g_bcmatch_stage = 1u;
+                                    (void)RAIL_SetRxFifoThreshold(handle, (uint16_t)(needed + 1u));
+                                }
                                 CORE_EXIT_ATOMIC();
                                 goto after_bcmatch;
                             }
@@ -497,9 +504,8 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
                     {
                         CORE_DECLARE_IRQ_STATE;
                         CORE_ENTER_ATOMIC();
-                        if (!g_bcmatch_fired) {
+                        if (g_rx_frame_epoch == rx_epoch && !g_bcmatch_fired) {
                             g_bcmatch_fired = true;
-                            rx_start_us = g_rx_start_us;
                             fire_cb = true;
                         }
                         CORE_EXIT_ATOMIC();
@@ -529,6 +535,7 @@ after_bcmatch:
             g_rx_watchdog_abort_pending = false;
             g_bcmatch_fired = false;
             g_bcmatch_stage = 0u;
+            g_rx_frame_epoch++;
             CORE_EXIT_ATOMIC();
         }
         bool processed_any = false;
@@ -612,6 +619,12 @@ after_bcmatch:
                 CORE_ENTER_ATOMIC();
                 g_rx_in_progress = true;
                 g_rx_watchdog_abort_pending = false;
+                g_bcmatch_fired = false;
+                g_bcmatch_stage = 0u;
+                if ((events & RAIL_EVENT_RX_SYNC1_DETECT) == 0u) {
+                    g_rx_start_us = rail_hal_now_us_locked();
+                }
+                (void)RAIL_SetRxFifoThreshold(handle, RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u);
                 CORE_EXIT_ATOMIC();
             }
             if (g_callbacks.on_rx_frame_start != NULL) {
@@ -637,6 +650,7 @@ after_bcmatch:
             g_rx_watchdog_abort_pending = false;
             g_bcmatch_fired = false;
             g_bcmatch_stage = 0u;
+            g_rx_frame_epoch++;
             CORE_EXIT_ATOMIC();
         }
         if (g_callbacks.on_rx_abort != NULL) {
@@ -693,6 +707,7 @@ rail_hal_status_t rail_hal_init(
     g_rx_in_progress = false;
     g_bcmatch_fired = false;
     g_bcmatch_stage = 0u;
+    g_rx_frame_epoch = 0u;
     static RAIL_Config_t rail_cfg = {
         .eventsCallback = &rail_event_handler,
     };
@@ -868,6 +883,7 @@ bool rail_hal_set_channel(uint8_t channel)
         g_rx_in_progress = false;
         g_bcmatch_fired = false;
         g_bcmatch_stage = 0u;
+        g_rx_frame_epoch++;
         g_rx_watchdog_abort_pending = false;
     }
     bool tx_busy = g_ack_tx_in_flight
@@ -1004,8 +1020,6 @@ RAIL_HAL_RAMFUNC int8_t rail_hal_get_rssi_dbm(void)
     return g_last_valid_rssi_dbm;
 }
 
-int8_t rail_hal_sample_energy_dbm(uint8_t channel, uint32_t duration_us);
-
 int8_t rail_hal_sample_energy_dbm(uint8_t channel, uint32_t duration_us)
 {
     if (!g_initialized || channel < 11u || channel > 26u) {
@@ -1025,11 +1039,12 @@ int8_t rail_hal_sample_energy_dbm(uint8_t channel, uint32_t duration_us)
         CORE_EXIT_ATOMIC();
         return fallback;
     }
-    if (g_active_channel != channel) {
+    if (g_active_channel != channel || g_pending_rx_channel_sync) {
         g_active_channel = channel;
         g_rx_in_progress = false;
         g_bcmatch_fired = false;
         g_bcmatch_stage = 0u;
+        g_rx_frame_epoch++;
         g_rx_watchdog_abort_pending = false;
         if (RAIL_StartRx(g_rail_handle, channel, NULL) != RAIL_STATUS_NO_ERROR) {
             g_pending_rx_channel_sync = true;
@@ -1037,15 +1052,18 @@ int8_t rail_hal_sample_energy_dbm(uint8_t channel, uint32_t duration_us)
             CORE_EXIT_ATOMIC();
             return fallback;
         }
+        (void)RAIL_SetRxFifoThreshold(
+            g_rail_handle, RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u);
         g_pending_rx_channel_sync = false;
     }
-    uint64_t start_us = rail_hal_now_us_locked();
+    uint32_t start_32 = RAIL_GetTime();
     CORE_EXIT_ATOMIC();
 
     int16_t max_qdbm = RAIL_RSSI_INVALID;
     /* Bounded IEEE 802.15.4 8-symbol (128 us) peak-hold RSSI sampling loop.
-     * Runs with IRQs UNMASKED so EUSART RX, RAIL SYNC1/BCMATCH/EOF, and 192 us
-     * Enh-Ack ISRs run with zero blackout; bails out immediately if preempted.
+     * Runs with IRQs UNMASKED and uses lock-free wrap-safe 32-bit RAIL_GetTime()
+     * deltas so EUSART RX, RAIL SYNC1/BCMATCH/EOF, and 192 us Enh-Ack ISRs run
+     * with zero BASEPRI churn; bails out immediately if preempted.
      * Both time-bounded (<= 8 ms) and iteration-bounded (<= 64 samples) so host
      * mock tests with a static RAIL_GetTime() always terminate cleanly. */
     uint32_t max_samples = (clamped_us / 128u) + 1u;
@@ -1069,19 +1087,19 @@ int8_t rail_hal_sample_energy_dbm(uint8_t channel, uint32_t duration_us)
             || g_active_channel != channel) {
             break;
         }
-        uint64_t now_us = rail_hal_now_us();
-        if ((now_us - start_us) >= (uint64_t)clamped_us) {
+        uint32_t sample_start_32 = RAIL_GetTime();
+        if ((uint32_t)(sample_start_32 - start_32) >= clamped_us) {
             break;
         }
-        uint64_t next_sample_us = now_us + 128ULL;
         for (uint32_t spin = 0u; spin < 4096u; spin++) {
             if (g_ack_tx_in_flight
                 || g_host_tx_in_flight
                 || g_active_channel != channel) {
                 break;
             }
-            uint64_t t = rail_hal_now_us();
-            if (t >= next_sample_us || (t - start_us) >= (uint64_t)clamped_us) {
+            uint32_t now_32 = RAIL_GetTime();
+            if ((uint32_t)(now_32 - sample_start_32) >= 128u
+                || (uint32_t)(now_32 - start_32) >= clamped_us) {
                 break;
             }
         }
@@ -1617,6 +1635,7 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
         g_rx_in_progress = false;
         g_bcmatch_fired = false;
         g_bcmatch_stage = 0u;
+        g_rx_frame_epoch++;
         if (was_rx) {
             g_rx_watchdog_abort_pending = true;
         }

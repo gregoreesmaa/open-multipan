@@ -122,6 +122,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Fetch prebuilt onboard Zigbee 3.0 NCP static library
+        run: bash scripts/fetch_zigbee_ncp.sh
+
       - name: Build and run host C99 spinel_iid_mux, UART saturation, and audit regression unit tests
         run: |
           cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 \
@@ -178,16 +181,14 @@ jobs:
               ls -lh build/zbt2_multipan_bridge.bin
 
               # Onboard Zigbee 3.0 NCP overlay build (sdkconfig.ncp.defaults):
-              # Run automatically when prebuilt/libzigbee_ncp.a is present (e.g. once
-              # scripts/fetch_zigbee_ncp.sh is bumped past v0.1.1 after the next zigbee-host tag).
-              if [ -s prebuilt/libzigbee_ncp.a ]; then
-                idf.py -B build-ncp -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" set-target esp32s3
-                idf.py -B build-ncp -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" build
-                test -s build-ncp/zbt2_multipan_bridge.bin
-                ls -lh build-ncp/zbt2_multipan_bridge.bin
-              else
-                echo "Skipping onboard zigbee-ncp overlay build (prebuilt/libzigbee_ncp.a not present)"
+              if [ ! -s prebuilt/libzigbee_ncp.a ]; then
+                echo "ERROR: prebuilt/libzigbee_ncp.a is missing (run scripts/fetch_zigbee_ncp.sh)" >&2
+                exit 1
               fi
+              idf.py -B build-ncp -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" set-target esp32s3
+              idf.py -B build-ncp -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" build
+              test -s build-ncp/zbt2_multipan_bridge.bin
+              ls -lh build-ncp/zbt2_multipan_bridge.bin
             '
 
       - name: Upload zbt2_multipan_bridge.bin artifact

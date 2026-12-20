@@ -459,12 +459,27 @@ impl<const N: usize> LinkMetricsTable<N> {
         }
 
         if flags.is_empty() {
-            for slot in self.entries.iter_mut() {
-                if slot.matches_pair(short_opt, ext_opt) {
-                    *slot = LinkMetricsEntry::EMPTY;
-                    self.count -= 1;
-                    return Ok(true);
+            let mut ext_match_idx: Option<usize> = None;
+            let mut short_match_idx: Option<usize> = None;
+            for (idx, slot) in self.entries.iter().enumerate() {
+                if !slot.is_occupied() {
+                    continue;
                 }
+                if ext_match_idx.is_none()
+                    && ext_opt.is_some_and(|ext| slot.ext_addr != 0 && slot.ext_addr == ext)
+                {
+                    ext_match_idx = Some(idx);
+                } else if short_match_idx.is_none()
+                    && short_opt.is_some_and(|short| slot.short_addr == short)
+                    && (ext_opt.is_none() || slot.ext_addr == 0)
+                {
+                    short_match_idx = Some(idx);
+                }
+            }
+            if let Some(idx) = ext_match_idx.or(short_match_idx) {
+                self.entries[idx] = LinkMetricsEntry::EMPTY;
+                self.count -= 1;
+                return Ok(true);
             }
             return Ok(false);
         }
@@ -474,15 +489,29 @@ impl<const N: usize> LinkMetricsTable<N> {
         }
 
         // First scan for an existing matching peer to update in place (preventing duplicates).
-        let mut matched_idx: Option<usize> = None;
+        // Exact `ext_addr` match always takes precedence over a short-only match.
+        let mut ext_match_idx: Option<usize> = None;
+        let mut short_match_idx: Option<usize> = None;
         let mut free_idx: Option<usize> = None;
         for (idx, slot) in self.entries.iter().enumerate() {
-            if matched_idx.is_none() && slot.matches_pair(short_opt, ext_opt) {
-                matched_idx = Some(idx);
-            } else if !slot.is_occupied() && free_idx.is_none() {
-                free_idx = Some(idx);
+            if !slot.is_occupied() {
+                if free_idx.is_none() {
+                    free_idx = Some(idx);
+                }
+                continue;
+            }
+            if ext_match_idx.is_none()
+                && ext_opt.is_some_and(|ext| slot.ext_addr != 0 && slot.ext_addr == ext)
+            {
+                ext_match_idx = Some(idx);
+            } else if short_match_idx.is_none()
+                && short_opt.is_some_and(|short| slot.short_addr == short)
+                && (ext_opt.is_none() || slot.ext_addr == 0)
+            {
+                short_match_idx = Some(idx);
             }
         }
+        let matched_idx = ext_match_idx.or(short_match_idx);
 
         let (target_idx, inserted) = if let Some(idx) = matched_idx {
             self.entries[idx].short_addr = short_addr;
@@ -502,12 +531,22 @@ impl<const N: usize> LinkMetricsTable<N> {
             (idx, true)
         };
 
-        // Scrub any reassigned unicast short_addr from other occupied slots so
-        // short-address lookups never collide with a stale peer.
-        if let Some(short) = short_opt {
-            for (idx, slot) in self.entries.iter_mut().enumerate() {
-                if idx != target_idx && slot.is_occupied() && slot.short_addr == short {
-                    slot.short_addr = SHORT_ADDR_INVALID;
+        // Scrub any reassigned unicast short_addr or duplicate ext_addr from other
+        // occupied slots so lookups never collide and no zombie slot is leaked.
+        for (idx, slot) in self.entries.iter_mut().enumerate() {
+            if idx == target_idx || !slot.is_occupied() {
+                continue;
+            }
+            if ext_opt.is_some_and(|ext| slot.ext_addr != 0 && slot.ext_addr == ext) {
+                *slot = LinkMetricsEntry::EMPTY;
+                self.count -= 1;
+                continue;
+            }
+            if short_opt.is_some_and(|short| slot.short_addr == short) {
+                slot.short_addr = SHORT_ADDR_INVALID;
+                if slot.ext_addr == 0 {
+                    *slot = LinkMetricsEntry::EMPTY;
+                    self.count -= 1;
                 }
             }
         }
@@ -924,5 +963,101 @@ mod tests {
             tbl.lookup(None, Some(peer_c_ext)),
             Some(LinkMetricsFlags::LINK_MARGIN)
         );
+    }
+
+    #[test]
+    fn configure_merges_ext_and_short_only_slots_without_zombie_or_duplicate() {
+        let ext = 0xAABB_CCDD_EEFF_0011u64;
+
+        // Layout (a): slot 0 ext-only, slot 1 short-only -> configure(short, ext)
+        // must update slot 0 and clear slot 1 completely (no zombie slot leaked).
+        let mut tbl_a: LinkMetricsTable<4> = LinkMetricsTable::new();
+        assert_eq!(
+            tbl_a.configure(SHORT_ADDR_INVALID, ext, LinkMetricsFlags::LQI),
+            Ok(true)
+        );
+        assert_eq!(tbl_a.configure(0x1234, 0, LinkMetricsFlags::RSSI), Ok(true));
+        assert_eq!(tbl_a.len(), 2);
+
+        assert_eq!(
+            tbl_a.configure(0x1234, ext, LinkMetricsFlags::LINK_MARGIN),
+            Ok(false)
+        );
+        assert_eq!(
+            tbl_a.len(),
+            1,
+            "short-only slot must be cleared, not leaked as zombie"
+        );
+        assert_eq!(
+            tbl_a.lookup(Some(0x1234), None),
+            Some(LinkMetricsFlags::LINK_MARGIN)
+        );
+        assert_eq!(
+            tbl_a.lookup(None, Some(ext)),
+            Some(LinkMetricsFlags::LINK_MARGIN)
+        );
+        assert_eq!(
+            tbl_a.configure(0x1234, ext, LinkMetricsFlags::EMPTY),
+            Ok(true)
+        );
+        assert!(tbl_a.is_empty());
+
+        // Layout (b): slot 0 short-only, slot 1 ext-only -> configure(short, ext)
+        // must prioritize ext_addr match (slot 1), clear slot 0, and leave no duplicate ext_addr.
+        let mut tbl_b: LinkMetricsTable<4> = LinkMetricsTable::new();
+        assert_eq!(tbl_b.configure(0x1234, 0, LinkMetricsFlags::RSSI), Ok(true));
+        assert_eq!(
+            tbl_b.configure(SHORT_ADDR_INVALID, ext, LinkMetricsFlags::LQI),
+            Ok(true)
+        );
+        assert_eq!(tbl_b.len(), 2);
+
+        assert_eq!(
+            tbl_b.configure(0x1234, ext, LinkMetricsFlags::LINK_MARGIN),
+            Ok(false)
+        );
+        assert_eq!(
+            tbl_b.len(),
+            1,
+            "must not leave duplicate ext_addr or zombie slot"
+        );
+        assert_eq!(
+            tbl_b.lookup(Some(0x1234), None),
+            Some(LinkMetricsFlags::LINK_MARGIN)
+        );
+        assert_eq!(
+            tbl_b.lookup(None, Some(ext)),
+            Some(LinkMetricsFlags::LINK_MARGIN)
+        );
+        assert_eq!(
+            tbl_b.configure(0x1234, ext, LinkMetricsFlags::EMPTY),
+            Ok(true)
+        );
+        assert!(tbl_b.is_empty());
+        assert_eq!(tbl_b.lookup(None, Some(ext)), None);
+    }
+
+    #[test]
+    fn configure_empty_clear_prioritizes_exact_ext_addr_match() {
+        let ext_a = 0x1122_3344_5566_7788u64;
+        let mut tbl: LinkMetricsTable<4> = LinkMetricsTable::new();
+
+        // Slot 0: short-only (0x1234, 0); Slot 1: ext-only (0xFFFE, ext_a).
+        assert_eq!(tbl.configure(0x1234, 0, LinkMetricsFlags::RSSI), Ok(true));
+        assert_eq!(
+            tbl.configure(SHORT_ADDR_INVALID, ext_a, LinkMetricsFlags::LQI),
+            Ok(true)
+        );
+        assert_eq!(tbl.len(), 2);
+
+        // Clearing (0x1234, ext_a, EMPTY) must remove slot 1 (exact ext_a match),
+        // leaving slot 0 (short-only 0x1234) intact.
+        assert_eq!(
+            tbl.configure(0x1234, ext_a, LinkMetricsFlags::EMPTY),
+            Ok(true)
+        );
+        assert_eq!(tbl.len(), 1);
+        assert_eq!(tbl.lookup(None, Some(ext_a)), None);
+        assert_eq!(tbl.lookup(Some(0x1234), None), Some(LinkMetricsFlags::RSSI));
     }
 }

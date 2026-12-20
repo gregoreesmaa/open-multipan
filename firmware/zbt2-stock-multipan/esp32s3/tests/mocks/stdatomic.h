@@ -26,13 +26,25 @@ typedef enum {
 static inline uint64_t esp32s3_mock_atomic_fetch_add(void *p, size_t sz, uint64_t val)
 {
     uint64_t old = 0U;
-    if (sz == 4U) {
+    if (sz == 1U) {
+        uint8_t v = 0U;
+        memcpy(&v, p, 1U);
+        old = v;
+        v = (uint8_t)(v + (uint8_t)val);
+        memcpy(p, &v, 1U);
+    } else if (sz == 2U) {
+        uint16_t v = 0U;
+        memcpy(&v, p, 2U);
+        old = v;
+        v = (uint16_t)(v + (uint16_t)val);
+        memcpy(p, &v, 2U);
+    } else if (sz == 4U) {
         uint32_t v = 0U;
         memcpy(&v, p, 4U);
         old = v;
         v += (uint32_t)val;
         memcpy(p, &v, 4U);
-    } else {
+    } else if (sz == 8U) {
         uint64_t v = 0U;
         memcpy(&v, p, 8U);
         old = v;
@@ -50,13 +62,7 @@ static inline uint64_t esp32s3_mock_atomic_fetch_add(void *p, size_t sz, uint64_
 static inline uint64_t esp32s3_mock_atomic_xchg(void *p, size_t sz, uint64_t val)
 {
     uint64_t old = 0U;
-    if (sz == sizeof(bool)) {
-        bool b = false;
-        memcpy(&b, p, sizeof(b));
-        old = b ? 1U : 0U;
-        b = (val != 0U);
-        memcpy(p, &b, sizeof(b));
-    } else if (sz == 1U) {
+    if (sz == 1U) {
         uint8_t v = 0U;
         memcpy(&v, p, 1U);
         old = v;
@@ -74,7 +80,7 @@ static inline uint64_t esp32s3_mock_atomic_xchg(void *p, size_t sz, uint64_t val
         old = v;
         v = (uint32_t)val;
         memcpy(p, &v, 4U);
-    } else {
+    } else if (sz == 8U) {
         memcpy(&old, p, sizeof(old));
         memcpy(p, &val, sizeof(val));
     }
@@ -83,7 +89,31 @@ static inline uint64_t esp32s3_mock_atomic_xchg(void *p, size_t sz, uint64_t val
 
 static inline bool esp32s3_mock_atomic_cas(void *p, void *exp, size_t sz, uint64_t desired)
 {
-    if (sz == 4U) {
+    if (sz == 1U) {
+        uint8_t cur = 0U;
+        uint8_t e = 0U;
+        memcpy(&cur, p, 1U);
+        memcpy(&e, exp, 1U);
+        if (cur == e) {
+            uint8_t d = (uint8_t)desired;
+            memcpy(p, &d, 1U);
+            return true;
+        }
+        memcpy(exp, &cur, 1U);
+        return false;
+    } else if (sz == 2U) {
+        uint16_t cur = 0U;
+        uint16_t e = 0U;
+        memcpy(&cur, p, 2U);
+        memcpy(&e, exp, 2U);
+        if (cur == e) {
+            uint16_t d = (uint16_t)desired;
+            memcpy(p, &d, 2U);
+            return true;
+        }
+        memcpy(exp, &cur, 2U);
+        return false;
+    } else if (sz == 4U) {
         uint32_t cur = 0U;
         uint32_t e = 0U;
         memcpy(&cur, p, 4U);
@@ -95,7 +125,7 @@ static inline bool esp32s3_mock_atomic_cas(void *p, void *exp, size_t sz, uint64
         }
         memcpy(exp, &cur, 4U);
         return false;
-    } else {
+    } else if (sz == 8U) {
         uint64_t cur = 0U;
         uint64_t e = 0U;
         memcpy(&cur, p, 8U);
@@ -107,6 +137,7 @@ static inline bool esp32s3_mock_atomic_cas(void *p, void *exp, size_t sz, uint64
         memcpy(exp, &cur, 8U);
         return false;
     }
+    return false;
 }
 
 #define atomic_exchange_explicit(ptr, val, mo) \

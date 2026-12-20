@@ -24,7 +24,9 @@ use core::slice;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use ieee802154_core::aes_ccm::{Aes128, Aes128BlockCipher, KeyedAes128Cipher, SecurityLevel};
-use ieee802154_core::spinel::{decode_spinel_frame, encode_hdlc, HdlcDecoder, Iid, SpinelCmd};
+use ieee802154_core::spinel::{
+    decode_spinel_frame, encode_hdlc, HdlcDecoder, Iid, SpinelCmd, SpinelProp,
+};
 use multipan_rcp::{
     CsmaParams, HalError, MultipanRcp, PendingEnergySample, PollTxSplitOutcome, RadioHal,
     RailDiagCounters, RxOutcome, SpinelDispatchOutcome, SpinelPacket, TxPollOutcome,
@@ -1160,12 +1162,17 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
         offset += consumed;
 
         if let Some(Ok(spinel_frame)) = result {
-            // W6-05: Zeroize the per-IID software AES key cache on Reset / SoftResetIid.
+            // W6-05 / R4: Zeroize the per-IID software AES key cache on Reset, SoftResetIid,
+            // or explicit empty MacSecurityKey clear.
             if let Ok(decoded) = decode_spinel_frame(spinel_frame) {
                 let clear_cache = match decoded.cmd {
                     SpinelCmd::Reset => true,
                     SpinelCmd::SoftResetIid => {
                         decoded.payload.is_empty() || decoded.payload[0] == decoded.header.iid as u8
+                    }
+                    SpinelCmd::PropValueSet => {
+                        decoded.prop == Some(SpinelProp::MacSecurityKey)
+                            && decoded.payload.is_empty()
                     }
                     _ => false,
                 };
@@ -1509,6 +1516,11 @@ pub extern "C" fn open_multipan_rcp_tick() {
                 // SAFETY: Thread-mode context with IRQs enabled and no live `&mut MultipanRcp` borrow.
                 let rssi_dbm =
                     unsafe { rail_hal_sample_energy_dbm(sample.channel, sample.duration_us) };
+                // Clear RX_IN_PROGRESS only when off-channel ED tuning actually left
+                // the active channel so an in-progress on-channel RX is not clobbered.
+                if sample.off_channel {
+                    RX_IN_PROGRESS.store(false, Ordering::Release);
+                }
                 let maybe_len = with_critical_section(|| {
                     if !RCP_INITIALIZED.load(Ordering::Acquire) {
                         return None;
@@ -1729,6 +1741,8 @@ mod preemption_watermark_tests {
     static MOCK_RAIL_INIT_FAIL: AtomicBool = AtomicBool::new(false);
     static MOCK_ECB_FAIL: AtomicBool = AtomicBool::new(false);
     static SAMPLE_ENERGY_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static LAST_SAMPLE_ENERGY_CHANNEL: AtomicU8 = AtomicU8::new(0);
+    static MOCK_SAMPLE_ENERGY_SIMULATE_RX_START: AtomicBool = AtomicBool::new(false);
 
     pub(super) fn note_rx_watermark_drop() {
         RX_DROPPED_AT_WATERMARK.fetch_add(1, Ordering::Relaxed);
@@ -1753,6 +1767,8 @@ mod preemption_watermark_tests {
         MOCK_RAIL_INIT_FAIL.store(false, Ordering::SeqCst);
         MOCK_ECB_FAIL.store(false, Ordering::SeqCst);
         SAMPLE_ENERGY_CALLS.store(0, Ordering::SeqCst);
+        LAST_SAMPLE_ENERGY_CHANNEL.store(0, Ordering::SeqCst);
+        MOCK_SAMPLE_ENERGY_SIMULATE_RX_START.store(false, Ordering::SeqCst);
     }
 
     fn inject_isr_enh_ack_and_rx_storm() {
@@ -1909,13 +1925,19 @@ mod preemption_watermark_tests {
     }
 
     #[no_mangle]
-    extern "C" fn rail_hal_sample_energy_dbm(_channel: u8, _duration_us: u32) -> i8 {
+    extern "C" fn rail_hal_sample_energy_dbm(channel: u8, _duration_us: u32) -> i8 {
         assert_eq!(
             CRIT_SECTION_DEPTH.load(Ordering::SeqCst),
             0,
             "TEST-02 / MP-01: blocking rail_hal_sample_energy_dbm must NEVER run inside with_critical_section()"
         );
         SAMPLE_ENERGY_CALLS.fetch_add(1, Ordering::Relaxed);
+        LAST_SAMPLE_ENERGY_CHANNEL.store(channel, Ordering::Release);
+        if MOCK_SAMPLE_ENERGY_SIMULATE_RX_START.load(Ordering::Acquire) {
+            // Simulate RAIL_EVENT_RX_SYNC1_DETECT arriving during the unmasked ED dwell.
+            // SAFETY: Single-threaded test holding `TEST_LOCK`; null ctx is ignored by handler.
+            unsafe { open_multipan_on_rx_frame_start(ptr::null_mut()) };
+        }
         -90
     }
 
@@ -3981,5 +4003,172 @@ mod preemption_watermark_tests {
         // Drain emitted Spinel frames and confirm 0 HDLC errors.
         cap.drain_all_irregular();
         assert_eq!(cap.hdlc_errors, 0);
+    }
+
+    #[test]
+    fn r4_prop_value_set_empty_mac_security_key_clears_sw_aes_cache_for_iid() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_mock_state();
+        open_multipan_rcp_init();
+
+        // Populate both Thread (slot 0) and Zigbee (slot 1) in SW_AES_CACHE.
+        let key_t = [0x33u8; 16];
+        let key_z = [0x44u8; 16];
+        // SAFETY: Single-threaded test holding `TEST_LOCK`.
+        unsafe {
+            let cache = &mut *SW_AES_CACHE.get();
+            let _ = cache.get_or_expand(Iid::Thread, &key_t);
+            let _ = cache.get_or_expand(Iid::Zigbee, &key_z);
+            assert!(cache.slots[0].is_some());
+            assert!(cache.slots[1].is_some());
+        }
+
+        // Non-empty PropValueSet(MacSecurityKey) on Thread must NOT clear either slot prematurely.
+        let set_key_cmd = encode_spinel_hdlc(
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSecurityKey),
+            &[0x55u8; 16],
+        );
+        feed_hdlc(&set_key_cmd);
+        // SAFETY: Single-threaded test holding `TEST_LOCK`.
+        unsafe {
+            let cache = &*SW_AES_CACHE.get();
+            assert!(cache.slots[0].is_some());
+            assert!(cache.slots[1].is_some());
+        }
+
+        // Empty PropValueSet(MacSecurityKey, &[]) on Zigbee clears ONLY Zigbee's slot.
+        let clear_zb_key = encode_spinel_hdlc(
+            Iid::Zigbee,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSecurityKey),
+            &[],
+        );
+        feed_hdlc(&clear_zb_key);
+        // SAFETY: Single-threaded test holding `TEST_LOCK`.
+        unsafe {
+            let cache = &*SW_AES_CACHE.get();
+            assert!(
+                cache.slots[0].is_some(),
+                "Thread SW_AES_CACHE slot must survive Zigbee empty MacSecurityKey"
+            );
+            assert!(
+                cache.slots[1].is_none(),
+                "Zigbee SW_AES_CACHE slot must be cleared on empty MacSecurityKey"
+            );
+        }
+
+        // Empty PropValueSet(MacSecurityKey, &[]) on Thread clears Thread's slot.
+        let clear_th_key = encode_spinel_hdlc(
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::MacSecurityKey),
+            &[],
+        );
+        feed_hdlc(&clear_th_key);
+        // SAFETY: Single-threaded test holding `TEST_LOCK`.
+        unsafe {
+            let cache = &*SW_AES_CACHE.get();
+            assert!(
+                cache.slots[0].is_none(),
+                "Thread SW_AES_CACHE slot must be cleared on empty MacSecurityKey"
+            );
+        }
+    }
+
+    #[test]
+    fn r4_ed_scan_home_channel_preserves_rx_in_progress_off_channel_clears_it() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_mock_state();
+        open_multipan_rcp_init();
+
+        let mut cap = UartCapture::new();
+        cap.drain_all_irregular();
+
+        // Configure Thread PHY on home channel 15 and start a 2-channel ED scan [15, 20].
+        let cmds = [
+            encode_spinel_hdlc(
+                Iid::Thread,
+                1,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::PhyChan),
+                &[15],
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                2,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::PhyEnabled),
+                &[1],
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                3,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacScanMask),
+                &[15, 20],
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                4,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacScanPeriod),
+                &2u16.to_le_bytes(),
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                5,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacScanState),
+                &[2], // SPINEL_SCAN_STATE_ENERGY
+            ),
+        ];
+        for cmd in &cmds {
+            feed_hdlc(cmd);
+        }
+        cap.drain_all_irregular();
+
+        // Simulate an incoming RX starting during each unmasked ED dwell.
+        MOCK_SAMPLE_ENERGY_SIMULATE_RX_START.store(true, Ordering::Release);
+        RX_IN_PROGRESS.store(false, Ordering::Release);
+
+        // 1. Home-channel ED sample (ch 15, off_channel == false) MUST preserve RX_IN_PROGRESS == true.
+        let mut saw_home_channel = false;
+        for _ in 0..4 {
+            MOCK_NOW_US.fetch_add(200_000, Ordering::AcqRel);
+            open_multipan_rcp_tick();
+            if LAST_SAMPLE_ENERGY_CHANNEL.load(Ordering::Acquire) == 15 {
+                saw_home_channel = true;
+                assert!(
+                    RX_IN_PROGRESS.load(Ordering::Acquire),
+                    "R4: home-channel ED sample (off_channel == false) must preserve RX_IN_PROGRESS == true"
+                );
+                break;
+            }
+        }
+        assert!(saw_home_channel, "expected home-channel ED sample on ch 15");
+
+        // Finish the simulated on-channel RX so the next tick can sample off-channel ch 20.
+        RX_IN_PROGRESS.store(false, Ordering::Release);
+
+        // 2. Off-channel ED sample (ch 20, off_channel == true) MUST clear RX_IN_PROGRESS to false.
+        let mut saw_off_channel = false;
+        for _ in 0..4 {
+            MOCK_NOW_US.fetch_add(200_000, Ordering::AcqRel);
+            open_multipan_rcp_tick();
+            if LAST_SAMPLE_ENERGY_CHANNEL.load(Ordering::Acquire) == 20 {
+                saw_off_channel = true;
+                assert!(
+                    !RX_IN_PROGRESS.load(Ordering::Acquire),
+                    "R4: off-channel ED sample (off_channel == true) must clear RX_IN_PROGRESS to false"
+                );
+                break;
+            }
+        }
+        assert!(saw_off_channel, "expected off-channel ED sample on ch 20");
     }
 }

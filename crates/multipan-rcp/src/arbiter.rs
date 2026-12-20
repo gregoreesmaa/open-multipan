@@ -1420,6 +1420,10 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 }
             }
         }
+        if self.csl_window_count == 0 && self.periodic_csl.is_none() {
+            self.consecutive_csl_deferrals = 0;
+            self.last_csl_defer_until_us = 0;
+        }
     }
 
     /// Removes all reserved CSL windows.
@@ -1819,6 +1823,8 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
             && self.thread_high.len == 0
             && self.zigbee_high.len == 0
         {
+            self.consecutive_csl_deferrals = 0;
+            self.last_csl_defer_until_us = 0;
             let th_norm_ready = self
                 .thread_normal
                 .peek()
@@ -3586,6 +3592,51 @@ mod tests {
                 );
             }
             other => panic!("expected Transmit(tid=2), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expired_csl_deferrals_reset_before_new_one_shot_csl_window() {
+        let mut arb: TxArbiter<4> = TxArbiter::new();
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &[0x41; 40], None, 1)
+            .unwrap();
+
+        // Trigger >= DEFAULT_MAX_CONSECUTIVE_CSL_DEFERRALS distinct one-shot CSL deferrals.
+        let mut t = 10_000u64;
+        for _ in 0..DEFAULT_MAX_CONSECUTIVE_CSL_DEFERRALS {
+            arb.reserve_csl_window(t + 100, t + 1_100).unwrap();
+            assert!(matches!(
+                arb.poll_next(t),
+                ArbiterDecision::DeferredLocal {
+                    iid: Iid::Zigbee,
+                    ..
+                }
+            ));
+            t += 2_000;
+        }
+
+        // Advance past all reserved windows so they expire and traffic flows via the fast path.
+        let after_expiry = t + 5_000;
+        match arb.poll_next(after_expiry) {
+            ArbiterDecision::Transmit(req) => assert_eq!(req.tid, 1),
+            other => panic!("expected fast-path Transmit(tid=1), got {other:?}"),
+        }
+
+        // Enqueue a fresh Zigbee frame and reserve a brand-new one-shot CSL window:
+        // deferral #0 MUST defer (NOT immediately bypass using stale consecutive_csl_deferrals).
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &[0x41; 40], None, 2)
+            .unwrap();
+        let next_t = after_expiry + 10_000;
+        arb.reserve_csl_window(next_t + 100, next_t + 1_100)
+            .unwrap();
+        match arb.poll_next(next_t) {
+            ArbiterDecision::DeferredLocal {
+                iid: Iid::Zigbee,
+                retry_after_us,
+            } => {
+                assert_eq!(retry_after_us, next_t + 1_100);
+            }
+            other => panic!("fresh one-shot CSL window must defer on deferral #0, got {other:?}"),
         }
     }
 }

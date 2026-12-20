@@ -266,7 +266,7 @@ void esp32s3_hw_aes128_ccm_star_crypt(const uint8_t key[16],
         ((aad_len > 0U) && (aad == NULL)) ||
         ((buf_len > 0U) && (buf == NULL)) ||
         (buf_len > 0xFFFFU) ||
-        (mic_len > 16U) || ((mic_len & 1U) != 0U) ||
+        (mic_len > 16U) || ((mic_len & 1U) != 0U) || (mic_len == 2U) ||
         ((mic_len > 0U) && (mic_out == NULL))) {
         return;
     }

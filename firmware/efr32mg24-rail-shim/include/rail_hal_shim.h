@@ -312,6 +312,19 @@ void open_multipan_rcp_feed_uart_bytes(const uint8_t *data, size_t len);
 size_t open_multipan_rcp_poll_uart_tx(uint8_t *out, size_t max_len);
 
 /**
+ * Zero-copy peek of the next contiguous readable slice in `UART_TX_RING` for
+ * EUSART0 M2P LDMA without advancing `head`, so `free_space()` continues to
+ * protect in-flight DMA bytes until `open_multipan_rcp_consume_uart_tx_chunk`.
+ */
+bool open_multipan_rcp_peek_uart_tx_chunk(const uint8_t **ptr_out, size_t *len_out);
+
+/**
+ * Consumes `n` bytes from the head of `UART_TX_RING` after a zero-copy
+ * EUSART0 M2P LDMA transfer of a previously peeked slice has completed.
+ */
+void open_multipan_rcp_consume_uart_tx_chunk(size_t n);
+
+/**
  * Advance the Multi-PAN TX arbiter and poll asynchronous RAIL TX completion,
  * pushing any TX-done Spinel notification into the UART TX ring.
  */

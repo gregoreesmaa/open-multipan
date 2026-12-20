@@ -110,6 +110,7 @@ static uint16_t mock_rx_fifo_avail = 0u;
 static int mock_peek_rx_packet_calls = 0;
 static RAIL_RxPacketHandle_t mock_peek_rx_packet_last_handle = RAIL_RX_PACKET_HANDLE_INVALID;
 static int mock_get_rx_incoming_calls = 0;
+static void (*mock_on_get_rx_incoming)(void) = NULL;
 static uint8_t mock_peek_buf[64];
 static uint16_t mock_peek_len = 0u;
 static uint16_t mock_peek_first_portion = 0u; /* 0 = contiguous */
@@ -326,6 +327,7 @@ static void reset_mocks(void)
     mock_peek_rx_packet_calls = 0;
     mock_peek_rx_packet_last_handle = RAIL_RX_PACKET_HANDLE_INVALID;
     mock_get_rx_incoming_calls = 0;
+    mock_on_get_rx_incoming = NULL;
     memset(mock_peek_buf, 0, sizeof(mock_peek_buf));
     mock_peek_len = 0u;
     mock_peek_first_portion = 0u;
@@ -706,6 +708,9 @@ RAIL_Status_t RAIL_GetRxIncomingPacketInfo(RAIL_Handle_t handle, RAIL_RxPacketIn
         pPacketInfo->firstPortionBytes = mock_peek_len;
         pPacketInfo->firstPortionData = mock_peek_buf;
         pPacketInfo->lastPortionData = NULL;
+    }
+    if (mock_on_get_rx_incoming != NULL) {
+        mock_on_get_rx_incoming();
     }
     return RAIL_STATUS_NO_ERROR;
 }
@@ -1212,6 +1217,7 @@ static void test_g_p0_1_rx_fifo_threshold_disarm_and_rearm(void)
      * Re-arming happens solely on SYNC1_DETECT at the start of the next frame. */
     mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_ALMOST_FULL);
     assert(mock_set_rx_fifo_threshold_last == RAIL_FIFO_THRESHOLD_DISABLED);
+    mock_peek_len = 0u; /* Current packet finished; no subsequent incoming packet */
     mock_rx_pkt_buf[0] = 5u;
     mock_rx_pkt_len = 6u;
     mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
@@ -3827,14 +3833,31 @@ static void test_am_mp03_mp06_mp07_mp08_details_err_coalesced_rx_nested_bcmatch_
     mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT | RAIL_EVENT_RX_PACKET_RECEIVED);
     assert(cb_rx_received_calls == 1);
     assert(g_rx_in_progress == true);
+    assert(g_bcmatch_fired == false);
+    assert(g_bcmatch_stage == 0u);
+    assert(mock_set_rx_fifo_threshold_last == (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u));
     assert(cb_rx_frame_start_calls == 2);
+    assert(mock_atomic_depth == 0);
+
+    /* (b3) Round 3: Back-to-back RX_PACKET_RECEIVED alone (threshold previously disarmed
+     *      by Packet 1's ALMOST_FULL) with Packet 2 actively RECEIVING must re-arm BCMATCH
+     *      threshold and clear g_bcmatch_fired / g_bcmatch_stage. */
+    mock_set_rx_fifo_threshold_last = RAIL_FIFO_THRESHOLD_DISABLED;
+    g_bcmatch_fired = true;
+    g_bcmatch_stage = 1u;
+    mock_rx_single_released = false;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+    assert(g_rx_in_progress == true);
+    assert(g_bcmatch_fired == false);
+    assert(g_bcmatch_stage == 0u);
+    assert(mock_set_rx_fifo_threshold_last == (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u));
     assert(mock_atomic_depth == 0);
 
     /* Packet 2 completes with no further incoming packet -> g_rx_in_progress clears. */
     mock_peek_len = 0u;
     mock_rx_single_released = false;
     mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
-    assert(cb_rx_received_calls == 2);
+    assert(cb_rx_received_calls == 3);
     assert(g_rx_in_progress == false);
     assert(mock_atomic_depth == 0);
 
@@ -3903,6 +3926,231 @@ static void test_am_mp03_mp06_mp07_mp08_details_err_coalesced_rx_nested_bcmatch_
     printf("[PASS] test_am_mp03_mp06_mp07_mp08_details_err_coalesced_rx_nested_bcmatch_and_cal_backoff\n");
 }
 
+static bool test_an_preempt_injected = false;
+static RAIL_Events_t test_an_preempt_event = 0u;
+
+static void test_an_inject_preempt_on_incoming(void)
+{
+    if (test_an_preempt_injected) {
+        return;
+    }
+    test_an_preempt_injected = true;
+    /* Clear mock_peek_len before injecting EOF/abort so coalesced back-to-back check
+     * inside RX_PACKET_RECEIVED sees no second packet. */
+    mock_peek_len = 0u;
+    mock_registered_cb(g_rail_handle, test_an_preempt_event);
+}
+
+static void test_an_bcmatch_epoch_guard_suppresses_stale_preempted_callback(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
+
+    /* (a) Preempting RAIL_EVENT_RX_PACKET_RECEIVED during BCMATCH increments g_rx_frame_epoch
+     *     and suppresses stale on_header_prefix callback. */
+    mock_time_us = 50000u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    uint32_t epoch_after_sync = g_rx_frame_epoch;
+    assert(epoch_after_sync > 0u);
+
+    mock_rx_pkt_buf[0] = 22u;
+    mock_rx_pkt_buf[1] = 0x61u;
+    mock_rx_pkt_buf[2] = 0x88u;
+    for (uint8_t i = 3u; i < 23u; i++) {
+        mock_rx_pkt_buf[i] = 0x55u;
+    }
+    mock_rx_pkt_len = 23u;
+    mock_rx_pkt_status = RAIL_RX_PACKET_READY_SUCCESS;
+    mock_rx_single_released = false;
+
+    mock_peek_buf[0] = 22u;
+    mock_peek_buf[1] = 0x61u;
+    mock_peek_buf[2] = 0x88u;
+    for (uint8_t i = 3u; i < 19u; i++) {
+        mock_peek_buf[i] = 0x55u;
+    }
+    mock_peek_len = 19u;
+    mock_peek_first_portion = 0u;
+
+    cb_header_prefix_calls = 0;
+    cb_rx_received_calls = 0;
+    test_an_preempt_injected = false;
+    test_an_preempt_event = RAIL_EVENT_RX_PACKET_RECEIVED;
+    mock_on_get_rx_incoming = test_an_inject_preempt_on_incoming;
+
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_ALMOST_FULL);
+    mock_on_get_rx_incoming = NULL;
+
+    assert(test_an_preempt_injected == true);
+    assert(g_rx_frame_epoch == epoch_after_sync + 1u);
+    assert(cb_rx_received_calls == 1);
+    assert(cb_header_prefix_calls == 0);
+    assert(g_bcmatch_fired == false);
+    assert(mock_atomic_depth == 0);
+
+    /* (b) Preempting RAIL_EVENT_RX_PACKET_ABORTED during BCMATCH also suppresses stale callback. */
+    mock_time_us = 60000u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    epoch_after_sync = g_rx_frame_epoch;
+
+    mock_peek_buf[0] = 22u;
+    mock_peek_buf[1] = 0x61u;
+    mock_peek_buf[2] = 0x88u;
+    for (uint8_t i = 3u; i < 19u; i++) {
+        mock_peek_buf[i] = 0x66u;
+    }
+    mock_peek_len = 19u;
+    mock_peek_first_portion = 0u;
+
+    cb_header_prefix_calls = 0;
+    cb_rx_abort_calls = 0;
+    test_an_preempt_injected = false;
+    test_an_preempt_event = RAIL_EVENT_RX_PACKET_ABORTED;
+    mock_on_get_rx_incoming = test_an_inject_preempt_on_incoming;
+
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_ALMOST_FULL);
+    mock_on_get_rx_incoming = NULL;
+
+    assert(test_an_preempt_injected == true);
+    assert(g_rx_frame_epoch == epoch_after_sync + 1u);
+    assert(cb_rx_abort_calls == 1);
+    assert(cb_header_prefix_calls == 0);
+    assert(g_bcmatch_fired == false);
+    assert(mock_atomic_depth == 0);
+
+    /* (c) Preempting RAIL_EVENT_RX_PACKET_ABORTED during stage-0->stage-1 extended-address
+     *     re-arm must NOT mutate g_bcmatch_stage or re-arm RX FIFO threshold for the stale frame. */
+    mock_time_us = 70000u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    epoch_after_sync = g_rx_frame_epoch;
+
+    /* FCF: Data (0x01), SecEn (0x08), PAN Compress (0x40), Dst=Ext(3), Ver=2015(2), Src=Ext(3) -> 0xEC49 */
+    mock_peek_buf[0] = 40u; /* PHR */
+    mock_peek_buf[1] = 0x49u;
+    mock_peek_buf[2] = 0xECu;
+    for (uint8_t i = 3u; i < 19u; i++) {
+        mock_peek_buf[i] = 0x77u;
+    }
+    mock_peek_len = 19u;
+    mock_peek_first_portion = 0u;
+
+    cb_header_prefix_calls = 0;
+    test_an_preempt_injected = false;
+    test_an_preempt_event = RAIL_EVENT_RX_PACKET_ABORTED;
+    mock_on_get_rx_incoming = test_an_inject_preempt_on_incoming;
+
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_FIFO_ALMOST_FULL);
+    mock_on_get_rx_incoming = NULL;
+
+    assert(test_an_preempt_injected == true);
+    assert(g_rx_frame_epoch == epoch_after_sync + 1u);
+    assert(g_bcmatch_stage == 0u);
+    assert(mock_set_rx_fifo_threshold_last == RAIL_FIFO_THRESHOLD_DISABLED);
+    assert(cb_header_prefix_calls == 0);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_an_bcmatch_epoch_guard_suppresses_stale_preempted_callback\n");
+}
+
+static void test_ap_r4_sample_energy_rearms_rx_fifo_threshold_on_channel_switch(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
+
+    /* Disarm RX FIFO threshold as if a prior BCMATCH fired, then switch channels via ED sample. */
+    mock_set_rx_fifo_threshold_last = RAIL_FIFO_THRESHOLD_DISABLED;
+    int thresh_calls_before = mock_set_rx_fifo_threshold_calls;
+    mock_rssi_qdbm = -82 * 4;
+
+    int8_t ed = rail_hal_sample_energy_dbm(20u, 256u);
+    assert(ed == -82);
+    assert(g_active_channel == 20u);
+    assert(mock_set_rx_fifo_threshold_calls == thresh_calls_before + 1);
+    assert(mock_set_rx_fifo_threshold_last == (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u));
+    assert(mock_atomic_depth == 0);
+
+    /* Also verify pending_rx_channel_sync flush re-arms the threshold even on the same channel. */
+    mock_set_rx_fifo_threshold_last = RAIL_FIFO_THRESHOLD_DISABLED;
+    thresh_calls_before = mock_set_rx_fifo_threshold_calls;
+    g_pending_rx_channel_sync = true;
+    mock_rssi_qdbm = -79 * 4;
+
+    ed = rail_hal_sample_energy_dbm(20u, 256u);
+    assert(ed == -79);
+    assert(g_pending_rx_channel_sync == false);
+    assert(mock_set_rx_fifo_threshold_calls == thresh_calls_before + 1);
+    assert(mock_set_rx_fifo_threshold_last == (RAIL_HAL_BCMATCH_THRESHOLD_BYTES + 1u));
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_ap_r4_sample_energy_rearms_rx_fifo_threshold_on_channel_switch\n");
+}
+
+static void test_aq_r4_back_to_back_rx_without_sync1_refreshes_rx_start_watchdog(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
+
+    /* Packet 1 starts at t = 10000 us -> g_rx_start_us = 9840 us (preamble-aligned). */
+    mock_time_us = 10000u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    uint64_t old_start = g_rx_start_us;
+    assert(old_start == 9840ULL);
+    assert(g_rx_in_progress == true);
+
+    /* 4.5 ms later, Packet 1 completes via RX_PACKET_RECEIVED WITHOUT coalesced SYNC1,
+     * while Packet 2 is already actively RECEIVING in the RX FIFO. */
+    mock_time_us = 14500u;
+    mock_rx_pkt_buf[0] = 5u;
+    mock_rx_pkt_buf[1] = 0x02u;
+    mock_rx_pkt_buf[2] = 0x00u;
+    mock_rx_pkt_buf[3] = 0x33u;
+    mock_rx_pkt_buf[4] = 0x11u;
+    mock_rx_pkt_buf[5] = 0x22u;
+    mock_rx_pkt_len = 6u;
+    mock_rx_pkt_status = RAIL_RX_PACKET_READY_SUCCESS;
+    mock_rx_single_released = false;
+
+    mock_peek_buf[0] = 20u;
+    mock_peek_buf[1] = 0x61u;
+    mock_peek_buf[2] = 0x88u;
+    mock_peek_len = 10u; /* Packet 2 actively RAIL_RX_PACKET_RECEIVING */
+
+    cb_rx_received_calls = 0;
+    cb_rx_abort_calls = 0;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_PACKET_RECEIVED);
+
+    assert(cb_rx_received_calls == 1);
+    assert(g_rx_in_progress == true);
+    assert(g_rx_start_us == 14500ULL);
+    assert(g_rx_start_us > old_start);
+    assert(mock_atomic_depth == 0);
+
+    /* Advance past old_start + 5000 us (to 15340 us = old_start + 5500 us, only 840 us
+     * into Packet 2): the 5 ms RX watchdog MUST NOT expire prematurely. */
+    mock_time_us = (uint32_t)(old_start + 5500ULL);
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_IN_FLIGHT);
+    rail_hal_service_rx_watchdog();
+    assert(g_rx_in_progress == true);
+    assert(g_diag_rx_watchdog_reset_count == 0u);
+    assert(cb_rx_abort_calls == 0);
+    assert(mock_atomic_depth == 0);
+
+    /* Once >5000 us elapses after the refreshed g_rx_start_us (14500 + 5001 = 19501 us),
+     * the RX watchdog expires normally. */
+    mock_time_us = 14500u + 5001u;
+    assert(rail_hal_poll_tx_complete_ex(false) == RAIL_HAL_TX_IN_FLIGHT);
+    rail_hal_service_rx_watchdog();
+    assert(g_rx_in_progress == false);
+    assert(g_diag_rx_watchdog_reset_count == 1u);
+    assert(cb_rx_abort_calls == 1);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_aq_r4_back_to_back_rx_without_sync1_refreshes_rx_start_watchdog\n");
+}
+
 int main(void)
 {
     test_a_init_configures_pa_and_tx_power();
@@ -3944,6 +4192,25 @@ int main(void)
     test_ak_r1_mp2_cal_due_64bit_bcmatch_29b_and_cached_ambient_rssi();
     test_al_r5_sample_energy_dbm_unmasked_irqs_and_early_preemption_bailout();
     test_am_mp03_mp06_mp07_mp08_details_err_coalesced_rx_nested_bcmatch_and_cal_backoff();
-    printf("ALL 39 C99 REGRESSION TESTS PASSED\n");
+    test_an_bcmatch_epoch_guard_suppresses_stale_preempted_callback();
+    /* Round 3: rail_hal_sample_energy_dbm flushes deferred g_pending_rx_channel_sync
+     * even when requested channel == g_active_channel. */
+    {
+        reset_mocks();
+        rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+        assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_OK);
+        g_pending_rx_channel_sync = true;
+        int start_rx_before = mock_start_rx_calls;
+        mock_rssi_qdbm = -72 * 4;
+        int8_t ed = rail_hal_sample_energy_dbm(15u, 256u);
+        assert(mock_start_rx_calls == start_rx_before + 1);
+        assert(g_pending_rx_channel_sync == false);
+        assert(ed == -72);
+        assert(mock_atomic_depth == 0);
+        printf("[PASS] test_ao_r3_sample_energy_flushes_pending_rx_channel_sync\n");
+    }
+    test_ap_r4_sample_energy_rearms_rx_fifo_threshold_on_channel_switch();
+    test_aq_r4_back_to_back_rx_without_sync1_refreshes_rx_start_watchdog();
+    printf("ALL 43 C99 REGRESSION TESTS PASSED\n");
     return 0;
 }

@@ -86,6 +86,9 @@ tier1_rust() {
 }
 
 tier2_c99_host() {
+    if [[ ! -f firmware/zbt2-stock-multipan/esp32s3/prebuilt/include/zigbee_ncp_ffi.h ]]; then
+        bash scripts/fetch_zigbee_ncp.sh
+    fi
     local cc_bin="${CC:-cc}"
     if ! command -v "${cc_bin}" >/dev/null 2>&1; then
         echo "No host C compiler (${cc_bin}) found; running Tier 2 inside espressif/idf:v5.4.1..."

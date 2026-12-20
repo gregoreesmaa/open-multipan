@@ -31,6 +31,7 @@ import json
 import math
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1103,6 +1104,35 @@ def evaluate_otbr_snapshot(
     )
 
 
+SAFE_DOCKER_ARG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
+SAFE_LOG_SINCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:+-]*$")
+
+
+def _validate_docker_arg(name: str, value: str) -> None:
+    if not SAFE_DOCKER_ARG_RE.fullmatch(value):
+        raise ValueError(
+            f"invalid {name} {value!r}: must match {SAFE_DOCKER_ARG_RE.pattern}"
+        )
+
+
+def _validate_log_since(value: str) -> None:
+    if not SAFE_LOG_SINCE_RE.fullmatch(value):
+        raise ValueError(
+            f"invalid --log-since {value!r}: must match {SAFE_LOG_SINCE_RE.pattern}"
+        )
+
+
+def _validate_ssh_target(ssh_target: str) -> None:
+    if (
+        not ssh_target
+        or ssh_target.startswith("-")
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in ssh_target)
+    ):
+        raise ValueError(
+            f"invalid --ssh target {ssh_target!r}: must be non-empty, must not start with '-', and must not contain whitespace or control characters"
+        )
+
+
 def _run_docker_cmd(
     docker_args: Sequence[str],
     ssh_target: Optional[str],
@@ -1111,10 +1141,10 @@ def _run_docker_cmd(
 ) -> Tuple[int, str, str]:
     prefix = ["sudo", "docker"] if use_sudo else ["docker"]
     full_docker_cmd = prefix + list(docker_args)
-    if ssh_target:
-        # Join tokens cleanly with spaces; caller avoids shell metacharacters.
-        remote_cmd = " ".join(full_docker_cmd)
-        argv = ["ssh", ssh_target, remote_cmd]
+    if ssh_target is not None:
+        _validate_ssh_target(ssh_target)
+        remote_cmd = " ".join(shlex.quote(tok) for tok in full_docker_cmd)
+        argv = ["ssh", "--", ssh_target, remote_cmd]
     else:
         argv = full_docker_cmd
     try:
@@ -1143,6 +1173,11 @@ def collect_live_otbr_snapshot(
     timeout_s: float = DEFAULT_CMD_TIMEOUT_S,
 ) -> OtbrSnapshot:
     """Query a live OTBR Docker container (locally or over SSH) for post-update health."""
+    _validate_docker_arg("--otbr-container", container)
+    if log_since is not None:
+        _validate_log_since(log_since)
+    if ssh_target is not None:
+        _validate_ssh_target(ssh_target)
     target = f"{ssh_target}:{container}" if ssh_target else f"local:{container}"
     errors: List[str] = []
 
@@ -1850,6 +1885,37 @@ def run_self_test() -> int:
             f"reasons={res_zero_tx.reasons}",
         )
 
+        # 33. CLI argument injection guards: reject leading-dash --otbr-container, --log-since, --ssh
+        def _raises_value_error(fn, *fn_args) -> bool:
+            try:
+                fn(*fn_args)
+            except ValueError:
+                return True
+            return False
+
+        check(
+            "reject_leading_dash_otbr_container",
+            _raises_value_error(_validate_docker_arg, "--otbr-container", "--privileged")
+            and _raises_value_error(_validate_docker_arg, "--otbr-container", "-f"),
+            "leading-dash container name was not rejected",
+        )
+        check(
+            "reject_leading_dash_log_since",
+            _raises_value_error(_validate_log_since, "--follow")
+            and _raises_value_error(_validate_log_since, "-t")
+            and not _raises_value_error(_validate_log_since, "2026-12-20T09:00:00+02:00")
+            and _raises_value_error(_validate_docker_arg, "--otbr-container", "otbr+bad"),
+            "--log-since validation failed for leading-dash or positive UTC offset",
+        )
+        check(
+            "reject_leading_dash_and_malformed_ssh_target",
+            _raises_value_error(_validate_ssh_target, "-oProxyCommand=id")
+            and _raises_value_error(_validate_ssh_target, "")
+            and _raises_value_error(_validate_ssh_target, "user@host extra")
+            and _raises_value_error(_validate_ssh_target, "user@host\nid"),
+            "leading-dash or malformed --ssh target was not rejected",
+        )
+
     if failures:
         print(f"\nSelf-test FAILED ({len(failures)} failure(s)).", file=sys.stderr)
         return 1
@@ -2013,6 +2079,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     if args.live_otbr:
+        try:
+            _validate_docker_arg("--otbr-container", args.otbr_container)
+            if args.log_since is not None:
+                _validate_log_since(args.log_since)
+            if args.ssh_target is not None:
+                _validate_ssh_target(args.ssh_target)
+        except ValueError as exc:
+            parser.error(str(exc))
         snapshot = collect_live_otbr_snapshot(
             container=args.otbr_container,
             ssh_target=args.ssh_target,

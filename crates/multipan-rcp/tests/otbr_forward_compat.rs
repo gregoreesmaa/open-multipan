@@ -802,7 +802,7 @@ fn submac_handle_transmit_done_assert_safety_matrix() {
     rcp.hal_mut().force_tx_err = None;
 
     // -------------------------------------------------------------------------
-    // Scenario 5: Radio disabled (PROP_PHY_ENABLED = 0)
+    // Scenario 5: Radio disabled (PROP_PHY_ENABLED = 0) — SLEEP_TO_TX still allows TX
     // -------------------------------------------------------------------------
     let _ = send_expect_reply(
         &mut rcp,
@@ -820,15 +820,16 @@ fn submac_handle_transmit_done_assert_safety_matrix() {
         Some(SpinelProp::StreamRaw),
         &encode_ot_tx_payload(&no_ack_psdu, base_meta),
     );
-    let disabled_reply = match rcp.handle_spinel_frame(&disabled_cmd).unwrap() {
-        Some(pkt) => pkt.as_bytes().to_vec(),
-        None => {
-            rcp.hal_mut().advance_us(10_000);
-            let (_, written) = rcp.poll_tx_with_spinel(&mut out);
-            out[..written.expect("expected LastStatus for radio-disabled TX")].to_vec()
-        }
-    };
-    assert_submac_tx_done_safe("radio disabled", &disabled_reply, disabled_tid);
+    assert!(
+        rcp.handle_spinel_frame(&disabled_cmd).unwrap().is_none(),
+        "RADIO_CAPS_SLEEP_TO_TX allows enqueueing TX when PROP_PHY_ENABLED = 0"
+    );
+    rcp.hal_mut().advance_us(10_000);
+    let (_, written) = rcp.poll_tx_with_spinel(&mut out);
+    let disabled_reply =
+        out[..written.expect("expected LastStatus for radio-disabled TX")].to_vec();
+    let status = assert_submac_tx_done_safe("radio disabled", &disabled_reply, disabled_tid);
+    assert_eq!(status, SPINEL_STATUS_OK);
 
     // Re-enable Thread PHY for Scenario 6.
     let _ = send_expect_reply(
@@ -873,7 +874,7 @@ fn submac_handle_transmit_done_assert_safety_matrix() {
     );
     assert_eq!(status, SPINEL_STATUS_CCA_FAILURE);
 
-    // 6b. Out-of-band invalid channel (27) rejection -> MUST still be assert-safe (never DROPPED).
+    // 6b. Out-of-band invalid channel (27) rejection -> returns SPINEL_STATUS_DROPPED (OT_ERROR_ABORT, assert-safe).
     let invalid_ch_tid = 12u8;
     let invalid_ch_meta = StreamRawTxMeta {
         channel: 27,
@@ -887,11 +888,12 @@ fn submac_handle_transmit_done_assert_safety_matrix() {
         Some(SpinelProp::StreamRaw),
         &encode_ot_tx_payload(&no_ack_psdu, invalid_ch_meta),
     );
-    assert_submac_tx_done_safe(
+    let status = assert_submac_tx_done_safe(
         "off-channel invalid channel (27) rejection",
         &invalid_ch_reply,
         invalid_ch_tid,
     );
+    assert_eq!(status, SPINEL_STATUS_DROPPED);
 }
 
 #[test]

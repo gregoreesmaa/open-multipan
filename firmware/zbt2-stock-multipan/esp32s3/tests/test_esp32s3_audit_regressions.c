@@ -26,6 +26,7 @@
 #include "zigbee_ncp_ffi.h"
 #include "zigbee_ncp_task.h"
 
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,6 +82,7 @@ extern void bridge_test_set_health_counters(uint32_t usb0, uint32_t usb1, uint32
 extern void bridge_test_set_shutting_down(bool shutting_down);
 extern int bridge_test_ctrl_action_code_mg24_bootloader(void);
 extern int bridge_test_ctrl_action_code_mg24_reboot(void);
+extern size_t bridge_test_ctrl_action_msg_size(void);
 
 extern int32_t ncp_test_nv_read(
     void *ctx,
@@ -607,8 +609,7 @@ static void fixture_reset(size_t usb_tx_cap, size_t uart_tx_cap)
     mock_rb_init(&g_usb_tx_rb[1], usb_tx_cap, RINGBUF_TYPE_NOSPLIT);
     mock_rb_init(&g_uart_tx_rb[0], uart_tx_cap, RINGBUF_TYPE_NOSPLIT);
     mock_rb_init(&g_uart_tx_rb[1], uart_tx_cap, RINGBUF_TYPE_NOSPLIT);
-    /* ctrl_action_msg_t starts with int action; 32 bytes covers full struct */
-    mock_queue_init(&g_ctrl_q, 16U);
+    mock_queue_init(&g_ctrl_q, bridge_test_ctrl_action_msg_size());
 
     bridge_test_reset_state(
         (RingbufHandle_t)&g_usb_tx_rb[0],
@@ -706,7 +707,8 @@ static void test_mp16_mp17_boot_exit_after_umount_and_s_in_boot_parity(void)
 
     /* Verify CTRL_ACTION_MG24_BOOTLOADER queued */
     int action = 0;
-    uint8_t msg_buf[16];
+    uint8_t msg_buf[MOCK_Q_MAX_ITEM_SIZE];
+    ASSERT_TRUE(bridge_test_ctrl_action_msg_size() <= sizeof(msg_buf));
     ASSERT_EQ_I(xQueueReceive(&g_ctrl_q, msg_buf, 0), pdTRUE);
     memcpy(&action, msg_buf, sizeof(action));
     ASSERT_EQ_I(action, bridge_test_ctrl_action_code_mg24_bootloader());
@@ -720,23 +722,136 @@ static void test_mp16_mp17_boot_exit_after_umount_and_s_in_boot_parity(void)
     ASSERT_EQ_U(g_uart_tx_rb[0].count, 0U);
     ASSERT_EQ_U(g_uart_tx_rb[1].count, 0U);
 
-    /* Host reconnects and reopens CDC 0 at 460800 -> EXIT_BOOT_TO_MULTIPAN */
+    /* Host reconnects and reopens CDC 0 at 460800 -> EXIT_BOOT_TO_MULTIPAN.
+     * s_in_boot MUST remain true until reboot_mg24() runs on bootloader_reset_task
+     * (asserting MG24_RESET = 0, restoring default baud, and flushing UART TX/RX). */
     bridge_test_line_coding_cb(0, 460800U, 0U, 0U, 8U);
     ASSERT_TRUE(!bridge_test_get_fsm()->in_boot);
-    ASSERT_TRUE(!bridge_test_get_in_boot());
+    ASSERT_TRUE(bridge_test_get_in_boot());
+    ASSERT_TRUE(ncp_test_get_mg24_in_boot());
 
     /* Verify CTRL_ACTION_MG24_REBOOT queued to bring MG24 back out of bootloader */
     ASSERT_EQ_I(xQueueReceive(&g_ctrl_q, msg_buf, 0), pdTRUE);
     memcpy(&action, msg_buf, sizeof(action));
     ASSERT_EQ_I(action, bridge_test_ctrl_action_code_mg24_reboot());
 
-    /* Verify enter_mg24_bootloader() and reboot_mg24() maintain exact parity */
+    /* Once reboot_mg24() completes, s_in_boot and NCP boot flag clear cleanly */
+    bridge_test_reboot_mg24();
+    ASSERT_TRUE(!bridge_test_get_fsm()->in_boot);
+    ASSERT_TRUE(!bridge_test_get_in_boot());
+    ASSERT_TRUE(!ncp_test_get_mg24_in_boot());
+
+    /* Verify CMD_MODE_EVENT_MG24_REBOOT ('rz') also keeps s_in_boot = true until reboot_mg24() */
     bridge_test_enter_mg24_bootloader();
     ASSERT_TRUE(bridge_test_get_fsm()->in_boot);
     ASSERT_TRUE(bridge_test_get_in_boot());
     ASSERT_TRUE(ncp_test_get_mg24_in_boot());
+    bridge_test_line_coding_cb(0, 150U, 0U, 0U, 8U);
+    bridge_test_line_coding_cb(0, 300U, 0U, 0U, 8U);
+    bridge_test_line_coding_cb(0, 1200U, 0U, 0U, 8U);
+    ASSERT_TRUE(bridge_test_get_cmd_mode());
+    const uint8_t cmd_rz[] = {'r', 'z'};
+    bridge_test_handle_cmd_mode_rx(cmd_rz, sizeof(cmd_rz));
+    ASSERT_TRUE(!bridge_test_get_cmd_mode());
+    ASSERT_TRUE(bridge_test_get_in_boot());
+    ASSERT_TRUE(ncp_test_get_mg24_in_boot());
 
     bridge_test_reboot_mg24();
+    ASSERT_TRUE(!bridge_test_get_fsm()->in_boot);
+    ASSERT_TRUE(!bridge_test_get_in_boot());
+    ASSERT_TRUE(!ncp_test_get_mg24_in_boot());
+}
+
+static void test_r2_mg24_reboot_pending_guard_and_queue_full_rollback(void)
+{
+    fixture_reset(4096U, 4096U);
+
+    uint8_t msg_buf[MOCK_Q_MAX_ITEM_SIZE];
+    ASSERT_TRUE(bridge_test_ctrl_action_msg_size() <= sizeof(msg_buf));
+
+    /* 1) Enter bootloader, trigger EXIT_BOOT_TO_MULTIPAN at 460800, then fire a duplicate
+     *    460800 line_coding_cb AND tud_umount_cb() BEFORE reboot_mg24() runs:
+     *    s_in_boot MUST stay true until reboot_mg24() completes. */
+    bridge_test_enter_mg24_bootloader();
+    ASSERT_TRUE(bridge_test_get_fsm()->in_boot);
+    ASSERT_TRUE(bridge_test_get_in_boot());
+
+    bridge_test_line_coding_cb(0, 460800U, 0U, 0U, 8U);
+    ASSERT_TRUE(!bridge_test_get_fsm()->in_boot);
+    ASSERT_TRUE(bridge_test_get_in_boot());
+
+    /* Duplicate line_coding_cb and tud_umount_cb while MG24 reboot is still pending */
+    bridge_test_line_coding_cb(0, 460800U, 0U, 0U, 8U);
+    ASSERT_TRUE(bridge_test_get_in_boot());
+    tud_umount_cb();
+    ASSERT_TRUE(bridge_test_get_in_boot());
+
+    /* Once reboot_mg24() finishes, s_in_boot clears cleanly */
+    bridge_test_reboot_mg24();
+    ASSERT_TRUE(!bridge_test_get_fsm()->in_boot);
+    ASSERT_TRUE(!bridge_test_get_in_boot());
+
+    /* 2) Queue-full rollback: if s_ctrl_action_queue is full when EXIT_BOOT_TO_MULTIPAN
+     *    tries to post CTRL_ACTION_MG24_REBOOT, s_ctrl_fsm.in_boot must be restored to
+     *    true so a subsequent retry succeeds cleanly once the queue drains. */
+    xQueueReset(&g_ctrl_q);
+    bridge_test_enter_mg24_bootloader();
+    ASSERT_TRUE(bridge_test_get_fsm()->in_boot);
+    ASSERT_TRUE(bridge_test_get_in_boot());
+
+    /* Fill g_ctrl_q to capacity */
+    memset(msg_buf, 0, sizeof(msg_buf));
+    for (size_t i = 0U; i < MOCK_Q_MAX_ITEMS; i++) {
+        ASSERT_EQ_I(xQueueSend(&g_ctrl_q, msg_buf, 0), pdTRUE);
+    }
+
+    bridge_test_line_coding_cb(0, 460800U, 0U, 0U, 8U);
+    ASSERT_TRUE(bridge_test_get_fsm()->in_boot);
+    ASSERT_TRUE(bridge_test_get_in_boot());
+
+    /* Drain queue and retry: EXIT_BOOT_TO_MULTIPAN now queues CTRL_ACTION_MG24_REBOOT */
+    xQueueReset(&g_ctrl_q);
+    bridge_test_line_coding_cb(0, 460800U, 0U, 0U, 8U);
+    ASSERT_TRUE(!bridge_test_get_fsm()->in_boot);
+    ASSERT_TRUE(bridge_test_get_in_boot());
+
+    int action = 0;
+    ASSERT_EQ_I(xQueueReceive(&g_ctrl_q, msg_buf, 0), pdTRUE);
+    memcpy(&action, msg_buf, sizeof(action));
+    ASSERT_EQ_I(action, bridge_test_ctrl_action_code_mg24_reboot());
+
+    bridge_test_reboot_mg24();
+    ASSERT_TRUE(!bridge_test_get_fsm()->in_boot);
+    ASSERT_TRUE(!bridge_test_get_in_boot());
+}
+
+static void test_r3_mg24_bootloader_queue_full_rollback(void)
+{
+    fixture_reset(4096U, 4096U);
+
+    uint8_t msg_buf[MOCK_Q_MAX_ITEM_SIZE];
+    ASSERT_TRUE(bridge_test_ctrl_action_msg_size() <= sizeof(msg_buf));
+
+    /* Enter command mode via 150 -> 300 -> 1200 */
+    bridge_test_line_coding_cb(0, 150U, 0U, 0U, 8U);
+    bridge_test_line_coding_cb(0, 300U, 0U, 0U, 8U);
+    bridge_test_line_coding_cb(0, 1200U, 0U, 0U, 8U);
+    ASSERT_TRUE(bridge_test_get_cmd_mode());
+    ASSERT_TRUE(!bridge_test_get_fsm()->in_boot);
+    ASSERT_TRUE(!bridge_test_get_in_boot());
+    ASSERT_TRUE(!ncp_test_get_mg24_in_boot());
+
+    /* Fill g_ctrl_q to capacity so post_ctrl_action(CTRL_ACTION_MG24_BOOTLOADER) fails */
+    memset(msg_buf, 0, sizeof(msg_buf));
+    for (size_t i = 0U; i < MOCK_Q_MAX_ITEMS; i++) {
+        ASSERT_EQ_I(xQueueSend(&g_ctrl_q, msg_buf, 0), pdTRUE);
+    }
+
+    const uint8_t cmd_bz[] = {'b', 'z'};
+    bridge_test_handle_cmd_mode_rx(cmd_bz, sizeof(cmd_bz));
+
+    /* in_boot and NCP boot flag MUST roll back to false */
+    ASSERT_TRUE(!bridge_test_get_cmd_mode());
     ASSERT_TRUE(!bridge_test_get_fsm()->in_boot);
     ASSERT_TRUE(!bridge_test_get_in_boot());
     ASSERT_TRUE(!ncp_test_get_mg24_in_boot());
@@ -798,6 +913,61 @@ static void test_mp14_nosplit_atomic_znp_frame_push_pop(void)
     bridge_test_ncp_usb_tx(frame3, sizeof(frame3));
     ASSERT_EQ_U(g_usb_tx_rb[1].count, 0U);
     ASSERT_EQ_U(bridge_test_get_usb_tx_drops(1U), 1U);
+}
+
+static void test_ncp_usb_tx_znp_frame_boundary_chunking_and_abort(void)
+{
+    /* Build 10 valid ZNP MT frames of 250 bytes each (total 2500 B > 2048 B CDC TX BUFSIZE):
+     * frame_len = 5 + payload_len (245) = 250 B.
+     * Packing into <= 2048 B chunks MUST split strictly at frame boundary:
+     *   chunk 1 = 8 frames = 2000 B (NOT 2048 B mid-frame!)
+     *   chunk 2 = 2 frames =  500 B
+     */
+    static uint8_t batch[2500];
+    for (size_t f = 0U; f < 10U; f++) {
+        uint8_t *p = &batch[f * 250U];
+        p[0] = 0xFEU;   /* SOF */
+        p[1] = 245U;    /* payload length */
+        p[2] = 0x44U;   /* CMD0 */
+        p[3] = (uint8_t)f; /* CMD1 (frame index) */
+        for (size_t j = 0U; j < 245U; j++) {
+            p[4U + j] = (uint8_t)((f * 13U + j) & 0xFFU);
+        }
+        p[249] = (uint8_t)(0xA0U + f); /* FCS placeholder */
+    }
+
+    fixture_reset(4096U, 4096U);
+    bridge_test_ncp_usb_tx(batch, sizeof(batch));
+    ASSERT_EQ_U(bridge_test_get_usb_tx_drops(1U), 0U);
+    ASSERT_EQ_U(g_usb_tx_rb[1].count, 2U);
+
+    size_t sz = 0U;
+    uint8_t *c1 = (uint8_t *)xRingbufferReceive(&g_usb_tx_rb[1], &sz, 0);
+    ASSERT_TRUE(c1 != NULL);
+    ASSERT_EQ_U(sz, 2000U);
+    ASSERT_EQ_U(c1[0], 0xFEU);
+    ASSERT_EQ_U(c1[3], 0U);
+    ASSERT_EQ_U(c1[1750], 0xFEU);
+    ASSERT_EQ_U(c1[1753], 7U);
+    ASSERT_TRUE(memcmp(c1, batch, 2000U) == 0);
+    vRingbufferReturnItem(&g_usb_tx_rb[1], c1);
+
+    uint8_t *c2 = (uint8_t *)xRingbufferReceive(&g_usb_tx_rb[1], &sz, 0);
+    ASSERT_TRUE(c2 != NULL);
+    ASSERT_EQ_U(sz, 500U);
+    ASSERT_EQ_U(c2[0], 0xFEU);
+    ASSERT_EQ_U(c2[3], 8U);
+    ASSERT_EQ_U(c2[250], 0xFEU);
+    ASSERT_EQ_U(c2[253], 9U);
+    ASSERT_TRUE(memcmp(c2, batch + 2000U, 500U) == 0);
+    vRingbufferReturnItem(&g_usb_tx_rb[1], c2);
+    ASSERT_TRUE(xRingbufferReceive(&g_usb_tx_rb[1], &sz, 0) == NULL);
+
+    /* Push failure on chunk 1 MUST abort immediately (never push chunk 2 out of order) */
+    fixture_reset(1500U, 4096U);
+    bridge_test_ncp_usb_tx(batch, sizeof(batch));
+    ASSERT_EQ_U(bridge_test_get_usb_tx_drops(1U), 1U);
+    ASSERT_EQ_U(g_usb_tx_rb[1].count, 0U);
 }
 
 /* ---------------------------------------------------------------------------
@@ -983,6 +1153,7 @@ static void test_mp20_hw_aes_ccm_star_validation_and_roundtrip(void)
     esp32s3_hw_aes128_ccm_star_crypt(key, nonce, aad, sizeof(aad), NULL, 16U, 4U, true, mic);
     esp32s3_hw_aes128_ccm_star_crypt(key, nonce, aad, sizeof(aad), buf, 0x10000U, 4U, true, mic);
     esp32s3_hw_aes128_ccm_star_crypt(key, nonce, aad, sizeof(aad), buf, sizeof(buf), 18U, true, mic);
+    esp32s3_hw_aes128_ccm_star_crypt(key, nonce, aad, sizeof(aad), buf, sizeof(buf), 2U, true, mic);
     esp32s3_hw_aes128_ccm_star_crypt(key, nonce, aad, sizeof(aad), buf, sizeof(buf), 4U, true, NULL);
     esp32s3_hw_aes128_ccm_star_crypt(key, nonce, aad, sizeof(aad), buf, 0U, 0U, true, mic);
 
@@ -1020,15 +1191,39 @@ static void test_mp20_hw_aes_ccm_star_validation_and_roundtrip(void)
     ASSERT_TRUE(memcmp(enc_mic, dec_mic, sizeof(enc_mic)) == 0);
 }
 
+/* ---------------------------------------------------------------------------
+ * R4: atomic_exchange_explicit on _Atomic uint8_t preserves non-boolean byte values
+ * --------------------------------------------------------------------------- */
+static void test_r4_atomic_exchange_uint8_preserves_full_byte_value(void)
+{
+    _Atomic uint8_t mailbox = 0x93U;
+    uint64_t old_val = atomic_exchange_explicit(&mailbox, 0x00U, memory_order_acq_rel);
+    ASSERT_EQ_U(old_val, 0x93U);
+    ASSERT_TRUE(old_val != 1U);
+    ASSERT_EQ_U(atomic_load_explicit(&mailbox, memory_order_acquire), 0x00U);
+
+    old_val = atomic_exchange_explicit(&mailbox, 0xA5U, memory_order_acq_rel);
+    ASSERT_EQ_U(old_val, 0x00U);
+    ASSERT_EQ_U(atomic_load_explicit(&mailbox, memory_order_acquire), 0xA5U);
+
+    old_val = atomic_exchange_explicit(&mailbox, 0x00U, memory_order_acq_rel);
+    ASSERT_EQ_U(old_val, 0xA5U);
+    ASSERT_EQ_U(atomic_load_explicit(&mailbox, memory_order_acquire), 0x00U);
+}
+
 int main(void)
 {
     RUN_TEST(test_mp16_mp17_magic_baud_and_stats_command);
     RUN_TEST(test_mp16_mp17_boot_exit_after_umount_and_s_in_boot_parity);
+    RUN_TEST(test_r2_mg24_reboot_pending_guard_and_queue_full_rollback);
+    RUN_TEST(test_r3_mg24_bootloader_queue_full_rollback);
     RUN_TEST(test_mp14_nosplit_atomic_znp_frame_push_pop);
+    RUN_TEST(test_ncp_usb_tx_znp_frame_boundary_chunking_and_abort);
     RUN_TEST(test_mp15_ota_confirm_gate);
     RUN_TEST(test_mp18_uart_tx_iid1_gated_during_boot);
     RUN_TEST(test_mp20_ncp_nv_read_invalid_length_returns_minus2);
     RUN_TEST(test_mp20_hw_aes_ccm_star_validation_and_roundtrip);
+    RUN_TEST(test_r4_atomic_exchange_uint8_preserves_full_byte_value);
 
     printf("\nESP32-S3 audit regression suite: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return (g_tests_failed == 0) ? 0 : 1;

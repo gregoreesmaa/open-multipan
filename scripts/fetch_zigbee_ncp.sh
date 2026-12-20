@@ -5,10 +5,10 @@
 set -euo pipefail
 
 ZIGBEE_HOST_REPO="https://github.com/gregoreesmaa/zigbee-host"
-ZIGBEE_HOST_VERSION="v0.2.1"
+ZIGBEE_HOST_VERSION="v0.2.2"
 ZIGBEE_NCP_ARCHIVE="zigbee-ncp-esp32s3-${ZIGBEE_HOST_VERSION}.tar.gz"
 ZIGBEE_NCP_URL="${ZIGBEE_HOST_REPO}/releases/download/${ZIGBEE_HOST_VERSION}/${ZIGBEE_NCP_ARCHIVE}"
-ZIGBEE_NCP_SHA256="9be1ef81c24559afb9bfd33c3dd7f2c1e1fa5dc0a7f98768e6edfeb210f1ddc4"
+ZIGBEE_NCP_SHA256="93042380ee3bcfc6a552abab78b9835ac647b4a7cbd1ad463a62178306b148b5"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
