@@ -159,6 +159,9 @@ void rail_hal_set_tx_power(int8_t dbm);
 /** Configures the hardware CCA energy-detection threshold in dBm (default -75 dBm). */
 void rail_hal_set_cca_threshold(int8_t dbm);
 
+/** Samples ambient RSSI from RAIL while idle and refreshes the cached floor. */
+void rail_hal_refresh_ambient_rssi(void);
+
 /** Returns instantaneous ambient RSSI in dBm (or -95 dBm if RAIL_RSSI_INVALID). */
 int8_t rail_hal_get_rssi_dbm(void);
 
