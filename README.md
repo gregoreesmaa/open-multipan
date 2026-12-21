@@ -2,7 +2,9 @@
 
 [![Release](https://img.shields.io/badge/release-v0.1.0-blue)](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0)
 
-Run **Thread (for Matter)** and **Zigbee** at the same time on a single **Home Assistant Connect ZBT-2** USB stick. Works with standard Home Assistant **Thread** and **Zigbee Home Automation (ZHA)** or **Zigbee2MQTT** — no extra helper add-ons needed. Tested daily on a real 76-device home network (99.9% Thread reliability; IKEA, Aqara, Phillips, Shelly), and reversible in under a minute without opening the stick.
+Run **Thread (for Matter)** and **Zigbee** at the same time on a single **Home Assistant Connect ZBT-2** USB stick. Works with standard Home Assistant **Thread** and **Zigbee Home Automation (ZHA)** or **Zigbee2MQTT** — no extra helper add-ons needed, and reversible in under a minute without opening the stick.
+
+**Tested daily on a real 76-device home network** with **IKEA, Aqara, Philips, and Shelly** devices (lights, buttons, smart plugs, thermostats, relays, and sensors) — both **Thread** (99.9% reliability) and **Zigbee** (fast, rock-solid control) run reliably side by side.
 
 After installing, your Connect ZBT-2 appears to Home Assistant as two USB ports — one for Thread and one for Zigbee — sharing its built-in 2.4 GHz radio.
 
@@ -23,7 +25,7 @@ After installing, your Connect ZBT-2 appears to Home Assistant as two USB ports 
 
 ## Good to Know Before You Install
 
-- **Shared 2.4 GHz wireless channel:** Thread and Zigbee must run on the same 2.4 GHz channel. If you need different channels, use two sticks; although this is completely fine for home use.
+- **Shared 2.4 GHz wireless channel:** Thread and Zigbee must share the same 2.4 GHz channel — which works great for normal home use. If you need them on different channels, use two separate sticks.
 - **Easy to undo (with one caveat):** Normally reversible in software in under a minute; if power is lost partway through the first-time install, you may need to open the plastic case and press the internal recovery button.
 - **Safe future upgrades:** When upgrading to a newer release later, follow the upgrade steps in the [Quickstart Guide](docs/QUICKSTART_HOME_ASSISTANT.md) so you keep your paired Zigbee devices.
 - **Unofficial & experimental:** Not affiliated with Nabu Casa and voids official FCC/CE radio certification. Switch back to official firmware before asking Nabu Casa for support.
