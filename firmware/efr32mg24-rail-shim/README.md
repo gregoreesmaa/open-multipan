@@ -1,8 +1,8 @@
-# `efr32mg24-rail-shim` — EFR32MG24 RAIL + CRYPTOACC BSP Scaffold
+# `efr32mg24-rail-shim` – EFR32MG24 RAIL + CRYPTOACC BSP Scaffold
 
 > **Status:** Production-verified bare-metal EFR32MG24 BSP (`open_multipan_zbt2.gbl`, `170,568 B`, live-verified on Connect ZBT-2 `v0.1.0` / `5a1bfd1`, `2026-12-07-microhop`; intentionally excluded from the root `Cargo.toml` workspace so host `cargo test --workspace` stays dependency-free and fast). Verified by **`10/10`** RAIL Rust tests and **`35/35`** C99 mock-RAIL tests (`tests/test_rail_hal_shim.c`).
 
-This directory bridges Silicon Labs' **EFR32MG24** (Cortex-M33, `thumbv8m.main-none-eabihf` — the radio MCU inside Nabu Casa's **ZBT-2**) to the pure-Rust `open-multipan` core crates:
+This directory bridges Silicon Labs' **EFR32MG24** (Cortex-M33, `thumbv8m.main-none-eabihf` – the radio MCU inside Nabu Casa's **ZBT-2**) to the pure-Rust `open-multipan` core crates:
 
 | File | Role |
 |---|---|

@@ -62,7 +62,7 @@ RUSTFLAGS="-D warnings" cargo run --release -p virtual-rf-sim -- --bench
 On Windows PowerShell, set `$env:RUSTFLAGS = "-D warnings"` and `$env:RUSTDOCFLAGS = "-D warnings"` before running the `cargo` commands above.
 
 ### Benchmark Regression Discipline
-If your change touches a hot path—`ieee802154-core` (AES-128-CCM*, frame parsing/building, CRC), `esp32s3-bridge` (HDLC-Lite, `SpscRing`, mux), `multipan-rcp` (`SourceMatchTable`, `BCMATCH` Enh-Ack path, `TxArbiter`), or `zigbee-host` (`StormShaper`, NWK crypto)—run `cargo run --release -p virtual-rf-sim -- --bench` before and after your change and include the delta in your PR description.
+If your change touches a hot path–`ieee802154-core` (AES-128-CCM*, frame parsing/building, CRC), `esp32s3-bridge` (HDLC-Lite, `SpscRing`, mux), `multipan-rcp` (`SourceMatchTable`, `BCMATCH` Enh-Ack path, `TxArbiter`), or `zigbee-host` (`StormShaper`, NWK crypto)–run `cargo run --release -p virtual-rf-sim -- --bench` before and after your change and include the delta in your PR description.
 
 ---
 

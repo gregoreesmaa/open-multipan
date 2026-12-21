@@ -1,6 +1,6 @@
 # Return Your Connect ZBT-2 to Stock Firmware
 
-You can return your **Home Assistant Connect ZBT-2** to 100% official Nabu Casa firmware in about a minute — normally no screwdrivers or special hardware needed unless power is lost partway through a first-time install. Your stick stays recoverable over USB, so you can try Open-MultiPAN and switch back whenever you like.
+You can return your **Home Assistant Connect ZBT-2** to 100% official Nabu Casa firmware in about a minute – normally no screwdrivers or special hardware needed unless power is lost partway through a first-time install. Your stick stays recoverable over USB, so you can try Open-MultiPAN and switch back whenever you like.
 
 Before starting, make sure you have the flashing tools installed (`pip install universal-silabs-flasher esptool pyserial`) and note your stick's first USB port (`<PORT-IF00>`, e.g. `/dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if00` or `/dev/ttyACM0`).
 
@@ -16,7 +16,7 @@ Free up the ZBT-2 USB ports in Home Assistant before flashing:
 
 ## Step 2: Restore the Radio Firmware
 
-Download the official Connect ZBT-2 firmware from Nabu Casa ([silabs-firmware-builder](https://github.com/NabuCasa/silabs-firmware-builder/releases) — pick `zbt2_openthread_rcp_*.gbl` for Thread or `zbt2_zigbee_ncp_*.gbl` for Zigbee) and flash it on `-if00`:
+Download the official Connect ZBT-2 firmware from Nabu Casa ([silabs-firmware-builder](https://github.com/NabuCasa/silabs-firmware-builder/releases) – pick `zbt2_openthread_rcp_*.gbl` for Thread or `zbt2_zigbee_ncp_*.gbl` for Zigbee) and flash it on `-if00`:
 
 ```bash
 universal-silabs-flasher --device <PORT-IF00> flash \
@@ -59,7 +59,7 @@ universal-silabs-flasher --device <PORT-IF00> --probe-method bootloader flash \
    '
    ```
 
-   **Windows (PowerShell — no Python required):**
+   **Windows (PowerShell – no Python required):**
    ```powershell
    $port = "COM5"  # replace with your -if00 COM port from Device Manager
    foreach ($baud in 150, 300, 1200) {
@@ -72,7 +72,7 @@ universal-silabs-flasher --device <PORT-IF00> --probe-method bootloader flash \
 
    </details>
 
-2. Wait ~2 seconds for the stick to reconnect in download mode (the USB/COM port name may change — check your port list before running `esptool`), then restore the stock bridge firmware using **either** method:
+2. Wait ~2 seconds for the stick to reconnect in download mode (the USB/COM port name may change – check your port list before running `esptool`), then restore the stock bridge firmware using **either** method:
    - **Browser (easiest):** Open the **[Nabu Casa Web Flasher](https://connectzbt2.home-assistant.io/)** in Chrome/Edge and follow the prompts.
    - **Command line:** Download `zbt2_stock_esp32s3_merged.bin` from [zwave-esp-bridge releases](https://github.com/NabuCasa/zwave-esp-bridge/releases) and run:
      ```bash

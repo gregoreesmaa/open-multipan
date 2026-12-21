@@ -1,4 +1,4 @@
-# `esp32s3-dual-cdc` — ESP32-S3 Dual USB CDC-ACM Bridge Scaffold
+# `esp32s3-dual-cdc` – ESP32-S3 Dual USB CDC-ACM Bridge Scaffold
 
 > **Status:** Standalone bare-metal BSP scaffold (intentionally excluded from the root `Cargo.toml` workspace so host `cargo test --workspace` stays dependency-free and fast).
 
@@ -11,7 +11,7 @@ This directory wires the pure-Rust `#![no_std]` **`esp32s3-bridge`** multiplexer
 
 1. **Zero-Stack-Blowup Initialization & Lock-Free Dual-Core Split:**
    - `DualCdcBridge` (~11 KB) is placed in static RAM and initialized via `DualCdcBridge::init_in_place`, then split with `.split()` into `UsbCoreHalf` (Core 0 / PRO_CPU) and `RadioCoreHalf` (Core 1 / APP_CPU).
-   - Both halves communicate exclusively through lock-free SPSC rings and release/acquire atomics — zero mutexes and zero heap allocation.
+   - Both halves communicate exclusively through lock-free SPSC rings and release/acquire atomics – zero mutexes and zero heap allocation.
 2. **Stack-Isolated DTR Falling-Edge Disconnect Recovery:**
    - Core 0 feeds `cdc.dtr()` / `cdc.rts()` into `UsbCoreHalf::on_control_line_state(port, dtr, rts)`.
    - On a DTR falling edge (e.g. `zigbee-herdsman` crashes or restarts), `on_host_disconnect(port)` flushes ONLY that port's decoder/rings and signals Core 1 via the atomic mailbox to inject Spinel `SoftResetIid` for that IID while the sibling Thread stack stays completely uninterrupted.

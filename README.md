@@ -1,8 +1,8 @@
 # Open-MultiPAN [![Release](https://img.shields.io/badge/release-v0.1.0-blue)](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0)
 
-Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Connect ZBT-2** USB stick. Your ZBT-2 simply appears as two USB ports — one for Thread and one for **Zigbee Home Automation (ZHA)** or **Zigbee2MQTT** — with no extra add-ons needed.
+Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Connect ZBT-2** USB stick. Your ZBT-2 simply appears as two USB ports – one for Thread and one for **Zigbee Home Automation (ZHA)** or **Zigbee2MQTT** – with no extra add-ons needed.
 
-**Feels just like two dedicated sticks in everyday use:** Daily-driven on a real **76-device home** (IKEA, Aqara, Philips, and Shelly — lights, buttons, plugs, thermostats, relays, and sensors). In [multi-day live testing](docs/TESTING.md), **Zigbee** (**100% command delivery**, ~30–60 ms) and **Thread** (**99.9% packet delivery**, ~110–160 ms) match the snappy, reliable feel of stock single-protocol firmware — the latency gap is just Zigbee vs. Matter-over-Thread itself.
+**Feels just like two dedicated sticks in everyday use:** Daily-driven on a real **76-device home** (IKEA, Aqara, Philips, and Shelly – lights, buttons, plugs, thermostats, relays, and sensors). In [multi-day live testing](docs/TESTING.md), **Zigbee** (**100% command delivery**, ~30–60 ms) and **Thread** (**99.9% packet delivery**, ~110–160 ms) match the snappy, reliable feel of stock single-protocol firmware – the latency gap is just Zigbee vs. Matter-over-Thread itself.
 
 ## What Works?
 
@@ -16,14 +16,14 @@ Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Conn
 
 1. **Back up & download:** [Back up your Thread and Zigbee networks in Home Assistant](docs/BACKUP_AND_RESTORE.md), then grab the two firmware files from [v0.1.0](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0).
 2. **Install & connect:** Follow the [Quickstart Guide](docs/QUICKSTART_HOME_ASSISTANT.md) to flash your ZBT-2 and point Thread and ZHA (or Zigbee2MQTT) at its two USB ports.
-3. **Verify — or revert anytime:** Run the 2-minute check in the guide, or return to official Nabu Casa firmware anytime with [Revert to Stock](docs/REVERT_TO_STOCK.md).
+3. **Verify – or revert anytime:** Run the 2-minute check in the guide, or return to official Nabu Casa firmware anytime with [Revert to Stock](docs/REVERT_TO_STOCK.md).
 
 ## Good to Know
 
-- **Shared 2.4 GHz channel & airtime:** Thread and Zigbee share one radio and channel — great for normal homes, but use two separate sticks if you need separate channels.
+- **Shared 2.4 GHz channel & airtime:** Thread and Zigbee share one radio and channel – great for normal homes, but use two separate sticks if you need separate channels.
 - **Reversible in under a minute (one caveat):** Usually done in software without opening the stick; if power fails mid-way through the first-time install, you may need to open the case and press the internal recovery button.
 - **Upgrading without re-pairing:** Follow the upgrade steps in the [Quickstart Guide](docs/QUICKSTART_HOME_ASSISTANT.md) when updating to newer releases so you keep your paired Zigbee devices.
-- **Unofficial & experimental:** Not affiliated with Nabu Casa and voids FCC/CE radio certification — revert to official firmware before asking Nabu Casa for support.
+- **Unofficial & experimental:** Not affiliated with Nabu Casa and voids FCC/CE radio certification – revert to official firmware before asking Nabu Casa for support.
 
 ## Guides & Docs
 
@@ -33,4 +33,4 @@ Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Conn
 ## License
 
 Source code is dual-licensed under **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)).
-Prebuilt firmware downloads include radio software from Silicon Labs — see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+Prebuilt firmware downloads include radio software from Silicon Labs – see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

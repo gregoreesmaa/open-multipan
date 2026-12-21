@@ -1,6 +1,6 @@
 # Troubleshooting & FAQ
 
-> **Quick cheat sheet:** Your ZBT-2 exposes two USB ports — **`...-if00` is Thread** and **`...-if02` is Zigbee**:
+> **Quick cheat sheet:** Your ZBT-2 exposes two USB ports – **`...-if00` is Thread** and **`...-if02` is Zigbee**:
 > `/dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if00` (Thread) and `-if02` (Zigbee).
 
 ---
@@ -42,7 +42,7 @@ Quiet channels typically read `-80 dBm` to `-95 dBm`. Readings above `-65 dBm` p
 
 ## 3. Can Thread and Zigbee use different channels?
 
-**No — keep both Thread and Zigbee on the same channel** (for example, Channel 15 or Channel 25, away from your 2.4 GHz Wi-Fi channels 1, 6, and 11). The ZBT-2 has one radio chip, so running two different steady-state channels continuously is not supported.
+**No – keep both Thread and Zigbee on the same channel** (for example, Channel 15 or Channel 25, away from your 2.4 GHz Wi-Fi channels 1, 6, and 11). The ZBT-2 has one radio chip, so running two different steady-state channels continuously is not supported.
 
 If you already have an Apple HomePod or Google Nest Thread network on another channel, either move Zigbee to match your Thread channel or use two separate sticks.
 
@@ -70,7 +70,7 @@ If the stick is stuck in download mode (`303a:0009`) on a remote machine, reboot
 esptool --chip esp32s3 --port <PORT> --after watchdog-reset chip-id
 ```
 
-Recommended ESP32-S3 upgrade command (never overwrite `0x9000` — use the two separate update files below, not `_merged.bin`, so your paired Zigbee devices stay intact):
+Recommended ESP32-S3 upgrade command (never overwrite `0x9000` – use the two separate update files below, not `_merged.bin`, so your paired Zigbee devices stay intact):
 
 ```bash
 esptool --chip esp32s3 --port <PORT> --before default-reset --after watchdog-reset \
@@ -94,7 +94,7 @@ esptool --chip esp32s3 --port <PORT> --before default-reset --after watchdog-res
 
 ## 6. Zigbee2MQTT rejects my adapter setting
 
-With Open-MultiPAN's default onboard Zigbee firmware, you don't need special workarounds — just select **`adapter: zstack`** on your **`-if02`** port in the Zigbee2MQTT add-on settings.
+With Open-MultiPAN's default onboard Zigbee firmware, you don't need special workarounds – just select **`adapter: zstack`** on your **`-if02`** port in the Zigbee2MQTT add-on settings.
 
 <details>
 <summary>Using the legacy host-mode (zoh) build instead?</summary>
@@ -145,7 +145,7 @@ Before opening an issue (using [zbt2_runtime_bug.yml](../.github/ISSUE_TEMPLATE/
 python3 scripts/zbt2_canary_check.py --live-otbr --ssh user@homeassistant.local
 ```
 
-**2. Live ZBT-2 bridge counters ([scripts/zbt2_enter_bootloader.py](../scripts/zbt2_enter_bootloader.py) — stop OTBR briefly first):**
+**2. Live ZBT-2 bridge counters ([scripts/zbt2_enter_bootloader.py](../scripts/zbt2_enter_bootloader.py) – stop OTBR briefly first):**
 ```bash
 python3 scripts/zbt2_enter_bootloader.py --port /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if00 --mode stats --json
 ```

@@ -6,9 +6,9 @@ This guide walks you through installing **Open-MultiPAN** on a **Home Assistant 
 
 - **One shared wireless channel:** Thread and Zigbee must use the same 2.4 GHz channel (**15, 20, or 25** are best; **avoid 26**). Do not change your Thread channel if an **Apple HomePod** or **Google Nest** shares your Thread network.
 - **Use a USB 2.0 extension cable:** Plug your ZBT-2 into a **black USB 2.0 port** using a **1–2 m USB 2.0 extension cable** to avoid USB 3.0 wireless interference.
-- **Unofficial & experimental (voids FCC/CE certification):** Not affiliated with Nabu Casa — switch back to stock firmware before asking Nabu Casa for support. Normally reversible to stock in `< 60 s` over USB (unless power is lost mid-install) via the [Revert to Stock Guide](REVERT_TO_STOCK.md).
+- **Unofficial & experimental (voids FCC/CE certification):** Not affiliated with Nabu Casa – switch back to stock firmware before asking Nabu Casa for support. Normally reversible to stock in `< 60 s` over USB (unless power is lost mid-install) via the [Revert to Stock Guide](REVERT_TO_STOCK.md).
 
-## Step 1 — Put Thread and Zigbee on the Same Channel
+## Step 1 – Put Thread and Zigbee on the Same Channel
 
 Because one radio can only tune to one channel at a time, both networks must match. **Which one should I move?**
 
@@ -21,7 +21,7 @@ Because one radio can only tune to one channel at a time, both networks must mat
 To move a Home Assistant-owned Thread network, go to **Settings → Devices & services → Thread → Configure → Change channel** and wait ~60 seconds.
 
 > [!WARNING]
-> **Do not change the Thread channel** if an **Apple HomePod** or **Google Nest** shares your Thread network — they may override the change or split the mesh. Match Zigbee to their channel instead, or use two separate sticks.
+> **Do not change the Thread channel** if an **Apple HomePod** or **Google Nest** shares your Thread network – they may override the change or split the mesh. Match Zigbee to their channel instead, or use two separate sticks.
 
 <details>
 <summary>Alternative: Move Thread via command line (<code>ot-ctl</code>)</summary>
@@ -43,7 +43,7 @@ Wait ~60–90 seconds, then confirm `docker exec app_core_openthread_border_rout
 
 </details>
 
-## Step 2 — Back Up Your Networks (2 Minutes)
+## Step 2 – Back Up Your Networks (2 Minutes)
 
 > [!TIP]
 > See the full **[Backup & Restore Guide](BACKUP_AND_RESTORE.md)** for click-by-click instructions, including creating a Full Home Assistant Backup and an offline Emergency Kit.
@@ -62,7 +62,7 @@ docker exec app_core_openthread_border_router ot-ctl channel
 
 </details>
 
-## Step 3 — Install Firmware on Your ZBT-2 (2 Phases — Order Matters!)
+## Step 3 – Install Firmware on Your ZBT-2 (2 Phases – Order Matters!)
 
 Download two files from the [v0.1.0 Release](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0):
 1. Radio firmware: [`open_multipan_zbt2.gbl`](https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/open_multipan_zbt2.gbl)
@@ -80,7 +80,7 @@ sha256sum --ignore-missing -c SHA256SUMS.txt
 </details>
 
 > [!IMPORTANT]
-> Stop the **OpenThread Border Router (OTBR)** and **Zigbee2MQTT** add-ons — and **Disable** **ZHA** (**Settings → Devices & services → Zigbee Home Automation → ⋮ → Disable**) — before installing so nothing holds the USB port open.
+> Stop the **OpenThread Border Router (OTBR)** and **Zigbee2MQTT** add-ons – and **Disable** **ZHA** (**Settings → Devices & services → Zigbee Home Automation → ⋮ → Disable**) – before installing so nothing holds the USB port open.
 
 Install the flashing tools once on your computer:
 
@@ -101,13 +101,13 @@ pip install universal-silabs-flasher esptool pyserial
 
 </details>
 
-### Phase 1 — Radio Firmware (MUST Be First)
+### Phase 1 – Radio Firmware (MUST Be First)
 
 ```bash
 universal-silabs-flasher --device <PORT> flash --firmware open_multipan_zbt2.gbl
 ```
 
-### Phase 2 — USB Bridge Firmware (Second)
+### Phase 2 – USB Bridge Firmware (Second)
 
 1. Put the ZBT-2 into update mode using [scripts/zbt2_enter_bootloader.py](../scripts/zbt2_enter_bootloader.py) *(if already on Open-MultiPAN, always target **`if00`**)*:
    ```bash
@@ -135,7 +135,7 @@ universal-silabs-flasher --device <PORT> flash --firmware open_multipan_zbt2.gbl
 
 </details>
 
-2. Wait **2 seconds** (the USB/COM port name may change in download mode — check your port list before running `esptool`), then install the USB bridge firmware (passing `--after watchdog-reset` auto-restarts the ZBT-2 cleanly into MultiPAN mode without unplugging):
+2. Wait **2 seconds** (the USB/COM port name may change in download mode – check your port list before running `esptool`), then install the USB bridge firmware (passing `--after watchdog-reset` auto-restarts the ZBT-2 cleanly into MultiPAN mode without unplugging):
    ```bash
    esptool --chip esp32s3 --port <PORT> --before default-reset --after watchdog-reset \
      write-flash --flash-mode dio --flash-size 8MB --flash-freq 80m \
@@ -155,7 +155,7 @@ Download [`70-open-multipan-zbt2.rules`](https://github.com/gregoreesmaa/open-mu
 
 </details>
 
-## Step 4 — Connect Thread (`if00`)
+## Step 4 – Connect Thread (`if00`)
 
 In Home Assistant, open **Settings → Add-ons → OpenThread Border Router → Configuration** and set:
 
@@ -167,9 +167,9 @@ flow_control: false
 
 Start **OpenThread Border Router** first and confirm your Thread mesh comes online.
 
-## Step 5 — Choose Your Zigbee App (`if02`) — Pick One
+## Step 5 – Choose Your Zigbee App (`if02`) – Pick One
 
-Run **either** ZHA **or** Zigbee2MQTT — never both at the same time.
+Run **either** ZHA **or** Zigbee2MQTT – never both at the same time.
 
 ### Path A: Home Assistant ZHA (Recommended)
 
@@ -185,10 +185,10 @@ Run **either** ZHA **or** Zigbee2MQTT — never both at the same time.
          skip_bootloader: false
    ```
 2. > [!IMPORTANT]
-   > Ignore the ZBT-2 auto-discovery popup — it picks `if00` (Thread). Add ZHA manually at **Settings → Devices & services → + Add Integration → Zigbee Home Automation → Enter Manually**, then select `...-if02`, Radio Type **ZNP**, speed **`460800`**, and flow control **`None`**.
+   > Ignore the ZBT-2 auto-discovery popup – it picks `if00` (Thread). Add ZHA manually at **Settings → Devices & services → + Add Integration → Zigbee Home Automation → Enter Manually**, then select `...-if02`, Radio Type **ZNP**, speed **`460800`**, and flow control **`None`**.
 3. **Migrating an existing Zigbee network** (see the [Backup & Restore Guide](BACKUP_AND_RESTORE.md) for full steps):
    - **Existing ZHA:** Re-enable ZHA, then go to **Settings → Devices & services → Zigbee Home Automation → Configure → Backup and restore → Migrate adapter → Migrate → Migrate manually → Upload a manual backup** and select `...-if02` (**ZNP**, `460800`, `None`).
-   - **Zero-re-pair from Zigbee2MQTT:** Stop and disable Zigbee2MQTT, then pick **Keep adapter network settings** during ZHA setup. To roll back in `< 2 min`, disable ZHA and restart Zigbee2MQTT — your stick's saved network settings stay intact.
+   - **Zero-re-pair from Zigbee2MQTT:** Stop and disable Zigbee2MQTT, then pick **Keep adapter network settings** during ZHA setup. To roll back in `< 2 min`, disable ZHA and restart Zigbee2MQTT – your stick's saved network settings stay intact.
 
 ### Path B: Zigbee2MQTT
 
@@ -207,7 +207,7 @@ Keep the **Add-on UI `serial:` box** separate from `configuration.yaml`'s `advan
     channel: 15         # Must match your Thread channel
     transmit_power: 6   # EU/ETSI: 6 dBm; FCC/US: up to 8 dBm
   ```
-- **Migrating from existing Zigbee2MQTT:** Copy your backed-up `coordinator_backup.json` and `database.db` into Zigbee2MQTT's data directory and start the add-on — your devices restore automatically with no re-pairing. See the [Backup & Restore Guide](BACKUP_AND_RESTORE.md) for detailed Z2M restore steps.
+- **Migrating from existing Zigbee2MQTT:** Copy your backed-up `coordinator_backup.json` and `database.db` into Zigbee2MQTT's data directory and start the add-on – your devices restore automatically with no re-pairing. See the [Backup & Restore Guide](BACKUP_AND_RESTORE.md) for detailed Z2M restore steps.
 
 <details>
 <summary>Advanced / Legacy: Zigbee2MQTT Spinel Passthrough (<code>adapter: zoh</code>)</summary>
@@ -231,14 +231,14 @@ If you specifically want host-side Zigbee (`adapter: zoh`) instead of the onboar
   ```json
   { "ccaBackoffAttempts": 4 }
   ```
-- **Switching from `zoh` to `zstack` later:** You **must** do a full `0x0` merged flash (`zbt2_multipan_bridge_ncp_merged.bin`) to install the 8 MB NCP partition table — do not flash `0x29000`/`0x30000` over a passthrough image.
+- **Switching from `zoh` to `zstack` later:** You **must** do a full `0x0` merged flash (`zbt2_multipan_bridge_ncp_merged.bin`) to install the 8 MB NCP partition table – do not flash `0x29000`/`0x30000` over a passthrough image.
 
 </details>
 
-## Step 6 — 2-Minute Check
+## Step 6 – 2-Minute Check
 
 1. **Thread online:** **Settings → Devices & services → Thread** shows your border router active on your target channel.
-2. **Zigbee online:** ZHA (**Configure**) shows **ZNP** on the same channel — or Zigbee2MQTT (**Settings → About**) shows `zStack3x0` on the same channel — with no reset loops in the logs.
+2. **Zigbee online:** ZHA (**Configure**) shows **ZNP** on the same channel – or Zigbee2MQTT (**Settings → About**) shows `zStack3x0` on the same channel – with no reset loops in the logs.
 3. **Toggle both:** Turn a Matter-over-Thread device and a Zigbee device on/off back-to-back and confirm both respond promptly.
 4. **Restart isolation:** Reload ZHA (**⋮ → Reload**) or restart Zigbee2MQTT and confirm your Thread devices stay online.
 
@@ -257,7 +257,7 @@ docker exec app_core_openthread_border_router ot-ctl counters mac # Expect TxErr
 ## Upgrading to a Newer Release Later
 
 > [!CAUTION]
-> **Don't use the `_merged.bin` file (`0x0`) when upgrading** — it overwrites `0x9000` and wipes your paired Zigbee devices. Stop OTBR and Zigbee2MQTT (and disable ZHA), always enter update mode on **`if00`** only, and download the two separate bridge update files from the new release to flash only those:
+> **Don't use the `_merged.bin` file (`0x0`) when upgrading** – it overwrites `0x9000` and wipes your paired Zigbee devices. Stop OTBR and Zigbee2MQTT (and disable ZHA), always enter update mode on **`if00`** only, and download the two separate bridge update files from the new release to flash only those:
 
 - **USB bridge upgrade (preserves paired devices):**
   ```bash

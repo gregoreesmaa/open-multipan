@@ -3,32 +3,32 @@
 > [!TIP]
 > **Starting fresh with no existing Thread or Zigbee devices?** You can skip this page and jump straight to the [Quickstart Guide](QUICKSTART_HOME_ASSISTANT.md)!
 
-Backing up your existing networks takes about 3 minutes in the Home Assistant UI — no terminal needed — and lets you migrate to Open-MultiPAN or return to stock firmware anytime without re-pairing your devices.
+Backing up your existing networks takes about 3 minutes in the Home Assistant UI – no terminal needed – and lets you migrate to Open-MultiPAN or return to stock firmware anytime without re-pairing your devices.
 
 > [!WARNING]
 > **4 Quick Gotchas to Avoid**
 > - **Save copies off your Home Assistant device:** Store both your `.tar` backup and your **Emergency kit** on another computer or cloud drive.
-> - **Match channels *before* migrating:** Thread and Zigbee must share one 2.4 GHz channel on a single ZBT-2 — align them first (usually by moving Zigbee to your Thread channel, or moving a Home Assistant-owned Thread network to Zigbee's channel; see Step 1 of the [Quickstart Guide](QUICKSTART_HOME_ASSISTANT.md)).
-> - **Never run ZHA and Zigbee2MQTT at the same time** on one stick — they will fight over the same USB port.
+> - **Match channels *before* migrating:** Thread and Zigbee must share one 2.4 GHz channel on a single ZBT-2 – align them first (usually by moving Zigbee to your Thread channel, or moving a Home Assistant-owned Thread network to Zigbee's channel; see Step 1 of the [Quickstart Guide](QUICKSTART_HOME_ASSISTANT.md)).
+> - **Never run ZHA and Zigbee2MQTT at the same time** on one stick – they will fight over the same USB port.
 > - **Unplug your old Zigbee stick after migrating:** Never leave two Zigbee sticks (coordinators) plugged in with the same network keys.
 
 ---
 
-## Step 1 — Take a Full Home Assistant Backup (2 Minutes)
+## Step 1 – Take a Full Home Assistant Backup (2 Minutes)
 
 Start with a standard Home Assistant backup so your dashboards, automations, Thread credentials, and device databases are all safely captured in one place:
 
 1. In Home Assistant, go to **Settings → System → Backups → Backup now → Manual backup**.
 2. Make sure **Home Assistant Core** and your **Thread / Zigbee add-ons** (OpenThread Border Router, Zigbee2MQTT, etc.) are included, then create the backup.
-3. Once it finishes, go to **My backups → Show all backups**, open the new backup, select **⋮ → Download backup**, and save the `.tar` file somewhere **off** your Home Assistant machine — such as your laptop, a USB drive, or cloud storage.
+3. Once it finishes, go to **My backups → Show all backups**, open the new backup, select **⋮ → Download backup**, and save the `.tar` file somewhere **off** your Home Assistant machine – such as your laptop, a USB drive, or cloud storage.
 4. Go to **Backup settings → Download emergency kit** and save that file alongside your backup.
 
 > [!IMPORTANT]
-> Home Assistant encrypts backups by default. Keep your **Emergency kit** in a safe place — you will need its encryption key if you ever restore that `.tar` file.
+> Home Assistant encrypts backups by default. Keep your **Emergency kit** in a safe place – you will need its encryption key if you ever restore that `.tar` file.
 
 ---
 
-## Step 2 — Back Up Thread (1 Minute — No Terminal Needed)
+## Step 2 – Back Up Thread (1 Minute – No Terminal Needed)
 
 *(Skip if you don't have Thread devices yet.)*
 
@@ -60,11 +60,11 @@ For an extra standalone copy you can paste back in seconds if needed:
 
 ---
 
-## Step 3 — Back Up Zigbee (Pick the App You Use)
+## Step 3 – Back Up Zigbee (Pick the App You Use)
 
 *(Skip if you don't have Zigbee devices yet.)* Only follow the option for the Zigbee app you actually run today.
 
-### Option A — Home Assistant ZHA (Zigbee Home Automation)
+### Option A – Home Assistant ZHA (Zigbee Home Automation)
 
 1. Go to **Settings → Devices & services → Zigbee Home Automation → Configure → Backup and restore → Download backup → Download**.
    *(In older Home Assistant versions, **Download backup** is directly under **Configure → Network Settings**.)*
@@ -72,9 +72,9 @@ For an extra standalone copy you can paste back in seconds if needed:
 3. Your ZHA device database (`/config/zigbee.db`) is already included in your Step 1 full Home Assistant backup.
 
 > [!WARNING]
-> Check the downloaded filename. If it starts with `Incomplete ZHA backup`, your Zigbee stick (coordinator) did not finish exporting its network keys and that file **cannot** be restored — wait a moment and download it again while ZHA is healthy.
+> Check the downloaded filename. If it starts with `Incomplete ZHA backup`, your Zigbee stick (coordinator) did not finish exporting its network keys and that file **cannot** be restored – wait a moment and download it again while ZHA is healthy.
 
-### Option B — Zigbee2MQTT
+### Option B – Zigbee2MQTT
 
 1. **Easiest (Web UI):** Open **Zigbee2MQTT → Settings → Tools → Request Z2M backup**, then click **Download Z2M backup** once it finishes.
 2. This triggers a fresh radio backup and downloads a `.zip` archive containing `coordinator_backup.json`, `database.db`, and `configuration.yaml`. Save it on your computer.
@@ -106,16 +106,16 @@ Whether you are moving your existing network onto Open-MultiPAN or returning to 
 ### Restoring Zigbee in Zigbee2MQTT
 
 1. **Stop** Zigbee2MQTT.
-2. **Unzip** your downloaded `.zip` archive first, then copy `coordinator_backup.json`, `database.db`, and `configuration.yaml` into Zigbee2MQTT's data folder (reachable via the Samba share, File Editor, or Studio Code Server add-on — check **Add-on → Configuration → `data_path`** if unsure).
-3. Update `serial:` with your stick's current USB port **and** `adapter` (`zstack` for Open-MultiPAN, `ember` for stock ZBT-2 — set these in the Home Assistant OS **Add-on → Configuration** tab if using the add-on), and confirm `channel` matches your network.
-4. **Start** Zigbee2MQTT — your devices will check back in automatically without re-pairing.
+2. **Unzip** your downloaded `.zip` archive first, then copy `coordinator_backup.json`, `database.db`, and `configuration.yaml` into Zigbee2MQTT's data folder (reachable via the Samba share, File Editor, or Studio Code Server add-on – check **Add-on → Configuration → `data_path`** if unsure).
+3. Update `serial:` with your stick's current USB port **and** `adapter` (`zstack` for Open-MultiPAN, `ember` for stock ZBT-2 – set these in the Home Assistant OS **Add-on → Configuration** tab if using the add-on), and confirm `channel` matches your network.
+4. **Start** Zigbee2MQTT – your devices will check back in automatically without re-pairing.
 
 > [!NOTE]
 > Zigbee2MQTT's `coordinator_backup.json` restore is same-stack only (`zstack → zstack` or `ember → ember`); moving cross-stack (`ember ↔ zstack`) requires re-pairing or migrating via ZHA.
 
 ### Restoring Thread
 
-In almost all cases, **Thread restores automatically** when you re-enable the OpenThread Border Router add-on — Home Assistant still holds your credentials.
+In almost all cases, **Thread restores automatically** when you re-enable the OpenThread Border Router add-on – Home Assistant still holds your credentials.
 
 If you ever need to re-import your saved Thread dataset manually:
 
@@ -150,8 +150,8 @@ bash scripts/verify_backups.sh <backup_dir>
 
 The script verifies all three files together and exits `0` only when every check passes:
 
-1. `thread_dataset.hex` — non-empty, valid even-length hex Active Operational Dataset TLV (`>= 16` bytes).
-2. `coordinator_backup.json` — non-empty, valid JSON object *(ZHA users: rename or copy your downloaded `ZHA backup <timestamp>.json` to `coordinator_backup.json`)*.
+1. `thread_dataset.hex` – non-empty, valid even-length hex Active Operational Dataset TLV (`>= 16` bytes).
+2. `coordinator_backup.json` – non-empty, valid JSON object *(ZHA users: rename or copy your downloaded `ZHA backup <timestamp>.json` to `coordinator_backup.json`)*.
 3. Stock `.gbl` firmware image(s) verified against a SHA-256 manifest (`SHA256SUMS.txt`, `SHA256SUMS`, `sha256sums.txt`, `firmware.sha256`, `*.sha256`, or `*.sha256sum`).
 
 </details>

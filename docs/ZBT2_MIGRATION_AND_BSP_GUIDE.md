@@ -12,7 +12,7 @@ Host (Pi 5 / Linux / HAOS)
   └── /dev/open-multipan-zigbee  (USB CDC-ACM 1, iface 02 -> Z2M zstack / ZHA znp via onboard NCP, or zoh, IID 1)
             │
      [ESP32-S3 Bridge]  firmware/zbt2-stock-multipan/esp32s3 (ESP-IDF v5.4.1 C, TinyUSB dual CDC-ACM)
-            │  UART1 (460,800 bps internal PCB link, 8N1, FLOW_CTRL_NONE — 16 B MG24 EUSART0 RX FIFO without hardware RTS/CTS requires <=460,800 bps so the 347 us FIFO fill time stays well above ~150 us RAIL ISR latency; matches host USB CDC 460800)
+            │  UART1 (460,800 bps internal PCB link, 8N1, FLOW_CTRL_NONE – 16 B MG24 EUSART0 RX FIFO without hardware RTS/CTS requires <=460,800 bps so the 347 us FIFO fill time stays well above ~150 us RAIL ISR latency; matches host USB CDC 460800)
      [EFR32MG24 RCP]    multipan-rcp::MultipanRcp<RailRadioHal> + thin RAIL C shim (open_multipan_zbt2.gbl)
 ```
 
@@ -99,7 +99,7 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
    - Exposes two independent USB CDC-ACM interfaces on VID:PID `0x303A:0x831A`:
      - **CDC 0 (Interfaces `00`/`01`):** Thread (`IID 0`) -> `/dev/open-multipan-thread`
      - **CDC 1 (Interfaces `02`/`03`):** Zigbee (`IID 1`) -> `/dev/open-multipan-zigbee`
-   - Multiplexes both host ports over HDLC-Lite Multi-IID Spinel onto `UART1` (`GPIO14` TX / `GPIO13` RX, **`460,800 bps`** internal PCB baud, 8N1, `FLOW_CTRL_NONE` / `UART_HW_FLOWCTRL_DISABLE`, matching stock ZBT-2 pinout — see [`ZBT2_HARDWARE_REFERENCE.md`](ZBT2_HARDWARE_REFERENCE.md)). The EFR32MG24 EUSART0 has a 16-byte RX FIFO without hardware RTS/CTS, which requires **`<= 460,800 bps`** so the `347 us` FIFO fill time (`16 B × 10 bits / 460,800 bps`) remains safely above `~150 us` RAIL ISR latency and prevents RX FIFO overruns during concurrent 802.15.4 Enh-Ack interrupts. Host USB CDC baud is also **`460800`**.
+   - Multiplexes both host ports over HDLC-Lite Multi-IID Spinel onto `UART1` (`GPIO14` TX / `GPIO13` RX, **`460,800 bps`** internal PCB baud, 8N1, `FLOW_CTRL_NONE` / `UART_HW_FLOWCTRL_DISABLE`, matching stock ZBT-2 pinout – see [`ZBT2_HARDWARE_REFERENCE.md`](ZBT2_HARDWARE_REFERENCE.md)). The EFR32MG24 EUSART0 has a 16-byte RX FIFO without hardware RTS/CTS, which requires **`<= 460,800 bps`** so the `347 us` FIFO fill time (`16 B × 10 bits / 460,800 bps`) remains safely above `~150 us` RAIL ISR latency and prevents RX FIFO overruns during concurrent 802.15.4 Enh-Ack interrupts. Host USB CDC baud is also **`460800`**.
    - **Dual-Core Low-Latency Pipeline:** Core 0 services `UART1`/Spinel (`UART_TX_BUF_SIZE=512`, `rx_full=32`, `rx_tout=2`, `UART_ISR_IN_IRAM`) while Core 1 services TinyUSB (`CFG_TUD_CDC_TX_EPSIZE=512`), eliminating ~44 ms UART TX bufferbloat.
    - **Stack-Isolated Crash Recovery (`bridge_ctrl_fsm.c`):** Watches CDC control-line `DTR`/`RTS` transitions so a disconnect of the Zigbee host (`IID 1`) injects `SPINEL_CMD_RESET` (`SPINEL_RESET_STACK = 0x02`) for `IID 1` only, leaving Thread (`IID 0`) uninterrupted. On MG24 reset/crash, the bridge proactively injects dual-IID `LAST_STATUS(RESET_*)` for `< 50 ms` recovery (vs. 10–30 s host timeouts).
    - **Onboard Zigbee 3.0 NCP Mode (`-DZBT2_ZIGBEE_NCP=1` / `sdkconfig.ncp.defaults`):** Links `libzigbee_ncp.a` (`zigbee-ncp` + `zigbee-znp` + `zigbee-host v0.2.4` / `84e9ec4`) onto Core 1 so CDC 1 (`if02`) exposes dual-client TI Z-Stack 3.30 ZNP to both stock **Home Assistant ZHA (`zigpy-znp`, `radio_type: znp`)** and stock **Zigbee2MQTT (`adapter: zstack`)**, with `partitions_ncp.csv` (**8 MB dual-OTA + automatic rollback**: `nvs` `0x9000` / `128 KB`, `otadata` `0x29000` / `8 KB`, `phy_init` `0x2B000` / `4 KB`, `ota_0` `0x30000` / `2 MB`, `ota_1` `0x230000` / `2 MB`) and 30× NOR flash wear reduction.
@@ -161,13 +161,13 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
 
 On Home Assistant OS (and standard Linux), install the mandatory [`udev/70-open-multipan-zbt2.rules`](../udev/70-open-multipan-zbt2.rules) rule from Section 1 (`ID_MM_DEVICE_IGNORE=1` + persistent `/dev/open-multipan-thread` and `/dev/open-multipan-zigbee` symlinks), or bind directly to the `/dev/serial/by-id/` paths exported by the ESP32-S3 composite CDC-ACM descriptor:
 
-- **OpenThread Border Router (OTBR) Add-on — CDC 0 (`IID 0`):**
+- **OpenThread Border Router (OTBR) Add-on – CDC 0 (`IID 0`):**
   ```yaml
   device: /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if00
   baudrate: "460800"
   flow_control: false
   ```
-- **Home Assistant ZHA — CDC 1 (`if02`, onboard `zigbee-ncp` `radio_type: znp`):**
+- **Home Assistant ZHA – CDC 1 (`if02`, onboard `zigbee-ncp` `radio_type: znp`):**
   - Recommended `/config/configuration.yaml` settings (match OTBR channel):
     ```yaml
     zha:
@@ -181,7 +181,7 @@ On Home Assistant OS (and standard Linux), install the mandatory [`udev/70-open-
     ```
   - **ZBT-2 VID/PID note (`0x303A:0x831A`):** HA's `homeassistant_connect_zbt2` discovery matches `if00` (OTBR Spinel). Ignore any auto-discovered ZBT-2 ZHA prompt on `if00` and manually configure **`...-if02`** (`460800`, flow control `None`, radio type **ZNP**).
   - **Zero-re-pair Z2M → ZHA migration (`reuse_settings`):** Stop Z2M, add ZHA on `...-if02`, and pick **Keep radio network settings** (`reuse_settings`). ZBT-2 NVS (`0x9000`) is preserved intact for `< 2 min` rollback back to Z2M if needed.
-- **Zigbee2MQTT — CDC 1 (`if02`, `configuration.yaml`):**
+- **Zigbee2MQTT – CDC 1 (`if02`, `configuration.yaml`):**
   - Use **`adapter: zstack`** for onboard ESP32-S3 `zigbee-ncp` (`-DZBT2_ZIGBEE_NCP=1`, works directly in the HAOS Z2M add-on UI), or **`adapter: zoh`** for Spinel passthrough:
   ```yaml
   serial:
@@ -196,7 +196,7 @@ On Home Assistant OS (and standard Linux), install the mandatory [`udev/70-open-
     transmit_power: 6
   ```
   - **MultiPAN stability tuning (`adapter_concurrent: 2`, `adapter_delay: 25`):** Bounding Zigbee2MQTT to `2` concurrent adapter transactions with a `25 ms` inter-command pacing delay prevents Zigbee command bursts from saturating the shared single-radio TDM channel and `460,800 bps` Spinel UART, preserving deterministic Thread CSL/Enh-Ack timing.
-  - *(HAOS add-on note: the official `45df7312_zigbee2mqtt` Supervisor add-on UI schema regex currently lists `zstack|deconz|zigate|ezsp|ember|zboss` and rejects `zoh` in the add-on UI `serial.adapter` field; configure `serial.adapter: zoh` directly in `/config/zigbee2mqtt/configuration.yaml` instead and leave the add-on UI `serial` override empty — Zigbee2MQTT 2.14.4+ / `zigbee-herdsman 11.3.0+` loads `zoh` cleanly from `configuration.yaml`.)*
+  - *(HAOS add-on note: the official `45df7312_zigbee2mqtt` Supervisor add-on UI schema regex currently lists `zstack|deconz|zigate|ezsp|ember|zboss` and rejects `zoh` in the add-on UI `serial.adapter` field; configure `serial.adapter: zoh` directly in `/config/zigbee2mqtt/configuration.yaml` instead and leave the add-on UI `serial` override empty – Zigbee2MQTT 2.14.4+ / `zigbee-herdsman 11.3.0+` loads `zoh` cleanly from `configuration.yaml`.)*
 - **ESP32-S3 Recovery PID:** Triggering `150 -> 300 -> 1200` + `'be'` on CDC 0 re-enumerates the dongle as **`303a:0009`** (ESP32-S3 USB-OTG ROM Download Mode, **8 MB** SPI flash) for `esptool` recovery without opening the enclosure.
 
 ### 3.2 Real ZBT-2 Hardware Lessons Learned (2026-12-05)
@@ -272,14 +272,14 @@ Do not proceed to flashing unless `scripts/verify_backups.sh` exits `0`.
 
 Never flash the primary production ZBT-2 first. Validate in two stages:
 
-### Stage A — Virtual-RF 24h Burn-In (Pre-Hardware Gate)
+### Stage A – Virtual-RF 24h Burn-In (Pre-Hardware Gate)
 ```bash
 SOAK_DURATION_S=86400 ./docker/run_soak.sh
 python3 scripts/zbt2_canary_check.py --min-duration-s 7200 target/soak_metrics.csv
 ```
 Confirm `GO` (exit `0`), `0` deadlocks/dropouts, `u32` wraparound crossed cleanly (`--sim-time-offset-us 4234967295`), bounded `VmRSS` slope (`< 64 KB/hr`), FD delta `<= 2`, and `p99 RTT < 150 ms` in `target/soak_metrics.csv`.
 
-### Stage B — 48-Hour Spare ZBT-2 Canary Soak
+### Stage B – 48-Hour Spare ZBT-2 Canary Soak
 Flash a **spare** ZBT-2 on a test Pi (or isolated test VLAN) running stock `otbr-agent` on `/dev/open-multipan-thread` and stock `zigbee-herdsman` (`adapter: zoh`) on `/dev/open-multipan-zigbee` on the same channel (e.g., Channel 15) with at least 2 Thread SEDs, 1 Thread FTD, and 5+ Zigbee bulbs/routers. Evaluate the captured canary CSV with:
 
 ```bash
@@ -316,7 +316,7 @@ The 30-item deep audit ([`DEEP_AUDIT_30_RESOLUTIONS.md`](DEEP_AUDIT_30_RESOLUTIO
    - Energy-harvested ZGP kinetic switches require `< 20 ms` commissioning/response timing that single-radio TDM and host-round-trip latency cannot guarantee directly at the coordinator.
    - **Rule:** Commission and receive ZGP switches strictly via a nearby mains-powered **Zigbee 3.0 Green Power Proxy Basic (GPPB)** router (verified via ZCL cluster `0x0021` GP Commissioning Notification) or a dedicated Hue Bridge / single-PAN coordinator.
 5. **Same-Channel Half-Duplex Contention with Sonoff/IKEA Routers & Tuya Commissioning (`AUDIT-06`):**
-   - Local `TxArbiter` prevents coordinator-originated collisions, but cannot eliminate half-duplex deaf windows while the single PHY is transmitting Thread frames — causing Link Status misses on chatty Sonoff/IKEA routers or Tuya magic-spell commissioning timeouts under heavy Thread bursts.
+   - Local `TxArbiter` prevents coordinator-originated collisions, but cannot eliminate half-duplex deaf windows while the single PHY is transmitting Thread frames – causing Link Status misses on chatty Sonoff/IKEA routers or Tuya magic-spell commissioning timeouts under heavy Thread bursts.
    - **Rule:** For production networks with dense COTS Sonoff/IKEA routers or Tuya devices, split Thread and Zigbee onto separate physical radios and non-overlapping 802.15.4 channels (e.g., Thread Ch 15 + Zigbee Ch 20/25).
 6. **Pi 5 RP1 xHCI 64-Byte MPS & ZLP Framing Gate (`AUDIT-10`):**
    - USB Full-Speed Bulk endpoints use a 64-byte Max Packet Size (MPS); exact 64 B / 128 B HDLC/Spinel transfers without a trailing Zero-Length Packet (ZLP) can stall `cdc_acm` URBs on Pi 5 RP1 xHCI.
@@ -328,7 +328,7 @@ The 30-item deep audit ([`DEEP_AUDIT_30_RESOLUTIONS.md`](DEEP_AUDIT_30_RESOLUTIO
 9. **RSSI/LQI Calibration & Noise-Floor Baselining (`AUDIT-18`):**
    - **Rule:** Verify `RAIL_SetRssiOffset()` on ZBT-2 hardware, capture a Ch 11–26 idle noise-floor scan (`ot-ctl channel monitor` / RAIL ED scan) before locking `PhyChan`, gate canary health on MAC TX-retry/CCA/PER counters rather than raw LQI/RSSI, and maintain dense mains-powered routers/REEDs for failover.
 10. **Single-Radio Operating Envelope & Saturation Gates (`AUDIT-28`):**
-    - **Rule:** Practical single-PHY capacity is governed by **shared 250 kbps airtime, packet rate & broadcast chatter** (~20–25% CSMA-CA saturation knee) and **2.4 GHz Wi-Fi overlap** (e.g., Wi-Fi Ch 1/6 vs. 802.15.4 Ch 15), not a raw `< 35–40` device count wall. Quiet sleepy sensors and bulbs barely add airtime, whereas chatty 1 Hz power-metering plugs or offline-node broadcast retry storms dominate channel load. Live ZBT-2 production telemetry (`2026-12-13`) verifies **76 aggregate devices** (42 Thread + 34 Zigbee on shared Ch 15 at `6 dBm`) running cleanly at **`0.16%` CCA failure**, **`99.92%` Thread unicast MAC ACK**, **`0` Zigbee `APS_NO_ACK` (`0xB7`)**, and **`0` RCP resets** even with `~15 MAC pkt/s` Thread load (~75% broadcast from offline-node retries + 2 chatty power plugs); empirical `virtual-rf-sim` scaling passes 400+ normal devices on a clean 1-hop channel and saturates at ~300 high-chatter devices / ~26% airtime while 25% uncoordinated Wi-Fi degrades even 40 devices (`SourceMatchTable<256>` holds 256 direct sleepy children; `zigbee-host` tables are sized to `MAX_DEVICES = 256`, `MAX_NEIGHBORS = 256`, `MAX_SOURCE_ROUTE_DESTS = 256`). Treat **~150–200 aggregate Thread + Zigbee devices** on a clean channel (`~200` confident ceiling for typical smart-home fleets; with `StormShaper`, steady-state `< 10–15 pkt/s` combined, `< 5%` CCA fail — `0.16%` CCA fail at 76 live devices leaves wide headroom) as the realistic real-world multi-hop envelope, while accounting for single-PHY half-duplex RX deafness during local TX and autonomous router CSMA-CA contention. Migrate to dual orthogonal radios (ZBT-2 for Thread + dedicated PoE SLZB-06 / Sonoff coordinator for Zigbee) whenever sustained CCA failures reach `>= 5%`, high broadcast storms or dense high-rate telemetry persist, any FPB indirect drops occur, or p99 actuation latency exceeds `250 ms`.
+    - **Rule:** Practical single-PHY capacity is governed by **shared 250 kbps airtime, packet rate & broadcast chatter** (~20–25% CSMA-CA saturation knee) and **2.4 GHz Wi-Fi overlap** (e.g., Wi-Fi Ch 1/6 vs. 802.15.4 Ch 15), not a raw `< 35–40` device count wall. Quiet sleepy sensors and bulbs barely add airtime, whereas chatty 1 Hz power-metering plugs or offline-node broadcast retry storms dominate channel load. Live ZBT-2 production telemetry (`2026-12-13`) verifies **76 aggregate devices** (42 Thread + 34 Zigbee on shared Ch 15 at `6 dBm`) running cleanly at **`0.16%` CCA failure**, **`99.92%` Thread unicast MAC ACK**, **`0` Zigbee `APS_NO_ACK` (`0xB7`)**, and **`0` RCP resets** even with `~15 MAC pkt/s` Thread load (~75% broadcast from offline-node retries + 2 chatty power plugs); empirical `virtual-rf-sim` scaling passes 400+ normal devices on a clean 1-hop channel and saturates at ~300 high-chatter devices / ~26% airtime while 25% uncoordinated Wi-Fi degrades even 40 devices (`SourceMatchTable<256>` holds 256 direct sleepy children; `zigbee-host` tables are sized to `MAX_DEVICES = 256`, `MAX_NEIGHBORS = 256`, `MAX_SOURCE_ROUTE_DESTS = 256`). Treat **~150–200 aggregate Thread + Zigbee devices** on a clean channel (`~200` confident ceiling for typical smart-home fleets; with `StormShaper`, steady-state `< 10–15 pkt/s` combined, `< 5%` CCA fail – `0.16%` CCA fail at 76 live devices leaves wide headroom) as the realistic real-world multi-hop envelope, while accounting for single-PHY half-duplex RX deafness during local TX and autonomous router CSMA-CA contention. Migrate to dual orthogonal radios (ZBT-2 for Thread + dedicated PoE SLZB-06 / Sonoff coordinator for Zigbee) whenever sustained CCA failures reach `>= 5%`, high broadcast storms or dense high-rate telemetry persist, any FPB indirect drops occur, or p99 actuation latency exceeds `250 ms`.
 11. **Coupled Failure Blast Radius, Two-Phase Dual-Chip OTA & Spare ZBT-2 (`AUDIT-29`):**
     - Per-IID `SoftResetIid`, RAM-stateless RCP, and `StormShaper` isolate software faults, but both protocols still share one EFR32MG24 watchdog/RAIL RX FIFO, one ESP32-S3 USB-CDC link, and simultaneous firmware-update downtime.
     - **Rule:** Keep a **spare ZBT-2** on hand for `< 30 s` hot-swap recovery. Perform firmware upgrades strictly as a **two-phase dual-chip OTA**: (a) stop HA OTBR and Z2M/ZHA add-ons so containers release `/dev/open-multipan-*`; (b) **Phase 1:** flash EFR32MG24 `.gbl` via XMODEM through the known-good ESP32-S3 bridge and verify live Spinel `PROP_PROTOCOL_VERSION`; (c) **Phase 2:** flash ESP32-S3 `zbt2_multipan_bridge.bin`, wait for CDC re-enumeration, and re-verify Spinel before restarting add-ons. Use dedicated dual-radio hardware for critical deployments (thermostats, locks) or whenever sustained CCA fail `>= 5%`, heavy broadcast storms / dense high-rate telemetry, or congested 2.4 GHz Wi-Fi overlap exceed the single-PHY airtime envelope.
@@ -341,12 +341,12 @@ The 30-item deep audit ([`DEEP_AUDIT_30_RESOLUTIONS.md`](DEEP_AUDIT_30_RESOLUTIO
 
 Keep the untouched **stock ZBT-2** (or pre-verified stock `.gbl` + `universal-silabs-flasher`) physically next to the Raspberry Pi 5 during cutover.
 
-### Path A — Hot Hardware Swap (`~15 s`, Recommended)
+### Path A – Hot Hardware Swap (`~15 s`, Recommended)
 1. Stop the OTBR and Zigbee2MQTT/ZHA add-ons in Home Assistant (`~5 s`).
 2. Unplug the Open-MultiPAN ZBT-2 and plug in the untouched stock ZBT-2 (`~5 s`).
 3. Start the OTBR and Zigbee add-ons (`~5 s`); verify `ot-ctl state` returns `leader` and Zigbee coordinator reports online.
 
-### Path B — In-Place Stock `.gbl` Reflash (`< 30 s`, Single Dongle)
+### Path B – In-Place Stock `.gbl` Reflash (`< 30 s`, Single Dongle)
 1. Stop the OTBR and Zigbee add-ons so `/dev/open-multipan-*` / `/dev/ttyACM*` are released.
 2. Flash the archived stock `.gbl` through the intact Gecko Bootloader:
    ```bash

@@ -15,7 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 First production-validated release of **Open-MultiPAN** for the **Nabu Casa Connect ZBT-2**.
 
 ### Highlights
-- **Thread + Zigbee on one ZBT-2:** Run Home Assistant's OpenThread Border Router (OTBR) for Thread and ZHA or Zigbee2MQTT for Zigbee 3.0 simultaneously on a single stick — no extra host daemons required.
+- **Thread + Zigbee on one ZBT-2:** Run Home Assistant's OpenThread Border Router (OTBR) for Thread and ZHA or Zigbee2MQTT for Zigbee 3.0 simultaneously on a single stick – no extra host daemons required.
 - **Safe updates & easy undo:** Dual-slot update-ready flash layout preserves your Zigbee network across updates, and you can revert to 100% official stock firmware over USB in under a minute.
 - **Wireless diagnostics:** Live 16-channel energy scanning (`ot-ctl scan energy`), Thread 1.2+ link metrics, and safe brief off-channel scans without dropping your Thread network.
 - **HA OTBR 3.5.0+ & stability fixes:** Eliminates boot stalls on recent Home Assistant OTBR releases, prevents radio lockups under heavy traffic, and recovers cleanly from USB replugs.

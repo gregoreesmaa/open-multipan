@@ -2,8 +2,8 @@
 
 ESP-IDF firmware for the Nabu Casa **Home Assistant Connect ZBT-2** ESP32-S3 USB bridge that exposes **two independent USB CDC-ACM serial ports** multiplexed over the single MG24 Multi-IID Spinel RCP UART:
 
-- **CDC 0 (`TINYUSB_CDC_ACM_0`) — Thread (Spinel IID 0)**: Connects directly to stock `otbr-agent` (no `cpcd`, no `multipan` add-on required). Also owns the unbrickable `150 -> 300 -> 1200` magic command mode and MG24 XMODEM-CRC Gecko Bootloader pass-through.
-- **CDC 1 (`TINYUSB_CDC_ACM_1`) — Zigbee (Spinel IID 1 or Onboard `zigbee-ncp` ZNP)**:
+- **CDC 0 (`TINYUSB_CDC_ACM_0`) – Thread (Spinel IID 0)**: Connects directly to stock `otbr-agent` (no `cpcd`, no `multipan` add-on required). Also owns the unbrickable `150 -> 300 -> 1200` magic command mode and MG24 XMODEM-CRC Gecko Bootloader pass-through.
+- **CDC 1 (`TINYUSB_CDC_ACM_1`) – Zigbee (Spinel IID 1 or Onboard `zigbee-ncp` ZNP)**:
   - **Onboard Zigbee 3.0 NCP mode (`-DZBT2_ZIGBEE_NCP=1` / `CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP=y`):** Runs `zigbee-ncp` + `zigbee-znp` + `zigbee-host` (`v0.2.4` / `84e9ec4`: Two-Gear 9 s BTT `StormShaper`, Touchlink per-frame channel metadata, Green Power, direct SED restore/hardening, cold-boot/failover `MTORR`, 30× NOR flash wear reduction) onboard the ESP32-S3, exposing dual-client TI Z-Stack 3.30 ZNP over CDC 1 for stock **Home Assistant ZHA (`radio_type: znp`)** and stock **Zigbee2MQTT (`adapter: zstack`)** with NVS persistence at `0x9000` (`128 KB`). Verified `v0.1.0` (`5a1bfd1`) `zbt2_multipan_bridge_ncp.bin` = **`766,512 B`** (8 MB dual-OTA + automatic rollback).
   - **Spinel passthrough mode (default `idf.py build`; Onboard NCP is the recommended release default):** Connects directly to stock `zigbee-herdsman` (`adapter: zoh` / Spinel). Isolated from Thread:
     - Every host->RCP frame on CDC 1 is stamped with IID 1 (`bits 5..4`).
@@ -28,13 +28,13 @@ Derived directly from Nabu Casa's `zwave-esp-bridge` (`puddly/zbt2-final`):
 
 Open CDC 0 sequentially at `150` -> `300` -> `1200` baud within 5 seconds to receive the `cmd> ` prompt:
 
-- `i` — Print bridge version string (`USB2UART bridge\r\nversion <ver>\r\n`), stay in command mode.
-- `s` — Print read-only bridge health counters (`usb_tx_drops`, `uart_tx_drops`, `uart_rx_ovf`, `nvs_writes`, `nvs_max_write_us`, `min_free_heap`, `reset_reason`), stay in command mode.
-- `be` — Reboot ESP32-S3 into ROM USB Download Bootloader (`esptool` / `universal-silabs-flasher`).
-- `bz` — Switch UART to `115200`, enter MG24 Gecko Bootloader via `GPIO4`/`GPIO10`, and enable raw XMODEM pass-through on CDC 0.
-- `re` — Reboot ESP32-S3.
-- `rz` — Reboot MG24 and restore `460800` baud MultiPAN mode.
-- `x` — Exit command mode.
+- `i` – Print bridge version string (`USB2UART bridge\r\nversion <ver>\r\n`), stay in command mode.
+- `s` – Print read-only bridge health counters (`usb_tx_drops`, `uart_tx_drops`, `uart_rx_ovf`, `nvs_writes`, `nvs_max_write_us`, `min_free_heap`, `reset_reason`), stay in command mode.
+- `be` – Reboot ESP32-S3 into ROM USB Download Bootloader (`esptool` / `universal-silabs-flasher`).
+- `bz` – Switch UART to `115200`, enter MG24 Gecko Bootloader via `GPIO4`/`GPIO10`, and enable raw XMODEM pass-through on CDC 0.
+- `re` – Reboot ESP32-S3.
+- `rz` – Reboot MG24 and restore `460800` baud MultiPAN mode.
+- `x` – Exit command mode.
 
 ## Building & Testing
 

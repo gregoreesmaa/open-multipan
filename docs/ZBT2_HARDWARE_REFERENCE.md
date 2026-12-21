@@ -1,4 +1,4 @@
-# Home Assistant Connect ZBT-2 (`NC-ZBT-9741` / FCC `2A8ZE04`) — Verified Hardware Reference
+# Home Assistant Connect ZBT-2 (`NC-ZBT-9741` / FCC `2A8ZE04`) – Verified Hardware Reference
 
 > Extracted directly from official Nabu Casa primary sources:
 > - `NabuCasa/silabs-firmware-builder` (`manifests/nabucasa/zbt2/zbt2_{bootloader,openthread_rcp,zigbee_ncp}.yaml`, `src/openthread_rcp/sdk_patches/`)
@@ -35,7 +35,7 @@
 | **MG24 Bootloader** | **`PA06`** | `SL_BTL_BUTTON` (**active LOW**) | **`GPIO10`** | Output w/ pull-up (init `1`) | Hold `LOW` while releasing `GPIO4` to enter Gecko Bootloader |
 
 > **Verified Production UART Configuration (Hardware-Verified on Live ZBT-2):**
-> Open-MultiPAN runs the inter-chip `ESP32-S3 ↔ EFR32MG24` `UART_NUM_1` / `EUSART0` link at **`460,800 bps`, 8N1, `FLOW_CTRL_NONE` (`UART_HW_FLOWCTRL_DISABLE`)** on `GPIO14` (TX) / `GPIO13` (RX) — matching stock `NabuCasa/zwave-esp-bridge` (`puddly/zbt2-final`, which leaves RTS/CTS at `-1`). This configuration is hardware-verified on live ZBT-2 silicon under simultaneous OTBR + Zigbee load: the 16-byte MG24 EUSART0 RX FIFO fill time at `460,800 bps` (`347 µs`) stays well above `~150 µs` RAIL ISR latency, and the `2048 B` single-LDMA RX ring absorbs `44.4 ms` of stall with zero framing errors.
+> Open-MultiPAN runs the inter-chip `ESP32-S3 ↔ EFR32MG24` `UART_NUM_1` / `EUSART0` link at **`460,800 bps`, 8N1, `FLOW_CTRL_NONE` (`UART_HW_FLOWCTRL_DISABLE`)** on `GPIO14` (TX) / `GPIO13` (RX) – matching stock `NabuCasa/zwave-esp-bridge` (`puddly/zbt2-final`, which leaves RTS/CTS at `-1`). This configuration is hardware-verified on live ZBT-2 silicon under simultaneous OTBR + Zigbee load: the 16-byte MG24 EUSART0 RX FIFO fill time at `460,800 bps` (`347 µs`) stays well above `~150 µs` RAIL ISR latency, and the `2048 B` single-LDMA RX ring absorbs `44.4 ms` of stall with zero framing errors.
 
 ### 2.1 EFR32MG24 NVIC Priority Hierarchy (Open-MultiPAN)
 
@@ -68,6 +68,6 @@ To guarantee deterministic 192 µs IEEE 802.15.4 Imm-Ack / Enh-Ack turnaround wi
 ## 4. Mandatory Silicon Labs SDK Patches (`simplicity_sdk:2026.6.1`)
 
 Nabu Casa's production `zbt2_openthread_rcp.yaml` requires three SDK patches that apply equally to our `efr32mg24-rail-shim`:
-1. **`uart_tx_bounded_wait_eusart.patch`:** `EUSART_TX` spins forever if hardware flow control (`PA05` CTS) stalls when the host disconnects — bound the TX wait loop (`~12 ms`) and drop/return timeout instead of deadlocking the RCP.
+1. **`uart_tx_bounded_wait_eusart.patch`:** `EUSART_TX` spins forever if hardware flow control (`PA05` CTS) stalls when the host disconnects – bound the TX wait loop (`~12 ms`) and drop/return timeout instead of deadlocking the RCP.
 2. **`uart_tx_drop_on_timeout.patch`:** Treat UART TX timeout as non-fatal so the radio/Spinel loop keeps servicing 192 µs ACKs while the host reconnects.
 3. **`disable_gp_rx_filter.patch`:** Disable Simplicity SDK's Green Power RX filter (`sl_gp_intf_is_gp_pkt`), which reads past the end of zero-payload IEEE 802.15.4-2003 MAC commands.

@@ -31,9 +31,9 @@ Requires `git` and `docker` (with access to `ghcr.io/nabucasa/silabs-firmware-bu
 The built `.gbl` is written to `./dist/zbt2_openthread_rcp_multipan_*.gbl`.
 
 Useful options:
-- `./build_mg24_gbl.sh --clean` — fresh clone of `NabuCasa/silabs-firmware-builder`
-- `./build_mg24_gbl.sh --out-dir /path/to/out` — custom artifact directory
-- `./build_mg24_gbl.sh --builder-ref <tag-or-sha>` — pin a specific `silabs-firmware-builder` revision
+- `./build_mg24_gbl.sh --clean` – fresh clone of `NabuCasa/silabs-firmware-builder`
+- `./build_mg24_gbl.sh --out-dir /path/to/out` – custom artifact directory
+- `./build_mg24_gbl.sh --builder-ref <tag-or-sha>` – pin a specific `silabs-firmware-builder` revision
 
 ## Flash via XMODEM-CRC (Gecko Bootloader)
 
@@ -65,6 +65,6 @@ uvx universal-silabs-flasher \
 
 If using raw XMODEM-CRC directly against the Gecko Bootloader menu (115200 8N1 after asserting `PA06` LOW during reset):
 1. Connect at `115200` baud and press Enter to see the `Gecko Bootloader` menu.
-2. Send `1` (`upload gbl`) — the bootloader begins emitting `C` (XMODEM-CRC ready).
+2. Send `1` (`upload gbl`) – the bootloader begins emitting `C` (XMODEM-CRC ready).
 3. Transfer the `.gbl` with `sx --xmodem <firmware.gbl>` (`lrzsz`).
 4. On `Serial upload complete`, send `2` (`run`) to boot the application.
