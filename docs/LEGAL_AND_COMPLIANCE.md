@@ -28,10 +28,9 @@ This guide summarizes the licensing, binary redistribution, RF regulatory, and e
   - Hard conducted TX ceiling is `10 dBm` on Channels 11-25, and Channel 26 (`2480 MHz`) is fail-closed clamped to `0 dBm` conducted to protect the `2483.5 MHz` restricted band edge.
 - **Commercial action:** Any commercial product shipping this firmware must undergo independent RF compliance testing (FCC Part 15.247, ETSI EN 300 328, ISED RSS-247, or local equivalents) with its actual enclosure, antenna, and regional power tables.
 
-### Step 4: Export Control & Encryption (`EAR` / Wassenaar)
-- Open-MultiPAN implements standard IEEE 802.15.4 / Thread / Zigbee **AES-128-CCM*** authenticated encryption via RustCrypto `aes` and target hardware AES peripherals (`RADIOAES` on EFR32MG24, hardware AES on ESP32-S3).
-- Under U.S. Export Administration Regulations (`15 CFR §§ 734.3(b)(3), 734.7(c)`) and the Wassenaar Arrangement General Software Note (GSN), publicly available open-source encryption software is not subject to the EAR upon public release.
-- **Commercial action:** Commercial integrators incorporating this code into proprietary or closed-source products remain responsible for their own export classification (e.g., ECCN 5D002 / ENC self-classification or mass-market reporting) and local import/encryption laws.
+### Step 4: Cryptography & Export Control (EU Dual-Use / Wassenaar)
+- **Open-Source Exemption:** Open-MultiPAN implements publicly available, standard IEEE 802.15.4 / Thread / Zigbee AES-128-CCM* cryptography via RustCrypto `aes` and target hardware AES peripherals (`RADIOAES` on EFR32MG24, hardware AES on ESP32-S3), which is exempt from dual-use export controls under **EU Dual-Use Regulation (EU) 2021/821** (General Software Note) and the **Wassenaar Arrangement General Software Note**.
+- **Commercial Re-Exporters:** Commercial integrators embedding this code into proprietary products or hardware remain solely responsible for their own local, EU, or U.S. export-control classification and compliance.
 
 ## Clean-Room Provenance & Trademarks
 - All protocol, scheduler, and bridge logic in `crates/*` was authored clean-room from public specifications; see [docs/SPEC_INDEX.md](SPEC_INDEX.md) for the complete specification list and file-level provenance matrix.

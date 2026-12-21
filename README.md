@@ -40,6 +40,7 @@ Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Conn
 
 - **User guides:** [Quickstart](docs/QUICKSTART_HOME_ASSISTANT.md) · **[Channel Alignment](docs/CHANNEL_ALIGNMENT.md)** · [Backup & Restore](docs/BACKUP_AND_RESTORE.md) · [Revert to Stock](docs/REVERT_TO_STOCK.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Changelog](CHANGELOG.md)
 - **Developer & hardware:** [Architecture](ARCHITECTURE.md) · [Testing](docs/TESTING.md) · [Hardware Reference](docs/ZBT2_HARDWARE_REFERENCE.md) · [Board Guide](docs/ZBT2_MIGRATION_AND_BSP_GUIDE.md) · [Legal & Compliance](docs/LEGAL_AND_COMPLIANCE.md) · [Spec Index](docs/SPEC_INDEX.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+- **Zigbee stack:** The open-source Rust/C Zigbee 3.0 coordinator stack running on USB port 2 lives in [gregoreesmaa/open-znp](https://github.com/gregoreesmaa/open-znp).
 
 ## License
 
@@ -48,5 +49,3 @@ Source code is dual-licensed under **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apa
 Prebuilt firmware downloads include radio software from Silicon Labs – see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual-licensed as above, without any additional terms or conditions (except modifications to the two Apache-2.0-only derived files listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md), which remain under Apache-2.0).
-
-**Export Control & Encryption Notice:** This repository includes publicly available open-source cryptographic software implementing standard IEEE 802.15.4 / Thread / Zigbee AES-128-CCM* security. Under the U.S. Export Administration Regulations (`15 CFR §§ 734.3(b)(3), 734.7(c)`) and the Wassenaar Arrangement General Software Note (GSN), publicly available open-source encryption source code is not subject to the EAR upon public release. Users and commercial redistributors remain responsible for complying with all applicable local import, export, and cryptographic regulations in their jurisdictions.
