@@ -2138,11 +2138,26 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     }
   });
 
-  it('T29: web/index.html static integrity - same-origin favicon.svg exists and CSP allows img-src self with zero data: links', () => {
+  it('T29: web/index.html static integrity - same-origin favicon.svg, SEO/OG/Twitter tags, og-image/robots/sitemap, and CSP img-src self with zero data: links', () => {
     assert.match(
       INDEX_HTML,
       /<link\s+rel="icon"\s+href="\.\/favicon\.svg"\s+type="image\/svg\+xml">/i,
       'web/index.html must link same-origin ./favicon.svg'
+    );
+    assert.match(
+      INDEX_HTML,
+      /<link\s+rel="canonical"\s+href="https:\/\/gregoreesmaa\.github\.io\/open-multipan\/">/i,
+      'web/index.html must declare canonical URL'
+    );
+    assert.match(
+      INDEX_HTML,
+      /<meta\s+property="og:image"\s+content="https:\/\/gregoreesmaa\.github\.io\/open-multipan\/og-image\.png">/i,
+      'web/index.html must declare valid og:image URL'
+    );
+    assert.match(
+      INDEX_HTML,
+      /<meta\s+name="twitter:card"\s+content="summary_large_image">/i,
+      'web/index.html must declare twitter:card summary_large_image'
     );
     assert.match(
       INDEX_HTML,
@@ -2167,6 +2182,28 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     assert.equal(svg.includes('\r'), false, 'web/favicon.svg must use LF line endings');
     const externalRefs = svg.replace('xmlns="http://www.w3.org/2000/svg"', '');
     assert.doesNotMatch(externalRefs, /https?:\/\//i, 'web/favicon.svg must have zero external URL refs');
+
+    const ogImagePath = new URL('../og-image.png', import.meta.url);
+    assert.equal(fs.existsSync(ogImagePath), true, 'web/og-image.png must exist');
+    const ogPng = fs.readFileSync(ogImagePath);
+    assert.ok(ogPng.length > 8, 'web/og-image.png must be non-empty');
+    assert.deepEqual(
+      [...ogPng.subarray(0, 8)],
+      [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+      'web/og-image.png must have a valid PNG signature'
+    );
+
+    const robotsPath = new URL('../robots.txt', import.meta.url);
+    assert.equal(fs.existsSync(robotsPath), true, 'web/robots.txt must exist');
+    const robots = fs.readFileSync(robotsPath, 'utf8');
+    assert.equal(robots.includes('\r'), false, 'web/robots.txt must use LF line endings');
+    assert.match(robots, /Sitemap:\s+https:\/\/gregoreesmaa\.github\.io\/open-multipan\/sitemap\.xml/);
+
+    const sitemapPath = new URL('../sitemap.xml', import.meta.url);
+    assert.equal(fs.existsSync(sitemapPath), true, 'web/sitemap.xml must exist');
+    const sitemap = fs.readFileSync(sitemapPath, 'utf8');
+    assert.equal(sitemap.includes('\r'), false, 'web/sitemap.xml must use LF line endings');
+    assert.match(sitemap, /<loc>https:\/\/gregoreesmaa\.github\.io\/open-multipan\/<\/loc>/);
   });
 
   it('T30: Phase 1 MG24 XMODEM failure sets mg24Interrupted and disables #chk-skip-mg24 on retry', async () => {

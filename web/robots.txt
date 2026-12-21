@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://gregoreesmaa.github.io/open-multipan/sitemap.xml
