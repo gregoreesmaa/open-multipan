@@ -1,4 +1,4 @@
-# Open-MultiPAN [![Release](https://img.shields.io/badge/release-v0.1.0-blue)](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0)
+# <img src="web/favicon.svg" alt="Open-MultiPAN icon" width="28" height="28"> Open-MultiPAN [![Release](https://img.shields.io/badge/release-v0.1.1-blue)](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.1)
 
 Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Connect ZBT-2** USB stick. Your ZBT-2 simply appears as two USB ports – one for Thread and one for **Zigbee Home Automation (ZHA)** or **Zigbee2MQTT** – with no extra add-ons needed.
 
