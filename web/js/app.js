@@ -403,9 +403,18 @@ export function createFlasherApp(deps = {}) {
       if (isDownloadMode) {
         el.detectedLine.textContent = `Detected: ${state.probe.label || 'ESP32-S3 Download Mode (303a:0009)'}`;
       } else if (isMultiPan) {
-        const ver = state.probe.version ? ` (${state.probe.version})` : '';
-        const variantSuffix = isPassthrough ? ' [passthrough]' : '';
-        el.detectedLine.textContent = `Detected: Open-MultiPAN${ver}${variantSuffix}`;
+        const rawVer = state.probe.version ? String(state.probe.version).trim() : '';
+        const isBareProtocolInt = /^\d+$/.test(rawVer);
+        if (rawVer && !isBareProtocolInt) {
+          const variantSuffix = isPassthrough ? ' [passthrough]' : '';
+          el.detectedLine.textContent = `Detected: Open-MultiPAN (${rawVer})${variantSuffix}`;
+        } else if (state.probe.variant === 'ncp') {
+          el.detectedLine.textContent = 'Detected: Open-MultiPAN (Onboard NCP)';
+        } else if (state.probe.variant === 'passthrough') {
+          el.detectedLine.textContent = 'Detected: Open-MultiPAN (Passthrough)';
+        } else {
+          el.detectedLine.textContent = 'Detected: Open-MultiPAN';
+        }
       } else if (isStock) {
         const ver = state.probe.version ? ` (${state.probe.version})` : '';
         el.detectedLine.textContent = `Detected: Stock Connect ZBT-2${ver}`;

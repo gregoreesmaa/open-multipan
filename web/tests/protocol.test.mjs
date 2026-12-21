@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 
 import {
   SOH,
@@ -769,6 +770,45 @@ describe('zbt2_protocol.js', () => {
     const wrong = parseBridgeInfo('', '');
     assert.equal(Object.getPrototypeOf(wrong.telemetry), null);
   });
+
+  it('parses exact real-silicon Stock ZBT-2 (2026.12.0) and Open-MultiPAN v0.1.1 (version 1 + variant=ncp) wire transcripts', async () => {
+    const stockInfo = 'USB2UART bridge\r\nversion 2026.12.0\r\n';
+    const stockParsed = parseBridgeInfo(stockInfo, '');
+    assert.equal(stockParsed.firmwareKind, 'stock');
+    assert.equal(stockParsed.isStock, true);
+    assert.equal(stockParsed.isOpenMultiPan, false);
+    assert.equal(stockParsed.isPassthrough, false);
+    assert.equal(stockParsed.version, '2026.12.0');
+    assert.equal(stockParsed.variant, null);
+
+    const stockPort = new MockWebSerialPort({ infoResponse: stockInfo, statsResponse: '' });
+    const stockProbed = await probeZbt2Port(stockPort, { stepDelayMs: 0, readTimeoutMs: 20, sleepFn: noopSleep });
+    assert.equal(stockProbed.firmwareKind, 'stock');
+    assert.equal(stockProbed.version, '2026.12.0');
+    assert.deepEqual(stockPort.writes, ['i', 's', 'x']);
+
+    const ompInfo = 'USB2UART bridge\r\nversion 1\r\n';
+    const ompStats =
+      'usb_tx_drops=0,0 uart_tx_drops=0 uart_rx_ovf=0 nvs_writes=0 nvs_max_write_us=0 min_free_heap=154112 reset_reason=1 variant=ncp\r\n';
+    const ompParsed = parseBridgeInfo(ompInfo, ompStats);
+    assert.equal(ompParsed.firmwareKind, 'open-multipan');
+    assert.equal(ompParsed.isOpenMultiPan, true);
+    assert.equal(ompParsed.isStock, false);
+    assert.equal(ompParsed.isPassthrough, false);
+    assert.equal(ompParsed.version, '1');
+    assert.equal(ompParsed.variant, 'ncp');
+    assert.equal(ompParsed.telemetry.usb_tx_drops_if00, 0);
+    assert.equal(ompParsed.telemetry.usb_tx_drops_if02, 0);
+    assert.equal(ompParsed.telemetry.nvs_writes, 0);
+    assert.equal(ompParsed.telemetry.min_free_heap, 154112);
+
+    const ompPort = new MockWebSerialPort({ infoResponse: ompInfo, statsResponse: ompStats });
+    const ompProbed = await probeZbt2Port(ompPort, { stepDelayMs: 0, readTimeoutMs: 20, sleepFn: noopSleep });
+    assert.equal(ompProbed.firmwareKind, 'open-multipan');
+    assert.equal(ompProbed.version, '1');
+    assert.equal(ompProbed.variant, 'ncp');
+    assert.deepEqual(ompPort.writes, ['i', 's', 'x']);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1135,5 +1175,182 @@ describe('esp32_flasher.js', () => {
   it('ESPTOOL_CDN_URL points to same-origin vendored esptool-js@0.7.1 bundle', () => {
     assert.equal(ESPTOOL_CDN_URL, './vendor/esptool-js-0.7.1.bundle.js');
     assert.equal(/^https?:\/\//i.test(ESPTOOL_CDN_URL), false);
+  });
+
+  it('flashEsp32S3 completes cleanly when transport.disconnect() hangs forever (esptool-js@0.7.1 waitForUnlock regression)', async () => {
+    let readerCancelled = false;
+    let readerReleased = false;
+    let portClosed = false;
+
+    const fakePort = {
+      readable: {},
+      writable: {},
+      async close() {
+        portClosed = true;
+      },
+    };
+
+    class HangingDisconnectTransport {
+      constructor(port) {
+        this.port = port;
+        this.reader = {
+          async cancel() {
+            readerCancelled = true;
+          },
+          releaseLock() {
+            readerReleased = true;
+          },
+        };
+      }
+      disconnect() {
+        // Simulate esptool-js@0.7.1 waitForUnlock(400) infinite loop on lost USB-OTG device
+        return new Promise(() => {});
+      }
+    }
+
+    class MockESPLoader {
+      constructor() {
+        this.chip = {
+          CHIP_NAME: 'ESP32-S3',
+          async readMac() {
+            return 'aa:bb:cc:11:22:33';
+          },
+        };
+      }
+      async main() {
+        return 'ESP32-S3';
+      }
+      async writeFlash() {}
+      async writeReg(addr) {
+        if (addr === 0x60008098) {
+          throw new Error('The device has been lost.');
+        }
+      }
+    }
+
+    const startMs = Date.now();
+    const res = await flashEsp32S3(
+      fakePort,
+      'factory',
+      { mergedBin: makeValidMergedBin() },
+      { esptoolLoader: async () => ({ ESPLoader: MockESPLoader, Transport: HangingDisconnectTransport }) }
+    );
+    const elapsedMs = Date.now() - startMs;
+
+    assert.equal(res.mac12, 'AABBCC112233');
+    assert.equal(res.needsManualReplug, false);
+    assert.ok(elapsedMs >= 1900 && elapsedMs < 4000, `Expected bounded ~2s disconnect timeout, took ${elapsedMs}ms`);
+    assert.equal(readerCancelled, true);
+    assert.equal(readerReleased, true);
+    assert.equal(portClosed, true);
+  });
+
+  it('flashEsp32S3 enforces main("no_reset"), 115200 baudrate (no changeBaud race), and exact RFC 1321 MD5 per segment', async () => {
+    const mergedBin = makeValidMergedBin();
+    const otaDataBin = makeValidOtaData();
+    const appBin = makeValidAppBin(8192);
+
+    for (const [mode, images] of [
+      ['factory', { mergedBin }],
+      ['upgrade', { otaDataBin, appBin }],
+    ]) {
+      let capturedOpts = null;
+      let capturedMainMode = null;
+      let changeBaudCalled = false;
+      const computedMd5s = [];
+
+      class MockTransport {
+        async disconnect() {}
+      }
+
+      class MockESPLoader {
+        constructor(opts) {
+          capturedOpts = opts;
+          this.chip = {
+            CHIP_NAME: 'ESP32-S3',
+            async readMac() {
+              return 'aa:bb:cc:dd:ee:ff';
+            },
+          };
+        }
+        async main(resetMode) {
+          capturedMainMode = resetMode;
+          return 'ESP32-S3';
+        }
+        async changeBaud() {
+          changeBaudCalled = true;
+        }
+        async readFlash() {
+          return makeValidPartitionTable();
+        }
+        async writeFlash(opts) {
+          assert.equal(typeof opts.calculateMD5Hash, 'function');
+          for (const seg of opts.fileArray) {
+            const actual = opts.calculateMD5Hash(seg.data);
+            const expected = crypto.createHash('md5').update(seg.data).digest('hex');
+            assert.equal(actual, expected, `MD5 mismatch for ${mode} segment at 0x${seg.address.toString(16)}`);
+            computedMd5s.push(actual);
+          }
+        }
+        async writeReg() {}
+      }
+
+      await flashEsp32S3({}, mode, images, {
+        esptoolLoader: async () => ({ ESPLoader: MockESPLoader, Transport: MockTransport }),
+      });
+
+      assert.equal(capturedOpts.baudrate, 115200);
+      assert.equal(capturedOpts.romBaudrate, 115200);
+      assert.equal(capturedMainMode, 'no_reset');
+      assert.equal(changeBaudCalled, false);
+      assert.equal(computedMd5s.length, mode === 'factory' ? 1 : 2);
+    }
+  });
+
+  it('verifyOnChipPartitionTable and flashEsp32S3("upgrade") reject Stock partition table (factory at 0x10000) before writeFlash', async () => {
+    const stockPt = new Uint8Array(0x1000).fill(0xff);
+    writePartitionEntry(stockPt, 0, 0x01, 0x02, 0x9000, 0x6000, 'nvs');
+    writePartitionEntry(stockPt, 32, 0x01, 0x01, 0xf000, 0x1000, 'phy_init');
+    writePartitionEntry(stockPt, 64, 0x00, 0x00, 0x10000, 0x100000, 'factory');
+
+    assert.throws(() => verifyOnChipPartitionTable(stockPt), /dual-OTA layout/i);
+
+    let writeCalled = false;
+    class MockTransport {
+      async disconnect() {}
+    }
+    class MockStockPtLoader {
+      constructor() {
+        this.chip = {
+          CHIP_NAME: 'ESP32-S3',
+          async readMac() {
+            return 'aa:bb:cc:dd:ee:ff';
+          },
+        };
+      }
+      async main() {
+        return 'ESP32-S3';
+      }
+      async readFlash(addr, size) {
+        assert.equal(addr, 0x8000);
+        assert.equal(size, 0x1000);
+        return stockPt;
+      }
+      async writeFlash() {
+        writeCalled = true;
+      }
+    }
+
+    await assert.rejects(
+      () =>
+        flashEsp32S3(
+          {},
+          'upgrade',
+          { otaDataBin: makeValidOtaData(), appBin: makeValidAppBin(4096) },
+          { esptoolLoader: async () => ({ ESPLoader: MockStockPtLoader, Transport: MockTransport }) }
+        ),
+      /dual-OTA layout/i
+    );
+    assert.equal(writeCalled, false, 'writeFlash must NEVER be called when on-chip partition table is Stock');
   });
 });

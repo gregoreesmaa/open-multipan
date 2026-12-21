@@ -1800,6 +1800,16 @@ def run_self_test() -> int:
         "write_flash", "--flash_mode", "dio", "--flash_size", "8MB", "--flash_freq", "80m",
         "0x29000", "ota.bin", "0x30000", "app.bin",
     ], cmd_v4
+
+    # 2b. universal-silabs-flasher >= 1.3.0 requires plural --probe-methods (NEVER legacy --probe-method)
+    mg24_cmd = build_mg24_flash_cmd(["universal-silabs-flasher"], "/dev/ttyACM0", pathlib.Path("fw.gbl"))
+    assert mg24_cmd == [
+        "universal-silabs-flasher",
+        "--device", "/dev/ttyACM0",
+        "--probe-methods", "bootloader:115200",
+        "flash", "--firmware", "fw.gbl",
+    ], mg24_cmd
+    assert "--probe-method" not in mg24_cmd, f"Legacy singular --probe-method must never be emitted: {mg24_cmd}"
     checks_passed += 1
 
     # 3. Port selection: Linux (:1.0 / :1.2), Windows (MI_00 / MI_02), and by-id (-if00 / -if02)

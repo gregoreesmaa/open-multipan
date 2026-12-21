@@ -290,10 +290,11 @@ async function attachLocalFile(inputEl, name, bytes) {
 // ---------------------------------------------------------------------------
 class SimulatedZbt2Port {
   /**
-   * @param {{ kind: 'stock' | 'open-multipan' | 'wrong_port' | 'unknown', version?: string, variant?: string }} opts
+   * @param {{ kind: 'stock' | 'open-multipan' | 'wrong_port' | 'unknown', version?: string, variant?: string | null, canAtGblBlock?: number | null }} opts
    */
-  constructor({ kind = 'stock', version = null, variant = 'ncp' } = {}) {
+  constructor({ kind = 'stock', version = null, variant = 'ncp', canAtGblBlock = null } = {}) {
     this.kind = kind;
+    this.canAtGblBlock = canAtGblBlock;
     this.infoResponse =
       kind === 'open-multipan'
         ? `USB2UART bridge\r\nversion ${version || '0.2.4-open-multipan'}\r\n`
@@ -395,6 +396,11 @@ class SimulatedZbt2Port {
       const expectedCrc = realXmodem.crc16Xmodem(payload);
       const wireCrc = (data[131] << 8) | data[132];
       assert.equal(wireCrc, expectedCrc, 'XMODEM wire CRC-16 must match payload');
+
+      if (this.canAtGblBlock !== null && this.receivedGblBlocks.length + 1 === this.canAtGblBlock) {
+        this._pushRx(Uint8Array.of(realXmodem.CAN));
+        return;
+      }
 
       this.receivedGblSeqs.push(seq);
       this.receivedGblBlocks.push(new Uint8Array(payload));
@@ -2025,5 +2031,143 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     assert.equal(doc.getElementById('probe-status').hidden, false);
     assert.match(doc.getElementById('probe-status').textContent, /ZBT-2 disconnected/i);
     assert.match(doc.getElementById('probe-status').className, /is-warning/);
+  });
+
+  it('T28: Real-silicon Stock (2026.12.0) -> Install (0x0) -> reconnect as Open-MultiPAN (version 1 + variant=ncp) -> Upgrade (0x29000+0x30000)', async () => {
+    const fixture = await createMockFirmwareFixture();
+    const stockPort = new SimulatedZbt2Port({ kind: 'stock', version: '2026.12.0' });
+    const dlPort1 = new SimulatedDownloadPort();
+    const ompPort = new SimulatedZbt2Port({ kind: 'open-multipan', version: '1', variant: 'ncp' });
+    const dlPort2 = new SimulatedDownloadPort();
+    const esptool = createMockEsptool({ mac: '30:ed:a0:12:34:56', resetMode: 'writeReg' });
+
+    const { doc, app, espRecorded } = createHarness({
+      requestPortQueue: [stockPort, dlPort1, ompPort, dlPort2],
+      fetchImpl: fixture.fetchImpl,
+      esptool,
+    });
+
+    await app.init();
+    await advancePrepareToConnect(doc);
+
+    // Phase A: Connect real-silicon Stock ZBT-2 (2026.12.0) and run Install (0x0 merged)
+    await clickEl(doc.getElementById('btn-connect'));
+    assert.equal(app.state.step, 3);
+    assert.equal(doc.getElementById('detected-line').textContent, 'Detected: Stock Connect ZBT-2 (2026.12.0)');
+    assert.equal(doc.getElementById('radio-factory').checked, true);
+    assert.equal(doc.getElementById('radio-upgrade').disabled, true);
+
+    await clickEl(doc.getElementById('btn-start'));
+    await clickEl(doc.getElementById('btn-select-download-port'));
+    assert.equal(app.state.step, 5);
+    assert.equal(espRecorded.writeFlashCalls.length, 1);
+    assert.deepEqual(espRecorded.writeFlashCalls[0].segments, [
+      { address: 0x0, length: fixture.mergedBytes.length },
+    ]);
+
+    // Click Start over -> Step 2 Connect
+    await clickEl(doc.getElementById('btn-flash-another'));
+    assert.equal(app.state.step, 2);
+
+    // Phase B: Reconnect as real-silicon Open-MultiPAN v0.1.1 (version 1 + variant=ncp)
+    await clickEl(doc.getElementById('btn-connect'));
+    assert.equal(app.state.step, 3);
+    assert.equal(
+      doc.getElementById('detected-line').textContent,
+      'Detected: Open-MultiPAN (Onboard NCP)',
+      'Bare protocol integer version "1" must display variant label, NOT "(1)"'
+    );
+    assert.equal(doc.getElementById('radio-upgrade').checked, true);
+    assert.equal(doc.getElementById('radio-upgrade').disabled, false);
+
+    // Run NVS-safe Upgrade (0x29000 + 0x30000 only)
+    await clickEl(doc.getElementById('btn-start'));
+    await clickEl(doc.getElementById('btn-select-download-port'));
+    assert.equal(app.state.step, 5);
+    assert.equal(espRecorded.writeFlashCalls.length, 2);
+    assert.deepEqual(espRecorded.writeFlashCalls[1].segments, [
+      { address: 0x29000, length: fixture.otaDataBytes.length },
+      { address: 0x30000, length: fixture.appBytes.length },
+    ]);
+
+    // Also verify detected-line formatting for passthrough, absent variant, and semver version
+    for (const [opts, expectedLabel] of [
+      [{ kind: 'open-multipan', version: '1', variant: 'passthrough' }, 'Detected: Open-MultiPAN (Passthrough)'],
+      [{ kind: 'open-multipan', version: '1', variant: null }, 'Detected: Open-MultiPAN'],
+      [{ kind: 'open-multipan', version: '0.1.1', variant: 'ncp' }, 'Detected: Open-MultiPAN (0.1.1)'],
+    ]) {
+      const p = new SimulatedZbt2Port(opts);
+      const h = createHarness({ requestPortQueue: [p], fetchImpl: fixture.fetchImpl });
+      await h.app.init();
+      await advancePrepareToConnect(h.doc);
+      await clickEl(h.doc.getElementById('btn-connect'));
+      assert.equal(h.doc.getElementById('detected-line').textContent, expectedLabel);
+    }
+  });
+
+  it('T29: web/index.html static integrity - same-origin favicon.svg exists and CSP allows img-src self with zero data: links', () => {
+    assert.match(
+      INDEX_HTML,
+      /<link\s+rel="icon"\s+href="\.\/favicon\.svg"\s+type="image\/svg\+xml">/i,
+      'web/index.html must link same-origin ./favicon.svg'
+    );
+    assert.match(
+      INDEX_HTML,
+      /http-equiv="Content-Security-Policy"[^>]*img-src 'self'/i,
+      'CSP meta tag must allow img-src self'
+    );
+    assert.doesNotMatch(
+      INDEX_HTML,
+      /<link[^>]+href\s*=\s*["']data:/i,
+      'web/index.html must NOT use data: URI links'
+    );
+    assert.doesNotMatch(
+      INDEX_HTML,
+      /Content-Security-Policy[^>]*data:/i,
+      'CSP meta tag must NOT allow data:'
+    );
+
+    const faviconPath = new URL('../favicon.svg', import.meta.url);
+    assert.equal(fs.existsSync(faviconPath), true, 'web/favicon.svg must exist');
+    const svg = fs.readFileSync(faviconPath, 'utf8').trim();
+    assert.ok(svg.startsWith('<svg ') && svg.endsWith('</svg>'), 'web/favicon.svg must be valid SVG');
+    assert.equal(svg.includes('\r'), false, 'web/favicon.svg must use LF line endings');
+    const externalRefs = svg.replace('xmlns="http://www.w3.org/2000/svg"', '');
+    assert.doesNotMatch(externalRefs, /https?:\/\//i, 'web/favicon.svg must have zero external URL refs');
+  });
+
+  it('T30: Phase 1 MG24 XMODEM failure sets mg24Interrupted and disables #chk-skip-mg24 on retry', async () => {
+    const fixture = await createMockFirmwareFixture();
+    const failPort = new SimulatedZbt2Port({
+      kind: 'open-multipan',
+      version: '1',
+      variant: 'ncp',
+      canAtGblBlock: 1,
+    });
+    const { doc, app } = createHarness({
+      requestPortQueue: [failPort],
+      fetchImpl: fixture.fetchImpl,
+    });
+
+    await app.init();
+    await advancePrepareToConnect(doc);
+    await clickEl(doc.getElementById('btn-connect'));
+    assert.equal(app.state.step, 3);
+    assert.equal(doc.getElementById('radio-upgrade').checked, true);
+    assert.equal(doc.getElementById('chk-skip-mg24').disabled, false);
+
+    // Start upgrade -> MG24 XMODEM aborts on CAN
+    const ok = await app.startFlashWorkflow('upgrade');
+    assert.equal(ok, false);
+    assert.equal(app.state.mg24Interrupted, true);
+    assert.equal(app.state.isBusy, false);
+    assert.equal(doc.getElementById('flash-error-actions').hidden, false);
+    assert.match(doc.getElementById('flash-status').textContent, /MG24 radio flash interrupted/i);
+
+    // Return to Step 3 -> #chk-skip-mg24 must be unchecked and disabled so user cannot skip MG24
+    await clickEl(doc.getElementById('btn-back-to-actions'));
+    assert.equal(app.state.step, 3);
+    assert.equal(doc.getElementById('chk-skip-mg24').checked, false);
+    assert.equal(doc.getElementById('chk-skip-mg24').disabled, true);
   });
 });
