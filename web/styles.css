@@ -587,8 +587,8 @@ summary:focus-visible {
   margin: 12px 0 0;
 }
 
-/* Alternative flash methods */
-.alt-methods {
+/* 3-step journey overview */
+.journey {
   margin-top: 20px;
   padding-top: 14px;
   border-top: 1px solid var(--border);
@@ -596,13 +596,13 @@ summary:focus-visible {
   color: var(--muted);
 }
 
-.alt-methods-title {
+.journey-title {
   margin: 0 0 8px;
   font-weight: 600;
   color: var(--ink);
 }
 
-.alt-methods-list {
+.journey-list {
   margin: 0;
   padding-left: 18px;
   display: flex;
@@ -610,9 +610,13 @@ summary:focus-visible {
   gap: 4px;
 }
 
-.alt-methods-list strong {
+.journey-list strong {
   color: var(--ink);
   font-weight: 500;
+}
+
+.next-steps {
+  margin-top: 14px;
 }
 
 .config-group .disclosure:first-child {

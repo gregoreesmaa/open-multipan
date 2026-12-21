@@ -53,7 +53,7 @@
 
       <!-- Step 1: Connect -->
       <section id="step-1" class="step-section">
-        <p class="lead">Flash your Connect ZBT-2 directly from this page (recommended on desktop Chrome or Edge – zero installs).</p>
+        <p class="lead">Plug your Connect ZBT-2 into this computer to flash it here (desktop Chrome or Edge).</p>
 
         <div id="webserial-controls" class="controls">
           <button id="btn-connect" type="button" class="btn btn-primary">Connect</button>
@@ -61,11 +61,20 @@
 
         <p id="probe-status" class="status-note" hidden aria-live="polite"></p>
 
+        <div class="journey">
+          <p class="journey-title">How it works</p>
+          <ol class="journey-list">
+            <li><strong>Align channels &amp; back up:</strong> Put Thread and Zigbee on one <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier" target="_blank" rel="noopener noreferrer">2.4 GHz channel</a>, then <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes" target="_blank" rel="noopener noreferrer">back up</a> (3 min).</li>
+            <li><strong>Flash &amp; connect:</strong> Flash here (or <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/scripts/zbt2_flash.py" target="_blank" rel="noopener noreferrer"><code>zbt2_flash.py</code></a> / <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-3--install-firmware-on-your-zbt-2" target="_blank" rel="noopener noreferrer">manual</a>), then follow <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-4--connect-thread-if00" target="_blank" rel="noopener noreferrer">Quickstart Steps 4–6</a> for Thread and ZHA or Zigbee2MQTT.</li>
+            <li><strong>Verify – or revert anytime:</strong> Run the <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-6--2-minute-check" target="_blank" rel="noopener noreferrer">2-minute check</a>, or return to official firmware via <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/REVERT_TO_STOCK.md" target="_blank" rel="noopener noreferrer">Revert to Stock</a>.</li>
+          </ol>
+        </div>
+
         <details id="local-files-details" class="disclosure">
-          <summary id="local-files-summary">Local files</summary>
+          <summary id="local-files-summary">Custom files</summary>
           <div class="disclosure-body">
             <p id="local-files-hint" class="muted small">
-              Release images are fetched automatically (SHA-256 verified). Pick local files for offline use.
+              Release images are fetched automatically (SHA-256 verified). Pick custom files for offline use.
             </p>
             <div class="file-list">
               <label class="file-row">
@@ -91,14 +100,6 @@
             </div>
           </div>
         </details>
-
-        <div class="alt-methods">
-          <p class="alt-methods-title">Other ways to flash</p>
-          <ul class="alt-methods-list">
-            <li><strong>1-Command CLI (<a href="https://github.com/gregoreesmaa/open-multipan/blob/main/scripts/zbt2_flash.py" target="_blank" rel="noopener noreferrer"><code>zbt2_flash.py</code></a>):</strong> Headless Linux, SSH, Firefox, or Safari.</li>
-            <li><strong>Manual commands:</strong> Scripting, air-gapped machines, or custom builds – <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-3--install-firmware-on-your-zbt-2" target="_blank" rel="noopener noreferrer">guide</a>.</li>
-          </ul>
-        </div>
       </section>
 
       <!-- Step 2: Choose action -->
@@ -268,6 +269,8 @@
               </div>
             </details>
           </div>
+
+          <p class="small muted next-steps">Next: <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-4--connect-thread-if00" target="_blank" rel="noopener noreferrer">Quickstart Steps 4–6</a> and the <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-6--2-minute-check" target="_blank" rel="noopener noreferrer">2-minute check</a>.</p>
         </div>
 
         <div id="done-revert-panel" class="panel" hidden>

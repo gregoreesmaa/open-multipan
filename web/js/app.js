@@ -323,7 +323,7 @@ export function createFlasherApp(deps = {}) {
       }
       if (el.localFilesHint) {
         el.localFilesHint.textContent =
-          'No online release found. Pick local .gbl and .bin files.';
+          'No online release found. Pick custom .gbl and .bin files.';
       }
       return null;
     }
@@ -464,7 +464,7 @@ export function createFlasherApp(deps = {}) {
     if (localEntry) {
       const digest = await protocol.sha256Hex(localEntry.bytes);
       appendLog(
-        `Using local ${label}: ${localEntry.name} (${formatBytes(localEntry.bytes.length)}, sha256=${digest.slice(0, 12)}...)`
+        `Using custom ${label}: ${localEntry.name} (${formatBytes(localEntry.bytes.length)}, sha256=${digest.slice(0, 12)}...)`
       );
       return localEntry.bytes;
     }
@@ -472,7 +472,7 @@ export function createFlasherApp(deps = {}) {
     const entry = findManifestFile(manifestCandidates, suffixFallback);
     if (!entry) {
       throw new Error(
-        `Missing ${label}. No online release asset found and no local file selected.`
+        `Missing ${label}. No online release asset found and no custom file selected.`
       );
     }
 
