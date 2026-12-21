@@ -8,7 +8,7 @@ Backing up your existing networks takes about 3 minutes in the Home Assistant UI
 > [!WARNING]
 > **4 Quick Gotchas to Avoid**
 > - **Save copies off your Home Assistant device:** Store both your `.tar` backup and your **Emergency kit** on another computer or cloud drive.
-> - **Match channels *before* migrating:** Thread and Zigbee must share one 2.4 GHz channel on a single ZBT-2 – align them first (usually by moving Zigbee to your Thread channel, or moving a Home Assistant-owned Thread network to Zigbee's channel; see Step 1 of the [Quickstart Guide](QUICKSTART_HOME_ASSISTANT.md)).
+> - **Match channels *before* migrating:** Thread and Zigbee must share one 2.4 GHz channel on a single ZBT-2 – align them first (usually by moving Zigbee to your Thread channel, or moving a Home Assistant-owned Thread network to Zigbee's channel; see the [Channel Alignment Guide](CHANNEL_ALIGNMENT.md)).
 > - **Never run ZHA and Zigbee2MQTT at the same time** on one stick – they will fight over the same USB port.
 > - **Unplug your old Zigbee stick after migrating:** Never leave two Zigbee sticks (coordinators) plugged in with the same network keys.
 

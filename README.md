@@ -20,14 +20,14 @@ Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Conn
 
 ## Good to Know
 
-- **Shared 2.4 GHz channel & airtime:** Thread and Zigbee share one radio and channel – great for normal homes, but use two separate sticks if you need separate channels.
+- **Shared 2.4 GHz channel & airtime:** Thread and Zigbee share one radio and channel – moving Thread or Zigbee to match usually takes a few minutes (see the [Channel Alignment Guide](docs/CHANNEL_ALIGNMENT.md); only use a second stick if you strictly require separate channels simultaneously).
 - **Reversible in under a minute (one caveat):** Usually done in software without opening the stick; if power fails mid-way through the first-time install, you may need to open the case and press the internal recovery button.
 - **Upgrading without re-pairing:** Follow the upgrade steps in the [Quickstart Guide](docs/QUICKSTART_HOME_ASSISTANT.md) when updating to newer releases so you keep your paired Zigbee devices.
 - **Unofficial & experimental:** Not affiliated with Nabu Casa and voids FCC/CE radio certification – revert to official firmware before asking Nabu Casa for support.
 
 ## Guides & Docs
 
-- **User guides:** [Quickstart](docs/QUICKSTART_HOME_ASSISTANT.md) · [Backup & Restore](docs/BACKUP_AND_RESTORE.md) · [Revert to Stock](docs/REVERT_TO_STOCK.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Changelog](CHANGELOG.md)
+- **User guides:** [Quickstart](docs/QUICKSTART_HOME_ASSISTANT.md) · **[Channel Alignment](docs/CHANNEL_ALIGNMENT.md)** · [Backup & Restore](docs/BACKUP_AND_RESTORE.md) · [Revert to Stock](docs/REVERT_TO_STOCK.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Changelog](CHANGELOG.md)
 - **Developer & hardware:** [Architecture](ARCHITECTURE.md) · [Testing](docs/TESTING.md) · [Hardware Reference](docs/ZBT2_HARDWARE_REFERENCE.md) · [Board Guide](docs/ZBT2_MIGRATION_AND_BSP_GUIDE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## License

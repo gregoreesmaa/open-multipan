@@ -10,18 +10,21 @@ This guide walks you through installing **Open-MultiPAN** on a **Home Assistant 
 
 ## Step 1 – Put Thread and Zigbee on the Same Channel
 
+> [!TIP]
+> See the **[Channel Alignment Guide](CHANNEL_ALIGNMENT.md)** for full step-by-step Thread, ZHA, and Zigbee2MQTT channel-change instructions and 2.4 GHz Wi-Fi overlap tips.
+
 Because one radio can only tune to one channel at a time, both networks must match. **Which one should I move?**
 
 | Your Situation | What to Do | Why |
 | :--- | :--- | :--- |
-| **Existing Zigbee** + **HA-owned Thread** | **Move Thread to Zigbee's channel** | Thread moves all devices automatically in ~30–60 s with zero re-pairing. |
+| **Existing Zigbee** + **HA-owned Thread** | **Move Thread to Zigbee's channel** | Thread moves all devices automatically in 5 minutes with zero re-pairing. |
 | **Fresh Zigbee** (or leaving DIRIGERA / Hue) **or** Thread is **locked to Apple HomePod / Google Nest** | **Set Zigbee to Thread's channel** | Changing Zigbee live can drop battery sensors; matching Thread during setup is cleaner. |
-| **Large existing Zigbee** on one channel + **Apple / Google Thread** locked on another | **Use two separate sticks** | Keep your ZBT-2 on one network and add a second stick for the other. |
+| **Large existing Zigbee** on one channel + **Apple / Google Thread** locked on another | **Move Zigbee to Thread's channel** | ZHA and Zigbee2MQTT 2.x support live channel changes; plugged-in routers follow automatically, and sleepy battery sensors just need a quick wake or in-place re-pair. *(Optional: only use two separate sticks if you strictly require separate channels simultaneously.)* |
 
-To move a Home Assistant-owned Thread network, go to **Settings → Devices & services → Thread → Configure → Change channel** and wait ~60 seconds.
+To move a Home Assistant-owned Thread network, go to **Settings → Devices & services → Thread → Configure → click `⋮` next to your OpenThread Border Router → Change channel** and wait **5 minutes** for the scheduled switch to complete.
 
 > [!WARNING]
-> **Do not change the Thread channel** if an **Apple HomePod** or **Google Nest** shares your Thread network – they may override the change or split the mesh. Match Zigbee to their channel instead, or use two separate sticks.
+> **Do not change the Thread channel** if an **Apple HomePod** or **Google Nest** shares your Thread network – they may override the change or split the mesh. Move Zigbee to their channel instead (see the [Channel Alignment Guide](CHANNEL_ALIGNMENT.md); only use two separate sticks if you strictly require separate channels simultaneously).
 
 <details>
 <summary>Alternative: Move Thread via command line (<code>ot-ctl</code>)</summary>

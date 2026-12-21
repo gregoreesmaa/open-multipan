@@ -44,7 +44,9 @@ Quiet channels typically read `-80 dBm` to `-95 dBm`. Readings above `-65 dBm` p
 
 **No – keep both Thread and Zigbee on the same channel** (for example, Channel 15 or Channel 25, away from your 2.4 GHz Wi-Fi channels 1, 6, and 11). The ZBT-2 has one radio chip, so running two different steady-state channels continuously is not supported.
 
-If you already have an Apple HomePod or Google Nest Thread network on another channel, either move Zigbee to match your Thread channel or use two separate sticks.
+If you already have an Apple HomePod or Google Nest Thread network on another channel, move Zigbee to match your Thread channel (only use two separate sticks if you strictly require separate channels simultaneously).
+
+See the **[Channel Alignment Guide](CHANNEL_ALIGNMENT.md)** for step-by-step instructions on moving Thread or Zigbee to a matching channel.
 
 <details>
 <summary>What about off-channel scans?</summary>
