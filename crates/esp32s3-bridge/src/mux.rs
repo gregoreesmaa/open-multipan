@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Dual virtual USB CDC-ACM to single RCP Spinel multiplexer (`DualCdcBridge`).
 //!
 //! Multiplexes two independent host endpoints (`HostPort::Thread = IID 0` and

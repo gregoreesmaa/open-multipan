@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Compact, versioned, zero-allocation binary telemetry encoder/decoder for
 //! live MG24 Multi-PAN diagnostics over Spinel (`SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY`).
 //!

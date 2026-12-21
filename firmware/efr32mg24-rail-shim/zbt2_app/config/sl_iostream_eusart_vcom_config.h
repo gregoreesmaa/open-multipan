@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 #ifndef SL_IOSTREAM_EUSART_VCOM_CONFIG_H
 #define SL_IOSTREAM_EUSART_VCOM_CONFIG_H
 

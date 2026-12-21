@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /*
  * ZBT-2 Dual-CDC Control-Plane State Machine (strict C99, zero heap allocation).
  *

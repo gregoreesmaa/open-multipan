@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Clean-room RCP specification tests (P0 catalog: CR03, CR05, CR17, CR25/CR26,
 //! CR28/CR29/CR30, CR31/CR32, CR36).
 

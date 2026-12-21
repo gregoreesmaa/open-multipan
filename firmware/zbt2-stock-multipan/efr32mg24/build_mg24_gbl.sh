@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Build a flashable EFR32MG24 OpenThread MultiPAN RCP .gbl image for
 # Home Assistant Connect ZBT-2 using ghcr.io/nabucasa/silabs-firmware-builder.
 set -euo pipefail

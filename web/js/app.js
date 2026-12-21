@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Open-MultiPAN Web Flasher UI controller (zero dependencies, ES modules).
 // Connects index.html to zbt2_protocol.js, xmodem.js, and esp32_flasher.js.
 

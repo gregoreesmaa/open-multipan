@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Hardware-abstracted ESP32-S3 USB bridge firmware core for ZBT-2.
 //!
 //! Replaces host-side `cpcd` by presenting two independent virtual USB CDC-ACM

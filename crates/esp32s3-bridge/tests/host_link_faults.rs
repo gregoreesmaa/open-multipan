@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Real-world USB/UART host-link fault injection and recovery integration tests
 //! for `DualCdcBridge`.
 //!

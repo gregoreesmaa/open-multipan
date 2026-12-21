@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 #ifndef OPEN_MULTIPAN_MOCK_GSDK_H
 #define OPEN_MULTIPAN_MOCK_GSDK_H
 

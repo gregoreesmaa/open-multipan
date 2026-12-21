@@ -87,6 +87,28 @@ Open-MultiPAN works alongside upstream projects that have strict support boundar
 
 ---
 
+## Clean-Room Policy
+
+Open-MultiPAN is developed under a strict clean-room discipline. All protocol, cryptographic, scheduler, and bridge implementations must be authored solely from publicly available specifications (see [docs/SPEC_INDEX.md](docs/SPEC_INDEX.md)).
+
+- **Do not** copy, adapt, translate, or submit code from proprietary vendor SDK internals (such as Silicon Labs Simplicity SDK / RAIL implementation files), decompiled firmware binaries, or NDA-restricted specifications.
+- Hardware shims (such as `firmware/efr32mg24-rail-shim/`) may call only documented public vendor C APIs and must not vendor proprietary SDK source files into this repository.
+- Any file derived from a permissively licensed upstream open-source project must retain upstream copyright notices, declare its exact SPDX license identifier, and document modifications per Apache-2.0 Section 4(b).
+
+---
+
+## Developer Certificate of Origin (DCO 1.1)
+
+Every commit submitted in a pull request must include a `Signed-off-by` trailer certifying the [Developer Certificate of Origin (DCO) v1.1](https://developercertificate.org/):
+
+```bash
+git commit -s -m "your commit message"
+```
+
+This appends `Signed-off-by: Your Name <your.email@example.com>` and confirms you have the legal right to submit the contribution under this project's license. Pull requests missing DCO sign-off will fail the CI `dco` check.
+
+---
+
 ## Licensing
 
-By contributing to Open-MultiPAN, you agree that your contributions will be dual-licensed under the MIT License (`LICENSE-MIT`) and the Apache License, Version 2.0 (`LICENSE-APACHE`), at the user's option.
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual-licensed under the MIT License (`LICENSE-MIT`) and the Apache License, Version 2.0 (`LICENSE-APACHE`), without any additional terms or conditions (except modifications to the two Apache-2.0-only derived files listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md), which remain under Apache-2.0).

@@ -1,0 +1,59 @@
+Open-MultiPAN
+Copyright 2026 Open-MultiPAN Contributors
+
+This product includes software developed by the Open-MultiPAN Contributors
+(https://github.com/gregoreesmaa/open-multipan), dual-licensed under the MIT
+License (LICENSE-MIT) or the Apache License, Version 2.0 (LICENSE-APACHE),
+except where explicitly noted below.
+
+================================================================================
+Apache-2.0 Derived Source Files (Apache-2.0 Only)
+================================================================================
+
+1. firmware/zbt2-stock-multipan/esp32s3/main/usb_uart_bridge_main.c
+   Derived from Espressif Systems (Shanghai) CO LTD USB-UART bridge examples
+   (Copyright 2022-2023 Espressif Systems (Shanghai) CO LTD) and Nabu Casa, Inc.
+   zwave-esp-bridge (https://github.com/NabuCasa/zwave-esp-bridge,
+   Copyright 2024-2025 Nabu Casa, Inc.).
+   Modified by Open-MultiPAN Contributors (2026) under Apache-2.0.
+
+2. firmware/zbt2-stock-multipan/efr32mg24/zbt2_openthread_rcp_multipan.yaml
+   Derived from Nabu Casa, Inc. silabs-firmware-builder ZBT-2 manifests
+   (https://github.com/NabuCasa/silabs-firmware-builder).
+   Modified by Open-MultiPAN Contributors (2026) under Apache-2.0.
+
+================================================================================
+Third-Party Components & Upstream Projects
+================================================================================
+
+- Espressif Systems (Shanghai) CO LTD:
+  - ESP-IDF v5.4.1 (https://github.com/espressif/esp-idf) - Apache-2.0
+  - espressif/esp_tinyusb 1.7.6~2 (https://github.com/espressif/esp-usb) - Apache-2.0
+  - esptool-js 0.7.1 (https://github.com/espressif/esptool-js) - Apache-2.0
+
+- Nabu Casa, Inc.:
+  - silabs-firmware-builder (https://github.com/NabuCasa/silabs-firmware-builder) - Apache-2.0
+  - zwave-esp-bridge (https://github.com/NabuCasa/zwave-esp-bridge) - Apache-2.0
+  - pygbl (https://github.com/NabuCasa/pygbl) - Apache-2.0
+
+- RustCrypto & Core Rust Dependencies:
+  - aes, zeroize (RustCrypto) - MIT OR Apache-2.0
+  - subtle - BSD-3-Clause
+  - generic-array - MIT
+
+- Open-MultiPAN Companion Zigbee Stack:
+  - zigbee-host / ieee802154-core / zigbee-znp / zigbee-ncp
+    (https://github.com/gregoreesmaa/zigbee-host) - MIT OR Apache-2.0
+
+================================================================================
+Silicon Labs MSLA Binary Boundary (Prebuilt .gbl Releases Only)
+================================================================================
+
+Prebuilt EFR32MG24 firmware binaries (open_multipan_zbt2.gbl) distributed via
+GitHub Releases statically link Silicon Labs Simplicity SDK
+(simplicity_sdk_2026.6.1) and Silicon Labs RAIL (librail). Those binary
+components are governed exclusively by the Silicon Labs Master Software License
+Agreement (MSLA), licensed solely for execution on genuine Silicon Labs EFR32
+hardware, and are NOT sublicensed under MIT or Apache-2.0.
+
+See THIRD_PARTY_LICENSES.md and docs/LEGAL_AND_COMPLIANCE.md for full details.

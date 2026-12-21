@@ -11,6 +11,8 @@ on:
     paths:
       - 'web/**'
       - 'LICENSE-APACHE'
+      - 'LICENSE-MIT'
+      - 'NOTICE'
       - 'THIRD_PARTY_LICENSES.md'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
@@ -45,7 +47,7 @@ jobs:
           rm -rf _site
           mkdir -p _site/firmware/latest _site/js/vendor
           cp -a web/. _site/
-          cp LICENSE-APACHE THIRD_PARTY_LICENSES.md _site/
+          cp LICENSE-APACHE LICENSE-MIT NOTICE THIRD_PARTY_LICENSES.md _site/
           rm -rf _site/tests
           touch _site/.nojekyll
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Spec-driven black-box behavioral & stress regression tests for `multipan-rcp`.
 //!
 //! Tests strictly against IEEE 802.15.4-2015, OpenThread Spinel RCP, and MultiPAN

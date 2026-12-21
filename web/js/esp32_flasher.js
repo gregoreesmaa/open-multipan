@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Thin wrapper around esptool-js for flashing Open-MultiPAN ESP32-S3 firmware on ZBT-2.
 // Supports:
 //   - Factory Install ('factory'): writes merged binary at 0x0

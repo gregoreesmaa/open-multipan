@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Zero-allocation O(1) open-addressing SRAM source-match table for `BCMATCH` FPB lookup.
 //!
 //! Keyed by `(Iid, pan_id, MatchAddr)` so Thread (`IID 0`) and Zigbee (`IID 1`)

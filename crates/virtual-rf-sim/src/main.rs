@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Runnable CLI runner for the Open-MultiPAN Virtual RF Stress-Test Suite.
 //!
 //! Executes all 12 end-to-end stress scenarios, prints a summary metrics table,

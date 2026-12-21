@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Long-running 5-container MultiPAN soak test with u32 microsecond wraparound,
 # periodic ZoH SIGKILL + restart, Thread keysequence rotation, and RSS/FD leak gates.
 set -euo pipefail

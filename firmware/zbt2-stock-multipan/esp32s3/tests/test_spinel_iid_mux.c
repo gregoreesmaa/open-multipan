@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /*
  * Comprehensive C99 unit test suite for spinel_iid_mux, cmd_mode_parser, and bridge_ctrl_fsm.
  *

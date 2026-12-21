@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /*
  * Offline Hardware-Confidence Verification #3:
  * Real 460800 bps 8N1 2-Wire UART Saturation Stress Test (strict C99).

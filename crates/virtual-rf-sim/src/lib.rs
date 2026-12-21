@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Pure-Rust deterministic microsecond-accurate 2.4 GHz IEEE 802.15.4 virtual RF simulator
 //! and end-to-end stress-test harness for Open-MultiPAN.
 //!

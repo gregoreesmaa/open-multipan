@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /*
  * Spinel Multi-IID HDLC-Lite Multiplexer (strict C99, zero heap allocation).
  *

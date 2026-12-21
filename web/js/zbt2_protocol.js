@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // ZBT-2 ESP32-S3 WebSerial control-plane protocol helpers (zero dependencies).
 // Implements the 150 -> 300 -> 1200 baud-knock command mode, bridge probing,
 // MG24 Gecko Bootloader ('bz') and ESP32-S3 ROM Download ('be') transitions,

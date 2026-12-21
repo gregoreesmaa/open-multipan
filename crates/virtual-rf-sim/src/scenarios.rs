@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Full end-to-end MultiPAN simulation harness and 5 stress-test scenarios wiring:
 //! `ZigbeeHost (IID 1)` + `SimThreadHost (IID 0)` <-> `DualCdcBridge` (HDLC over dual USB-CDC)
 //! <-> `MultipanRcp<SimRadioHal>` <-> `VirtualRfMedium` <-> 35 simulated COTS devices.

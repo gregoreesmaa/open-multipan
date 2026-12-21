@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 #ifndef ZIGBEE_NCP_FFI_H
 #define ZIGBEE_NCP_FFI_H
 

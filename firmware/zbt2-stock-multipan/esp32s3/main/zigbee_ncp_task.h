@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /*
  * FreeRTOS task wrapper for the onboard Rust Zigbee 3.0 ZNP NCP.
  *

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Deterministic microsecond-accurate 2.4 GHz 250 kbps IEEE 802.15.4 virtual RF medium
 //! (`VirtualRfMedium`) and [`SimRadioHal`] implementing [`multipan_rcp::RadioHal`].
 

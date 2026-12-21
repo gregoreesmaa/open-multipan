@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! 10x Scaling Verification Suite for Open-MultiPAN on shared Channel 15 (250 kbps).
 //!
 //! Empirically proves and quantifies three complementary scaling upgrades:

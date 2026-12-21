@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Reusable `#![no_std]` [`RadioHal`] contract conformance test suite.
 //!
 //! Hardware transceiver HAL crates (e.g., EFR32MG24 RAIL, ESP32-H2, nRF54L15) and mock HALs

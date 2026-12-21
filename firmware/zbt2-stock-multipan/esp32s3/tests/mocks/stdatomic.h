@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /*
  * Strict C99 single-threaded host-test mock for <stdatomic.h>.
  * Allows ESP-IDF C11 _Atomic code to compile cleanly under

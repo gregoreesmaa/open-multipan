@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /*
  * Host C99 regression test suite for ESP32-S3 bridge & onboard Zigbee NCP
  * audit fixes (MP-14 through MP-20).

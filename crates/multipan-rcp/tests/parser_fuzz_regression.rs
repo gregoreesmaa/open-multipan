@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! R3-6: Property-Based & Adversarial Fuzz-Style Parser Regression Suite (`multipan-rcp` & `ieee802154-core`).
 //!
 //! Uses a deterministic, zero-dependency `xorshift64` PRNG so CI is 100% reproducible and fast

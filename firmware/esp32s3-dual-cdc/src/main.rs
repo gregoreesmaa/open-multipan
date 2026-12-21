@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! `#![no_std]` ESP32-S3 Dual USB CDC-ACM + UART GDMA Bridge Scaffold for ZBT-2.
 //!
 //! Wraps [`esp32s3_bridge::DualCdcBridge`] split cleanly across both Xtensa LX7

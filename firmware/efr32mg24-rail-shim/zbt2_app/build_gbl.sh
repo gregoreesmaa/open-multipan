@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
 set -euo pipefail
 
 # Build open_multipan_zbt2 ELF + .gbl for EFR32MG24A420F1536IM40 inside

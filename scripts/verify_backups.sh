@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Offline pre-flash backup validator for ZBT-2 / Open-MultiPAN Tier 3 canary deployments.
 #
 # Verifies that a backup directory contains:

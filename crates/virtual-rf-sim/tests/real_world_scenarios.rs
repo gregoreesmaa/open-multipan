@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Real-world smart-home chaos integration tests (`RW-02`, `RW-03`, `RW-06`, `RW-13`, `RW-17`,
 //! `RW-38`) exercising the full Open-MultiPAN stack end-to-end:
 //! `ZigbeeHost (IID 1)` + `SimThreadHost (IID 0)` <-> `DualCdcBridge` (HDLC-Lite)

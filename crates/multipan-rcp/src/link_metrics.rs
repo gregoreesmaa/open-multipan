@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Thread 1.2+ Link Metrics Enh-Ack Probing (`SPINEL_PROP_RCP_ENH_ACK_PROBING`).
 //!
 //! Pure-Rust `#![no_std]`, zero-allocation table and IEEE 802.15.4-2015 Vendor Header IE

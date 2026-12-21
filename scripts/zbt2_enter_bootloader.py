@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Cross-platform helper for ZBT-2 ESP32-S3 command mode (150 -> 300 -> 1200 baud).
 
 Works on Linux (/dev/ttyACM*, /dev/serial/by-id/*-if00), macOS (/dev/cu.usbmodem*),

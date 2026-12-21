@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Pure-Rust `#![no_std]` Multi-PAN IEEE 802.15.4 Radio Co-Processor (`multipan-rcp`).
 //!
 //! Provides:

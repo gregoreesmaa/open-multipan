@@ -34,14 +34,19 @@ Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Conn
 - **Shared radio & 2.4 GHz channel:** Thread and Zigbee share one radio and channel – moving one to match usually takes a few minutes (if an Apple/Google hub locks Thread's channel, move Zigbee instead; see the [Channel Alignment Guide](docs/CHANNEL_ALIGNMENT.md)).
 - **Reversible in under a minute (one caveat):** Usually done in software without opening the stick; if power fails mid-way through the first-time install, you may need to open the case and press the internal recovery button.
 - **Upgrading without re-pairing:** Use the Web Flasher's **Upgrade** or `python3 scripts/zbt2_flash.py upgrade` to update newer releases while automatically keeping your paired Zigbee devices.
-- **Unofficial & experimental:** Non-commercial AS-IS community software, not affiliated with Nabu Casa, uncertified by CSA or Thread Group, and voids FCC/CE radio certification (with ZBT-2's `+4.16 dBi` antenna, you are responsible for complying with local 2.4 GHz TX-power limits) – revert to official firmware before asking Nabu Casa for support.
+- **Unofficial & experimental:** Unofficial, community-maintained software provided AS-IS (no commercial support or warranty), not affiliated with Nabu Casa, uncertified by CSA or Thread Group, and voids FCC/CE radio certification (with ZBT-2's `+4.16 dBi` antenna, you are responsible for complying with local 2.4 GHz TX-power limits) – revert to official firmware before asking Nabu Casa for support.
 
 ## Guides & Docs
 
 - **User guides:** [Quickstart](docs/QUICKSTART_HOME_ASSISTANT.md) · **[Channel Alignment](docs/CHANNEL_ALIGNMENT.md)** · [Backup & Restore](docs/BACKUP_AND_RESTORE.md) · [Revert to Stock](docs/REVERT_TO_STOCK.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Changelog](CHANGELOG.md)
-- **Developer & hardware:** [Architecture](ARCHITECTURE.md) · [Testing](docs/TESTING.md) · [Hardware Reference](docs/ZBT2_HARDWARE_REFERENCE.md) · [Board Guide](docs/ZBT2_MIGRATION_AND_BSP_GUIDE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+- **Developer & hardware:** [Architecture](ARCHITECTURE.md) · [Testing](docs/TESTING.md) · [Hardware Reference](docs/ZBT2_HARDWARE_REFERENCE.md) · [Board Guide](docs/ZBT2_MIGRATION_AND_BSP_GUIDE.md) · [Legal & Compliance](docs/LEGAL_AND_COMPLIANCE.md) · [Spec Index](docs/SPEC_INDEX.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## License
 
-Source code is dual-licensed under **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)).
+Source code is dual-licensed under **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)), at your option, except for two Apache-2.0-only derived files listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). See [NOTICE](NOTICE) and [docs/LEGAL_AND_COMPLIANCE.md](docs/LEGAL_AND_COMPLIANCE.md) for commercial adoption, attribution, and binary boundary details.
+
 Prebuilt firmware downloads include radio software from Silicon Labs – see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual-licensed as above, without any additional terms or conditions (except modifications to the two Apache-2.0-only derived files listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md), which remain under Apache-2.0).
+
+**Export Control & Encryption Notice:** This repository includes publicly available open-source cryptographic software implementing standard IEEE 802.15.4 / Thread / Zigbee AES-128-CCM* security. Under the U.S. Export Administration Regulations (`15 CFR §§ 734.3(b)(3), 734.7(c)`) and the Wassenaar Arrangement General Software Note (GSN), publicly available open-source encryption source code is not subject to the EAR upon public release. Users and commercial redistributors remain responsible for complying with all applicable local import, export, and cryptographic regulations in their jurisdictions.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Standalone virtual Zigbee 3.0 Router Bulb connected to `otbr_stdio_bridge`'s
 //! `--rf-hub-listen` TCP RF hub.
 //!

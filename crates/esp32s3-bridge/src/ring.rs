@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Fixed-capacity, zero-allocation, lock-free SPSC byte and frame ring buffer.
 //!
 //! Uses `core::sync::atomic` (`Acquire`/`Release` ordering) with monotonic

@@ -1,6 +1,6 @@
 # Third-Party Licenses & Attributions
 
-This document clarifies the licensing boundary between **Open-MultiPAN's own source code** and **prebuilt firmware binaries** distributed via GitHub Releases, and provides attribution to the upstream projects that make this work possible.
+This document clarifies the licensing boundary between **Open-MultiPAN's own source code** and **prebuilt firmware binaries** distributed via GitHub Releases, and provides attribution to the upstream projects that make this work possible. See also [NOTICE](NOTICE) and [docs/LEGAL_AND_COMPLIANCE.md](docs/LEGAL_AND_COMPLIANCE.md).
 
 ---
 
@@ -42,6 +42,7 @@ Prebuilt `.bin` binaries for the Espressif `ESP32-S3` dual-CDC USB bridge (inclu
 | Component | Upstream Repository | License |
 | :--- | :--- | :--- |
 | **ESP-IDF (`v5.4.1`)** | <https://github.com/espressif/esp-idf> | **Apache License 2.0** (with third-party components under MIT / BSD / Apache-2.0; see ESP-IDF `LICENSE`) |
+| **`espressif/esp_tinyusb` (`1.7.6~2`)** | <https://github.com/espressif/esp-usb> | **Apache License 2.0** |
 | **TinyUSB** | <https://github.com/hathach/tinyusb> | **MIT License** |
 | **FreeRTOS** (bundled in ESP-IDF) | <https://github.com/FreeRTOS/FreeRTOS-Kernel> | **MIT License** |
 

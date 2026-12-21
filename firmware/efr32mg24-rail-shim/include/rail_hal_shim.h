@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /**
  * @file rail_hal_shim.h
  * @brief C ABI shim bridging Silicon Labs EFR32MG24 RAIL 2.x + CRYPTOACC/SE

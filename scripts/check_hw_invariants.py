@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """EXP-05 & OSS/ZBT-2 Hardware Regression Gate for open-multipan.
 
 Single source of truth invoked by both scripts/run_all_tests.sh and

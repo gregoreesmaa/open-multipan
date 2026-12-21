@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /*
  * ZBT-2 Command-Mode Parser implementation (strict C99, zero heap allocation).
  */

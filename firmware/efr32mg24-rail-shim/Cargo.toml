@@ -6,6 +6,10 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/gregoreesmaa/open-multipan"
+readme = "README.md"
+authors = ["Open-MultiPAN Contributors"]
+publish = false
 description = "no_std Silicon Labs EFR32MG24 RAIL + CRYPTOACC staticlib shim for open-multipan"
 
 [lib]

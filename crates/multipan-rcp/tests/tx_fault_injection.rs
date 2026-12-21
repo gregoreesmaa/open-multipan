@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! SIM-04: Asynchronous RAIL TX fault-injection and 1:1 Spinel `LastStatus` accounting suite.
 //!
 //! Mirrors the real EFR32MG24 ZBT-2 `open_multipan_rcp_tick` loop (2-pass drain +

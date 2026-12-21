@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Clean-room invariant integration test suite for `esp32s3-bridge`.
 //!
 //! Covers P0 formal-verification and real-world fault-isolation invariants:

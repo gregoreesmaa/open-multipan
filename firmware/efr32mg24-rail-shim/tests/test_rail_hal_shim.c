@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /**
  * @file test_rail_hal_shim.c
  * @brief Host-compilable C99 regression test harness for `src/rail_hal_shim.c`

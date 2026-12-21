@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """ZBT-2 Tier 3 Canary, Soak & OTBR Post-Update Go/No-Go Evaluator.
 
 Stdlib-only Python 3 script that either:

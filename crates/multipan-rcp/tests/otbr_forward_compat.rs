@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! OTBR Forward-Compatibility & Upgrade-Storm Regression Test Suite.
 //!
 //! Simulates unattended HA OTBR upgrades across OpenThread versions (3.5 -> 3.6 -> 4.x):

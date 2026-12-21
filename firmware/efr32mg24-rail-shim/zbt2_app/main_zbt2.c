@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /**
  * @file main_zbt2.c
  * @brief Minimal bare-metal entry point for the open-multipan ZBT-2 RCP

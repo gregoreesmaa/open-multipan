@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Exact Cortex-M33 ISR Stack-Depth, Cycle-Count, and Memory-Budget Analyzer.
 
 Analyzes an ARM Cortex-M33 ELF binary (e.g., EFR32MG24 open-multipan ZBT-2 RCP)

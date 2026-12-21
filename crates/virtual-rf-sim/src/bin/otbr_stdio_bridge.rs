@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Zero-hardware `stdin`/`stdout` HDLC-Lite Spinel bridge for upstream `otbr-agent`.
 //!
 //! Wires a live `otbr-agent` process (via `spinel+hdlc+forkpty:///usr/local/bin/otbr_stdio_bridge`)

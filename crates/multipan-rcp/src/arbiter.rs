@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Cross-stack TX Arbiter with Thread CSL deadline protection, frame-boundary awareness,
 //! anti-starvation scheduling, and local-deferral vs CCA-failure separation.
 

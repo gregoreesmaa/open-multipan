@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Offline hardware-confidence E2E test: real universal-silabs-flasher + real ZBT-2 C FSM/mux.
 
 Compiles the real ESP32-S3 C sources:

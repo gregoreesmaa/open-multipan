@@ -27,6 +27,13 @@ Open-MultiPAN is a clean-room `#![no_std]` Rust firmware and protocol stack for 
 - **Local USB host trust boundary:** The `150 -> 300 -> 1200` baud-knock sequence on `if00` intentionally allows an attached USB host to enter bridge command mode, the MG24 Gecko Bootloader (`bz`), or ESP32-S3 ROM Download Mode (`be`) for unbrickable software recovery. Local USB host access is therefore the trust boundary for bootloader entry and firmware updates.
 - **Fail-closed firmware verification & upgrade interlocks:** Both the Web Flasher and `scripts/zbt2_flash.py` enforce fail-closed SHA-256 verification against release `SHA256SUMS.txt` before flashing, and apply upgrade safety interlocks that protect `0x9000` NVS during in-place upgrades while reserving `0x0` merged writes for explicit full-install or revert flows.
 
+## Supported Versions
+
+| Version / Branch | Security Support | Notes |
+| :--- | :---: | :--- |
+| `main` / `v0.1.x` | Supported | Active security fixes and firmware releases |
+| `< 0.1.0` | Unsupported | Upgrade to the latest `v0.1.x` release |
+
 ## Reporting a Vulnerability
 
 Please **do not** open a public GitHub issue for security vulnerabilities.
@@ -35,8 +42,25 @@ Instead, report vulnerabilities privately via **GitHub Security Advisories**:
 https://github.com/gregoreesmaa/open-multipan/security/advisories/new
 
 Please include:
-1. Affected crate(s) and commit SHA.
-2. Root cause and impact (e.g., nonce reuse, MIC forgery, anti-replay bypass, cross-IID leakage, or key disclosure).
+1. Affected crate(s), firmware image(s), and commit SHA or release tag.
+2. Root cause and impact (e.g., nonce reuse, MIC forgery, anti-replay bypass, cross-IID leakage, key disclosure, or RF regulatory clamp bypass).
 3. A minimal reproduction test case or frame vector if available.
 
-We aim to acknowledge reports within 72 hours and coordinate a fix and disclosure timeline with the reporter.
+### Coordinated Vulnerability Disclosure (90-Day CVD) & CVE Process
+
+- **Acknowledgment:** We aim to acknowledge receipt of private reports within **72 hours** and provide an initial triage assessment within 7 days.
+- **Disclosure Window:** We follow a **90-day Coordinated Vulnerability Disclosure (CVD)** timeline from the initial report date. If a fix is released earlier, we coordinate public disclosure with the reporter after users have a reasonable window to update.
+- **CVE Assignment:** For confirmed vulnerabilities with security impact in released firmware or crates, we request a CVE identifier directly through GitHub Security Advisories (CNA) and credit the reporter (unless anonymity is requested).
+
+### Good-Faith Security Research Safe Harbor
+
+We welcome good-faith security research conducted on your own hardware and local test networks in accordance with this policy. If you discover and privately report a vulnerability in Open-MultiPAN in good faith without exploiting other users' devices, accessing third-party networks without authorization, or disclosing details before coordinated remediation, we will not initiate legal action against you for your research.
+
+### Upstream PSIRT Routing
+
+If a vulnerability resides in an upstream dependency or silicon vendor component rather than Open-MultiPAN's own code, please report it directly to the responsible PSIRT (and optionally notify us if an Open-MultiPAN mitigation or pin bump is needed):
+
+- **Silicon Labs (EFR32MG24 silicon, RAIL, Simplicity SDK, Gecko Bootloader):** Silicon Labs PSIRT (<https://www.silabs.com/security>, `security@silabs.com`)
+- **Espressif Systems (ESP32-S3 silicon, ROM bootloader, ESP-IDF, `esp_tinyusb`):** Espressif PSIRT (<https://www.espressif.com/en/support/security-advisories>, `security@espressif.com`)
+- **OpenThread (`otbr-agent`, OpenThread Spinel host):** OpenThread GitHub Security Advisories (<https://github.com/openthread/openthread/security/advisories>)
+- **Zigbee 3.0 Stack (`ieee802154-core`, `zigbee-host`, `zigbee-znp`, `zigbee-ncp`):** `gregoreesmaa/zigbee-host` GitHub Security Advisories (<https://github.com/gregoreesmaa/zigbee-host/security/advisories/new>)

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Realistic simulated COTS IEEE 802.15.4 devices and OpenThread host stack:
 //! - [`SimZigbeeBulb`]: IKEA Zigbee PRO bulb with real NWK AES-128-CCM* decryption,
 //!   APS/ZCL `OnOff` state machine, MAC Imm-Ack (192 us), and encrypted APS ACK.

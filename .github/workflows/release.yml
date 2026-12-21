@@ -259,6 +259,9 @@ jobs:
           cp release-stage/zbt2_multipan_bridge_ncp.bin dist-release/
           cp release-stage/zbt2_multipan_bridge_ncp_ota_data_initial.bin dist-release/
           cp udev/70-open-multipan-zbt2.rules dist-release/
+          cp LICENSE-APACHE dist-release/
+          cp LICENSE-MIT dist-release/
+          cp NOTICE dist-release/
           cp THIRD_PARTY_LICENSES.md dist-release/
 
           python3 - <<'PY'
@@ -321,6 +324,9 @@ jobs:
               esp-web-tools-manifest.json \
               esp-web-tools-manifest-passthrough.json \
               70-open-multipan-zbt2.rules \
+              LICENSE-APACHE \
+              LICENSE-MIT \
+              NOTICE \
               THIRD_PARTY_LICENSES.md \
               > SHA256SUMS.txt
           )
@@ -373,6 +379,9 @@ jobs:
           - `esp-web-tools-manifest.json` - ESP Web Tools manifest for `zbt2_multipan_bridge_ncp_merged.bin` (recommended Onboard Zigbee 3.0 NCP)
           - `esp-web-tools-manifest-passthrough.json` - ESP Web Tools manifest for `zbt2_multipan_bridge_merged.bin` (Dual-CDC Spinel passthrough)
           - `70-open-multipan-zbt2.rules` - Linux / HAOS udev rules (`ID_MM_DEVICE_IGNORE=1` + stable symlinks)
+          - `LICENSE-APACHE` - Apache License, Version 2.0 full text
+          - `LICENSE-MIT` - MIT License full text
+          - `NOTICE` - Apache-2.0 attribution and binary boundary notices
           - `THIRD_PARTY_LICENSES.md` - Source vs. prebuilt binary licensing & attributions
           - `SHA256SUMS.txt` - SHA-256 checksums for all release assets
 
@@ -403,5 +412,8 @@ jobs:
             dist-release/esp-web-tools-manifest.json
             dist-release/esp-web-tools-manifest-passthrough.json
             dist-release/70-open-multipan-zbt2.rules
+            dist-release/LICENSE-APACHE
+            dist-release/LICENSE-MIT
+            dist-release/NOTICE
             dist-release/THIRD_PARTY_LICENSES.md
             dist-release/SHA256SUMS.txt

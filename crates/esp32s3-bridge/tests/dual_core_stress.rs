@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Dual-core concurrency, chaos stress, and asymmetric stall/recovery integration tests
 //! for `DualCdcBridge` (`UsbCoreHalf` + `RadioCoreHalf`).
 

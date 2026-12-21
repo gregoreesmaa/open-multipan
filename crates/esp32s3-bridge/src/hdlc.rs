@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Self-contained streaming HDLC-Lite codec (RFC 1662 / Spinel HDLC-Lite).
 //!
 //! Frame format:

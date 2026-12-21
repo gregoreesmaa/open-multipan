@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Pure-JS Gecko Bootloader XMODEM-CRC protocol engine (zero dependencies).
 // Uses 128-byte blocks, CRC-16/XMODEM (poly 0x1021, init 0x0000, big-endian),
 // and 8-bit sequence wraparound (1..255 -> 0 -> 1) required for ~170 KB .gbl images.

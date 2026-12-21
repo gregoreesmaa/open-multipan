@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /**
  * @file rail_hal_shim.c
  * @brief Silicon Labs EFR32MG24 RAIL 2.x + CRYPTOACC/SE implementation of
@@ -263,7 +264,8 @@ static RAIL_HAL_RAMFUNC bool rail_hal_ensure_tx_power_clamped_locked(void)
     }
     g_pending_tx_power_sync = true;
     if (g_active_channel == 26u
-        && g_active_tx_power_dbm > (int8_t)RAIL_HAL_CH26_MAX_TX_POWER_DBM) {
+        && (g_active_tx_power_dbm == INT8_MIN
+            || g_active_tx_power_dbm > (int8_t)RAIL_HAL_CH26_MAX_TX_POWER_DBM)) {
         return false;
     }
     return true;

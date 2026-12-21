@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /*
  * FreeRTOS task and ESP-IDF NVS / Spinel / CDC-1 glue for the onboard
  * Rust Zigbee 3.0 ZNP NCP (`libzigbee_ncp.a`).

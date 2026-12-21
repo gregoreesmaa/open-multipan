@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Hardware Abstraction Layer (`RadioHal`) for deterministic IEEE 802.15.4 radio timing & TX.
 
 /// IEEE 802.15.4 `aTurnaroundTime` (12 symbol periods at 16 us/symbol = 192 us).

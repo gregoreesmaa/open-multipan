@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Fetch and SHA-256 verify the prebuilt ESP32-S3 Zigbee 3.0 NCP static library
 # and FFI header from the pinned gregoreesmaa/zigbee-host GitHub Release.
 #

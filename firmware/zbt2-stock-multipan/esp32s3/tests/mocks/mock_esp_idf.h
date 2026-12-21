@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /*
  * Thin host-test mock declarations for ESP-IDF v5.4.1 / FreeRTOS / TinyUSB.
  * Strict ISO C99 (-Wall -Wextra -Werror -Wpedantic).

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """One-command CLI installer, NVS-safe upgrader, status probe, and reverter for Connect ZBT-2.
 
 Zero extra dependencies required for ``--self-test`` or ``--dry-run`` (Python 3 stdlib only).

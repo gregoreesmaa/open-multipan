@@ -1,8 +1,16 @@
 /*
  * SPDX-FileCopyrightText: 2022-2023 Espressif Systems (Shanghai) CO LTD
- * SPDX-FileCopyrightText: 2024-2026 Nabu Casa / Open-MultiPAN Contributors
+ * SPDX-FileCopyrightText: 2024-2025 Nabu Casa, Inc.
+ * SPDX-FileCopyrightText: 2026 Open-MultiPAN Contributors
  *
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * NOTICE OF MODIFICATION (Apache-2.0 Section 4(b)):
+ * This file is derived from Espressif Systems' ESP-IDF USB-UART bridge example
+ * and Nabu Casa, Inc.'s `NabuCasa/zwave-esp-bridge` (`puddly/zbt2-final`).
+ * Modified in 2026 by Open-MultiPAN Contributors to add Dual-CDC Spinel
+ * Multi-IID HDLC-Lite multiplexing, optional onboard Zigbee 3.0 NCP task
+ * integration, and extended `150 -> 300 -> 1200` recovery command mode.
  *
  * Nabu Casa ZBT-2 Dual-CDC Spinel Multi-IID Bridge for ESP32-S3.
  *

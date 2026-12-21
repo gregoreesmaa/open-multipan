@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! `#![no_std]` Silicon Labs EFR32MG24 RAIL + CRYPTOACC BSP shim for `open-multipan`.
 //!
 //! Provides two hardware-backed implementations:
@@ -1088,7 +1089,7 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
             let rcp = (*rcp_slot).assume_init_mut();
             rcp.set_hw_addr(Iid::Thread, eui64);
             rcp.set_hw_addr(Iid::Zigbee, eui64 ^ 0x0200_0000_0000_0001);
-            rcp.set_tx_power_dbm(10);
+            rcp.set_tx_power_dbm(5);
             rcp.set_schedule_lead_us(500);
             rcp.arbiter_mut().set_csma_guard_us(2_500);
 
@@ -1126,8 +1127,9 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
     };
     // SAFETY: `RCP_STATE` is now initialized and `callbacks` points to static
     // `extern "C"` ISR functions valid for the entire firmware lifetime.
-    // Boot at +10 dBm (instead of 0 dBm) for immediate mesh link margin.
-    let init_status = unsafe { rail_hal_init(&callbacks, 15, 10) };
+    // Boot at +5 dBm conducted (+9.16 dBm EIRP on ZBT-2's +4.16 dBi dipole),
+    // staying below EU ETSI EN 300 328 (10 dBm EIRP) and US FCC limits by default.
+    let init_status = unsafe { rail_hal_init(&callbacks, 15, 5) };
     if init_status != RailHalStatus::Ok {
         #[cfg(target_arch = "arm")]
         panic!("rail_hal_init failed");
@@ -2395,12 +2397,12 @@ mod preemption_watermark_tests {
         boot_cap.drain_all_irregular();
         assert_eq!(boot_cap.hdlc_errors, 0);
 
-        // Verify boot TX power (+10 dBm) was synced into `MultipanRcp`.
+        // Verify boot TX power (+5 dBm conducted) was synced into `MultipanRcp`.
         let rcp_tx_power = with_critical_section(|| {
             // SAFETY: `open_multipan_rcp_init` initialized `RCP_STATE`.
             unsafe { (*RCP_STATE.get()).assume_init_ref().tx_power_dbm() }
         });
-        assert_eq!(rcp_tx_power, 10, "boot TX power must be synced to +10 dBm");
+        assert_eq!(rcp_tx_power, 5, "boot TX power must be synced to +5 dBm");
 
         // Enable ISR Enh-Ack + RX storm interleaving on every secured host TX iteration.
         PREEMPT_ENABLED.store(true, Ordering::Release);

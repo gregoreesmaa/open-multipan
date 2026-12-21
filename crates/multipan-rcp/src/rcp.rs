@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Multi-PAN Radio Co-Processor (`MultipanRcp`) implementing promiscuous same-channel RX,
 //! `BCMATCH` pre-EOF Imm-Ack/Enh-Ack preparation, 192 us turnaround enforcement,
 //! Multi-IID Spinel command handling, and stack-isolated per-IID soft reset.

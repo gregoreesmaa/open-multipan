@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Standard libpcap `.pcap` writer for IEEE 802.15.4 frames with trailing FCS
 //! (`LINKTYPE_IEEE802_15_4_WITHFCS = 195`).
 

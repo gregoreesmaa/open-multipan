@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Shared helpers for Open-MultiPAN Docker E2E test suites.
 
 # Prevent Git Bash / MSYS2 on Windows from rewriting Linux container paths

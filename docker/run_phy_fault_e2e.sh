@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Live Docker E2E: PHY-faulted Thread 1.4 Leader + SED + live zigbee-herdsman (ZoH)
 # Verifies +-40 ppm crystal drift + 15% ACK-only drop + u32::MAX wraparound simultaneously.
 set -euo pipefail
