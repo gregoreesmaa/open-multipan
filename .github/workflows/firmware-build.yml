@@ -7,6 +7,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -21,7 +24,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Build and run host C99 RAIL HAL shim unit tests
         run: |
@@ -34,12 +39,12 @@ jobs:
           /tmp/test_rail_hal_shim
 
       - name: Install Rust toolchain (Cortex-M33)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: thumbv8m.main-none-eabihf
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: firmware/efr32mg24-rail-shim
 
@@ -108,7 +113,7 @@ jobs:
             '
 
       - name: Upload open_multipan_zbt2.gbl artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: open_multipan_zbt2.gbl
           path: firmware/efr32mg24-rail-shim/zbt2_app/dist/open_multipan_zbt2.gbl
@@ -120,7 +125,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Fetch prebuilt onboard Zigbee 3.0 NCP static library
         run: bash scripts/fetch_zigbee_ncp.sh
@@ -188,7 +195,7 @@ jobs:
           /tmp/test_esp32s3_audit_regressions
 
       - name: Cache ESP-IDF ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/esp-idf-ccache
           key: esp32s3-ccache-${{ hashFiles('firmware/zbt2-stock-multipan/esp32s3/sdkconfig*', 'firmware/zbt2-stock-multipan/esp32s3/CMakeLists.txt') }}
@@ -226,14 +233,14 @@ jobs:
             '
 
       - name: Upload zbt2_multipan_bridge.bin artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: zbt2_multipan_bridge.bin
           path: firmware/zbt2-stock-multipan/esp32s3/build/zbt2_multipan_bridge.bin
           if-no-files-found: error
 
       - name: Upload zbt2_multipan_bridge_ncp.bin artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: zbt2_multipan_bridge_ncp.bin
           path: |

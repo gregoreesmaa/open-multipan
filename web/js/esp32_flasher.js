@@ -6,7 +6,7 @@
 
 import { normalizeMac12 } from './zbt2_protocol.js';
 
-export const ESPTOOL_CDN_URL = 'https://cdn.jsdelivr.net/npm/esptool-js@0.4.5/bundle.js';
+export const ESPTOOL_CDN_URL = './vendor/esptool-js-0.7.1.bundle.js';
 
 export const ESP32_FLASH_PARAMS = Object.freeze({
   flashMode: 'dio',
@@ -26,7 +26,7 @@ const RTC_CNTL_WDTCONFIG0_REG = 0x60008098;
 const RTC_CNTL_WDTCONFIG0_RESET = 0xd0001600;
 
 /**
- * Convert a Uint8Array to a Latin-1 binary string expected by esptool-js@0.4.5 without
+ * Convert a Uint8Array to a Latin-1 binary string (legacy esptool-js@0.4.x helper) without
  * hitting call-stack argument limits on large firmware images.
  * @param {Uint8Array} bytes
  * @returns {string}
@@ -183,9 +183,10 @@ export async function flashEsp32S3(port, mode, images, options = {}) {
     const rawMac = await espLoader.chip.readMac(espLoader);
     mac12 = normalizeEspMac(rawMac);
 
+    // esptool-js >= 0.5 requires Uint8Array payloads in fileArray.
     const fileArray = plan.segments.map((seg) => ({
       address: seg.address,
-      data: uint8ArrayToBinaryString(seg.data),
+      data: seg.data,
     }));
 
     await espLoader.writeFlash({
@@ -203,13 +204,12 @@ export async function flashEsp32S3(port, mode, images, options = {}) {
       },
     });
 
-    // Attempt clean reboot (prefer watchdog reset / direct ESP32-S3 RTC WDT register reset).
+    // Attempt clean reboot (prefer chip watchdogReset or direct ESP32-S3 RTC WDT register reset).
     // On USB-OTG ROM Download Mode (303a:0009), a clean reboot drops USB immediately and
-    // re-enumerates as 303a:831a; hardReset() is a no-op on USB-OTG so never claim success from it.
+    // re-enumerates as 303a:831a; hardReset() is a no-op on USB-OTG and esptool-js 0.7's
+    // after('watchdog_reset') falls through to "Staying in bootloader", so writeReg() must run first.
     try {
-      if (typeof espLoader.after === 'function') {
-        await espLoader.after('watchdog_reset');
-      } else if (typeof espLoader.chip?.watchdogReset === 'function') {
+      if (typeof espLoader.chip?.watchdogReset === 'function') {
         await espLoader.chip.watchdogReset(espLoader);
       } else if (typeof espLoader.writeReg === 'function') {
         await espLoader.writeReg(RTC_CNTL_WDTWPROTECT_REG, RTC_CNTL_WDT_WKEY_VALUE);
@@ -219,6 +219,8 @@ export async function flashEsp32S3(port, mode, images, options = {}) {
         } catch {
           // Expected immediate USB disconnect as the ESP32-S3 resets
         }
+      } else if (typeof espLoader.after === 'function') {
+        await espLoader.after('watchdog_reset');
       } else {
         needsManualReplug = true;
       }

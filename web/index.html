@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
   <title>Open-MultiPAN Web Flasher – Connect ZBT-2</title>
   <link rel="stylesheet" href="./styles.css">
 </head>
@@ -14,14 +16,16 @@
         <h1 class="site-title">Open-MultiPAN</h1>
         <span id="release-meta" class="release-meta" aria-live="polite">Loading...</span>
       </div>
-      <ol class="steps" aria-label="Flashing steps">
-        <li class="step-item is-active" data-step-indicator="1">1. Connect</li>
+      <ol id="wizard-steps" class="steps" aria-label="Flashing steps">
+        <li class="step-item is-active" data-step-indicator="1">1. Prepare</li>
         <li class="step-sep" aria-hidden="true">&middot;</li>
-        <li class="step-item" data-step-indicator="2">2. Choose</li>
+        <li class="step-item" data-step-indicator="2">2. Connect</li>
         <li class="step-sep" aria-hidden="true">&middot;</li>
-        <li class="step-item" data-step-indicator="3">3. Flash</li>
+        <li class="step-item" data-step-indicator="3">3. Choose</li>
         <li class="step-sep" aria-hidden="true">&middot;</li>
-        <li class="step-item" data-step-indicator="4">4. Done</li>
+        <li class="step-item" data-step-indicator="4">4. Flash</li>
+        <li class="step-sep" aria-hidden="true">&middot;</li>
+        <li class="step-item" data-step-indicator="5">5. Done</li>
       </ol>
     </header>
 
@@ -51,24 +55,42 @@
         </p>
       </section>
 
-      <!-- Step 1: Connect -->
+      <!-- Step 1: Prepare -->
       <section id="step-1" class="step-section">
-        <p class="lead">Plug your Connect ZBT-2 into this computer to flash it here (desktop Chrome or Edge).</p>
+        <h2 class="section-heading">Before you start</h2>
+        <p class="lead">Two quick steps before connecting your Connect ZBT-2 (desktop Chrome or Edge).</p>
 
-        <div id="webserial-controls" class="controls">
+        <ol class="prep-list">
+          <li><strong>Align channels:</strong> Put Thread and Zigbee on one <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier" target="_blank" rel="noopener noreferrer">2.4 GHz channel</a>.</li>
+          <li><strong>Back up Home Assistant:</strong> Save a full <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes" target="_blank" rel="noopener noreferrer">Thread and Zigbee backup</a> (2 min).</li>
+        </ol>
+
+        <div class="footer-actions">
+          <button id="btn-prepare-continue" type="button" class="btn btn-primary">I'm backed up, continue</button>
+          <button id="btn-prepare-skip" type="button" class="btn-link">Upgrading? Skip</button>
+        </div>
+
+        <details class="disclosure">
+          <summary>Prefer CLI or manual flashing?</summary>
+          <div class="disclosure-body">
+            <p class="small muted">
+              Use <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/scripts/zbt2_flash.py" target="_blank" rel="noopener noreferrer"><code>scripts/zbt2_flash.py</code></a> or follow <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-3--install-firmware-on-your-zbt-2" target="_blank" rel="noopener noreferrer">manual commands</a>.
+            </p>
+          </div>
+        </details>
+      </section>
+
+      <!-- Step 2: Connect -->
+      <section id="step-2" class="step-section" hidden>
+        <h2 class="section-heading">Connect your ZBT-2</h2>
+        <p class="lead">Plug your Connect ZBT-2 into this computer, then click Connect.</p>
+
+        <div id="webserial-controls" class="footer-actions">
           <button id="btn-connect" type="button" class="btn btn-primary">Connect</button>
+          <button id="btn-connect-back" type="button" class="btn-link">Back</button>
         </div>
 
         <p id="probe-status" class="status-note" hidden aria-live="polite"></p>
-
-        <div class="journey">
-          <p class="journey-title">How it works</p>
-          <ol class="journey-list">
-            <li><strong>Align channels &amp; back up:</strong> Put Thread and Zigbee on one <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier" target="_blank" rel="noopener noreferrer">2.4 GHz channel</a>, then <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes" target="_blank" rel="noopener noreferrer">back up</a> (3 min).</li>
-            <li><strong>Flash &amp; connect:</strong> Flash here (or <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/scripts/zbt2_flash.py" target="_blank" rel="noopener noreferrer"><code>zbt2_flash.py</code></a> / <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-3--install-firmware-on-your-zbt-2" target="_blank" rel="noopener noreferrer">manual</a>), then follow <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-4--connect-thread-if00" target="_blank" rel="noopener noreferrer">Quickstart Steps 4–6</a> for Thread and ZHA or Zigbee2MQTT.</li>
-            <li><strong>Verify – or revert anytime:</strong> Run the <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-6--2-minute-check" target="_blank" rel="noopener noreferrer">2-minute check</a>, or return to official firmware via <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/REVERT_TO_STOCK.md" target="_blank" rel="noopener noreferrer">Revert to Stock</a>.</li>
-          </ol>
-        </div>
 
         <details id="local-files-details" class="disclosure">
           <summary id="local-files-summary">Custom files</summary>
@@ -102,8 +124,8 @@
         </details>
       </section>
 
-      <!-- Step 2: Choose action -->
-      <section id="step-2" class="step-section" hidden>
+      <!-- Step 3: Choose action -->
+      <section id="step-3" class="step-section" hidden>
         <p id="detected-line" class="detected-line"></p>
 
         <fieldset class="action-list">
@@ -161,14 +183,16 @@
           </div>
         </fieldset>
 
+        <p id="offline-missing-note" class="status-note" hidden>Offline mode: pick custom firmware files on <button id="btn-offline-go-connect" type="button" class="btn-link">Step 2</button> first.</p>
+
         <div class="footer-actions">
           <button id="btn-start" type="button" class="btn btn-primary">Continue</button>
           <button id="btn-disconnect" type="button" class="btn-link">Disconnect</button>
         </div>
       </section>
 
-      <!-- Step 3: Flash -->
-      <section id="step-3" class="step-section" hidden>
+      <!-- Step 4: Flash -->
+      <section id="step-4" class="step-section" hidden>
         <h2 id="flash-heading" class="section-heading">Flashing</h2>
 
         <div class="progress-wrap">
@@ -204,8 +228,8 @@
         </details>
       </section>
 
-      <!-- Step 4: Done -->
-      <section id="step-4" class="step-section" hidden>
+      <!-- Step 5: Done -->
+      <section id="step-5" class="step-section" hidden>
         <h2 id="done-heading" class="section-heading">Done</h2>
 
         <p id="done-replug-alert" class="inline-warning" hidden>
@@ -270,7 +294,19 @@
             </details>
           </div>
 
-          <p class="small muted next-steps">Next: <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-4--connect-thread-if00" target="_blank" rel="noopener noreferrer">Quickstart Steps 4–6</a> and the <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-6--2-minute-check" target="_blank" rel="noopener noreferrer">2-minute check</a>.</p>
+          <div class="done-section">
+            <h3 class="done-subtitle">Next steps</h3>
+            <p class="small muted">
+              Follow <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-4--connect-thread-if00" target="_blank" rel="noopener noreferrer">Quickstart Steps 4–6</a> to connect Thread and Zigbee in Home Assistant, then run the <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-6--2-minute-check" target="_blank" rel="noopener noreferrer">2-minute check</a>.
+            </p>
+          </div>
+
+          <div id="done-rollback" class="done-section">
+            <h3 class="done-subtitle">Need to roll back?</h3>
+            <p class="small muted">
+              You can return to official Nabu Casa firmware anytime: <button id="btn-rollback-reconnect" type="button" class="btn-link">reconnect your ZBT-2 here</button> and choose <strong>Revert to stock</strong>, or follow <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/REVERT_TO_STOCK.md" target="_blank" rel="noopener noreferrer">Revert to Stock</a>. Restore your Home Assistant backup from Step 1 if needed.
+            </p>
+          </div>
         </div>
 
         <div id="done-revert-panel" class="panel" hidden>
@@ -280,10 +316,13 @@
           <a class="btn btn-primary" href="https://connectzbt2.home-assistant.io/" target="_blank" rel="noopener noreferrer">
             Open official flasher
           </a>
+          <p class="small muted fallback-note">
+            See <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/REVERT_TO_STOCK.md" target="_blank" rel="noopener noreferrer">Revert to Stock</a> to restore your Home Assistant backup afterward.
+          </p>
         </div>
 
         <div class="footer-actions">
-          <button id="btn-flash-another" type="button" class="btn-link">Flash another</button>
+          <button id="btn-flash-another" type="button" class="btn-link">Start over</button>
         </div>
       </section>
     </main>

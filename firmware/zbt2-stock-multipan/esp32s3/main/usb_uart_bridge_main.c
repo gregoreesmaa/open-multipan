@@ -983,6 +983,7 @@ static void tinyusb_cdc_rx_callback(int itf, cdcacm_event_t *event)
 static void tinyusb_cdc_line_state_changed_callback(int itf, cdcacm_event_t *event)
 {
     if (atomic_load_explicit(&s_shutting_down, memory_order_acquire) ||
+        (event == NULL) ||
         (itf < 0) || (itf >= (int)SPINEL_MUX_NUM_PORTS)) {
         return;
     }
@@ -1029,6 +1030,7 @@ static void tinyusb_cdc_line_state_changed_callback(int itf, cdcacm_event_t *eve
 static void tinyusb_cdc_line_coding_changed_callback(int itf, cdcacm_event_t *event)
 {
     if (atomic_load_explicit(&s_shutting_down, memory_order_acquire) ||
+        (event == NULL) || (event->line_coding_changed_data.p_line_coding == NULL) ||
         (itf < 0) || (itf >= (int)SPINEL_MUX_NUM_PORTS)) {
         return;
     }
@@ -1635,11 +1637,20 @@ static void bridge_ota_maybe_confirm(void)
         const char *ncp_suffix = "";
 #endif
         ESP_LOGI(TAG, "OTA image confirmed valid (USB mounted%s)", ncp_suffix);
+        s_ota_confirmed = true;
     } else {
-        ESP_LOGW(TAG, "esp_ota_mark_app_valid_cancel_rollback failed: %s",
+        ESP_LOGW(TAG, "esp_ota_mark_app_valid_cancel_rollback failed: %s (will retry)",
                  esp_err_to_name(ota_err));
+#ifndef ESP32S3_HOST_TEST
+        const esp_partition_t *running = esp_ota_get_running_partition();
+        esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
+        if ((running != NULL) &&
+            (esp_ota_get_state_partition(running, &ota_state) == ESP_OK) &&
+            (ota_state != ESP_OTA_IMG_PENDING_VERIFY)) {
+            s_ota_confirmed = true;
+        }
+#endif
     }
-    s_ota_confirmed = true;
 }
 #endif
 

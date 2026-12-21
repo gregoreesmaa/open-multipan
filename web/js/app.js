@@ -6,6 +6,16 @@ import * as defaultXmodem from './xmodem.js';
 import * as defaultEsp32 from './esp32_flasher.js';
 
 const MANIFEST_URL = './firmware/latest/manifest.json';
+const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const ASSET_PATH_RE = /^firmware\/latest\/[A-Za-z0-9._-]+$/;
+
+const STEP = Object.freeze({
+  PREPARE: 1,
+  CONNECT: 2,
+  CHOOSE: 3,
+  FLASH: 4,
+  DONE: 5,
+});
 
 function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -53,7 +63,7 @@ export function createFlasherApp(deps = {}) {
   const downloadFilter = protocol.ZBT2_USB_FILTERS[1]; // 303a:0009
 
   const state = {
-    step: 1,
+    step: STEP.PREPARE,
     manifest: null,
     port: null,
     probe: null,
@@ -79,6 +89,7 @@ export function createFlasherApp(deps = {}) {
     el = {
       releaseMeta: byId('release-meta'),
       repoLink: byId('repo-link'),
+      wizardSteps: byId('wizard-steps'),
       browserFallback: byId('browser-fallback'),
       webserialControls: byId('webserial-controls'),
 
@@ -86,8 +97,12 @@ export function createFlasherApp(deps = {}) {
       step2: byId('step-2'),
       step3: byId('step-3'),
       step4: byId('step-4'),
+      step5: byId('step-5'),
 
+      btnPrepareContinue: byId('btn-prepare-continue'),
+      btnPrepareSkip: byId('btn-prepare-skip'),
       btnConnect: byId('btn-connect'),
+      btnConnectBack: byId('btn-connect-back'),
       probeStatus: byId('probe-status'),
 
       localFilesDetails: byId('local-files-details'),
@@ -113,6 +128,8 @@ export function createFlasherApp(deps = {}) {
       upgradeOptions: byId('upgrade-options'),
       chkSkipMg24: byId('chk-skip-mg24'),
       revertOptions: byId('revert-options'),
+      offlineMissingNote: byId('offline-missing-note'),
+      btnOfflineGoConnect: byId('btn-offline-go-connect'),
       btnStart: byId('btn-start'),
       btnDisconnect: byId('btn-disconnect'),
 
@@ -134,6 +151,8 @@ export function createFlasherApp(deps = {}) {
       doneReplugAlert: byId('done-replug-alert'),
       doneLedNote: byId('done-led-note'),
       doneHaConfig: byId('done-ha-config'),
+      doneRollback: byId('done-rollback'),
+      btnRollbackReconnect: byId('btn-rollback-reconnect'),
       doneRevertPanel: byId('done-revert-panel'),
       doneThreadPath: byId('done-thread-path'),
       doneZigbeePath: byId('done-zigbee-path'),
@@ -177,7 +196,7 @@ export function createFlasherApp(deps = {}) {
 
   function setStep(activeStep) {
     state.step = activeStep;
-    const steps = [el.step1, el.step2, el.step3, el.step4];
+    const steps = [el.step1, el.step2, el.step3, el.step4, el.step5];
     for (let i = 0; i < steps.length; i += 1) {
       if (steps[i]) {
         steps[i].hidden = i + 1 !== activeStep;
@@ -270,7 +289,7 @@ export function createFlasherApp(deps = {}) {
       return null;
     }
     for (const name of preferredNames) {
-      if (files[name]) {
+      if (Object.hasOwn(files, name) && files[name]) {
         return { name, ...files[name] };
       }
     }
@@ -302,7 +321,11 @@ export function createFlasherApp(deps = {}) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const data = await resp.json();
-      if (data?.repository && el.repoLink) {
+      if (
+        typeof data?.repository === 'string' &&
+        REPO_SLUG_RE.test(data.repository) &&
+        el.repoLink
+      ) {
         el.repoLink.href = `https://github.com/${data.repository}`;
       }
       if (data?.available && data.files && Object.keys(data.files).length > 0) {
@@ -341,6 +364,9 @@ export function createFlasherApp(deps = {}) {
 
   function updateChooseUi() {
     if (!state.probe) {
+      if (el.offlineMissingNote) {
+        el.offlineMissingNote.hidden = true;
+      }
       if (el.btnStart) {
         el.btnStart.disabled = true;
       }
@@ -384,8 +410,21 @@ export function createFlasherApp(deps = {}) {
 
     const wipeBlocked = selected === 'factory' && isMultiPan && !el.chkConfirmWipe?.checked;
     const stockUpgradeBlocked = selected === 'upgrade' && isStock;
+    const needMg24 =
+      selected === 'factory' || (selected === 'upgrade' && !el.chkSkipMg24?.checked);
+    const offlineMissing =
+      !state.manifest &&
+      ((selected === 'factory' &&
+        ((needMg24 && !state.localFiles.mg24Gbl) || !state.localFiles.espMerged)) ||
+        (selected === 'upgrade' &&
+          ((needMg24 && !state.localFiles.mg24Gbl) ||
+            !state.localFiles.espOtaData ||
+            !state.localFiles.espApp)));
+    if (el.offlineMissingNote) {
+      el.offlineMissingNote.hidden = !offlineMissing;
+    }
     if (el.btnStart) {
-      el.btnStart.disabled = state.isBusy || wipeBlocked || stockUpgradeBlocked;
+      el.btnStart.disabled = state.isBusy || wipeBlocked || stockUpgradeBlocked || offlineMissing;
     }
   }
 
@@ -394,6 +433,9 @@ export function createFlasherApp(deps = {}) {
     state.probe = null;
     if (el.chkConfirmWipe) {
       el.chkConfirmWipe.checked = false;
+    }
+    if (el.chkSkipMg24) {
+      el.chkSkipMg24.checked = false;
     }
     if (el.btnConnect) {
       el.btnConnect.disabled = true;
@@ -415,7 +457,7 @@ export function createFlasherApp(deps = {}) {
       }
 
       updateChooseUi();
-      setStep(2);
+      setStep(STEP.CHOOSE);
       return result;
     } catch (err) {
       state.probe = null;
@@ -430,7 +472,7 @@ export function createFlasherApp(deps = {}) {
           'error'
         );
       }
-      setStep(1);
+      setStep(STEP.CONNECT);
       return null;
     } finally {
       state.isBusy = false;
@@ -480,8 +522,11 @@ export function createFlasherApp(deps = {}) {
       throw new Error(`Cannot fetch ${entry.name}: fetch API unavailable`);
     }
 
-    const url =
-      entry.path.startsWith('./') || entry.path.startsWith('/') ? entry.path : `./${entry.path}`;
+    if (typeof entry.path !== 'string' || !ASSET_PATH_RE.test(entry.path)) {
+      throw new Error(`Invalid manifest asset path for ${entry.name}`);
+    }
+
+    const url = `./${entry.path}`;
     appendLog(`Fetching ${label} (${entry.name})...`);
     const resp = await fetchImpl(url, { cache: 'no-store' });
     if (!resp.ok) {
@@ -570,7 +615,7 @@ export function createFlasherApp(deps = {}) {
     }
     setProgress(0);
     setFlashStatus('Verifying SHA-256...');
-    setStep(3);
+    setStep(STEP.FLASH);
 
     try {
       let mg24Bytes = null;
@@ -774,6 +819,9 @@ export function createFlasherApp(deps = {}) {
     if (el.doneHaConfig) {
       el.doneHaConfig.hidden = false;
     }
+    if (el.doneRollback) {
+      el.doneRollback.hidden = false;
+    }
     if (el.doneRevertPanel) {
       el.doneRevertPanel.hidden = true;
     }
@@ -809,7 +857,7 @@ export function createFlasherApp(deps = {}) {
       el.btnCopyZ2m.onclick = () => copyText(ha.z2mSnippet, el.btnCopyZ2m);
     }
 
-    setStep(4);
+    setStep(STEP.DONE);
   }
 
   function showRevertDone() {
@@ -822,10 +870,13 @@ export function createFlasherApp(deps = {}) {
     if (el.doneHaConfig) {
       el.doneHaConfig.hidden = true;
     }
+    if (el.doneRollback) {
+      el.doneRollback.hidden = true;
+    }
     if (el.doneRevertPanel) {
       el.doneRevertPanel.hidden = false;
     }
-    setStep(4);
+    setStep(STEP.DONE);
   }
 
   function bindLocalFileInput(inputEl, statusEl, key, defaultText) {
@@ -839,6 +890,7 @@ export function createFlasherApp(deps = {}) {
         if (statusEl) {
           statusEl.textContent = defaultText;
         }
+        updateChooseUi();
         return;
       }
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -846,10 +898,11 @@ export function createFlasherApp(deps = {}) {
       if (statusEl) {
         statusEl.textContent = `${file.name} (${formatBytes(bytes.length)})`;
       }
+      updateChooseUi();
     });
   }
 
-  async function resetWizard() {
+  async function resetWizard(targetStep = STEP.CONNECT) {
     const prevPort = state.port;
     state.port = null;
     state.probe = null;
@@ -858,8 +911,11 @@ export function createFlasherApp(deps = {}) {
     if (el.chkConfirmWipe) {
       el.chkConfirmWipe.checked = false;
     }
+    if (el.chkSkipMg24) {
+      el.chkSkipMg24.checked = false;
+    }
     setProbeStatus('', 'info');
-    setStep(1);
+    setStep(targetStep);
     updateChooseUi();
     try {
       await prevPort?.close?.();
@@ -884,11 +940,19 @@ export function createFlasherApp(deps = {}) {
       if (el.browserFallback) {
         el.browserFallback.hidden = false;
       }
-      if (el.step1) {
-        el.step1.hidden = true;
+      if (el.wizardSteps) {
+        el.wizardSteps.hidden = true;
+      }
+      for (const s of [el.step1, el.step2, el.step3, el.step4, el.step5]) {
+        if (s) {
+          s.hidden = true;
+        }
       }
     } else {
-      setStep(1);
+      if (el.wizardSteps) {
+        el.wizardSteps.hidden = false;
+      }
+      setStep(STEP.PREPARE);
     }
 
     bindLocalFileInput(el.fileMg24Gbl, el.fileMg24GblStatus, 'mg24Gbl', 'Auto');
@@ -902,26 +966,40 @@ export function createFlasherApp(deps = {}) {
       'Skipped'
     );
 
+    el.btnPrepareContinue?.addEventListener('click', () => setStep(STEP.CONNECT));
+    el.btnPrepareSkip?.addEventListener('click', () => setStep(STEP.CONNECT));
     el.btnConnect?.addEventListener('click', handleConnectClick);
+    el.btnConnectBack?.addEventListener('click', () => {
+      setProbeStatus('', 'info');
+      setStep(STEP.PREPARE);
+    });
     el.radioFactory?.addEventListener('change', updateChooseUi);
     el.radioUpgrade?.addEventListener('change', updateChooseUi);
     el.radioRevert?.addEventListener('change', updateChooseUi);
     el.chkConfirmWipe?.addEventListener('change', updateChooseUi);
+    el.chkSkipMg24?.addEventListener('change', updateChooseUi);
+    el.btnOfflineGoConnect?.addEventListener('click', () => {
+      if (el.localFilesDetails) {
+        el.localFilesDetails.open = true;
+      }
+      setStep(STEP.CONNECT);
+    });
     el.btnStart?.addEventListener('click', () => startFlashWorkflow());
-    el.btnDisconnect?.addEventListener('click', resetWizard);
+    el.btnDisconnect?.addEventListener('click', () => resetWizard(STEP.CONNECT));
     el.btnSelectDownloadPort?.addEventListener('click', handleSelectDownloadPort);
 
     el.btnBackToActions?.addEventListener('click', () => {
       state.isBusy = false;
       state.pendingEspJob = null;
-      setStep(2);
+      setStep(STEP.CHOOSE);
       updateChooseUi();
     });
 
     el.btnCopyLog?.addEventListener('click', () => {
       copyText(state.logLines.join('\n'), el.btnCopyLog);
     });
-    el.btnFlashAnother?.addEventListener('click', resetWizard);
+    el.btnRollbackReconnect?.addEventListener('click', () => resetWizard(STEP.CONNECT));
+    el.btnFlashAnother?.addEventListener('click', () => resetWizard(STEP.CONNECT));
 
     updateChooseUi();
     return loadManifest();

@@ -87,7 +87,7 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 TARBALL="${TMP_DIR}/${ZIGBEE_NCP_ARCHIVE}"
 echo "Downloading ${ZIGBEE_NCP_URL} ..."
-if ! curl -fsSL -o "${TARBALL}" "${ZIGBEE_NCP_URL}"; then
+if ! curl --proto '=https' --tlsv1.2 -fsSL -o "${TARBALL}" "${ZIGBEE_NCP_URL}"; then
     echo "ERROR: Failed to download ${ZIGBEE_NCP_URL}. Check internet connectivity and retry." >&2
     exit 1
 fi

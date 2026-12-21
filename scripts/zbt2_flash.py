@@ -42,6 +42,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import (
     Any,
@@ -93,6 +94,10 @@ _ESPTOOL_MAC_RE = re.compile(r"\bMAC:\s*([0-9a-fA-F]{2}(?:[:\-][0-9a-fA-F]{2}){5
 _LOCATION_IF_RE = re.compile(r":\d+\.(\d+)\b")
 _MI_IF_RE = re.compile(r"(?:^|[^A-Za-z0-9])MI_([0-9A-Fa-f]{2})(?:$|[^A-Za-z0-9])")
 _BYID_IF_RE = re.compile(r"-if([0-9A-Fa-f]{2})$")
+_RELEASE_TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+MAX_FIRMWARE_DOWNLOAD_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_TEXT_DOWNLOAD_BYTES = 256 * 1024  # 256 KiB
 
 
 class Zbt2Error(RuntimeError):
@@ -859,7 +864,69 @@ def verify_firmware_bundle(
     return verified
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject any HTTP redirect whose target scheme is not https://."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme.lower() != "https":
+            raise Zbt2Error(f"Refusing non-HTTPS redirect to {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _https_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+
+
+def validate_release_tag(tag: str) -> str:
+    """Validate a release tag against a strict allowlist (prevents path traversal)."""
+    cleaned = tag.strip()
+    if not cleaned or ".." in cleaned or not _RELEASE_TAG_RE.fullmatch(cleaned):
+        raise Zbt2Error(
+            f"Invalid release tag {tag!r}: must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}} "
+            "without path separators or '..'."
+        )
+    return cleaned
+
+
+def resolve_cache_dir(tag: str, cache_root: Optional[pathlib.Path] = None) -> pathlib.Path:
+    """Resolve and verify that the per-tag cache directory stays strictly inside cache_root."""
+    safe_tag = validate_release_tag(tag)
+    root = (cache_root if cache_root is not None else (pathlib.Path.home() / ".cache" / "open-multipan")).resolve()
+    candidate = (root / safe_tag).resolve()
+    if not candidate.is_relative_to(root) or candidate == root:
+        raise Zbt2Error(f"Refusing release tag {tag!r}: resolved path escapes cache root {root}")
+    return candidate
+
+
+def _copy_stream_with_limit(src: Any, dst: Any, max_bytes: int, label: str) -> int:
+    """Copy bytes from src to dst while enforcing a hard max_bytes ceiling."""
+    total = 0
+    while True:
+        chunk = src.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise Zbt2Error(
+                f"Download of {label} exceeded maximum allowed size ({max_bytes} bytes)."
+            )
+        dst.write(chunk)
+    return total
+
+
 def _default_resolve_latest_tag() -> str:
+    parsed_url = urllib.parse.urlparse(GITHUB_API_LATEST_URL)
+    if parsed_url.scheme.lower() != "https":
+        raise Zbt2Error(f"Refusing non-HTTPS URL: {GITHUB_API_LATEST_URL!r}")
     req = urllib.request.Request(
         GITHUB_API_LATEST_URL,
         headers={
@@ -867,9 +934,14 @@ def _default_resolve_latest_tag() -> str:
             "User-Agent": "open-multipan-zbt2-flash/1.0",
         },
     )
+    opener = _https_opener()
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        with opener.open(req, timeout=20) as resp:
+            buf = io.BytesIO()
+            _copy_stream_with_limit(resp, buf, MAX_TEXT_DOWNLOAD_BYTES, GITHUB_API_LATEST_URL)
+            payload = json.loads(buf.getvalue().decode("utf-8"))
+    except Zbt2Error:
+        raise
     except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
         raise Zbt2Error(
             f"Failed to query latest Open-MultiPAN release from {GITHUB_API_LATEST_URL}: {exc}\n"
@@ -879,24 +951,55 @@ def _default_resolve_latest_tag() -> str:
     tag = payload.get("tag_name")
     if not isinstance(tag, str) or not tag.strip():
         raise Zbt2Error(f"GitHub latest release response did not include a valid tag_name: {payload!r}")
-    return tag.strip()
+    return validate_release_tag(tag)
 
 
-def _default_download_file(url: str, dest: pathlib.Path) -> None:
+def _default_download_file(
+    url: str,
+    dest: pathlib.Path,
+    *,
+    max_bytes: Optional[int] = None,
+) -> None:
+    parsed_url = urllib.parse.urlparse(url)
+    if parsed_url.scheme.lower() != "https":
+        raise Zbt2Error(f"Refusing non-HTTPS download URL: {url!r}")
+    limit = max_bytes
+    if limit is None:
+        if dest.suffix.lower() in (".txt", ".json", ".md"):
+            limit = MAX_TEXT_DOWNLOAD_BYTES
+        else:
+            limit = MAX_FIRMWARE_DOWNLOAD_BYTES
+
     dest.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "open-multipan-zbt2-flash/1.0"},
     )
-    tmp = dest.with_suffix(dest.suffix + ".part")
+    opener = _https_opener()
+    tmp_path: Optional[pathlib.Path] = None
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp, tmp.open("wb") as out:
-            shutil.copyfileobj(resp, out)
-        tmp.replace(dest)
-    except (urllib.error.URLError, OSError) as exc:
-        if tmp.exists():
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dest.parent,
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = pathlib.Path(tmp_file.name)
+            with opener.open(req, timeout=60) as resp:
+                _copy_stream_with_limit(resp, tmp_file, limit, url)
+        tmp_path.replace(dest)
+    except Zbt2Error:
+        if tmp_path is not None and tmp_path.exists():
             try:
-                tmp.unlink()
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+    except (urllib.error.URLError, OSError) as exc:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
             except OSError:
                 pass
         raise Zbt2Error(f"Failed to download {url}: {exc}") from exc
@@ -919,13 +1022,14 @@ def prepare_firmware_files(
         return (f"local:{fw_dir}", verified)
 
     if dry_run:
-        tag = version if version != "latest" else "<latest-release>"
+        tag = validate_release_tag(version) if version != "latest" else "<latest-release>"
         placeholder_dir = pathlib.Path(f"<cache>/{tag}")
         planned = {name: placeholder_dir / name for name in required_files}
         return (tag, planned)
 
-    tag = env.resolve_latest_tag() if version == "latest" else version
-    cache_dir = pathlib.Path.home() / ".cache" / "open-multipan" / tag
+    raw_tag = env.resolve_latest_tag() if version == "latest" else version
+    tag = validate_release_tag(raw_tag)
+    cache_dir = resolve_cache_dir(tag)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     # Always refresh SHA256SUMS.txt so integrity checks are authoritative
@@ -1766,10 +1870,49 @@ def run_self_test() -> int:
         assert len(ran_cmds) == 2 and "0x0" in ran_cmds[1]
         checks_passed += 1
 
+        # 9. Security hardening: path-traversal tag rejection, HTTPS-only redirects, size-cap enforcement
+        for bad_tag in ("../../evil", "/tmp/evil", ".hidden", "v1\\evil", "v1/../../etc", "a..b", ""):
+            try:
+                validate_release_tag(bad_tag)
+                raise AssertionError(f"Expected bad tag {bad_tag!r} to be rejected")
+            except Zbt2Error:
+                pass
+            try:
+                resolve_cache_dir(bad_tag, cache_root=fw_dir)
+                raise AssertionError(f"Expected resolve_cache_dir({bad_tag!r}) to fail")
+            except Zbt2Error:
+                pass
+        good_dir = resolve_cache_dir("v0.2.4-rc1", cache_root=fw_dir)
+        assert good_dir.is_relative_to(fw_dir.resolve()) and good_dir.name == "v0.2.4-rc1"
+
+        redir = _HttpsOnlyRedirectHandler()
+        dummy_req = urllib.request.Request("https://github.com/gregoreesmaa/open-multipan/releases/latest")
+        for bad_url in ("http://evil.example/fw.bin", "file:///etc/passwd", "ftp://example.com/fw.bin"):
+            try:
+                redir.redirect_request(dummy_req, io.BytesIO(b""), 302, "Found", {}, bad_url)
+                raise AssertionError(f"Expected non-HTTPS redirect {bad_url!r} to be rejected")
+            except Zbt2Error as exc:
+                assert "non-HTTPS redirect" in str(exc)
+        ok_req = redir.redirect_request(
+            dummy_req, io.BytesIO(b""), 302, "Found", {}, "https://objects.githubusercontent.com/fw.bin"
+        )
+        assert ok_req is not None and ok_req.full_url == "https://objects.githubusercontent.com/fw.bin"
+
+        cap_out = io.BytesIO()
+        assert _copy_stream_with_limit(io.BytesIO(b"A" * 16), cap_out, 16, "exact") == 16
+        assert cap_out.getvalue() == b"A" * 16
+        try:
+            _copy_stream_with_limit(io.BytesIO(b"B" * 17), io.BytesIO(), 16, "oversized")
+            raise AssertionError("Expected oversized stream to be rejected")
+        except Zbt2Error as exc:
+            assert "exceeded maximum allowed size" in str(exc)
+        checks_passed += 1
+
     print(
-        f"SELF-TEST PASS: {checks_passed}/8 suites verified "
+        f"SELF-TEST PASS: {checks_passed}/9 suites verified "
         "(by-id formatting, esptool v4/v5, if00/if02 selection, multi-dongle refusal, "
-        "fail-closed SHA-256, NVS-wipe interlock, NVS-safe 0x29000+0x30000 upgrade, status/revert)."
+        "fail-closed SHA-256, NVS-wipe interlock, NVS-safe 0x29000+0x30000 upgrade, status/revert, "
+        "tag/redirect/size-cap hardening)."
     )
     return 0
 

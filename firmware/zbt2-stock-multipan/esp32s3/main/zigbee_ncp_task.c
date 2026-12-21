@@ -161,9 +161,14 @@ void esp32s3_hw_aes128_ecb_encrypt(const uint8_t key[16],
                                    const uint8_t input[16],
                                    uint8_t output[16])
 {
+    static const uint8_t k_zero_key[AES_128_KEY_BYTES] = {0};
+    if ((key == NULL) || (input == NULL) || (output == NULL)) {
+        return;
+    }
     esp_aes_acquire_hardware();
     (void)aes_hal_setkey(key, AES_128_KEY_BYTES, ESP_AES_ENCRYPT);
     aes_hal_transform_block(input, output);
+    (void)aes_hal_setkey(k_zero_key, AES_128_KEY_BYTES, ESP_AES_ENCRYPT);
     esp_aes_release_hardware();
 }
 
@@ -172,7 +177,8 @@ void esp32s3_hw_aes128_ecb_encrypt_blocks(const uint8_t key[16],
                                           uint8_t *out_blocks,
                                           size_t num_blocks)
 {
-    if (num_blocks == 0U) {
+    static const uint8_t k_zero_key[AES_128_KEY_BYTES] = {0};
+    if ((key == NULL) || (in_blocks == NULL) || (out_blocks == NULL) || (num_blocks == 0U)) {
         return;
     }
     esp_aes_acquire_hardware();
@@ -180,6 +186,7 @@ void esp32s3_hw_aes128_ecb_encrypt_blocks(const uint8_t key[16],
     for (size_t i = 0U; i < num_blocks; i++) {
         aes_hal_transform_block(in_blocks + (i * 16U), out_blocks + (i * 16U));
     }
+    (void)aes_hal_setkey(k_zero_key, AES_128_KEY_BYTES, ESP_AES_ENCRYPT);
     esp_aes_release_hardware();
 }
 
@@ -316,6 +323,8 @@ void esp32s3_hw_aes128_ccm_star_crypt(const uint8_t key[16],
         }
     }
 
+    static const uint8_t k_zero_key[AES_128_KEY_BYTES] = {0};
+    (void)aes_hal_setkey(k_zero_key, AES_128_KEY_BYTES, ESP_AES_ENCRYPT);
     esp_aes_release_hardware();
 
     secure_zero(x, sizeof(x));
@@ -551,12 +560,17 @@ static void ncp_spinel_tx_cb(const uint8_t *data, size_t len, void *ctx)
     }
 
     size_t enc_len = spinel_hdlc_encode(tx_payload, tx_len, encoded, sizeof(encoded));
+    if (tx_payload == s_ncp_scratch) {
+        secure_zero(s_ncp_scratch, tx_len);
+    }
     if (enc_len == 0U) {
+        secure_zero(encoded, sizeof(encoded));
         ESP_LOGW(TAG, "Failed to HDLC-encode outbound Spinel frame (%u B)", (unsigned)tx_len);
         return;
     }
 
     s_uart_tx_fn(encoded, enc_len);
+    secure_zero(encoded, sizeof(encoded));
     s_need_uart_notify = true;
 }
 
@@ -810,24 +824,23 @@ esp_err_t zigbee_ncp_task_start(zigbee_ncp_usb_tx_fn usb_tx_fn,
     s_uart_tx_fn = uart_tx_fn;
 
     esp_err_t err = nvs_flash_init();
-    if ((err == ESP_ERR_NVS_NO_FREE_PAGES) || (err == ESP_ERR_NVS_NEW_VERSION_FOUND)) {
-        if (err == ESP_ERR_NVS_NO_FREE_PAGES) {
-            ESP_LOGE(TAG,
-                     "CRITICAL: NVS partition has no free pages (%s) — erasing NVS flash! "
-                     "Stored Zigbee network state/keys will be reset.",
-                     esp_err_to_name(err));
-        } else {
-            ESP_LOGE(TAG,
-                     "CRITICAL: NVS partition version mismatch (%s) — erasing NVS flash! "
-                     "Stored Zigbee network state/keys will be reset.",
-                     esp_err_to_name(err));
-        }
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES) {
+        ESP_LOGE(TAG,
+                 "CRITICAL: NVS partition has no free pages (%s) -- erasing NVS flash! "
+                 "Stored Zigbee network state/keys will be reset.",
+                 esp_err_to_name(err));
         s_nvs_was_erased = true;
         err = nvs_flash_erase();
         if (err != ESP_OK) {
             return err;
         }
         err = nvs_flash_init();
+    } else if (err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_LOGE(TAG,
+                 "CRITICAL: NVS partition version mismatch (%s) -- refusing to auto-erase "
+                 "NVS flash to preserve Zigbee network state/keys.",
+                 esp_err_to_name(err));
+        return err;
     }
     if (err != ESP_OK) {
         return err;

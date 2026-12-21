@@ -191,7 +191,7 @@ export function parseBridgeInfo(infoText = '', statsText = '') {
       isOpenMultiPan: false,
       isStock: false,
       isWrongPort: true,
-      telemetry: {},
+      telemetry: Object.create(null),
       rawInfo,
       rawStats,
       errorMessage:
@@ -199,7 +199,7 @@ export function parseBridgeInfo(infoText = '', statsText = '') {
     };
   }
 
-  const telemetry = {};
+  const telemetry = Object.create(null);
   const verMatch = VERSION_RE.exec(combined);
   const version = verMatch ? verMatch[1].trim() : null;
   if (version) {

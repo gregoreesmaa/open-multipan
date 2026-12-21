@@ -32,6 +32,7 @@ import {
 } from '../js/zbt2_protocol.js';
 
 import {
+  ESPTOOL_CDN_URL,
   ESP32_FLASH_PARAMS,
   ESP32_OTA_DATA_ADDR,
   ESP32_APP_ADDR,
@@ -560,6 +561,19 @@ describe('zbt2_protocol.js', () => {
 
     assert.throws(() => formatHaByIdPaths('ZZZZ'), /Invalid ESP32-S3 MAC/);
   });
+
+  it('parseBridgeInfo uses null-prototype telemetry to prevent __proto__ pollution', () => {
+    const res = parseBridgeInfo(
+      'USB2UART bridge\r\nversion 0.2.4-open-multipan\r\n',
+      '__proto__=1337 constructor=42 uart_tx_drops=0\r\n'
+    );
+    assert.equal(Object.getPrototypeOf(res.telemetry), null);
+    assert.equal(({}).polluted, undefined);
+    assert.equal(res.telemetry.uart_tx_drops, 0);
+
+    const wrong = parseBridgeInfo('', '');
+    assert.equal(Object.getPrototypeOf(wrong.telemetry), null);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -647,7 +661,9 @@ describe('esp32_flasher.js', () => {
     assert.equal(capturedFlashOpts.flashSize, '8MB');
     assert.equal(capturedFlashOpts.flashFreq, '80m');
     assert.equal(capturedFlashOpts.fileArray[0].address, 0x29000);
+    assert.ok(capturedFlashOpts.fileArray[0].data instanceof Uint8Array);
     assert.equal(capturedFlashOpts.fileArray[1].address, 0x30000);
+    assert.ok(capturedFlashOpts.fileArray[1].data instanceof Uint8Array);
     assert.equal(afterMode, 'watchdog_reset');
     assert.equal(disconnected, true);
     assert.equal(progress.length, 1);
@@ -754,5 +770,10 @@ describe('esp32_flasher.js', () => {
       { esptoolLoader: async () => ({ ESPLoader: MockESPLoaderWriteRegFailsEarly, Transport: MockTransport }) }
     );
     assert.equal(resEarlyFail.needsManualReplug, true);
+  });
+
+  it('ESPTOOL_CDN_URL points to same-origin vendored esptool-js@0.7.1 bundle', () => {
+    assert.equal(ESPTOOL_CDN_URL, './vendor/esptool-js-0.7.1.bundle.js');
+    assert.equal(/^https?:\/\//i.test(ESPTOOL_CDN_URL), false);
   });
 });

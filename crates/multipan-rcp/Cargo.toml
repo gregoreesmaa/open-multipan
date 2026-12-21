@@ -19,4 +19,4 @@ conformance = []
 [dependencies]
 ieee802154-core.workspace = true
 subtle = { version = "2.6", default-features = false }
-zeroize = { version = "1.8", default-features = false }
+zeroize = { version = "1.9", default-features = false }

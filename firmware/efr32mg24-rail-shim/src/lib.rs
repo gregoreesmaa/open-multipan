@@ -1162,18 +1162,18 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
         offset += consumed;
 
         if let Some(Ok(spinel_frame)) = result {
-            // W6-05 / R4: Zeroize the per-IID software AES key cache on Reset, SoftResetIid,
-            // or explicit empty MacSecurityKey clear.
+            // W6-05 / R4 / L-03: Zeroize the per-IID software AES key cache on Reset, SoftResetIid,
+            // or any RcpMacKey / MacSecurityKey PropValueSet.
             if let Ok(decoded) = decode_spinel_frame(spinel_frame) {
                 let clear_cache = match decoded.cmd {
                     SpinelCmd::Reset => true,
                     SpinelCmd::SoftResetIid => {
                         decoded.payload.is_empty() || decoded.payload[0] == decoded.header.iid as u8
                     }
-                    SpinelCmd::PropValueSet => {
-                        decoded.prop == Some(SpinelProp::MacSecurityKey)
-                            && decoded.payload.is_empty()
-                    }
+                    SpinelCmd::PropValueSet => matches!(
+                        decoded.prop,
+                        Some(SpinelProp::RcpMacKey | SpinelProp::MacSecurityKey)
+                    ),
                     _ => false,
                 };
                 if clear_cache {
@@ -1415,7 +1415,7 @@ pub extern "C" fn open_multipan_rcp_tick() {
 
     // Wakeup throttle: when waiting on an in-flight TX, ACK timeout, backoff, or
     // micro-hop dwell with no new TX completion, avoid hammering `with_critical_section`
-    // at 100k/sec — poll at most once per `TX_POLL_THROTTLE_US` (250 us) unless
+    // at 100k/sec - poll at most once per `TX_POLL_THROTTLE_US` (250 us) unless
     // woken immediately by an RX frame, TX completion, or UART event.
     if !has_tx_completion && TX_POLL_THROTTLED.load(Ordering::Acquire) {
         // SAFETY: `rail_hal_now_us` is IRQ-safe.
@@ -4023,7 +4023,8 @@ mod preemption_watermark_tests {
             assert!(cache.slots[1].is_some());
         }
 
-        // Non-empty PropValueSet(MacSecurityKey) on Thread must NOT clear either slot prematurely.
+        // L-03: Any PropValueSet(MacSecurityKey) on Thread clears Thread's slot immediately
+        // (zeroizing stale key material) while preserving Zigbee's slot.
         let set_key_cmd = encode_spinel_hdlc(
             Iid::Thread,
             1,
@@ -4034,9 +4035,42 @@ mod preemption_watermark_tests {
         feed_hdlc(&set_key_cmd);
         // SAFETY: Single-threaded test holding `TEST_LOCK`.
         unsafe {
-            let cache = &*SW_AES_CACHE.get();
+            let cache = &mut *SW_AES_CACHE.get();
+            assert!(
+                cache.slots[0].is_none(),
+                "Thread SW_AES_CACHE slot must be cleared on PropValueSet(MacSecurityKey)"
+            );
+            assert!(
+                cache.slots[1].is_some(),
+                "Zigbee SW_AES_CACHE slot must survive Thread PropValueSet(MacSecurityKey)"
+            );
+            // Repopulate Thread slot to verify RcpMacKey and Zigbee isolation below.
+            let _ = cache.get_or_expand(Iid::Thread, &key_t);
             assert!(cache.slots[0].is_some());
-            assert!(cache.slots[1].is_some());
+        }
+
+        // L-03: PropValueSet(RcpMacKey) on Thread clears ONLY Thread's slot.
+        let set_rcp_key_cmd = encode_spinel_hdlc(
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            Some(SpinelProp::RcpMacKey),
+            &[0x00, 0x01, 0x01],
+        );
+        feed_hdlc(&set_rcp_key_cmd);
+        // SAFETY: Single-threaded test holding `TEST_LOCK`.
+        unsafe {
+            let cache = &mut *SW_AES_CACHE.get();
+            assert!(
+                cache.slots[0].is_none(),
+                "Thread SW_AES_CACHE slot must be cleared on PropValueSet(RcpMacKey)"
+            );
+            assert!(
+                cache.slots[1].is_some(),
+                "Zigbee SW_AES_CACHE slot must survive Thread PropValueSet(RcpMacKey)"
+            );
+            let _ = cache.get_or_expand(Iid::Thread, &key_t);
+            assert!(cache.slots[0].is_some());
         }
 
         // Empty PropValueSet(MacSecurityKey, &[]) on Zigbee clears ONLY Zigbee's slot.

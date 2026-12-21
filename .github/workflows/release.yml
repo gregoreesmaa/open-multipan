@@ -12,9 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,15 +24,17 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain (Cortex-M33)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: thumbv8m.main-none-eabihf
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: firmware/efr32mg24-rail-shim
 
@@ -93,7 +93,7 @@ jobs:
             '
 
       - name: Upload EFR32MG24 GBL artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-mg24
           path: firmware/efr32mg24-rail-shim/zbt2_app/dist/open_multipan_zbt2.gbl
@@ -105,7 +105,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Fetch prebuilt onboard Zigbee 3.0 NCP static library
         run: bash scripts/fetch_zigbee_ncp.sh
@@ -141,7 +143,7 @@ jobs:
           exit "${FAILED}"
 
       - name: Cache ESP-IDF ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/esp-idf-ccache
           key: esp32s3-release-ccache-${{ hashFiles('firmware/zbt2-stock-multipan/esp32s3/sdkconfig*', 'firmware/zbt2-stock-multipan/esp32s3/CMakeLists.txt') }}
@@ -193,7 +195,7 @@ jobs:
             '
 
       - name: Upload ESP32-S3 merged binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-esp32s3
           path: |
@@ -202,7 +204,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload ESP32-S3 onboard Zigbee NCP binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-esp32s3-ncp
           path: |
@@ -216,23 +218,38 @@ jobs:
     needs: [build-efr32mg24, build-esp32s3]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: release-stage
           merge-multiple: true
 
       - name: Resolve release version tag
         id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
+          TAG="${INPUT_TAG:-${REF_NAME}}"
+          if ! printf '%s\n' "${TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: Invalid release tag: ${TAG}" >&2
+            exit 1
+          fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
       - name: Assemble release bundle, ESP Web Tools manifest & SHA256SUMS
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           mkdir -p dist-release
           cp release-stage/open_multipan_zbt2.gbl dist-release/
@@ -244,45 +261,53 @@ jobs:
           cp udev/70-open-multipan-zbt2.rules dist-release/
           cp THIRD_PARTY_LICENSES.md dist-release/
 
-          cat > dist-release/esp-web-tools-manifest.json <<EOF
-          {
-            "name": "Open-MultiPAN ZBT-2 Onboard Zigbee 3.0 NCP",
-            "version": "${{ steps.meta.outputs.tag }}",
-            "home_assistant_domain": "openthread",
-            "new_install_prompt_erase": false,
-            "builds": [
-              {
-                "chipFamily": "ESP32-S3",
-                "parts": [
-                  {
-                    "path": "zbt2_multipan_bridge_ncp_merged.bin",
-                    "offset": 0
-                  }
-                ]
-              }
-            ]
-          }
-          EOF
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
 
-          cat > dist-release/esp-web-tools-manifest-passthrough.json <<EOF
-          {
-            "name": "Open-MultiPAN ZBT-2 Dual-CDC Bridge (Passthrough)",
-            "version": "${{ steps.meta.outputs.tag }}",
-            "home_assistant_domain": "openthread",
-            "new_install_prompt_erase": false,
-            "builds": [
-              {
-                "chipFamily": "ESP32-S3",
-                "parts": [
-                  {
-                    "path": "zbt2_multipan_bridge_merged.bin",
-                    "offset": 0
-                  }
-                ]
-              }
-            ]
+          tag = os.environ["TAG"]
+          manifests = {
+              "dist-release/esp-web-tools-manifest.json": {
+                  "name": "Open-MultiPAN ZBT-2 Onboard Zigbee 3.0 NCP",
+                  "version": tag,
+                  "home_assistant_domain": "openthread",
+                  "new_install_prompt_erase": False,
+                  "builds": [
+                      {
+                          "chipFamily": "ESP32-S3",
+                          "parts": [
+                              {
+                                  "path": "zbt2_multipan_bridge_ncp_merged.bin",
+                                  "offset": 0,
+                              }
+                          ],
+                      }
+                  ],
+              },
+              "dist-release/esp-web-tools-manifest-passthrough.json": {
+                  "name": "Open-MultiPAN ZBT-2 Dual-CDC Bridge (Passthrough)",
+                  "version": tag,
+                  "home_assistant_domain": "openthread",
+                  "new_install_prompt_erase": False,
+                  "builds": [
+                      {
+                          "chipFamily": "ESP32-S3",
+                          "parts": [
+                              {
+                                  "path": "zbt2_multipan_bridge_merged.bin",
+                                  "offset": 0,
+                              }
+                          ],
+                      }
+                  ],
+              },
           }
-          EOF
+          for path_str, payload in manifests.items():
+              pathlib.Path(path_str).write_text(
+                  json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+              )
+          PY
 
           (
             cd dist-release
@@ -302,7 +327,7 @@ jobs:
           cat dist-release/SHA256SUMS.txt
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
             dist-release/open_multipan_zbt2.gbl
@@ -314,9 +339,15 @@ jobs:
             dist-release/SHA256SUMS.txt
 
       - name: Generate release notes
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          cat > release-notes.md <<'EOF'
-          ## Open-MultiPAN Release (`${{ steps.meta.outputs.tag }}`)
+          python3 - <<'PY'
+          import os
+          import pathlib
+
+          tag = os.environ["TAG"]
+          notes = f"""## Open-MultiPAN Release (`{tag}`)
 
           > **Unofficial Community Firmware:** Not affiliated with or endorsed by Nabu Casa. Flash official stock firmware back ([docs/REVERT_TO_STOCK.md](https://github.com/gregoreesmaa/open-multipan/blob/main/docs/REVERT_TO_STOCK.md)) before opening any Nabu Casa support tickets. Prebuilt `.gbl` binaries link Silicon Labs Simplicity SDK / RAIL under the Silicon Labs MSLA (licensed solely for execution on Silicon Labs EFR32 hardware); see `THIRD_PARTY_LICENSES.md`.
 
@@ -325,35 +356,37 @@ jobs:
           | Component | Version / Configuration |
           | :--- | :--- |
           | **Target Hardware** | Home Assistant Connect ZBT-2 (`EFR32MG24A420F1536IM40` + `ESP32-S3`, 8 MB flash) |
-          | **Internal MG24 ↔ ESP32-S3 UART** | `460,800 bps` (`FLOW_CTRL_NONE`, matches host USB CDC `460800`) |
+          | **Internal MG24 <-> ESP32-S3 UART** | `460,800 bps` (`FLOW_CTRL_NONE`, matches host USB CDC `460800`) |
           | **Thread Host (CDC 0 / `if00` / `IID 0`)** | Stock Home Assistant OTBR `3.5.0+` (`baudrate: "460800"`, `flow_control: false`) |
-          | **Zigbee Host — Onboard NCP (CDC 1 / `if02`)** | Home Assistant ZHA (`radio_type: znp`) or Zigbee2MQTT (`adapter: zstack`), zero host daemon required |
-          | **Zigbee Host — Dual-CDC Bridge (CDC 1 / `if02` / `IID 1`)** | Stock Zigbee2MQTT `2.14.4+` (`zigbee-herdsman 11.3.0+`, `adapter: zoh` in `configuration.yaml`, `adapter_concurrent: 2`, `adapter_delay: 25`) |
+          | **Zigbee Host - Onboard NCP (CDC 1 / `if02`)** | Home Assistant ZHA (`radio_type: znp`) or Zigbee2MQTT (`adapter: zstack`), zero host daemon required |
+          | **Zigbee Host - Dual-CDC Bridge (CDC 1 / `if02` / `IID 1`)** | Stock Zigbee2MQTT `2.14.4+` (`zigbee-herdsman 11.3.0+`, `adapter: zoh` in `configuration.yaml`, `adapter_concurrent: 2`, `adapter_delay: 25`) |
           | **Channel Policy** | Dynamic home channel (`11..=26`) + bounded opportunistic micro-hopping (`12 ms` listen / `20 ms` ceiling / `150 ms` cooldown) for off-channel OTBR `ot-ctl scan` & Zigbee `touchlink/scan` (steady-state Thread + Zigbee share one channel) |
-          | **Operating Envelope** | `~150–200` airtime-bounded aggregate Thread + Zigbee devices on a clean channel (`76` aggregate devices — 42 Thread + 34 Zigbee — live-verified on ZBT-2 at `0.16%` CCA fail / `99.92%` Thread unicast MAC ACK) |
+          | **Operating Envelope** | `~150-200` airtime-bounded aggregate Thread + Zigbee devices on a clean channel (`76` aggregate devices: 42 Thread + 34 Zigbee live-verified on ZBT-2 at `0.16%` CCA fail / `99.92%` Thread unicast MAC ACK) |
 
           ### Included Assets
-          - `open_multipan_zbt2.gbl` — EFR32MG24 Multi-PAN RCP firmware (Gecko Bootloader at `0x08000000..0x08005FFF` untouched)
-          - `zbt2_multipan_bridge_merged.bin` — ESP32-S3 Dual-CDC Bridge merged factory image (flash at `0x0`)
-          - `zbt2_multipan_bridge.bin` — ESP32-S3 app-only image (offset `0x10000`)
-          - `zbt2_multipan_bridge_ncp_merged.bin` — ESP32-S3 Onboard Zigbee 3.0 NCP merged factory image (8 MB dual-OTA layout, flash at `0x0`; **first-time/factory install only — erases NVS at `0x9000`!**)
-          - `zbt2_multipan_bridge_ncp.bin` — ESP32-S3 Onboard Zigbee 3.0 NCP app-only image (offset `0x30000`, preserves NVS at `0x9000`)
-          - `zbt2_multipan_bridge_ncp_ota_data_initial.bin` — ESP32-S3 Onboard Zigbee 3.0 NCP initial `otadata` image (offset `0x29000`); for NVS-preserving upgrades, flash `0x29000 zbt2_multipan_bridge_ncp_ota_data_initial.bin` + `0x30000 zbt2_multipan_bridge_ncp.bin` so Zigbee coordinator NVS at `0x9000` is untouched
-          - `esp-web-tools-manifest.json` — ESP Web Tools manifest for `zbt2_multipan_bridge_ncp_merged.bin` (recommended Onboard Zigbee 3.0 NCP)
-          - `esp-web-tools-manifest-passthrough.json` — ESP Web Tools manifest for `zbt2_multipan_bridge_merged.bin` (Dual-CDC Spinel passthrough)
-          - `70-open-multipan-zbt2.rules` — Linux / HAOS udev rules (`ID_MM_DEVICE_IGNORE=1` + stable symlinks)
-          - `THIRD_PARTY_LICENSES.md` — Source vs. prebuilt binary licensing & attributions
-          - `SHA256SUMS.txt` — SHA-256 checksums for all release assets
+          - `open_multipan_zbt2.gbl` - EFR32MG24 Multi-PAN RCP firmware (Gecko Bootloader at `0x08000000..0x08005FFF` untouched)
+          - `zbt2_multipan_bridge_merged.bin` - ESP32-S3 Dual-CDC Bridge merged factory image (flash at `0x0`)
+          - `zbt2_multipan_bridge.bin` - ESP32-S3 app-only image (offset `0x10000`)
+          - `zbt2_multipan_bridge_ncp_merged.bin` - ESP32-S3 Onboard Zigbee 3.0 NCP merged factory image (8 MB dual-OTA layout, flash at `0x0`; **first-time/factory install only - erases NVS at `0x9000`!**)
+          - `zbt2_multipan_bridge_ncp.bin` - ESP32-S3 Onboard Zigbee 3.0 NCP app-only image (offset `0x30000`, preserves NVS at `0x9000`)
+          - `zbt2_multipan_bridge_ncp_ota_data_initial.bin` - ESP32-S3 Onboard Zigbee 3.0 NCP initial `otadata` image (offset `0x29000`); for NVS-preserving upgrades, flash `0x29000 zbt2_multipan_bridge_ncp_ota_data_initial.bin` + `0x30000 zbt2_multipan_bridge_ncp.bin` so Zigbee coordinator NVS at `0x9000` is untouched
+          - `esp-web-tools-manifest.json` - ESP Web Tools manifest for `zbt2_multipan_bridge_ncp_merged.bin` (recommended Onboard Zigbee 3.0 NCP)
+          - `esp-web-tools-manifest-passthrough.json` - ESP Web Tools manifest for `zbt2_multipan_bridge_merged.bin` (Dual-CDC Spinel passthrough)
+          - `70-open-multipan-zbt2.rules` - Linux / HAOS udev rules (`ID_MM_DEVICE_IGNORE=1` + stable symlinks)
+          - `THIRD_PARTY_LICENSES.md` - Source vs. prebuilt binary licensing & attributions
+          - `SHA256SUMS.txt` - SHA-256 checksums for all release assets
 
           ### Guides
           - **Install / Flash (5 min):** [docs/QUICKSTART_HOME_ASSISTANT.md](https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md)
           - **Revert to Official Stock Firmware (`< 60 s`):** [docs/REVERT_TO_STOCK.md](https://github.com/gregoreesmaa/open-multipan/blob/main/docs/REVERT_TO_STOCK.md)
-          EOF
-          sed -i "s|\${{ steps.meta.outputs.tag }}|${{ steps.meta.outputs.tag }}|g" release-notes.md
+          """
+          lines = [line[10:] if line.startswith("          ") else line for line in notes.splitlines()]
+          pathlib.Path("release-notes.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: Open-MultiPAN ${{ steps.meta.outputs.tag }}

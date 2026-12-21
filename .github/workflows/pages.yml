@@ -29,16 +29,25 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Stage static web flasher site
         run: |
           set -euo pipefail
           rm -rf _site
-          mkdir -p _site/firmware/latest
+          mkdir -p _site/firmware/latest _site/js/vendor
           cp -a web/. _site/
           rm -rf _site/tests
           touch _site/.nojekyll
+
+      - name: Vendor esptool-js@0.7.1 same-origin (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL https://cdn.jsdelivr.net/npm/esptool-js@0.7.1/bundle.js \
+            -o _site/js/vendor/esptool-js-0.7.1.bundle.js
+          echo "d6a4b0b7c9b747a7370cfa976164a962f56332d5faa7c3b45cdb95a2a8b1d456  _site/js/vendor/esptool-js-0.7.1.bundle.js" | sha256sum -c -
 
       - name: Download latest published GitHub Release assets
         id: release
@@ -73,11 +82,22 @@ jobs:
           import hashlib
           import json
           import os
+          import re
           from pathlib import Path
 
           fw_dir = Path("_site/firmware/latest")
+          fw_dir_resolved = fw_dir.resolve()
           sums_path = fw_dir / "SHA256SUMS.txt"
           tag = os.environ.get("RELEASE_TAG", "").strip() or None
+          sha256_re = re.compile(r"^[0-9a-f]{64}$")
+
+          def validate_filename(name: str) -> Path:
+              if not name or "/" in name or "\\" in name or ".." in name:
+                  raise SystemExit(f"Invalid asset filename in manifest generation: {name!r}")
+              candidate = (fw_dir / name).resolve()
+              if candidate.parent != fw_dir_resolved:
+                  raise SystemExit(f"Asset path escapes firmware directory: {name!r}")
+              return candidate
 
           files = {}
           if sums_path.is_file():
@@ -87,18 +107,27 @@ jobs:
                       continue
                   parts = line.split(None, 1)
                   if len(parts) != 2:
-                      continue
+                      raise SystemExit(f"Malformed SHA256SUMS.txt line: {raw_line!r}")
                   digest, filename = parts[0].lower(), parts[1].lstrip("*").strip()
-                  asset_path = fw_dir / filename
-                  if asset_path.is_file():
-                      files[filename] = {
-                          "path": f"firmware/latest/{filename}",
-                          "sha256": digest,
-                          "size": asset_path.stat().st_size,
-                      }
+                  if not sha256_re.match(digest):
+                      raise SystemExit(f"Invalid SHA-256 digest in SHA256SUMS.txt: {digest!r}")
+                  asset_path = validate_filename(filename)
+                  if not asset_path.is_file():
+                      raise SystemExit(f"Asset listed in SHA256SUMS.txt not found: {filename!r}")
+                  actual = hashlib.sha256(asset_path.read_bytes()).hexdigest()
+                  if actual != digest:
+                      raise SystemExit(
+                          f"SHA-256 mismatch for {filename}: expected {digest}, got {actual}"
+                      )
+                  files[filename] = {
+                      "path": f"firmware/latest/{filename}",
+                      "sha256": actual,
+                      "size": asset_path.stat().st_size,
+                  }
           else:
               for asset_path in sorted(fw_dir.iterdir()):
                   if asset_path.is_file() and asset_path.name != "manifest.json":
+                      validate_filename(asset_path.name)
                       digest = hashlib.sha256(asset_path.read_bytes()).hexdigest()
                       files[asset_path.name] = {
                           "path": f"firmware/latest/{asset_path.name}",
@@ -127,13 +156,13 @@ jobs:
           PY
 
       - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
 
       - name: Upload GitHub Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
         with:
           path: _site
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
