@@ -9,8 +9,19 @@ Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Conn
 | Setup | Status | Notes |
 | :--- | :---: | :--- |
 | **Thread / Matter** | **Supported** | Stock Home Assistant Thread add-on on USB port 1 |
-| **Zigbee** | **Supported** | **ZHA** (recommended; migrate without re-pairing) or **Zigbee2MQTT 2.x** on USB port 2 |
+| **Zigbee** | **Supported** | **ZHA** (recommended) or **Zigbee2MQTT 2.x** on USB port 2 (both migrate without re-pairing) |
 | **Other sticks** (ZBT-1, Sonoff, SLZB-06) | **Unsupported** | Connect ZBT-2 only; other sticks use different chips inside |
+
+## How It Compares
+
+| Option | Hardware | Best part | Trade-off |
+| :--- | :--- | :--- | :--- |
+| **Open-MultiPAN** | 1x Connect ZBT-2 | Uses your ZBT-2; stock HA (no extra add-on); independent Thread & Zigbee restarts | Shared radio & channel; single point of failure; early-stage unofficial firmware & custom Zigbee stack (Web Flasher updates) |
+| **Two separate sticks** | 2 USB sticks | Separate radios & channels; independent failure domains; official HA recommendation | Extra stick (~$25–40); 2 USB ports & cables |
+| **Dual-radio box** (SLZB-MR1–MR3) | 1 Ethernet/USB box | Separate radios & channels; Ethernet/PoE placement; no USB passthrough (great for VMs) | New hardware to buy; separate box web UI & firmware |
+| **Silicon Labs add-on** *(discontinued)* | 1 radio chip (ZBT-1, ZBDongle-E, Yellow) | Works on older single-chip sticks | Retired by HA (community forks only); coupled add-on (restarts drop both networks); shared channel & stability issues |
+
+> **Quick pick:** Already own a ZBT-2, can share one channel, and don't mind early-stage unofficial firmware? Follow the 3 steps below to try **Open-MultiPAN**. Want official set-and-forget support or separate channels? Adding a second ~$30 stick is usually the safer bet (or a **dual-radio box** if you run HA in a VM or want Ethernet/PoE placement).
 
 ## How to Try It (3 Steps)
 
@@ -20,7 +31,7 @@ Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Conn
 
 ## Good to Know
 
-- **Shared 2.4 GHz channel & airtime:** Thread and Zigbee share one radio and channel – moving Thread or Zigbee to match usually takes a few minutes (see the [Channel Alignment Guide](docs/CHANNEL_ALIGNMENT.md); only use a second stick if you strictly require separate channels simultaneously).
+- **Shared radio & 2.4 GHz channel:** Thread and Zigbee share one radio and channel – moving one to match usually takes a few minutes (if an Apple/Google hub locks Thread's channel, move Zigbee instead; see the [Channel Alignment Guide](docs/CHANNEL_ALIGNMENT.md)).
 - **Reversible in under a minute (one caveat):** Usually done in software without opening the stick; if power fails mid-way through the first-time install, you may need to open the case and press the internal recovery button.
 - **Upgrading without re-pairing:** Use the Web Flasher's **Upgrade** or `python3 scripts/zbt2_flash.py upgrade` to update newer releases while automatically keeping your paired Zigbee devices.
 - **Unofficial & experimental:** Not affiliated with Nabu Casa and voids FCC/CE radio certification – revert to official firmware before asking Nabu Casa for support.
