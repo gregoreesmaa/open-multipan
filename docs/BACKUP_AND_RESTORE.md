@@ -5,6 +5,13 @@
 
 Backing up your existing networks takes about 3 minutes in the Home Assistant UI — no terminal needed — and lets you migrate to Open-MultiPAN or return to stock firmware anytime without re-pairing your devices.
 
+> [!WARNING]
+> **4 Quick Gotchas to Avoid**
+> - **Save copies off your Home Assistant device:** Store both your `.tar` backup and your **Emergency kit** on another computer or cloud drive.
+> - **Match channels *before* migrating:** Thread and Zigbee must share one 2.4 GHz channel on a single ZBT-2 — align them first (usually by moving Zigbee to your Thread channel, or moving a Home Assistant-owned Thread network to Zigbee's channel; see Step 1 of the [Quickstart Guide](QUICKSTART_HOME_ASSISTANT.md)).
+> - **Never run ZHA and Zigbee2MQTT at the same time** on one stick — they will fight over the same USB port.
+> - **Unplug your old Zigbee stick after migrating:** Never leave two Zigbee sticks (coordinators) plugged in with the same network keys.
+
 ---
 
 ## Step 1 — Take a Full Home Assistant Backup (2 Minutes)
@@ -129,15 +136,6 @@ docker exec app_core_openthread_border_router ot-ctl thread start
 *(Replace `app_core_openthread_border_router` with `addon_core_openthread_border_router` on older HAOS installs.)*
 
 </details>
-
----
-
-## 4 Quick Gotchas to Avoid
-
-- **Keep copies off your Home Assistant host:** Store both your `.tar` backup and your **Emergency kit** on another computer or cloud drive, not just on your Home Assistant device.
-- **Never run ZHA and Zigbee2MQTT at the same time on one stick:** They will fight over the same USB port and corrupt each other's sessions.
-- **Unplug your old Zigbee stick after migrating:** Never leave the old stick plugged in while the new one is running — two Zigbee sticks (coordinators) broadcasting the same network keys will break the mesh.
-- **Match your Thread and Zigbee channels *before* migrating onto one ZBT-2:** Open-MultiPAN shares one 2.4 GHz radio between both networks, so align them first — usually by moving Zigbee to your Thread channel, or moving a Home Assistant-owned Thread network to Zigbee's channel (see Step 1 of the [Quickstart Guide](QUICKSTART_HOME_ASSISTANT.md)).
 
 ---
 
