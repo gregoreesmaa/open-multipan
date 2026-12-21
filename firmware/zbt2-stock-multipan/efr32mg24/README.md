@@ -44,7 +44,7 @@ The Connect ZBT-2 exposes the EFR32MG24 Gecko Bootloader over the USB-CDC serial
 ```bash
 uvx universal-silabs-flasher \
   --device /dev/serial/by-id/usb-Nabu_Casa_ZBT-2_*-if00 \
-  --probe-method bootloader \
+  --probe-methods bootloader:115200 \
   --bootloader-reset yellow \
   flash \
   --firmware dist/zbt2_openthread_rcp_multipan_*.gbl

@@ -279,7 +279,7 @@ Stop OTBR and Zigbee2MQTT (and disable ZHA), then pick your upgrade method – a
 1. **Phase 1 – Radio firmware upgrade (`.gbl` – MUST be first):**
    ```bash
    python3 scripts/zbt2_enter_bootloader.py --port <IF00_PORT> --mode mg24
-   universal-silabs-flasher --device <IF00_PORT> --probe-method bootloader flash --firmware open_multipan_zbt2.gbl
+   universal-silabs-flasher --device <IF00_PORT> --probe-methods bootloader:115200 flash --firmware open_multipan_zbt2.gbl
    ```
 2. **Phase 2 – USB bridge upgrade (preserves paired devices):**
    ```bash

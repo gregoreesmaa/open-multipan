@@ -28,11 +28,11 @@ Prefer manual commands? Follow Steps 2 and 3 below.
 
 ## Step 2: Restore the Radio Firmware
 
-Download the official Connect ZBT-2 radio firmware from [NabuCasa/silabs-firmware-builder](https://github.com/NabuCasa/silabs-firmware-builder/releases) (`zbt2_openthread_rcp_*.gbl` for Thread or `zbt2_zigbee_ncp_*.gbl` for Zigbee), enter the MG24 Gecko Bootloader on `-if00`, and flash with `--probe-method bootloader`:
+Download the official Connect ZBT-2 radio firmware from [NabuCasa/silabs-firmware-builder](https://github.com/NabuCasa/silabs-firmware-builder/releases) (`zbt2_openthread_rcp_*.gbl` for Thread or `zbt2_zigbee_ncp_*.gbl` for Zigbee), enter the MG24 Gecko Bootloader on `-if00`, and flash with `--probe-methods bootloader:115200`:
 
 ```bash
 python3 scripts/zbt2_enter_bootloader.py --port <PORT-IF00> --mode mg24
-universal-silabs-flasher --device <PORT-IF00> --probe-method bootloader flash \
+universal-silabs-flasher --device <PORT-IF00> --probe-methods bootloader:115200 flash \
   --firmware zbt2_openthread_rcp_official.gbl
 ```
 

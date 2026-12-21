@@ -784,8 +784,8 @@ def build_mg24_flash_cmd(
         *usf_cmd,
         "--device",
         port,
-        "--probe-method",
-        "bootloader",
+        "--probe-methods",
+        "bootloader:115200",
         "flash",
         "--firmware",
         str(gbl_path),
@@ -1940,7 +1940,7 @@ def run_self_test() -> int:
         assert "/dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_AABBCCDDEEFF-if00" in buf.getvalue()
         assert "/dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_AABBCCDDEEFF-if02" in buf.getvalue()
         assert len(ran_cmds) == 2, ran_cmds
-        assert "--probe-method" in ran_cmds[0] and "bootloader" in ran_cmds[0]
+        assert "--probe-methods" in ran_cmds[0] and "bootloader:115200" in ran_cmds[0]
         assert "0x0" in ran_cmds[1] and ran_cmds[1][-1].endswith(ESP32_NCP_MERGED_FILENAME)
 
         # 6c. install --variant passthrough on Stock ZBT-2 -> flashes bridge_merged.bin at 0x0

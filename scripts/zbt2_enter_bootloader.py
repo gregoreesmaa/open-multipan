@@ -174,7 +174,7 @@ def run_command_mode(
                     "EFR32MG24 Gecko Bootloader passthrough active on this port "
                     "(115200 8N1, XMODEM-CRC .gbl upload).\n"
                     "  Flash MG24: universal-silabs-flasher --device <PORT> "
-                    "--probe-method bootloader flash --firmware open_multipan_zbt2.gbl\n"
+                    "--probe-methods bootloader:115200 flash --firmware open_multipan_zbt2.gbl\n"
                     "Reopen at 460800 baud or power-cycle to return to MultiPAN mode."
                 ),
             }
@@ -330,7 +330,7 @@ def run_self_test() -> int:
     assert m_mg24.closed and not m_mg24.cmd_mode_active
     assert res_mg24["status"] == "ok"
     assert (
-        "universal-silabs-flasher --device <PORT> --probe-method bootloader flash --firmware open_multipan_zbt2.gbl"
+        "universal-silabs-flasher --device <PORT> --probe-methods bootloader:115200 flash --firmware open_multipan_zbt2.gbl"
         in res_mg24["next_step"]
     )
 
