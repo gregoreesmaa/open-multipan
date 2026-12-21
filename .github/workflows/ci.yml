@@ -60,14 +60,14 @@ jobs:
           rustup target add thumbv8m.main-none-eabihf
           cargo check --target thumbv8m.main-none-eabihf -p multipan-rcp --no-default-features
 
-      - name: Tier 1 — Run workspace tests (default, all-features, and rail-shim)
+      - name: Tier 1 - Run workspace tests (default, all-features, and rail-shim)
         shell: bash
         run: |
           cargo test --workspace
           cargo test --workspace --all-features
           cargo test --manifest-path firmware/efr32mg24-rail-shim/Cargo.toml
 
-      - name: Tier 2 — Strict C99 ABI & host regression suites (EFR32MG24 RAIL shim + ESP32-S3 Multi-IID mux)
+      - name: Tier 2 - Strict C99 ABI & host regression suites (EFR32MG24 RAIL shim + ESP32-S3 Multi-IID mux)
         if: matrix.os == 'ubuntu-latest'
         run: |
           cc -std=c99 -Wall -Wextra -Werror -Wpedantic -Wstrict-prototypes -Wmissing-prototypes \
@@ -100,11 +100,14 @@ jobs:
             -o /tmp/test_uart_460800_saturation
           /tmp/test_uart_460800_saturation
 
-      - name: Tier 3 — Host tooling, udev, shell syntax & LF hygiene
+      - name: Tier 3 - Host tooling, web flasher, udev, shell syntax & LF hygiene
         if: matrix.os == 'ubuntu-latest'
         run: |
           python3 scripts/zbt2_canary_check.py --self-test
           python3 scripts/analyze_mg24_elf.py --self-test
+          python3 scripts/zbt2_enter_bootloader.py --self-test
+          python3 scripts/zbt2_flash.py --self-test
+          node --test web/tests/protocol.test.mjs
           bash scripts/verify_backups.sh --self-test
           udevadm verify udev/70-open-multipan-zbt2.rules
           for f in docker/*.sh scripts/*.sh firmware/efr32mg24-rail-shim/zbt2_app/build_gbl.sh firmware/zbt2-stock-multipan/efr32mg24/build_mg24_gbl.sh; do

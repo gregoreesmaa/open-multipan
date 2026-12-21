@@ -131,7 +131,18 @@ sudo udevadm trigger
 
 ---
 
-## 8. What to include in a bug report
+## 8. The ZBT-2 status LED is completely off – is my stick alive?
+
+**Yes – a dark LED ring is completely normal on Open-MultiPAN.** The firmware intentionally omits the status LED driver so all radio and bridge resources stay focused on Thread and Zigbee.
+
+Quick 3-step check to confirm your stick is alive:
+1. **Check USB ports:** Confirm both `...-if00` (Thread) and `...-if02` (Zigbee) appear (`ls -l /dev/serial/by-id/*ZBT-2_Open-MultiPAN*`).
+2. **Check Home Assistant:** Open **Settings → System → Hardware → All Hardware** and look for your `Open-MultiPAN` serial entries.
+3. **Run the status check:** From a computer with the stick attached, run `python3 scripts/zbt2_flash.py status`.
+
+---
+
+## 9. What to include in a bug report
 
 Before opening an issue (using [zbt2_runtime_bug.yml](../.github/ISSUE_TEMPLATE/zbt2_runtime_bug.yml)), please include:
 

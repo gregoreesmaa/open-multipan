@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Open-MultiPAN Web Flasher – Connect ZBT-2</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="page-shell">
+    <header class="hero">
+      <div class="hero-top">
+        <div class="brand-badge">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span>Open-MultiPAN</span>
+        </div>
+        <div id="release-pill" class="release-pill release-pill--loading" aria-live="polite">
+          Checking latest firmware...
+        </div>
+      </div>
+      <h1>Connect ZBT-2 Web Flasher</h1>
+      <p class="hero-subtitle">
+        Flash or safely upgrade Open-MultiPAN directly from your browser. Simultaneous Thread (OTBR)
+        and Zigbee (ZHA / Zigbee2MQTT) on one Home Assistant Connect ZBT-2.
+      </p>
+      <ol class="stepper" aria-label="Flashing steps">
+        <li class="stepper-item is-active" data-step-indicator="1">
+          <span class="stepper-num">1</span>
+          <span class="stepper-label">Connect</span>
+        </li>
+        <li class="stepper-item" data-step-indicator="2">
+          <span class="stepper-num">2</span>
+          <span class="stepper-label">Choose Action</span>
+        </li>
+        <li class="stepper-item" data-step-indicator="3">
+          <span class="stepper-num">3</span>
+          <span class="stepper-label">Flash</span>
+        </li>
+        <li class="stepper-item" data-step-indicator="4">
+          <span class="stepper-num">4</span>
+          <span class="stepper-label">HA Config</span>
+        </li>
+      </ol>
+    </header>
+
+    <main class="main-stack">
+      <!-- Browser compatibility fallback (shown when navigator.serial is unavailable) -->
+      <section id="browser-fallback" class="card card--warning" hidden>
+        <div class="card-header">
+          <span class="pill pill--amber">WebSerial Unavailable</span>
+          <h2>Use Chrome, Edge, or the 1-Command CLI</h2>
+        </div>
+        <p class="muted">
+          Your current browser does not support WebSerial (Firefox, Safari, and mobile browsers
+          cannot access USB serial ports). You can open this page in
+          <a href="https://www.google.com/chrome/" target="_blank" rel="noopener noreferrer">Google Chrome</a>
+          or
+          <a href="https://www.microsoft.com/edge" target="_blank" rel="noopener noreferrer">Microsoft Edge</a>
+          on desktop, or flash from a terminal with one command:
+        </p>
+        <div class="code-grid">
+          <div class="code-box">
+            <div class="code-box-head">
+              <span>First-Time Install (CLI)</span>
+              <button type="button" class="btn btn--ghost btn--xs" data-copy-text="python3 scripts/zbt2_flash.py install">Copy</button>
+            </div>
+            <pre><code>python3 scripts/zbt2_flash.py install</code></pre>
+          </div>
+          <div class="code-box">
+            <div class="code-box-head">
+              <span>Safe Upgrade – Keeps Paired Zigbee Devices (CLI)</span>
+              <button type="button" class="btn btn--ghost btn--xs" data-copy-text="python3 scripts/zbt2_flash.py upgrade">Copy</button>
+            </div>
+            <pre><code>python3 scripts/zbt2_flash.py upgrade</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Step 1: Connect & Inspect ZBT-2 -->
+      <section id="step-1" class="card step-card">
+        <div class="card-header">
+          <div class="step-tag">Step 1</div>
+          <h2>Connect &amp; Inspect Your ZBT-2</h2>
+        </div>
+        <p class="muted">
+          Plug your Home Assistant Connect ZBT-2 into this computer. Stop OTBR / ZHA / Zigbee2MQTT
+          if running on the same host, then select the ZBT-2 serial port (<code>303a:831a</code>).
+        </p>
+
+        <div id="webserial-controls" class="action-row">
+          <button id="btn-connect" type="button" class="btn btn--primary btn--lg">
+            Connect ZBT-2 (303a:831a)
+          </button>
+          <button id="btn-reprobe" type="button" class="btn btn--secondary" hidden>
+            Re-inspect Port
+          </button>
+        </div>
+
+        <div id="probe-status" class="status-banner" hidden aria-live="polite"></div>
+
+        <!-- Detected device summary -->
+        <div id="device-card" class="device-panel" hidden>
+          <div class="device-panel-head">
+            <div>
+              <div id="device-kind-badge" class="pill pill--cyan">Detected</div>
+              <h3 id="device-title">Connect ZBT-2</h3>
+            </div>
+            <button id="btn-change-port" type="button" class="btn btn--ghost btn--sm">
+              Switch Port
+            </button>
+          </div>
+          <dl id="device-details" class="kv-grid"></dl>
+        </div>
+
+        <!-- Optional / offline local firmware files -->
+        <details id="local-files-details" class="disclosure">
+          <summary>
+            <span>Local firmware files (offline / custom testing)</span>
+            <span id="local-files-badge" class="pill pill--muted">Optional</span>
+          </summary>
+          <div class="disclosure-body">
+            <p id="local-files-hint" class="muted small">
+              By default, verified release images are downloaded from this site and checked with
+              SHA-256. Select local files below to override or flash offline.
+            </p>
+            <div class="file-grid">
+              <label class="file-field">
+                <span class="file-label">MG24 Radio Firmware (<code>.gbl</code>)</span>
+                <input id="file-mg24-gbl" type="file" accept=".gbl">
+                <span id="file-mg24-gbl-status" class="file-status">Using online release</span>
+              </label>
+              <label class="file-field">
+                <span class="file-label">ESP32-S3 Merged Image – First-Time Install (<code>_merged.bin</code> at <code>0x0</code>)</span>
+                <input id="file-esp-merged" type="file" accept=".bin">
+                <span id="file-esp-merged-status" class="file-status">Using online release</span>
+              </label>
+              <label class="file-field">
+                <span class="file-label">ESP32-S3 OTA Data – Safe Upgrade (<code>ota_data_initial.bin</code> at <code>0x29000</code>)</span>
+                <input id="file-esp-otadata" type="file" accept=".bin">
+                <span id="file-esp-otadata-status" class="file-status">Using online release</span>
+              </label>
+              <label class="file-field">
+                <span class="file-label">ESP32-S3 App Binary – Safe Upgrade (<code>zbt2_multipan_bridge_ncp.bin</code> at <code>0x30000</code>)</span>
+                <input id="file-esp-app" type="file" accept=".bin">
+                <span id="file-esp-app-status" class="file-status">Using online release</span>
+              </label>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- Step 2: Choose Action -->
+      <section id="step-2" class="card step-card is-locked" aria-disabled="true">
+        <div class="card-header">
+          <div class="step-tag">Step 2</div>
+          <h2>Choose Action</h2>
+        </div>
+        <p id="step-2-subtitle" class="muted">
+          Connect and inspect your ZBT-2 in Step 1 to unlock the safest action for your stick.
+        </p>
+
+        <div class="choice-grid">
+          <!-- Card A: First-Time Install -->
+          <article id="card-install" class="choice-card">
+            <div class="choice-head">
+              <span id="badge-install" class="pill pill--cyan">First-Time Setup</span>
+              <h3>Install Open-MultiPAN</h3>
+            </div>
+            <p class="muted small">
+              Flashes the MG24 MultiPAN radio image (<code>.gbl</code>) and the full ESP32-S3 merged
+              image at <code>0x0</code> (bootloader, partition table, NVS, and firmware).
+            </p>
+            <ul class="bullet-list">
+              <li>Recommended for brand-new or Stock ZBT-2 sticks</li>
+              <li>Sets up the dual-OTA 8 MB layout and onboard Zigbee NCP</li>
+            </ul>
+
+            <div id="install-wipe-guard" class="danger-box" hidden>
+              <p class="danger-title">Open-MultiPAN is already installed on this stick</p>
+              <p class="small">
+                A full <code>0x0</code> install erases the <code>0x9000</code> NVS partition and
+                wipes your Zigbee network keys and paired devices. Use <strong>Upgrade Safely</strong>
+                unless you want a clean factory reset.
+              </p>
+              <label class="checkbox-row">
+                <input id="chk-confirm-wipe" type="checkbox">
+                <span>I understand this wipes my paired Zigbee devices on the stick</span>
+              </label>
+            </div>
+
+            <div class="choice-footer">
+              <button id="btn-start-install" type="button" class="btn btn--primary btn--full" disabled>
+                Install Open-MultiPAN
+              </button>
+            </div>
+          </article>
+
+          <!-- Card B: Safe Upgrade -->
+          <article id="card-upgrade" class="choice-card">
+            <div class="choice-head">
+              <span id="badge-upgrade" class="pill pill--emerald">Keeps Zigbee Devices</span>
+              <h3>Upgrade Safely</h3>
+            </div>
+            <p class="muted small">
+              Flashes the MG24 radio image (optional) and writes ONLY <code>0x29000</code> +
+              <code>0x30000</code> on the ESP32-S3. Structurally refuses any write below
+              <code>0x29000</code> so your <code>0x9000</code> NVS Zigbee network stays untouched.
+            </p>
+            <ul class="bullet-list">
+              <li>Preserves paired Zigbee devices, PAN ID, and network key</li>
+              <li>Zero re-pairing required in ZHA or Zigbee2MQTT</li>
+            </ul>
+
+            <label class="checkbox-row">
+              <input id="chk-skip-mg24" type="checkbox">
+              <span>Skip MG24 radio flash (already up to date)</span>
+            </label>
+
+            <div id="upgrade-stock-note" class="info-box" hidden>
+              <p class="small">
+                Stock ZBT-2 detected. First-time conversion requires <strong>Install Open-MultiPAN</strong>
+                to write the 8 MB dual-OTA partition table.
+              </p>
+            </div>
+
+            <div class="choice-footer">
+              <button id="btn-start-upgrade" type="button" class="btn btn--emerald btn--full" disabled>
+                Upgrade Safely
+              </button>
+            </div>
+          </article>
+
+          <!-- Card C: Revert to Stock -->
+          <article id="card-revert" class="choice-card">
+            <div class="choice-head">
+              <span class="pill pill--muted">Recovery / Revert</span>
+              <h3>Revert to Stock</h3>
+            </div>
+            <p class="muted small">
+              Optionally flash a stock Nabu Casa MG24 <code>.gbl</code> first, then reboot the
+              ESP32-S3 into ROM Download Mode (<code>303a:0009</code>) so you can restore official
+              firmware on Nabu Casa's Web Flasher.
+            </p>
+
+            <label class="file-field file-field--compact">
+              <span class="file-label">Optional stock Nabu Casa MG24 <code>.gbl</code></span>
+              <input id="file-revert-gbl" type="file" accept=".gbl">
+              <span id="file-revert-gbl-status" class="file-status">Skipped (enter download mode directly)</span>
+            </label>
+
+            <div class="choice-footer choice-footer--stack">
+              <button id="btn-start-revert" type="button" class="btn btn--secondary btn--full" disabled>
+                Enter Download Mode for Revert
+              </button>
+              <a
+                class="btn btn--ghost btn--full"
+                href="https://connectzbt2.home-assistant.io/"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Open Official Nabu Casa Web Flasher
+              </a>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Step 3: Flash Progress & 1-Click Port Handoff -->
+      <section id="step-3" class="card step-card" hidden>
+        <div class="card-header">
+          <div class="step-tag">Step 3</div>
+          <h2 id="flash-heading">Flashing ZBT-2</h2>
+        </div>
+
+        <div id="flash-status-banner" class="status-banner" aria-live="polite">
+          Preparing firmware images...
+        </div>
+
+        <!-- Phase 0: Verify SHA-256 -->
+        <div class="phase-block" id="phase-verify">
+          <div class="phase-head">
+            <span class="phase-title">Firmware Integrity (WebCrypto SHA-256)</span>
+            <span id="phase-verify-state" class="pill pill--muted">Pending</span>
+          </div>
+          <p id="phase-verify-detail" class="muted small">Waiting to start...</p>
+        </div>
+
+        <!-- Phase 1: MG24 XMODEM-CRC -->
+        <div class="phase-block" id="phase-mg24">
+          <div class="phase-head">
+            <span class="phase-title">Phase 1 – EFR32MG24 Radio (XMODEM-CRC)</span>
+            <span id="phase-mg24-state" class="pill pill--muted">Pending</span>
+          </div>
+          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-mg24-bar">
+            <div class="progress-fill" id="progress-mg24-fill"></div>
+          </div>
+          <div class="progress-meta">
+            <span id="phase-mg24-detail" class="muted small">Waiting...</span>
+            <span id="phase-mg24-pct" class="mono small">0%</span>
+          </div>
+        </div>
+
+        <!-- Mandatory WebSerial PID-change handoff card -->
+        <div id="port-handoff-box" class="handoff-box" hidden>
+          <div class="handoff-text">
+            <span class="pill pill--amber">1-Click Port Handoff Required</span>
+            <h3>Select ZBT-2 Download Port (<code>303a:0009</code>)</h3>
+            <p class="muted small">
+              The ESP32-S3 has rebooted into USB-OTG ROM Download Mode, which changes its USB ID
+              from <code>303a:831a</code> to <code>303a:0009</code>. Click below to grant browser
+              access to the download port and finish Phase 2.
+            </p>
+          </div>
+          <button id="btn-select-download-port" type="button" class="btn btn--primary btn--lg btn--pulse">
+            Select ZBT-2 Download Port (303a:0009)
+          </button>
+        </div>
+
+        <!-- Phase 2: ESP32-S3 -->
+        <div class="phase-block" id="phase-esp32">
+          <div class="phase-head">
+            <span class="phase-title">Phase 2 – ESP32-S3 Bridge &amp; Zigbee NCP</span>
+            <span id="phase-esp32-state" class="pill pill--muted">Pending</span>
+          </div>
+          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-esp32-bar">
+            <div class="progress-fill progress-fill--emerald" id="progress-esp32-fill"></div>
+          </div>
+          <div class="progress-meta">
+            <span id="phase-esp32-detail" class="muted small">Waiting for Phase 1...</span>
+            <span id="phase-esp32-pct" class="mono small">0%</span>
+          </div>
+        </div>
+
+        <div id="flash-error-actions" class="action-row" hidden>
+          <button id="btn-back-to-actions" type="button" class="btn btn--secondary">
+            Back to Action Selection
+          </button>
+        </div>
+
+        <details id="tech-log-details" class="disclosure">
+          <summary>
+            <span>Technical log</span>
+            <span id="log-count" class="pill pill--muted">0 lines</span>
+          </summary>
+          <div class="disclosure-body">
+            <div class="log-toolbar">
+              <button id="btn-copy-log" type="button" class="btn btn--ghost btn--xs">Copy Log</button>
+              <button id="btn-clear-log" type="button" class="btn btn--ghost btn--xs">Clear</button>
+            </div>
+            <pre id="tech-log" class="log-output" aria-live="off"></pre>
+          </div>
+        </details>
+      </section>
+
+      <!-- Step 4: Done & Exact Home Assistant Config -->
+      <section id="step-4" class="card step-card" hidden>
+        <div class="card-header">
+          <div class="step-tag step-tag--done">Step 4</div>
+          <h2 id="done-heading">Done! Your ZBT-2 Is Ready</h2>
+        </div>
+
+        <div id="done-replug-alert" class="warning-box" hidden>
+          <strong>Action needed:</strong> Unplug and replug your ZBT-2 so it exits ROM Download Mode
+          and boots Open-MultiPAN.
+        </div>
+
+        <div id="done-led-note" class="info-box">
+          <strong>Heads up:</strong> The ZBT-2's status LED stays off on Open-MultiPAN – this is normal.
+        </div>
+
+        <!-- Open-MultiPAN exact paths & snippets -->
+        <div id="done-ha-config">
+          <div class="paths-card">
+            <h3>Your Exact Home Assistant Serial Paths</h3>
+            <p class="muted small">
+              Generated directly from your ZBT-2's ESP32-S3 MAC address (<code id="done-mac12" class="mono"></code>):
+            </p>
+            <div class="path-row">
+              <div class="path-meta">
+                <span class="pill pill--cyan">Thread / OTBR (if00)</span>
+                <code id="done-thread-path" class="path-value"></code>
+              </div>
+              <button id="btn-copy-thread-path" type="button" class="btn btn--secondary btn--sm">Copy</button>
+            </div>
+            <div class="path-row">
+              <div class="path-meta">
+                <span class="pill pill--emerald">Zigbee / ZHA / Z2M (if02)</span>
+                <code id="done-zigbee-path" class="path-value"></code>
+              </div>
+              <button id="btn-copy-zigbee-path" type="button" class="btn btn--secondary btn--sm">Copy</button>
+            </div>
+          </div>
+
+          <div class="snippet-grid">
+            <div class="code-box">
+              <div class="code-box-head">
+                <span>OpenThread Border Router (OTBR)</span>
+                <button id="btn-copy-otbr" type="button" class="btn btn--ghost btn--xs">Copy</button>
+              </div>
+              <pre><code id="snippet-otbr"></code></pre>
+            </div>
+
+            <div class="code-box">
+              <div class="code-box-head">
+                <span>Home Assistant ZHA</span>
+                <button id="btn-copy-zha" type="button" class="btn btn--ghost btn--xs">Copy</button>
+              </div>
+              <pre><code id="snippet-zha"></code></pre>
+            </div>
+
+            <div class="code-box">
+              <div class="code-box-head">
+                <span>Zigbee2MQTT (<code>configuration.yaml</code>)</span>
+                <button id="btn-copy-z2m" type="button" class="btn btn--ghost btn--xs">Copy</button>
+              </div>
+              <pre><code id="snippet-z2m"></code></pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- Revert completion card -->
+        <div id="done-revert-panel" class="handoff-box" hidden>
+          <div class="handoff-text">
+            <span class="pill pill--cyan">ESP32-S3 Ready in Download Mode (303a:0009)</span>
+            <h3>Finish Restoring Stock Firmware</h3>
+            <p class="muted small">
+              Your ZBT-2 is now waiting in ESP32-S3 ROM Download Mode. Open the official Nabu Casa
+              Web Flasher below to restore stock firmware. If you change your mind, unplug and
+              replug the ZBT-2 to reboot normally.
+            </p>
+          </div>
+          <a
+            class="btn btn--primary btn--lg"
+            href="https://connectzbt2.home-assistant.io/"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Open Official Nabu Casa Web Flasher
+          </a>
+        </div>
+
+        <div class="action-row">
+          <button id="btn-flash-another" type="button" class="btn btn--secondary">
+            Flash Another ZBT-2
+          </button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>Open-MultiPAN for Home Assistant Connect ZBT-2</span>
+      <span aria-hidden="true">&middot;</span>
+      <span>100% client-side WebSerial + WebCrypto SHA-256</span>
+      <span aria-hidden="true">&middot;</span>
+      <a href="https://github.com/gregoreesmaa/open-multipan" id="repo-link" target="_blank" rel="noopener noreferrer">Source on GitHub</a>
+    </footer>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

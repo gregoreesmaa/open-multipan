@@ -2,7 +2,7 @@
 
 You can return your **Home Assistant Connect ZBT-2** to 100% official Nabu Casa firmware in about a minute – normally no screwdrivers or special hardware needed unless power is lost partway through a first-time install. Your stick stays recoverable over USB, so you can try Open-MultiPAN and switch back whenever you like.
 
-Before starting, make sure you have the flashing tools installed (`pip install universal-silabs-flasher esptool pyserial`) and note your stick's first USB port (`<PORT-IF00>`, e.g. `/dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if00` or `/dev/ttyACM0`).
+Before starting, pause your radio apps below. If you prefer manual CLI tools instead of the Web Flasher, install `pip install universal-silabs-flasher esptool pyserial` and note your stick's first USB port (`<PORT-IF00>`, e.g. `/dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if00` or `/dev/ttyACM0`).
 
 ---
 
@@ -13,6 +13,13 @@ Free up the ZBT-2 USB ports in Home Assistant before flashing:
 - Stop the **OpenThread Border Router (OTBR)** add-on.
 - Stop **Zigbee2MQTT** (if you use it).
 - Disable **ZHA** (if you use it): **Settings → Devices & services → Zigbee Home Automation → ⋮ → Disable**.
+
+## Easiest Way (Replaces Steps 2 & 3)
+
+- **Browser (Chrome / Edge, zero installs):** Open the **[Open-MultiPAN Web Flasher](https://gregoreesmaa.github.io/open-multipan/)** and select **Revert to Stock** mode to restore both chips in order.
+- **1-Command CLI:** Run `python3 scripts/zbt2_flash.py revert` to restore stock firmware automatically.
+
+Prefer manual commands? Follow Steps 2 and 3 below.
 
 ## Step 2: Restore the Radio Firmware
 

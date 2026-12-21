@@ -1,0 +1,139 @@
+name: Deploy Web Flasher to GitHub Pages
+
+on:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build & Deploy GitHub Pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Stage static web flasher site
+        run: |
+          set -euo pipefail
+          rm -rf _site
+          mkdir -p _site/firmware/latest
+          cp -a web/. _site/
+          rm -rf _site/tests
+          touch _site/.nojekyll
+
+      - name: Download latest published GitHub Release assets
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          tag="${EVENT_RELEASE_TAG:-}"
+          if [ -z "${tag}" ]; then
+            tag="$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName --jq .tagName 2>/dev/null || true)"
+          fi
+
+          if [ -n "${tag}" ]; then
+            echo "Downloading release assets for ${tag}..."
+            gh release download "${tag}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --dir _site/firmware/latest \
+              --clobber
+            echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::warning::No published GitHub Release found yet; deploying web flasher with fallback firmware manifest."
+            echo "tag=" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Generate same-origin firmware manifest
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          fw_dir = Path("_site/firmware/latest")
+          sums_path = fw_dir / "SHA256SUMS.txt"
+          tag = os.environ.get("RELEASE_TAG", "").strip() or None
+
+          files = {}
+          if sums_path.is_file():
+              for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
+                  line = raw_line.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  parts = line.split(None, 1)
+                  if len(parts) != 2:
+                      continue
+                  digest, filename = parts[0].lower(), parts[1].lstrip("*").strip()
+                  asset_path = fw_dir / filename
+                  if asset_path.is_file():
+                      files[filename] = {
+                          "path": f"firmware/latest/{filename}",
+                          "sha256": digest,
+                          "size": asset_path.stat().st_size,
+                      }
+          else:
+              for asset_path in sorted(fw_dir.iterdir()):
+                  if asset_path.is_file() and asset_path.name != "manifest.json":
+                      digest = hashlib.sha256(asset_path.read_bytes()).hexdigest()
+                      files[asset_path.name] = {
+                          "path": f"firmware/latest/{asset_path.name}",
+                          "sha256": digest,
+                          "size": asset_path.stat().st_size,
+                      }
+
+          manifest = {
+              "version": tag,
+              "available": bool(tag and files),
+              "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "repository": os.environ.get("GITHUB_REPOSITORY", ""),
+              "files": files,
+              "esp_install_offsets": {
+                  "zbt2_multipan_bridge_ncp_merged.bin": "0x0",
+              },
+              "esp_upgrade_offsets": {
+                  "zbt2_multipan_bridge_ncp_ota_data_initial.bin": "0x29000",
+                  "zbt2_multipan_bridge_ncp.bin": "0x30000",
+              },
+          }
+
+          out_path = fw_dir / "manifest.json"
+          out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
+          print(f"Wrote {out_path} (version={tag}, files={len(files)})")
+          PY
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

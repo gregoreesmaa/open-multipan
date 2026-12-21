@@ -65,25 +65,28 @@ docker exec app_core_openthread_border_router ot-ctl channel
 
 </details>
 
-## Step 3 – Install Firmware on Your ZBT-2 (2 Phases – Order Matters!)
+## Step 3 – Install Firmware on Your ZBT-2
+
+> [!IMPORTANT]
+> Stop the **OpenThread Border Router (OTBR)** and **Zigbee2MQTT** add-ons – and **Disable** **ZHA** (**Settings → Devices & services → Zigbee Home Automation → ⋮ → Disable**) – before installing so nothing holds the USB port open.
+
+Pick the easiest option for your setup:
+
+- **Option 1 (Easiest – Chrome / Edge, zero installs):** Open the **[Open-MultiPAN Web Flasher](https://gregoreesmaa.github.io/open-multipan/)**, connect your ZBT-2, and click **Install Open-MultiPAN**. It flashes both chips in the right order and prints your exact `/dev/serial/by-id/...` paths.
+- **Option 2 (1-Command CLI – Linux / macOS / Windows):** Run:
+  ```bash
+  python3 scripts/zbt2_flash.py install
+  ```
+  This auto-downloads `v0.1.0`, verifies SHA-256 checksums, flashes both chips in order, and prints your exact Home Assistant port paths.
+
+<details>
+<summary>Manual flashing commands (advanced)</summary>
 
 Download two files from the [v0.1.0 Release](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0):
 1. Radio firmware: [`open_multipan_zbt2.gbl`](https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/open_multipan_zbt2.gbl)
 2. USB bridge firmware: [`zbt2_multipan_bridge_ncp_merged.bin`](https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/zbt2_multipan_bridge_ncp_merged.bin)
 
-<details>
-<summary>Optional: Verify download checksums (<code>SHA256SUMS.txt</code>)</summary>
-
-Download [`SHA256SUMS.txt`](https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/SHA256SUMS.txt) and run:
-
-```bash
-sha256sum --ignore-missing -c SHA256SUMS.txt
-```
-
-</details>
-
-> [!IMPORTANT]
-> Stop the **OpenThread Border Router (OTBR)** and **Zigbee2MQTT** add-ons – and **Disable** **ZHA** (**Settings → Devices & services → Zigbee Home Automation → ⋮ → Disable**) – before installing so nothing holds the USB port open.
+Optional: download [`SHA256SUMS.txt`](https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/SHA256SUMS.txt) and verify with `sha256sum --ignore-missing -c SHA256SUMS.txt`.
 
 Install the flashing tools once on your computer:
 
@@ -91,59 +94,50 @@ Install the flashing tools once on your computer:
 pip install universal-silabs-flasher esptool pyserial
 ```
 
-<details>
-<summary>Port names, Python venv / <code>pipx</code> (PEP 668), and <code>esptool</code> v4 notes</summary>
-
-- **Serial port names:**
-  - **Linux:** `/dev/ttyACM0` (or `/dev/serial/by-id/...`)
-  - **macOS:** `/dev/cu.usbmodem*`
-  - **Windows:** `COMx` (check *Device Manager → Ports (COM & LPT)*)
+- **Serial port names:** Linux `/dev/ttyACM0` (or `/dev/serial/by-id/...`), macOS `/dev/cu.usbmodem*`, Windows `COMx` (*Device Manager → Ports (COM & LPT)*).
 - **Debian / Ubuntu / Homebrew (`PEP 668` `externally-managed-environment`):** Run inside a venv (`python3 -m venv ~/.venvs/zbt2 && source ~/.venvs/zbt2/bin/activate && pip install universal-silabs-flasher esptool pyserial`) or install via `pipx`.
 - **`esptool.py` v4.x:** Uses underscores instead of hyphens (`--before default_reset --after watchdog_reset write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m`).
 - **Why `--flash-mode dio`:** Ensures safe ROM/bootloader compatibility across all SPI flash chips during flashing; the firmware switches to QIO at runtime.
 
-</details>
-
-### Phase 1 – Radio Firmware (MUST Be First)
+#### Phase 1 – Radio Firmware (MUST Be First)
 
 ```bash
 universal-silabs-flasher --device <PORT> flash --firmware open_multipan_zbt2.gbl
 ```
 
-### Phase 2 – USB Bridge Firmware (Second)
+#### Phase 2 – USB Bridge Firmware (Second)
 
 1. Put the ZBT-2 into update mode using [scripts/zbt2_enter_bootloader.py](../scripts/zbt2_enter_bootloader.py) *(if already on Open-MultiPAN, always target **`if00`**)*:
    ```bash
    python3 scripts/zbt2_enter_bootloader.py --port <PORT> --mode esp32
    ```
-
-<details>
-<summary>No repo clone? Manual Linux / macOS / Windows update-mode commands</summary>
-
-- **Linux / macOS:**
-  ```bash
-  python3 -c '
-  import serial, time
-  port = "/dev/ttyACM0"  # macOS: /dev/cu.usbmodem*
-  for baud in (150, 300, 1200):
-      s = serial.Serial(port, baudrate=baud); time.sleep(0.15); s.close(); time.sleep(0.15)
-  with serial.Serial(port, baudrate=115200, timeout=1) as s:
-      s.write(b"be"); time.sleep(0.2)
-  '
-  ```
-- **Windows (PowerShell):**
-  ```powershell
-  python -c "import serial, time; port='COM5'; [((s:=serial.Serial(port, b)), time.sleep(0.15), s.close(), time.sleep(0.15)) for b in (150,300,1200)]; s=serial.Serial(port, 115200, timeout=1); s.write(b'be'); time.sleep(0.2); s.close()"
-  ```
-
-</details>
-
+   No repo clone? Trigger download mode directly:
+   - **Linux / macOS:**
+     ```bash
+     python3 -c '
+     import serial, time
+     port = "/dev/ttyACM0"  # macOS: /dev/cu.usbmodem*
+     for baud in (150, 300, 1200):
+         s = serial.Serial(port, baudrate=baud); time.sleep(0.15); s.close(); time.sleep(0.15)
+     with serial.Serial(port, baudrate=115200, timeout=1) as s:
+         s.write(b"be"); time.sleep(0.2)
+     '
+     ```
+   - **Windows (PowerShell):**
+     ```powershell
+     python -c "import serial, time; port='COM5'; [((s:=serial.Serial(port, b)), time.sleep(0.15), s.close(), time.sleep(0.15)) for b in (150,300,1200)]; s=serial.Serial(port, 115200, timeout=1); s.write(b'be'); time.sleep(0.2); s.close()"
+     ```
 2. Wait **2 seconds** (the USB/COM port name may change in download mode – check your port list before running `esptool`), then install the USB bridge firmware (passing `--after watchdog-reset` auto-restarts the ZBT-2 cleanly into MultiPAN mode without unplugging):
    ```bash
    esptool --chip esp32s3 --port <PORT> --before default-reset --after watchdog-reset \
      write-flash --flash-mode dio --flash-size 8MB --flash-freq 80m \
      0x0 zbt2_multipan_bridge_ncp_merged.bin
    ```
+
+</details>
+
+> [!NOTE]
+> The ZBT-2's status LED ring stays off on Open-MultiPAN – this is completely normal.
 
 Plug the ZBT-2 into Home Assistant using a **black USB 2.0 port** and a **1–2 m USB 2.0 extension cable**, and verify two USB ports appear (`...-if00` = Thread, `...-if02` = Zigbee):
 
@@ -259,23 +253,36 @@ docker exec app_core_openthread_border_router ot-ctl counters mac # Expect TxErr
 
 ## Upgrading to a Newer Release Later
 
-> [!CAUTION]
-> **Don't use the `_merged.bin` file (`0x0`) when upgrading** – it overwrites `0x9000` and wipes your paired Zigbee devices. Stop OTBR and Zigbee2MQTT (and disable ZHA), always enter update mode on **`if00`** only, and download the two separate bridge update files from the new release to flash only those:
+Stop OTBR and Zigbee2MQTT (and disable ZHA), then use either safe upgrade option – both flash the MG24 radio first and write **only** `0x29000` + `0x30000` on the ESP32-S3 so `0x9000` NVS (your paired Zigbee devices) is never touched:
 
-- **USB bridge upgrade (preserves paired devices):**
+- **Option 1 (Web Flasher – Chrome / Edge):** Open the **[Open-MultiPAN Web Flasher](https://gregoreesmaa.github.io/open-multipan/)** and choose **Upgrade Safely**.
+- **Option 2 (1-Command CLI):** Run:
   ```bash
-  python3 scripts/zbt2_enter_bootloader.py --port <IF00_PORT> --mode esp32
-  # Wait 2 seconds, then flash only otadata + app:
-  esptool --chip esp32s3 --port <PORT> --before default-reset --after watchdog-reset \
-    write-flash --flash-mode dio --flash-size 8MB --flash-freq 80m \
-    0x29000 zbt2_multipan_bridge_ncp_ota_data_initial.bin \
-    0x30000 zbt2_multipan_bridge_ncp.bin
+  python3 scripts/zbt2_flash.py upgrade
   ```
-- **Radio firmware upgrade (`.gbl`):**
-  ```bash
-  python3 scripts/zbt2_enter_bootloader.py --port <IF00_PORT> --mode mg24
-  universal-silabs-flasher --device <IF00_PORT> --probe-method bootloader flash --firmware open_multipan_zbt2.gbl
-  ```
+
+<details>
+<summary>Manual upgrade commands (advanced)</summary>
+
+> [!CAUTION]
+> **Don't use the `_merged.bin` file (`0x0`) when upgrading** – it overwrites `0x9000` and wipes your paired Zigbee devices. Always enter update mode on **`if00`** only, flash the MG24 radio first, and then flash only the two separate bridge update files (`0x29000` + `0x30000`).
+
+1. **Phase 1 – Radio firmware upgrade (`.gbl` – MUST be first):**
+   ```bash
+   python3 scripts/zbt2_enter_bootloader.py --port <IF00_PORT> --mode mg24
+   universal-silabs-flasher --device <IF00_PORT> --probe-method bootloader flash --firmware open_multipan_zbt2.gbl
+   ```
+2. **Phase 2 – USB bridge upgrade (preserves paired devices):**
+   ```bash
+   python3 scripts/zbt2_enter_bootloader.py --port <IF00_PORT> --mode esp32
+   # Wait 2 seconds, then flash only otadata + app:
+   esptool --chip esp32s3 --port <PORT> --before default-reset --after watchdog-reset \
+     write-flash --flash-mode dio --flash-size 8MB --flash-freq 80m \
+     0x29000 zbt2_multipan_bridge_ncp_ota_data_initial.bin \
+     0x30000 zbt2_multipan_bridge_ncp.bin
+   ```
+
+</details>
 
 ## Need to Go Back?
 

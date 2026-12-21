@@ -14,15 +14,15 @@ Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Conn
 
 ## How to Try It (3 Steps)
 
-1. **Back up & download:** [Back up your Thread and Zigbee networks in Home Assistant](docs/BACKUP_AND_RESTORE.md), then grab the two firmware files from [v0.1.0](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0).
-2. **Install & connect:** Follow the [Quickstart Guide](docs/QUICKSTART_HOME_ASSISTANT.md) to flash your ZBT-2 and point Thread and ZHA (or Zigbee2MQTT) at its two USB ports.
+1. **Back up:** [Back up your Thread and Zigbee networks in Home Assistant](docs/BACKUP_AND_RESTORE.md) (2 minutes).
+2. **Flash & connect:** Flash your ZBT-2 with the **[Web Flasher](https://gregoreesmaa.github.io/open-multipan/)** (Chrome/Edge, zero installs) or `python3 scripts/zbt2_flash.py install`, then follow the [Quickstart Guide](docs/QUICKSTART_HOME_ASSISTANT.md) to point Thread and ZHA (or Zigbee2MQTT) at its two USB ports.
 3. **Verify – or revert anytime:** Run the 2-minute check in the guide, or return to official Nabu Casa firmware anytime with [Revert to Stock](docs/REVERT_TO_STOCK.md).
 
 ## Good to Know
 
 - **Shared 2.4 GHz channel & airtime:** Thread and Zigbee share one radio and channel – moving Thread or Zigbee to match usually takes a few minutes (see the [Channel Alignment Guide](docs/CHANNEL_ALIGNMENT.md); only use a second stick if you strictly require separate channels simultaneously).
 - **Reversible in under a minute (one caveat):** Usually done in software without opening the stick; if power fails mid-way through the first-time install, you may need to open the case and press the internal recovery button.
-- **Upgrading without re-pairing:** Follow the upgrade steps in the [Quickstart Guide](docs/QUICKSTART_HOME_ASSISTANT.md) when updating to newer releases so you keep your paired Zigbee devices.
+- **Upgrading without re-pairing:** Use the Web Flasher's **Safe Upgrade** or `python3 scripts/zbt2_flash.py upgrade` to update newer releases while automatically keeping your paired Zigbee devices.
 - **Unofficial & experimental:** Not affiliated with Nabu Casa and voids FCC/CE radio certification – revert to official firmware before asking Nabu Casa for support.
 
 ## Guides & Docs
