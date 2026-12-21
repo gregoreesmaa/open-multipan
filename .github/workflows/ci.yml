@@ -107,7 +107,7 @@ jobs:
           python3 scripts/analyze_mg24_elf.py --self-test
           python3 scripts/zbt2_enter_bootloader.py --self-test
           python3 scripts/zbt2_flash.py --self-test
-          node --test web/tests/protocol.test.mjs
+          node --test web/tests/*.test.mjs
           bash scripts/verify_backups.sh --self-test
           udevadm verify udev/70-open-multipan-zbt2.rules
           for f in docker/*.sh scripts/*.sh firmware/efr32mg24-rail-shim/zbt2_app/build_gbl.sh firmware/zbt2-stock-multipan/efr32mg24/build_mg24_gbl.sh; do
