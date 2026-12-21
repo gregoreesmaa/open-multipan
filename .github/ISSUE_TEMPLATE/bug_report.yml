@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        > **Note:** Issues in the standalone Zigbee 3.0 stack or ZNP NCP crates (`ieee802154-core`, `zigbee-host`, `zigbee-znp`, `zigbee-ncp`) belong in [gregoreesmaa/zigbee-host](https://github.com/gregoreesmaa/zigbee-host/issues).
+        > **Note:** Issues in the standalone Zigbee 3.0 stack or ZNP NCP crates (`ieee802154-core`, `zigbee-host`, `zigbee-znp`, `zigbee-ncp`) belong in [gregoreesmaa/open-znp](https://github.com/gregoreesmaa/open-znp/issues).
 
   - type: dropdown
     id: crate

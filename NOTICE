@@ -41,9 +41,9 @@ Third-Party Components & Upstream Projects
   - subtle - BSD-3-Clause
   - generic-array - MIT
 
-- Open-MultiPAN Companion Zigbee Stack:
+- Open-MultiPAN Companion Zigbee Stack (Open-ZNP):
   - zigbee-host / ieee802154-core / zigbee-znp / zigbee-ncp
-    (https://github.com/gregoreesmaa/zigbee-host) - MIT OR Apache-2.0
+    (https://github.com/gregoreesmaa/open-znp) - MIT OR Apache-2.0
 
 ================================================================================
 Silicon Labs MSLA Binary Boundary (Prebuilt .gbl Releases Only)

@@ -29,7 +29,7 @@ All original Rust crates (`crates/*`), protocol parsers, radio schedulers, and h
 | `firmware/zbt2-stock-multipan/esp32s3/main/usb_uart_bridge_main.c` | **Upstream-derived C** | **`Apache-2.0` only** | Derived from Espressif USB-UART bridge example & `NabuCasa/zwave-esp-bridge` (`NOTICE OF MODIFICATION` in file header) |
 | `firmware/zbt2-stock-multipan/efr32mg24/zbt2_openthread_rcp_multipan.yaml` | **Upstream-derived manifest** | **`Apache-2.0` only** | Derived from `NabuCasa/silabs-firmware-builder` ZBT-2 manifest |
 | `scripts/*`, `web/*`, `udev/*`, `docker/*`, `docs/*` | Clean-room tooling & docs | `MIT OR Apache-2.0` | Original CLI flasher, Web Flasher UI, hardware invariant gate, license gate, udev rules, documentation |
-| `gregoreesmaa/zigbee-host` (`ieee802154-core`, `zigbee-host`, `zigbee-znp`, `zigbee-ncp`) | External pinned Rust crates | `MIT OR Apache-2.0` | Clean-room sibling repository pinned by exact 40-char commit SHA in `Cargo.toml` |
+| `gregoreesmaa/open-znp` (`ieee802154-core`, `zigbee-host`, `zigbee-znp`, `zigbee-ncp`) | External pinned Rust crates | `MIT OR Apache-2.0` | Clean-room sibling repository pinned by exact 40-char commit SHA in `Cargo.toml` |
 | Silicon Labs Simplicity SDK (`2026.6.1`) & `librail` | Binary-link-only external SDK | **Silicon Labs MSLA** | Not vendored in git; linked only inside `ghcr.io/nabucasa/silabs-firmware-builder` during `.gbl` release builds |
 | Espressif ESP-IDF (`v5.4.1`), `esp_tinyusb` (`1.7.6~2`), TinyUSB, FreeRTOS | Binary-link-only external SDK | `Apache-2.0` / `MIT` | Not vendored in git; linked inside `espressif/idf:v5.4.1` Docker container during ESP32-S3 builds |
 

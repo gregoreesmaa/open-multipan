@@ -63,4 +63,4 @@ If a vulnerability resides in an upstream dependency or silicon vendor component
 - **Silicon Labs (EFR32MG24 silicon, RAIL, Simplicity SDK, Gecko Bootloader):** Silicon Labs PSIRT (<https://www.silabs.com/security>, `security@silabs.com`)
 - **Espressif Systems (ESP32-S3 silicon, ROM bootloader, ESP-IDF, `esp_tinyusb`):** Espressif PSIRT (<https://www.espressif.com/en/support/security-advisories>, `security@espressif.com`)
 - **OpenThread (`otbr-agent`, OpenThread Spinel host):** OpenThread GitHub Security Advisories (<https://github.com/openthread/openthread/security/advisories>)
-- **Zigbee 3.0 Stack (`ieee802154-core`, `zigbee-host`, `zigbee-znp`, `zigbee-ncp`):** `gregoreesmaa/zigbee-host` GitHub Security Advisories (<https://github.com/gregoreesmaa/zigbee-host/security/advisories/new>)
+- **Zigbee 3.0 Stack (`ieee802154-core`, `zigbee-host`, `zigbee-znp`, `zigbee-ncp`):** `gregoreesmaa/open-znp` GitHub Security Advisories (<https://github.com/gregoreesmaa/open-znp/security/advisories/new>)

@@ -15,14 +15,14 @@ if(CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP)
     if(NOT EXISTS "${ZIGBEE_NCP_LIB}")
         message(FATAL_ERROR
             "CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP is enabled, but ZIGBEE_NCP_LIB was not found at: ${ZIGBEE_NCP_LIB}. "
-            "Run scripts/fetch_zigbee_ncp.sh to download the pinned zigbee-host release artifact, "
+            "Run scripts/fetch_zigbee_ncp.sh to download the pinned open-znp release artifact, "
             "or pass -DZIGBEE_NCP_DIR=/path/to/prebuilt (or -DZIGBEE_NCP_LIB=/path/to/libzigbee_ncp.a).")
     endif()
     if(NOT EXISTS "${ZIGBEE_NCP_INCLUDE_DIR}/zigbee_ncp_ffi.h")
         message(FATAL_ERROR
             "CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP is enabled, but zigbee_ncp_ffi.h was not found at: "
             "${ZIGBEE_NCP_INCLUDE_DIR}/zigbee_ncp_ffi.h. "
-            "Run scripts/fetch_zigbee_ncp.sh to download the pinned zigbee-host release artifact.")
+            "Run scripts/fetch_zigbee_ncp.sh to download the pinned open-znp release artifact.")
     endif()
 
     list(APPEND srcs "zigbee_ncp_task.c")

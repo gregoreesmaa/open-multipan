@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Fetch and SHA-256 verify the prebuilt ESP32-S3 Zigbee 3.0 NCP static library
-# and FFI header from the pinned gregoreesmaa/zigbee-host GitHub Release.
+# and FFI header from the pinned gregoreesmaa/open-znp GitHub Release.
 #
 # Exits 0 on success (or --help), 1 on download/verification failure, 2 on usage error.
 
 set -euo pipefail
 
-ZIGBEE_HOST_REPO="https://github.com/gregoreesmaa/zigbee-host"
+ZIGBEE_HOST_REPO="https://github.com/gregoreesmaa/open-znp"
 # Pinned commit: 3f36746a00bc6938be987186d8c8af780344b9fe
 ZIGBEE_HOST_VERSION="v0.2.5"
 ZIGBEE_NCP_ARCHIVE="zigbee-ncp-esp32s3-${ZIGBEE_HOST_VERSION}.tar.gz"

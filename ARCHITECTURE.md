@@ -30,7 +30,7 @@ Open-MultiPAN is a clean-room Rust IEEE 802.15.4 Multi-PAN (Thread + Zigbee) fir
 
 ## 1. Workspace Crates
 
-This repository contains 3 local workspace crates (`esp32s3-bridge`, `multipan-rcp`, `virtual-rf-sim`) and depends on 4 companion crates (`ieee802154-core`, `zigbee-host`, `zigbee-znp`, `zigbee-ncp`) from [`gregoreesmaa/zigbee-host`](https://github.com/gregoreesmaa/zigbee-host) (`v0.2.5`).
+This repository contains 3 local workspace crates (`esp32s3-bridge`, `multipan-rcp`, `virtual-rf-sim`) and depends on 4 companion crates (`ieee802154-core`, `zigbee-host`, `zigbee-znp`, `zigbee-ncp`) from [`gregoreesmaa/open-znp`](https://github.com/gregoreesmaa/open-znp) (`v0.2.5`).
 
 ### 1.1 Local Workspace Crates (`open-multipan`)
 
@@ -40,7 +40,7 @@ This repository contains 3 local workspace crates (`esp32s3-bridge`, `multipan-r
 | `multipan-rcp` | Yes (`default = []`) | Promiscuous Multi-PAN RCP with **dynamic non-hardcoded home channel (`11..=26`)** and **bounded opportunistic micro-hopping** (`12 ms` post-TX listen, `20 ms` hard ceiling, `150 ms` cooldown, CSL/`thread_high` preemption, immediate snap-back). Implements `RadioSpinel::Init()` handshake (`SPINEL_CAP_802_15_4_2450MHZ_OQPSK=24`, `SPINEL_CAP_CONFIG_RADIO=34`, `SPINEL_CAP_RCP_API_VERSION=64`, `SPINEL_CAP_RCP_MIN_HOST_API_VERSION=65`, `SPINEL_CAP_MAC_RAW=513`, `SPINEL_STATUS_UNIMPLEMENTED`), OTBR 3.5.0 Spinel compatibility (3-byte `[status, 0, 0]` `LastStatus` on sync `STREAM_RAW` TX rejections when `stream_raw_ot_metadata == true`; non-fatal `PropValueIs(PhyChan, &[self.channel])` when `sibling_active || ch == 0`), `PROP_STREAM_RAW` metadata, `poll_tx_with_spinel` / `build_tx_done_spinel` TX-done/ACK/FPB notifications, atomic `RadioHal::transmit_with_cca`, O(1) SRAM `SourceMatchTable`, `BCMATCH` pre-EOF Imm-Ack/Enh-Ack synthesis, CSL-aware `TxArbiter` with internal CSMA-CA exponential backoff (`xorshift32`) and configurable `csma_guard_us`, and stack-isolated per-IID soft reset (`SPINEL_RESET_STACK`). |
 | `virtual-rf-sim` | `std` | **Deterministic protocol & scheduling verification harness** (not a substitute for real 2.4 GHz RF/Wi-Fi hardware testing): microsecond-accurate half-duplex RF medium model (`VirtualRfMedium`) with per-receiver spatial-reuse collisions, 35 simulated COTS nodes (20 Zigbee bulbs, 10 Thread nodes, 5 SEDs), stress scenarios (1–12), `otbr_stdio_bridge` (`--zigbee-chaos` and `--zigbee-tcp` for live `otbr-agent` + `zigbee-herdsman` Docker bake-offs), Wireshark PCAP exporter (`LINKTYPE_IEEE802_15_4_WITHFCS = 195`), and `--bench` hot-path micro-benchmarks. |
 
-### 1.2 Companion Crates (`gregoreesmaa/zigbee-host` `v0.2.5`)
+### 1.2 Companion Crates (`gregoreesmaa/open-znp` `v0.2.5`)
 
 | Crate | `no_std` | Role |
 |---|---|---|

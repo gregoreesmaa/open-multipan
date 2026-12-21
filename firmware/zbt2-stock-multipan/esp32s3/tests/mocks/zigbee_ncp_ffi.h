@@ -12,7 +12,7 @@ extern "C" {
 
 /**
  * Hermetic host-test mock header matching the exact C ABI declarations of
- * `zigbee-host/crates/zigbee-ncp/include/zigbee_ncp_ffi.h` (and
+ * `open-znp/crates/zigbee-ncp/include/zigbee_ncp_ffi.h` (and
  * `prebuilt/include/zigbee_ncp_ffi.h`).
  */
 typedef struct ZigbeeNcpHandle ZigbeeNcpHandle;

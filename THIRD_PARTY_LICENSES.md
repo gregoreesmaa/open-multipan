@@ -18,7 +18,7 @@ at your option, **except** the following files derived from Apache-2.0 upstream 
 
 Workspace Rust dependencies are limited to well-vetted `#![no_std]` crates:
 
-- `aes`, `zeroize`, [`zigbee-host`](https://github.com/gregoreesmaa/zigbee-host), and `ieee802154-core`: dual-licensed under **MIT / Apache-2.0**
+- `aes`, `zeroize`, `zigbee-host`, and `ieee802154-core` ([`gregoreesmaa/open-znp`](https://github.com/gregoreesmaa/open-znp)): dual-licensed under **MIT / Apache-2.0**
 - `subtle`: **BSD-3-Clause**
 - `generic-array`: **MIT**
 

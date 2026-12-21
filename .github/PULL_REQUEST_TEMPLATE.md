@@ -13,7 +13,7 @@ Local 3-crate workspace (`open-multipan`) and tooling:
 - [ ] Web Flasher (`web/`) / CLI (`scripts/zbt2_flash.py`)
 - [ ] Docs / CI / Tooling
 
-> **Note:** `ieee802154-core`, `zigbee-host`, `zigbee-znp`, and `zigbee-ncp` are external crates maintained in [`gregoreesmaa/zigbee-host`](https://github.com/gregoreesmaa/zigbee-host) and pinned via `Cargo.toml`. Open Zigbee stack / ZNP NCP PRs there first, then bump the pinned rev here.
+> **Note:** `ieee802154-core`, `zigbee-host`, `zigbee-znp`, and `zigbee-ncp` are external crates maintained in [`gregoreesmaa/open-znp`](https://github.com/gregoreesmaa/open-znp) and pinned via `Cargo.toml`. Open Zigbee stack / ZNP NCP PRs there first, then bump the pinned rev here.
 
 ## Verification Checklist
 
