@@ -94,7 +94,8 @@ universal-silabs-flasher --device <PORT-IF00> --probe-method bootloader flash \
 
    </details>
 
-3. Point OTBR or ZHA back to the normal `/dev/serial/by-id/usb-Nabu_Casa_ZBT-2_*` port and restart it (unplug and replug if moving the stick back to your Home Assistant machine).
+3. Point OTBR, ZHA, or Zigbee2MQTT back to the normal `/dev/serial/by-id/usb-Nabu_Casa_ZBT-2_*` port and restart it (unplug and replug if moving the stick back to your Home Assistant machine).
+   - Need to restore your Thread dataset or Zigbee backup onto stock firmware? Follow the [Backup & Restore Guide](BACKUP_AND_RESTORE.md).
 
 > **Tip:** If you need Nabu Casa support, revert to stock first and confirm the issue still happens on official firmware.
 

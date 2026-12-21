@@ -4,7 +4,7 @@
 
 Run **Thread (for Matter)** and **Zigbee** at the same time on a single **Home Assistant Connect ZBT-2** USB stick. Works with standard Home Assistant **Thread** and **Zigbee Home Automation (ZHA)** or **Zigbee2MQTT** — no extra helper add-ons needed, and reversible in under a minute without opening the stick.
 
-**Tested daily on a real 76-device home network** with **IKEA, Aqara, Philips, and Shelly** devices (lights, buttons, smart plugs, thermostats, relays, and sensors) — both **Thread** (99.9% reliability) and **Zigbee** (fast, rock-solid control) run reliably side by side.
+**Tested daily on a real 76-device home network** with **IKEA, Aqara, Philips, and Shelly** devices (lights, buttons, smart plugs, thermostats, relays, and sensors) — both **Thread** (99.9% delivery, ~110–160 ms response) and **Zigbee** (100% delivery, ~30–60 ms response) run reliably side by side.
 
 After installing, your Connect ZBT-2 appears to Home Assistant as two USB ports — one for Thread and one for Zigbee — sharing its built-in 2.4 GHz radio.
 
@@ -19,7 +19,7 @@ After installing, your Connect ZBT-2 appears to Home Assistant as two USB ports 
 
 ## How to Try It (3 Steps)
 
-1. **Back up & download:** Back up your Thread and Zigbee networks in Home Assistant, then download the two firmware files from the [v0.1.0 Release](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0).
+1. **Back up & download:** [Back up your Thread and Zigbee networks in Home Assistant](docs/BACKUP_AND_RESTORE.md), then download the two firmware files from the [v0.1.0 Release](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0).
 2. **Install & connect:** Follow the [Quickstart Guide](docs/QUICKSTART_HOME_ASSISTANT.md) to install the firmware on your ZBT-2 and point Home Assistant's Thread and ZHA (or Zigbee2MQTT) integrations to its two USB ports.
 3. **Test — or switch back anytime:** Run the 2-minute check in the guide, or return to official Nabu Casa firmware anytime with the [Revert to Stock Guide](docs/REVERT_TO_STOCK.md).
 
@@ -33,6 +33,7 @@ After installing, your Connect ZBT-2 appears to Home Assistant as two USB ports 
 ## Guides & Docs
 
 - **[Quickstart Guide](docs/QUICKSTART_HOME_ASSISTANT.md)** — Step-by-step backup, install, Home Assistant setup, and safe upgrades
+- **[Backup & Restore](docs/BACKUP_AND_RESTORE.md)** — Step-by-step backups, migration, and restore for Thread, ZHA, and Zigbee2MQTT
 - **[Revert to Stock](docs/REVERT_TO_STOCK.md)** — Return your ZBT-2 to official Nabu Casa firmware
 - **[Troubleshooting](docs/TROUBLESHOOTING.md)** — Fixes for installing, USB ports, Home Assistant setup, and Wi-Fi interference
 - **[Changelog](CHANGELOG.md)** — Release notes and version history

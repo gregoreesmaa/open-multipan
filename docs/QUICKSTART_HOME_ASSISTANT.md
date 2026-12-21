@@ -31,9 +31,13 @@ From Home Assistant SSH (with Protection Mode disabled) or the OpenThread Border
 ```bash
 docker exec app_core_openthread_border_router ot-ctl dataset init active
 docker exec app_core_openthread_border_router ot-ctl dataset channel 15
+docker exec app_core_openthread_border_router ot-ctl dataset activetimestamp <NEW_TS>
+docker exec app_core_openthread_border_router ot-ctl dataset pendingtimestamp <NEW_TS>
 docker exec app_core_openthread_border_router ot-ctl dataset delay 60000
 docker exec app_core_openthread_border_router ot-ctl dataset commit pending
 ```
+
+Use a `<NEW_TS>` integer strictly higher than the current `Active Timestamp` shown by `ot-ctl dataset active` (for example, `current + 1` or the current Unix epoch). *(On older Home Assistant OS installs, replace `app_core_openthread_border_router` with `addon_core_openthread_border_router`.)*
 
 Wait ~60–90 seconds, then confirm `docker exec app_core_openthread_border_router ot-ctl channel` reports `15` and `docker exec app_core_openthread_border_router ot-ctl neighbor table` shows your routers back online.
 
@@ -41,15 +45,18 @@ Wait ~60–90 seconds, then confirm `docker exec app_core_openthread_border_rout
 
 ## Step 2 — Back Up Your Networks (2 Minutes)
 
+> [!TIP]
+> See the full **[Backup & Restore Guide](BACKUP_AND_RESTORE.md)** for click-by-click instructions, including creating a Full Home Assistant Backup and an offline Emergency Kit.
+
 - **Thread:** Copy `/config/.storage/thread.datasets` from Home Assistant and note your active Thread channel.
-- **Zigbee (ZHA):** Go to **Settings → Devices & services → Zigbee Home Automation → Configure → Download backup**, and also copy `/config/zigbee.db`.
-- **Zigbee (Zigbee2MQTT):** Copy `coordinator_backup.json` and `database.db` from `/addon_configs/45df7312_zigbee2mqtt/` (Home Assistant OS, Zigbee2MQTT 2.x) or `/config/zigbee2mqtt/` (legacy installs). *(Starting fresh? Skip this.)*
+- **Zigbee (ZHA):** Go to **Settings → Devices & services → Zigbee Home Automation → Configure → Backup and restore → Download backup**, and also copy `/config/zigbee.db`.
+- **Zigbee (Zigbee2MQTT):** Use **Settings → Tools → Request Z2M backup → Download Z2M backup** (1-click archive), or copy `coordinator_backup.json` and `database.db` from `/addon_configs/45df7312_zigbee2mqtt/` (Home Assistant OS, Zigbee2MQTT 2.x) or `/config/zigbee2mqtt/` (legacy installs). *(Starting fresh? Skip this.)*
 
 <details>
 <summary>Optional: Export raw Thread dataset hex (<code>ot-ctl</code>)</summary>
 
 ```bash
-docker exec app_core_openthread_border_router ot-ctl dataset active -x > thread_dataset.hex
+docker exec app_core_openthread_border_router ot-ctl dataset active -x | tr -d '\r' | sed -n '1p' > thread_dataset.hex
 docker exec app_core_openthread_border_router ot-ctl channel
 ```
 
@@ -179,9 +186,9 @@ Run **either** ZHA **or** Zigbee2MQTT — never both at the same time.
    ```
 2. > [!IMPORTANT]
    > Ignore the ZBT-2 auto-discovery popup — it picks `if00` (Thread). Add ZHA manually at **Settings → Devices & services → + Add Integration → Zigbee Home Automation → Enter Manually**, then select `...-if02`, Radio Type **ZNP**, speed **`460800`**, and flow control **`None`**.
-3. **Migrating an existing Zigbee network:**
-   - **Existing ZHA:** Re-enable ZHA, then go to **Settings → Devices & services → Zigbee Home Automation → Configure → Migrate Radio → Upload manual backup** and select `...-if02` (**ZNP**, `460800`, `None`).
-   - **Zero-re-pair from Zigbee2MQTT:** Stop and disable Zigbee2MQTT, then pick **Keep radio network settings** during ZHA setup. To roll back in `< 2 min`, disable ZHA and restart Zigbee2MQTT — your stick's saved network settings stay intact.
+3. **Migrating an existing Zigbee network** (see the [Backup & Restore Guide](BACKUP_AND_RESTORE.md) for full steps):
+   - **Existing ZHA:** Re-enable ZHA, then go to **Settings → Devices & services → Zigbee Home Automation → Configure → Backup and restore → Migrate adapter → Migrate → Migrate manually → Upload a manual backup** and select `...-if02` (**ZNP**, `460800`, `None`).
+   - **Zero-re-pair from Zigbee2MQTT:** Stop and disable Zigbee2MQTT, then pick **Keep adapter network settings** during ZHA setup. To roll back in `< 2 min`, disable ZHA and restart Zigbee2MQTT — your stick's saved network settings stay intact.
 
 ### Path B: Zigbee2MQTT
 
@@ -200,7 +207,7 @@ Keep the **Add-on UI `serial:` box** separate from `configuration.yaml`'s `advan
     channel: 15         # Must match your Thread channel
     transmit_power: 6   # EU/ETSI: 6 dBm; FCC/US: up to 8 dBm
   ```
-- **Migrating from existing Zigbee2MQTT:** Copy your backed-up `coordinator_backup.json` and `database.db` into Zigbee2MQTT's data directory and start the add-on — your devices restore automatically with no re-pairing.
+- **Migrating from existing Zigbee2MQTT:** Copy your backed-up `coordinator_backup.json` and `database.db` into Zigbee2MQTT's data directory and start the add-on — your devices restore automatically with no re-pairing. See the [Backup & Restore Guide](BACKUP_AND_RESTORE.md) for detailed Z2M restore steps.
 
 <details>
 <summary>Advanced / Legacy: Zigbee2MQTT Spinel Passthrough (<code>adapter: zoh</code>)</summary>

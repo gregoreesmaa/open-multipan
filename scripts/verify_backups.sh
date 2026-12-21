@@ -21,7 +21,7 @@ Offline pre-flash backup validator. Checks:
   3. Stock .gbl firmware     (at least one non-empty .gbl + verified SHA-256 manifest)
 
 Manifest filenames recognized (in order):
-  SHA256SUMS, sha256sums.txt, firmware.sha256, *.sha256, *.sha256sum
+  SHA256SUMS.txt, SHA256SUMS, sha256sums.txt, firmware.sha256, *.sha256, *.sha256sum
 
 Exit codes:
   0  All backup checks passed (safe to flash)
@@ -140,7 +140,7 @@ if not isinstance(data, dict) or len(data) == 0:
 find_manifest() {
     local dir="$1"
     local candidate
-    for candidate in "${dir}/SHA256SUMS" "${dir}/sha256sums.txt" "${dir}/firmware.sha256"; do
+    for candidate in "${dir}/SHA256SUMS.txt" "${dir}/SHA256SUMS" "${dir}/sha256sums.txt" "${dir}/firmware.sha256"; do
         if [[ -f "$candidate" ]]; then
             printf '%s\n' "$candidate"
             return 0
@@ -178,7 +178,7 @@ validate_gbl_manifest() {
 
     local manifest
     if ! manifest="$(find_manifest "$dir")"; then
-        fail "No SHA-256 manifest found in ${dir} (expected SHA256SUMS, sha256sums.txt, firmware.sha256, or *.sha256)"
+        fail "No SHA-256 manifest found in ${dir} (expected SHA256SUMS.txt, SHA256SUMS, sha256sums.txt, firmware.sha256, *.sha256, or *.sha256sum)"
         return
     fi
     if [[ ! -s "$manifest" ]]; then
