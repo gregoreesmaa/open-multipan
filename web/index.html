@@ -84,6 +84,7 @@
       <section id="step-2" class="step-section" hidden>
         <h2 class="section-heading">Connect your ZBT-2</h2>
         <p class="lead">Plug your Connect ZBT-2 into this computer, then click Connect.</p>
+        <p class="small muted">If two ZBT-2 ports appear, pick the first / lower-numbered one. On Linux, ensure your user is in the <code>dialout</code> group and <code>ModemManager</code> is not claiming the port.</p>
 
         <div id="webserial-controls" class="footer-actions">
           <button id="btn-connect" type="button" class="btn btn-primary">Connect</button>
@@ -139,7 +140,7 @@
             </span>
           </label>
           <div id="install-wipe-guard" class="inline-warning" hidden>
-            <p class="small">
+            <p id="install-wipe-text" class="small">
               Erases paired Zigbee devices (<code>0x9000</code> NVS).
             </p>
             <label class="check-row">
@@ -157,6 +158,7 @@
             </span>
           </label>
           <div id="upgrade-options" class="inline-option" hidden>
+            <p id="upgrade-download-note" class="small muted" hidden>Upgrade requires an existing Open-MultiPAN Onboard NCP stick; Stock sticks must use Install.</p>
             <label class="check-row">
               <input id="chk-skip-mg24" type="checkbox">
               <span>Skip MG24 radio</span>
@@ -176,6 +178,7 @@
               <input id="file-revert-gbl" type="file" accept=".gbl">
               <span id="file-revert-gbl-status" class="file-status">Skipped</span>
             </label>
+            <p class="small muted">Without a .gbl, this only enters download mode (no changes made) – unplug and replug anytime to exit.</p>
             <p class="small muted">
               Download official stock binaries from
               <a href="https://github.com/NabuCasa/silabs-firmware-builder/releases" target="_blank" rel="noopener noreferrer">silabs-firmware-builder</a> (MG24 <code>.gbl</code>)
@@ -210,7 +213,13 @@
           <p class="small">
             Stick is in download mode (<code>303a:0009</code>). Select it to continue.
           </p>
-          <button id="btn-select-download-port" type="button" class="btn btn-primary">Select download port</button>
+          <p class="small muted">
+            If no port appears yet, wait 2 seconds and try again. Unplug and replug to cancel.
+          </p>
+          <div class="handoff-actions">
+            <button id="btn-select-download-port" type="button" class="btn btn-primary">Select download port</button>
+            <button id="btn-handoff-reset" type="button" class="btn-link">Start over</button>
+          </div>
         </div>
 
         <div id="flash-error-actions" class="footer-actions" hidden>
@@ -311,6 +320,7 @@
         </div>
 
         <div id="done-revert-panel" class="panel" hidden>
+          <p id="done-revert-status" class="small"></p>
           <p class="small">
             Stick is in ESP32-S3 ROM Download Mode (<code>303a:0009</code>). Flash the official stock ESP32-S3 image from
             <a href="https://github.com/NabuCasa/zwave-esp-bridge/releases" target="_blank" rel="noopener noreferrer">NabuCasa/zwave-esp-bridge</a>

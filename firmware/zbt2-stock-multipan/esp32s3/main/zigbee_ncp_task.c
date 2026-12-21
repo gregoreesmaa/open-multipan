@@ -31,6 +31,7 @@
 #include "nvs_flash.h"
 
 #include "spinel_iid_mux.h"
+#define ZIGBEE_NCP_ESP32S3_HW_AES
 #include "zigbee_ncp_ffi.h"
 
 static const char *TAG = "ZIGBEE_NCP";
@@ -139,23 +140,6 @@ static void ncp_record_nvs_write_timing(int64_t start_us, bool succeeded)
  * key only once instead of per-block DMA setup/teardown.
  */
 static void secure_zero(void *ptr, size_t len);
-
-void esp32s3_hw_aes128_ecb_encrypt(const uint8_t key[16],
-                                   const uint8_t input[16],
-                                   uint8_t output[16]);
-void esp32s3_hw_aes128_ecb_encrypt_blocks(const uint8_t key[16],
-                                          const uint8_t *in_blocks,
-                                          uint8_t *out_blocks,
-                                          size_t num_blocks);
-void esp32s3_hw_aes128_ccm_star_crypt(const uint8_t key[16],
-                                      const uint8_t nonce[13],
-                                      const uint8_t *aad,
-                                      size_t aad_len,
-                                      uint8_t *buf,
-                                      size_t buf_len,
-                                      uint8_t mic_len,
-                                      bool encrypt,
-                                      uint8_t *mic_out);
 
 void esp32s3_hw_aes128_ecb_encrypt(const uint8_t key[16],
                                    const uint8_t input[16],

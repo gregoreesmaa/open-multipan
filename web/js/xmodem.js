@@ -11,8 +11,36 @@ export const CRC_REQ = 0x43; // 'C'
 export const PAD_BYTE = 0x1a;
 export const BLOCK_SIZE = 128;
 export const PACKET_SIZE = 133;
+export const GBL_MAGIC = 0x03a617eb;
+export const GBL_MIN_SIZE = 16;
+export const GBL_MAX_SIZE = 1536 * 1024;
 
 const textEncoder = new TextEncoder();
+
+/**
+ * Validate a Silicon Labs Gecko Bootloader (.gbl) firmware image.
+ * Checks bounds (16 B .. 1.5 MB) and GBL header magic 0x03A617EB (little-endian: EB 17 A6 03).
+ *
+ * @param {Uint8Array} bytes
+ */
+export function validateGblImage(bytes) {
+  if (!(bytes instanceof Uint8Array)) {
+    throw new Error('MG24 firmware must be a Uint8Array (.gbl)');
+  }
+  if (bytes.length < GBL_MIN_SIZE || bytes.length > GBL_MAX_SIZE) {
+    throw new Error(
+      `Invalid .gbl size: ${bytes.length} bytes (expected ${GBL_MIN_SIZE}..${GBL_MAX_SIZE})`
+    );
+  }
+  const magic =
+    (bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24)) >>> 0;
+  if (magic !== GBL_MAGIC) {
+    throw new Error(
+      `Invalid .gbl header magic: 0x${magic.toString(16).padStart(8, '0')} (expected 0x03a617eb)`
+    );
+  }
+  return true;
+}
 
 /**
  * Compute CRC-16/XMODEM (poly 0x1021, init 0x0000, no reflection, no final XOR).
@@ -264,6 +292,7 @@ export async function flashGeckoBootloader(io, gblBytes, onProgress = null, opti
   if (!(gblBytes instanceof Uint8Array) || gblBytes.length === 0) {
     throw new Error('gblBytes must be a non-empty Uint8Array');
   }
+  validateGblImage(gblBytes);
 
   const {
     maxRetries = 10,
@@ -352,12 +381,17 @@ export async function flashGeckoBootloader(io, gblBytes, onProgress = null, opti
     throw new Error('Gecko Bootloader did not ACK EOT after XMODEM transfer');
   }
 
-  // 5. Wait for "BL >" menu prompt and send '2' to boot application
-  await waitForPrompt(reader, io, 'BL >', {
+  // 5. Wait for "BL >" menu prompt and verify upload did not abort before booting
+  const postUpload = await waitForPrompt(reader, io, 'BL >', {
     maxAttempts: promptAttempts,
     attemptTimeoutMs: promptTimeoutMs,
     pokeBytes: crlf,
   });
+  if (/aborted|error|invalid/i.test(postUpload)) {
+    throw new Error(
+      `Gecko Bootloader reported upload failure before boot: ${JSON.stringify(postUpload.trim().slice(-120))}`
+    );
+  }
   await io.write(textEncoder.encode('2'));
 
   report('done', totalBlocks, gblBytes.length);

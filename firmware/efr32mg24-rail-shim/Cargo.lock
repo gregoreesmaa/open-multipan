@@ -69,8 +69,8 @@ dependencies = [
 
 [[package]]
 name = "ieee802154-core"
-version = "0.1.1"
-source = "git+https://github.com/gregoreesmaa/zigbee-host.git?rev=84e9ec449530300763dc22b50f6b70313effb365#84e9ec449530300763dc22b50f6b70313effb365"
+version = "0.2.5"
+source = "git+https://github.com/gregoreesmaa/zigbee-host.git?rev=3f36746a00bc6938be987186d8c8af780344b9fe#3f36746a00bc6938be987186d8c8af780344b9fe"
 dependencies = [
  "aes",
  "subtle",

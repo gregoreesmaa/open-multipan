@@ -510,11 +510,57 @@ function makePatternBytes(length, seed) {
   return out;
 }
 
+function makeValidGblBytes(length, seed = 0x11) {
+  const out = makePatternBytes(length, seed);
+  out[0] = 0xeb;
+  out[1] = 0x17;
+  out[2] = 0xa6;
+  out[3] = 0x03;
+  return out;
+}
+
+function makeValidOtaDataBytes() {
+  return new Uint8Array(8192).fill(0xff);
+}
+
+function makeValidAppBytes(length = 65536, seed = 0x44) {
+  const out = makePatternBytes(length, seed);
+  out[0] = 0xe9;
+  out[12] = 0x09;
+  out[13] = 0x00;
+  out[0x20] = 0x32;
+  out[0x21] = 0x54;
+  out[0x22] = 0xcd;
+  out[0x23] = 0xab;
+  return out;
+}
+
+function makeValidMergedBytes(length = 0x30200, seed = 0x22) {
+  const out = makePatternBytes(length, seed);
+  // Bootloader at 0x0 (ESP32-S3, NOT app desc magic at 0x20)
+  out[0] = 0xe9;
+  out[12] = 0x09;
+  out[13] = 0x00;
+  out[0x20] = 0x00;
+  // Partition table magic at 0x8000
+  out[0x8000] = 0xaa;
+  out[0x8001] = 0x50;
+  // App header at 0x30000
+  out[0x30000] = 0xe9;
+  out[0x30000 + 12] = 0x09;
+  out[0x30000 + 13] = 0x00;
+  out[0x30000 + 0x20] = 0x32;
+  out[0x30000 + 0x21] = 0x54;
+  out[0x30000 + 0x22] = 0xcd;
+  out[0x30000 + 0x23] = 0xab;
+  return out;
+}
+
 async function createMockFirmwareFixture({ corruptAsset = null, manifestStatus = 200 } = {}) {
-  const gblBytes = makePatternBytes(4 * realXmodem.BLOCK_SIZE + 29, 0x11); // 5 XMODEM blocks
-  const mergedBytes = makePatternBytes(4096, 0x22);
-  const otaDataBytes = makePatternBytes(8192, 0x33);
-  const appBytes = makePatternBytes(65536, 0x44);
+  const gblBytes = makeValidGblBytes(4 * realXmodem.BLOCK_SIZE + 29, 0x11); // 5 XMODEM blocks
+  const mergedBytes = makeValidMergedBytes(0x30200, 0x22);
+  const otaDataBytes = makeValidOtaDataBytes();
+  const appBytes = makeValidAppBytes(65536, 0x44);
 
   const [gblSha, mergedSha, otaSha, appSha] = await Promise.all([
     realProtocol.sha256Hex(gblBytes),
@@ -630,6 +676,7 @@ function createMockEsptool({
     constructor(opts) {
       this.opts = opts;
       this.chip = {
+        CHIP_NAME: 'ESP32-S3',
         async readMac() {
           return mac;
         },
@@ -645,7 +692,9 @@ function createMockEsptool({
       }
     }
 
-    async main() {}
+    async main() {
+      return 'ESP32-S3';
+    }
 
     async writeFlash(opts) {
       recorded.writeFlashCalls.push({
@@ -699,6 +748,9 @@ function createHarness({
   const doc = createDocumentFromHtml(INDEX_HTML);
   const requestPortFilters = [];
 
+  const serialListeners = new Map();
+  const winListeners = new Map();
+
   const nav = hasWebSerial
     ? {
         serial: {
@@ -713,6 +765,15 @@ function createHarness({
             }
             return next;
           },
+          addEventListener(type, fn) {
+            if (!serialListeners.has(type)) serialListeners.set(type, []);
+            serialListeners.get(type).push(fn);
+          },
+          dispatchEvent(evt) {
+            for (const fn of serialListeners.get(evt.type) || []) {
+              fn(evt);
+            }
+          },
         },
         clipboard: {
           async writeText() {},
@@ -722,6 +783,15 @@ function createHarness({
 
   const win = {
     scrollTo() {},
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    dispatchEvent(evt) {
+      for (const fn of winListeners.get(evt.type) || []) {
+        fn(evt);
+      }
+    },
   };
 
   // Real zbt2_protocol.js with zero-delay timing options so full E2E runs fast
@@ -772,6 +842,8 @@ function createHarness({
 
   return {
     doc,
+    nav,
+    win,
     app,
     requestPortFilters,
     espRecorded: espToolBundle.recorded,
@@ -1145,7 +1217,7 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     // Case A: With local stock .gbl -> flashes MG24 XMODEM-CRC -> sends 'be' -> revert done
     {
       const runtimePort = new SimulatedZbt2Port({ kind: 'open-multipan' });
-      const stockGbl = makePatternBytes(2 * realXmodem.BLOCK_SIZE + 5, 0x77);
+      const stockGbl = makeValidGblBytes(2 * realXmodem.BLOCK_SIZE + 5, 0x77);
       const { doc, app } = createHarness({
         requestPortQueue: [runtimePort],
         fetchImpl: fixture.fetchImpl,
@@ -1166,6 +1238,7 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
       assert.equal(runtimePort.beSent, true);
       assert.equal(doc.getElementById('step-5').hidden, false);
       assert.equal(doc.getElementById('done-revert-panel').hidden, false);
+      assert.match(doc.getElementById('done-revert-status').textContent, /Stock MG24 firmware was flashed/i);
       assert.equal(doc.getElementById('done-ha-config').hidden, true);
       assert.equal(doc.getElementById('done-replug-alert').hidden, true);
       assert.match(doc.getElementById('done-revert-panel').innerHTML, /NabuCasa\/zwave-esp-bridge\/releases/);
@@ -1191,6 +1264,7 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
       assert.equal(runtimePort.beSent, true);
       assert.equal(doc.getElementById('step-5').hidden, false);
       assert.equal(doc.getElementById('done-revert-panel').hidden, false);
+      assert.match(doc.getElementById('done-revert-status').textContent, /No firmware was changed/i);
       assert.equal(doc.getElementById('done-ha-config').hidden, true);
     }
   });
@@ -1692,6 +1766,17 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
       assert.equal(doc.getElementById('chk-skip-mg24').disabled, true);
       assert.equal(doc.getElementById('radio-revert').disabled, true);
       assert.equal(doc.getElementById('radio-factory').checked, true);
+      // NVS wipe guard MUST protect 303a:0009 Install until confirmed
+      assert.equal(doc.getElementById('install-wipe-guard').hidden, false);
+      assert.match(doc.getElementById('install-wipe-text').textContent, /0x9000 NVS/i);
+      assert.equal(doc.getElementById('btn-start').disabled, true);
+      const blocked = await app.startFlashWorkflow('factory');
+      assert.equal(blocked, false);
+
+      const chkWipe = doc.getElementById('chk-confirm-wipe');
+      chkWipe.checked = true;
+      await chkWipe.dispatchEvent('change');
+      assert.equal(doc.getElementById('btn-start').disabled, false);
 
       await clickEl(doc.getElementById('btn-start'));
       assert.equal(app.state.step, 5);
@@ -1714,6 +1799,7 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
       await advancePrepareToConnect(doc);
       await clickEl(doc.getElementById('btn-connect'));
       await selectRadio(doc.getElementById('radio-upgrade'));
+      assert.equal(doc.getElementById('upgrade-download-note').hidden, false);
       await clickEl(doc.getElementById('btn-start'));
 
       assert.equal(app.state.step, 5);
@@ -1806,5 +1892,138 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     const blocked = await app.startFlashWorkflow('upgrade');
     assert.equal(blocked, false);
     assert.equal(app.state.step, 3);
+  });
+
+  it('T24: beforeunload prevents accidental tab close during STEP.FLASH (busy or pendingEspJob) and allows unload when idle', async () => {
+    const fixture = await createMockFirmwareFixture();
+    const runtimePort = new SimulatedZbt2Port({ kind: 'stock' });
+    const { doc, win, app } = createHarness({
+      requestPortQueue: [runtimePort],
+      fetchImpl: fixture.fetchImpl,
+    });
+
+    await app.init();
+    await advancePrepareToConnect(doc);
+
+    // Idle on Step 2 -> beforeunload must NOT call preventDefault
+    let prevented = false;
+    win.dispatchEvent({
+      type: 'beforeunload',
+      preventDefault() {
+        prevented = true;
+      },
+      returnValue: undefined,
+    });
+    assert.equal(prevented, false);
+
+    // Enter Step 4 handoff (pendingEspJob active) -> beforeunload MUST preventDefault
+    await clickEl(doc.getElementById('btn-connect'));
+    await clickEl(doc.getElementById('btn-start'));
+    assert.equal(app.state.step, 4);
+    assert.ok(app.state.pendingEspJob);
+
+    const evt = {
+      type: 'beforeunload',
+      preventDefault() {
+        prevented = true;
+      },
+      returnValue: undefined,
+    };
+    win.dispatchEvent(evt);
+    assert.equal(prevented, true);
+    assert.equal(evt.returnValue, '');
+  });
+
+  it('T25: resetWizard() clears stale localFiles, input values, and resets status labels to Auto/Skipped', async () => {
+    const fixture = await createMockFirmwareFixture({ manifestStatus: 404 });
+    const { doc, app } = createHarness({
+      fetchImpl: fixture.fetchImpl,
+    });
+
+    await app.init();
+    await advancePrepareToConnect(doc);
+    await attachLocalFile(doc.getElementById('file-mg24-gbl'), 'custom.gbl', fixture.gblBytes);
+    await attachLocalFile(doc.getElementById('file-esp-merged'), 'merged.bin', fixture.mergedBytes);
+    await attachLocalFile(doc.getElementById('file-revert-gbl'), 'stock.gbl', fixture.gblBytes);
+
+    assert.ok(app.state.localFiles.mg24Gbl);
+    assert.ok(app.state.localFiles.espMerged);
+    assert.ok(app.state.localFiles.revertGbl);
+
+    await app.resetWizard();
+
+    assert.equal(app.state.localFiles.mg24Gbl, null);
+    assert.equal(app.state.localFiles.espMerged, null);
+    assert.equal(app.state.localFiles.espOtaData, null);
+    assert.equal(app.state.localFiles.espApp, null);
+    assert.equal(app.state.localFiles.revertGbl, null);
+    assert.equal(doc.getElementById('file-mg24-gbl-status').textContent, 'Auto');
+    assert.equal(doc.getElementById('file-esp-merged-status').textContent, 'Auto');
+    assert.equal(doc.getElementById('file-revert-gbl-status').textContent, 'Skipped');
+  });
+
+  it('T26: Custom file inputs eagerly reject invalid headers and clear state.localFiles', async () => {
+    const fixture = await createMockFirmwareFixture({ manifestStatus: 404 });
+    const { doc, app } = createHarness({
+      fetchImpl: fixture.fetchImpl,
+    });
+
+    await app.init();
+    await advancePrepareToConnect(doc);
+
+    // Invalid .gbl (app binary in .gbl slot)
+    await attachLocalFile(doc.getElementById('file-mg24-gbl'), 'wrong.bin', fixture.appBytes);
+    assert.equal(app.state.localFiles.mg24Gbl, null);
+    assert.match(doc.getElementById('file-mg24-gbl-status').textContent, /Invalid:/);
+    assert.equal(doc.getElementById('file-mg24-gbl-status').classList.contains('is-error'), true);
+
+    // App binary in merged (0x0) slot
+    await attachLocalFile(
+      doc.getElementById('file-esp-merged'),
+      'app_only.bin',
+      makeValidAppBytes(0x30200)
+    );
+    assert.equal(app.state.localFiles.espMerged, null);
+    assert.match(doc.getElementById('file-esp-merged-status').textContent, /Invalid:.*App-only/i);
+
+    // Non-0xFF bytes in ota_data (0x29000) slot
+    await attachLocalFile(
+      doc.getElementById('file-esp-otadata'),
+      'bad_ota.bin',
+      makePatternBytes(8192, 0x11)
+    );
+    assert.equal(app.state.localFiles.espOtaData, null);
+    assert.match(doc.getElementById('file-esp-otadata-status').textContent, /Invalid:/);
+
+    // Merged image in app (0x30000) slot
+    await attachLocalFile(
+      doc.getElementById('file-esp-app'),
+      'merged_wrong.bin',
+      fixture.mergedBytes
+    );
+    assert.equal(app.state.localFiles.espApp, null);
+    assert.match(doc.getElementById('file-esp-app-status').textContent, /Invalid:/);
+  });
+
+  it('T27: navigator.serial disconnect on Step 3 resets to Step 2 with warning', async () => {
+    const fixture = await createMockFirmwareFixture();
+    const runtimePort = new SimulatedZbt2Port({ kind: 'open-multipan' });
+    const { doc, nav, app } = createHarness({
+      requestPortQueue: [runtimePort],
+      fetchImpl: fixture.fetchImpl,
+    });
+
+    await app.init();
+    await advancePrepareToConnect(doc);
+    await clickEl(doc.getElementById('btn-connect'));
+    assert.equal(app.state.step, 3);
+
+    nav.serial.dispatchEvent({ type: 'disconnect', target: runtimePort });
+
+    assert.equal(app.state.step, 2);
+    assert.equal(app.state.port, null);
+    assert.equal(doc.getElementById('probe-status').hidden, false);
+    assert.match(doc.getElementById('probe-status').textContent, /ZBT-2 disconnected/i);
+    assert.match(doc.getElementById('probe-status').className, /is-warning/);
   });
 });

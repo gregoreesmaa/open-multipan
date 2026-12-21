@@ -473,6 +473,10 @@ summary:focus-visible {
   word-break: break-all;
 }
 
+.file-status.is-error {
+  color: var(--error-ink);
+}
+
 /* Step 4: Progress & handoff */
 .progress-wrap {
   margin-bottom: 16px;
@@ -516,6 +520,13 @@ summary:focus-visible {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
+}
+
+.handoff-actions {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-top: 10px;
 }
 
 .log-head {

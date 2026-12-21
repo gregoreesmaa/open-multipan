@@ -5,8 +5,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
-- Added a plain-English [Troubleshooting & FAQ](docs/TROUBLESHOOTING.md) guide covering USB ports, Pi 5 interference, channel setup, flashing fixes, and bug reports.
-- Added [scripts/zbt2_enter_bootloader.py](scripts/zbt2_enter_bootloader.py), a cross-platform helper for entering update/recovery modes and reading live ZBT-2 health counters.
+---
+
+## [0.1.1] - 2026-12-21
+
+### Highlights
+- **Browser Web Flasher & 1-command CLI:** Added the GitHub Pages Web Flasher (`web/`) with a guided 5-step install/upgrade/revert flow and [scripts/zbt2_flash.py](scripts/zbt2_flash.py) for one-command flashing over USB, complete with upgrade safety interlocks and baud-knock recovery.
+- **Onboard Zigbee 3.0 NCP upgraded to `zigbee-host v0.2.5` (`3f36746`):** Hardens NV snapshot fail-closed behavior, key rotation persistence, `0xFE` wire isolation, and Trust Center policy, and enables compile-time `ZIGBEE_NCP_ESP32S3_HW_AES` signature checking in `zigbee_ncp_task.c`.
+- **Firmware stability fixes:** Fixed a RAIL RX poll race in `efr32mg24-rail-shim`, fixed ESP32-S3 watchdog reset handling under sustained bursts, and hardened baud-knock and USB control FSM edge cases.
+- **Security & CI supply-chain hardening:** Digest-pinned GitHub Actions and Docker base images, hardened Web Flasher and CLI artifact verification, and updated dependencies.
+- **Guides & helpers:** Added plain-English [Troubleshooting & FAQ](docs/TROUBLESHOOTING.md), [Home Assistant Backup & Restore](docs/BACKUP_AND_RESTORE.md), and [Channel Alignment](docs/CHANNEL_ALIGNMENT.md) guides, plus [scripts/zbt2_enter_bootloader.py](scripts/zbt2_enter_bootloader.py) for bootloader entry and live health counters.
 
 ---
 
@@ -32,5 +40,6 @@ First production-validated release of **Open-MultiPAN** for the **Nabu Casa Conn
 
 </details>
 
-[Unreleased]: https://github.com/gregoreesmaa/open-multipan/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/gregoreesmaa/open-multipan/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/gregoreesmaa/open-multipan/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0

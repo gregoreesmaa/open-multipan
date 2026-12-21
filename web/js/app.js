@@ -68,6 +68,8 @@ export function createFlasherApp(deps = {}) {
     probe: null,
     isBusy: false,
     pendingEspJob: null,
+    mg24Interrupted: false,
+    lastFlashErrorWasDisconnect: false,
     logLines: [],
     localFiles: {
       mg24Gbl: null, // { name, bytes }
@@ -121,9 +123,11 @@ export function createFlasherApp(deps = {}) {
       radioUpgrade: byId('radio-upgrade'),
       radioRevert: byId('radio-revert'),
       installWipeGuard: byId('install-wipe-guard'),
+      installWipeText: byId('install-wipe-text'),
       chkConfirmWipe: byId('chk-confirm-wipe'),
       upgradeStockNote: byId('upgrade-stock-note'),
       upgradeOptions: byId('upgrade-options'),
+      upgradeDownloadNote: byId('upgrade-download-note'),
       chkSkipMg24: byId('chk-skip-mg24'),
       revertOptions: byId('revert-options'),
       offlineMissingNote: byId('offline-missing-note'),
@@ -138,6 +142,7 @@ export function createFlasherApp(deps = {}) {
       flashStatus: byId('flash-status'),
       portHandoffBox: byId('port-handoff-box'),
       btnSelectDownloadPort: byId('btn-select-download-port'),
+      btnHandoffReset: byId('btn-handoff-reset'),
       flashErrorActions: byId('flash-error-actions'),
       btnBackToActions: byId('btn-back-to-actions'),
       techLogDetails: byId('tech-log-details'),
@@ -151,6 +156,7 @@ export function createFlasherApp(deps = {}) {
       doneRollback: byId('done-rollback'),
       btnRollbackReconnect: byId('btn-rollback-reconnect'),
       doneRevertPanel: byId('done-revert-panel'),
+      doneRevertStatus: byId('done-revert-status'),
       doneThreadPath: byId('done-thread-path'),
       doneZigbeePath: byId('done-zigbee-path'),
       snippetOtbr: byId('snippet-otbr'),
@@ -427,24 +433,36 @@ export function createFlasherApp(deps = {}) {
       if (isDownloadMode) {
         el.chkSkipMg24.checked = true;
         el.chkSkipMg24.disabled = true;
+      } else if (state.mg24Interrupted) {
+        el.chkSkipMg24.checked = false;
+        el.chkSkipMg24.disabled = true;
       } else {
         el.chkSkipMg24.disabled = false;
       }
     }
 
     const selected = getSelectedAction();
+    const needsWipeConfirm = !isStock;
 
     if (el.installWipeGuard) {
-      el.installWipeGuard.hidden = !(isMultiPan && selected === 'factory');
+      el.installWipeGuard.hidden = !(needsWipeConfirm && selected === 'factory');
+    }
+    if (el.installWipeText) {
+      el.installWipeText.textContent = isDownloadMode
+        ? 'If this stick already ran Open-MultiPAN, Install erases paired Zigbee devices (0x9000 NVS). Choose Upgrade to keep them.'
+        : 'Erases paired Zigbee devices (0x9000 NVS).';
     }
     if (el.upgradeOptions) {
       el.upgradeOptions.hidden = selected !== 'upgrade';
+    }
+    if (el.upgradeDownloadNote) {
+      el.upgradeDownloadNote.hidden = !(isDownloadMode && selected === 'upgrade');
     }
     if (el.revertOptions) {
       el.revertOptions.hidden = selected !== 'revert' || isDownloadMode;
     }
 
-    const wipeBlocked = selected === 'factory' && isMultiPan && !el.chkConfirmWipe?.checked;
+    const wipeBlocked = selected === 'factory' && needsWipeConfirm && !el.chkConfirmWipe?.checked;
     const stockUpgradeBlocked = selected === 'upgrade' && upgradeBlocked;
     const revertBlocked = selected === 'revert' && isDownloadMode;
     const needMg24 =
@@ -505,12 +523,12 @@ export function createFlasherApp(deps = {}) {
       state.probe = null;
       if (err && err.code === 'WRONG_PORT') {
         setProbeStatus(
-          'Wrong port (if02). Click Connect and pick the other ZBT-2 port (if00).',
+          'Wrong port (if02, Zigbee). Click Connect and pick the first / lower-numbered ZBT-2 port (if00, Thread/Control).',
           'warning'
         );
       } else {
         setProbeStatus(
-          `Probe failed: ${err?.message || err}. Stop OTBR, ZHA, or Z2M if using this port.`,
+          `Probe failed: ${err?.message || err}. Stop OTBR, ZHA, or Z2M if using this port (on Linux, also check dialout permissions and ModemManager).`,
           'error'
         );
       }
@@ -560,7 +578,8 @@ export function createFlasherApp(deps = {}) {
       return null;
     }
 
-    if (port?.getInfo?.()?.usbProductId === 0x0009) {
+    const portInfo = port?.getInfo?.();
+    if (portInfo?.usbVendorId === 0x303a && portInfo?.usbProductId === 0x0009) {
       state.port = port;
       state.probe = {
         isDownloadMode: true,
@@ -637,8 +656,9 @@ export function createFlasherApp(deps = {}) {
     appendLog('Entering MG24 Gecko Bootloader (150 -> 300 -> 1200 + bz)...');
 
     const port = await protocol.enterMg24Bootloader(state.port);
-    const io = xmodem.createWebSerialIo(port);
+    let io = null;
     try {
+      io = xmodem.createWebSerialIo(port);
       const result = await xmodem.flashGeckoBootloader(io, gblBytes, (p) => {
         const scaled = (Math.max(0, Math.min(100, p.percent)) / 100) * progressScale;
         setProgress(scaled);
@@ -652,9 +672,18 @@ export function createFlasherApp(deps = {}) {
           setFlashStatus('Booting MG24...');
         }
       });
+      state.mg24Interrupted = false;
       appendLog(`MG24 flash complete: ${result.blocksSent} blocks (${formatBytes(result.bytesSent)}).`);
+    } catch (err) {
+      state.mg24Interrupted = true;
+      if (el.chkSkipMg24) {
+        el.chkSkipMg24.checked = false;
+      }
+      throw new Error(
+        `MG24 radio flash interrupted (${err?.message || err}). Do not skip MG24 on retry; unplug and replug your ZBT-2 if it does not respond.`
+      );
     } finally {
-      await io.release();
+      await io?.release?.();
       try {
         await port.close();
       } catch {
@@ -745,8 +774,8 @@ export function createFlasherApp(deps = {}) {
     if (!state.port || state.isBusy) {
       return false;
     }
-    // Safety interlock: refuse factory wipe on Open-MultiPAN unless explicitly confirmed
-    if (mode === 'factory' && state.probe?.isOpenMultiPan && !el.chkConfirmWipe?.checked) {
+    // Safety interlock: refuse factory wipe on non-Stock sticks unless explicitly confirmed
+    if (mode === 'factory' && !state.probe?.isStock && !el.chkConfirmWipe?.checked) {
       return false;
     }
     // Safety interlock: refuse safe upgrade unless Open-MultiPAN NCP (or direct 303a:0009 recovery)
@@ -769,6 +798,7 @@ export function createFlasherApp(deps = {}) {
 
     state.isBusy = true;
     state.pendingEspJob = null;
+    state.lastFlashErrorWasDisconnect = false;
     updateChooseUi();
 
     clearLog();
@@ -865,7 +895,7 @@ export function createFlasherApp(deps = {}) {
         setProgress(100);
         setFlashStatus('In download mode (303a:0009).');
         state.isBusy = false;
-        showRevertDone();
+        showRevertDone(Boolean(mg24Bytes));
         return true;
       }
 
@@ -880,8 +910,15 @@ export function createFlasherApp(deps = {}) {
       }
       return true;
     } catch (err) {
-      appendLog(`ERROR: ${err?.message || err}`);
-      setFlashStatus(`Stopped: ${err?.message || err}`, true);
+      const msg = String(err?.message || err || '');
+      if (
+        err?.name === 'NetworkError' ||
+        /device has been lost|disconnected|stream closed/i.test(msg)
+      ) {
+        state.lastFlashErrorWasDisconnect = true;
+      }
+      appendLog(`ERROR: ${msg}`);
+      setFlashStatus(`Stopped: ${msg}`, true);
       if (el.flashErrorActions) {
         el.flashErrorActions.hidden = false;
       }
@@ -988,7 +1025,7 @@ export function createFlasherApp(deps = {}) {
     setStep(STEP.DONE);
   }
 
-  function showRevertDone() {
+  function showRevertDone(flashedStockMg24 = false) {
     if (el.doneHeading) {
       el.doneHeading.textContent = 'Ready to revert';
     }
@@ -1004,10 +1041,15 @@ export function createFlasherApp(deps = {}) {
     if (el.doneRevertPanel) {
       el.doneRevertPanel.hidden = false;
     }
+    if (el.doneRevertStatus) {
+      el.doneRevertStatus.textContent = flashedStockMg24
+        ? 'Stock MG24 firmware was flashed. Finish by flashing the stock ESP32-S3 binary below while in download mode (303a:0009).'
+        : 'No firmware was changed. Your stick is only in download mode (303a:0009) – unplug and replug anytime to exit, or flash the stock ESP32-S3 binary below.';
+    }
     setStep(STEP.DONE);
   }
 
-  function bindLocalFileInput(inputEl, statusEl, key, defaultText) {
+  function bindLocalFileInput(inputEl, statusEl, key, defaultText, validator = null) {
     if (!inputEl) {
       return;
     }
@@ -1017,32 +1059,76 @@ export function createFlasherApp(deps = {}) {
         state.localFiles[key] = null;
         if (statusEl) {
           statusEl.textContent = defaultText;
+          statusEl.classList.remove('is-error');
         }
         updateChooseUi();
         return;
       }
       const bytes = new Uint8Array(await file.arrayBuffer());
+      if (typeof validator === 'function') {
+        try {
+          validator(bytes);
+        } catch (err) {
+          state.localFiles[key] = null;
+          inputEl.value = '';
+          if (statusEl) {
+            statusEl.textContent = `Invalid: ${err?.message || err}`;
+            statusEl.classList.add('is-error');
+          }
+          updateChooseUi();
+          return;
+        }
+      }
       state.localFiles[key] = { name: file.name, bytes };
       if (statusEl) {
         statusEl.textContent = `${file.name} (${formatBytes(bytes.length)})`;
+        statusEl.classList.remove('is-error');
       }
       updateChooseUi();
     });
   }
 
-  async function resetWizard(targetStep = STEP.CONNECT) {
+  async function resetWizard(
+    targetStep = STEP.CONNECT,
+    { statusMessage = '', statusKind = 'info' } = {}
+  ) {
     const prevPort = state.port;
     state.port = null;
     state.probe = null;
     state.isBusy = false;
     state.pendingEspJob = null;
+    state.mg24Interrupted = false;
+    state.lastFlashErrorWasDisconnect = false;
+    state.localFiles = {
+      mg24Gbl: null,
+      espMerged: null,
+      espOtaData: null,
+      espApp: null,
+      revertGbl: null,
+    };
+    const fileControls = [
+      [el.fileMg24Gbl, el.fileMg24GblStatus, 'Auto'],
+      [el.fileEspMerged, el.fileEspMergedStatus, 'Auto'],
+      [el.fileEspOtaData, el.fileEspOtaDataStatus, 'Auto'],
+      [el.fileEspApp, el.fileEspAppStatus, 'Auto'],
+      [el.fileRevertGbl, el.fileRevertGblStatus, 'Skipped'],
+    ];
+    for (const [inputEl, statusEl, label] of fileControls) {
+      if (inputEl) {
+        inputEl.value = '';
+      }
+      if (statusEl) {
+        statusEl.textContent = label;
+        statusEl.classList.remove('is-error');
+      }
+    }
     if (el.chkConfirmWipe) {
       el.chkConfirmWipe.checked = false;
     }
     if (el.chkSkipMg24) {
       el.chkSkipMg24.checked = false;
     }
-    setProbeStatus('', 'info');
+    setProbeStatus(statusMessage, statusKind);
     setStep(targetStep);
     updateChooseUi();
     try {
@@ -1083,15 +1169,40 @@ export function createFlasherApp(deps = {}) {
       setStep(STEP.PREPARE);
     }
 
-    bindLocalFileInput(el.fileMg24Gbl, el.fileMg24GblStatus, 'mg24Gbl', 'Auto');
-    bindLocalFileInput(el.fileEspMerged, el.fileEspMergedStatus, 'espMerged', 'Auto');
-    bindLocalFileInput(el.fileEspOtaData, el.fileEspOtaDataStatus, 'espOtaData', 'Auto');
-    bindLocalFileInput(el.fileEspApp, el.fileEspAppStatus, 'espApp', 'Auto');
+    bindLocalFileInput(
+      el.fileMg24Gbl,
+      el.fileMg24GblStatus,
+      'mg24Gbl',
+      'Auto',
+      xmodem.validateGblImage
+    );
+    bindLocalFileInput(
+      el.fileEspMerged,
+      el.fileEspMergedStatus,
+      'espMerged',
+      'Auto',
+      esp32.validateEsp32MergedImage
+    );
+    bindLocalFileInput(
+      el.fileEspOtaData,
+      el.fileEspOtaDataStatus,
+      'espOtaData',
+      'Auto',
+      esp32.validateEsp32OtaData
+    );
+    bindLocalFileInput(
+      el.fileEspApp,
+      el.fileEspAppStatus,
+      'espApp',
+      'Auto',
+      esp32.validateEsp32AppImage
+    );
     bindLocalFileInput(
       el.fileRevertGbl,
       el.fileRevertGblStatus,
       'revertGbl',
-      'Skipped'
+      'Skipped',
+      xmodem.validateGblImage
     );
 
     el.btnPrepareContinue?.addEventListener('click', () => setStep(STEP.CONNECT));
@@ -1118,9 +1229,10 @@ export function createFlasherApp(deps = {}) {
     el.btnStart?.addEventListener('click', () => startFlashWorkflow());
     el.btnDisconnect?.addEventListener('click', () => resetWizard(STEP.CONNECT));
     el.btnSelectDownloadPort?.addEventListener('click', handleSelectDownloadPort);
+    el.btnHandoffReset?.addEventListener('click', () => resetWizard(STEP.CONNECT));
 
     el.btnBackToActions?.addEventListener('click', () => {
-      if (state.pendingEspJob) {
+      if (state.pendingEspJob || state.probe?.isDownloadMode || state.lastFlashErrorWasDisconnect) {
         resetWizard(STEP.CONNECT);
         return;
       }
@@ -1128,6 +1240,22 @@ export function createFlasherApp(deps = {}) {
       state.pendingEspJob = null;
       setStep(STEP.CHOOSE);
       updateChooseUi();
+    });
+
+    win?.addEventListener?.('beforeunload', (e) => {
+      if (state.step === STEP.FLASH && (state.isBusy || Boolean(state.pendingEspJob))) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+
+    nav?.serial?.addEventListener?.('disconnect', (e) => {
+      if (e?.target === state.port && !state.isBusy && state.step === STEP.CHOOSE) {
+        resetWizard(STEP.CONNECT, {
+          statusMessage: 'ZBT-2 disconnected. Plug it back in and click Connect.',
+          statusKind: 'warning',
+        });
+      }
     });
 
     el.btnCopyLog?.addEventListener('click', () => {

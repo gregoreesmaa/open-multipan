@@ -14,6 +14,7 @@ import {
   crc16Xmodem,
   buildXmodemPacket,
   createWebSerialIo,
+  validateGblImage,
   flashGeckoBootloader,
 } from '../js/xmodem.js';
 
@@ -36,6 +37,11 @@ import {
   ESP32_FLASH_PARAMS,
   ESP32_OTA_DATA_ADDR,
   ESP32_APP_ADDR,
+  md5Hex,
+  validateEsp32MergedImage,
+  validateEsp32OtaData,
+  validateEsp32AppImage,
+  verifyOnChipPartitionTable,
   buildEsp32FlashPlan,
   flashEsp32S3,
 } from '../js/esp32_flasher.js';
@@ -43,10 +49,89 @@ import {
 const enc = new TextEncoder();
 
 // ---------------------------------------------------------------------------
+// Valid synthetic firmware header builders (exercising real validators)
+// ---------------------------------------------------------------------------
+function makeValidGbl(length = 4 * BLOCK_SIZE + 17) {
+  const bytes = new Uint8Array(length);
+  for (let i = 0; i < length; i += 1) {
+    bytes[i] = (i * 37 + 11) & 0xff;
+  }
+  // Silicon Labs GBL magic 0x03A617EB (LE: EB 17 A6 03)
+  bytes[0] = 0xeb;
+  bytes[1] = 0x17;
+  bytes[2] = 0xa6;
+  bytes[3] = 0x03;
+  return bytes;
+}
+
+function makeValidOtaData() {
+  return new Uint8Array(0x2000).fill(0xff);
+}
+
+function makeValidAppBin(length = 4096, chipId = 0x0009) {
+  const bytes = new Uint8Array(length);
+  bytes[0] = 0xe9;
+  bytes[12] = chipId & 0xff;
+  bytes[13] = (chipId >> 8) & 0xff;
+  // ESP_APP_DESC_MAGIC_WORD 0xABCD5432 (LE: 32 54 CD AB) at 0x20
+  bytes[0x20] = 0x32;
+  bytes[0x21] = 0x54;
+  bytes[0x22] = 0xcd;
+  bytes[0x23] = 0xab;
+  return bytes;
+}
+
+function writePartitionEntry(buf, offset, type, subtype, pOffset, pSize, name) {
+  buf[offset] = 0xaa;
+  buf[offset + 1] = 0x50;
+  buf[offset + 2] = type;
+  buf[offset + 3] = subtype;
+  buf[offset + 4] = pOffset & 0xff;
+  buf[offset + 5] = (pOffset >>> 8) & 0xff;
+  buf[offset + 6] = (pOffset >>> 16) & 0xff;
+  buf[offset + 7] = (pOffset >>> 24) & 0xff;
+  buf[offset + 8] = pSize & 0xff;
+  buf[offset + 9] = (pSize >>> 8) & 0xff;
+  buf[offset + 10] = (pSize >>> 16) & 0xff;
+  buf[offset + 11] = (pSize >>> 24) & 0xff;
+  for (let i = 0; i < name.length && i < 15; i += 1) {
+    buf[offset + 12 + i] = name.charCodeAt(i);
+  }
+}
+
+function makeValidPartitionTable() {
+  const pt = new Uint8Array(0x1000).fill(0xff);
+  writePartitionEntry(pt, 0, 0x01, 0x02, 0x9000, 0x20000, 'nvs');
+  writePartitionEntry(pt, 32, 0x01, 0x00, 0x29000, 0x2000, 'otadata');
+  writePartitionEntry(pt, 64, 0x00, 0x10, 0x30000, 0x200000, 'ota_0');
+  writePartitionEntry(pt, 96, 0x00, 0x11, 0x230000, 0x200000, 'ota_1');
+  return pt;
+}
+
+function makeValidMergedBin(length = 0x30200) {
+  const bytes = new Uint8Array(length);
+  // Bootloader at 0x0 (ESP32-S3, NOT app desc magic at 0x20)
+  bytes[0] = 0xe9;
+  bytes[12] = 0x09;
+  bytes[13] = 0x00;
+  // Partition table at 0x8000
+  bytes.set(makeValidPartitionTable(), 0x8000);
+  // App header at 0x30000
+  bytes[0x30000] = 0xe9;
+  bytes[0x30000 + 12] = 0x09;
+  bytes[0x30000 + 13] = 0x00;
+  bytes[0x30000 + 0x20] = 0x32;
+  bytes[0x30000 + 0x21] = 0x54;
+  bytes[0x30000 + 0x22] = 0xcd;
+  bytes[0x30000 + 0x23] = 0xab;
+  return bytes;
+}
+
+// ---------------------------------------------------------------------------
 // In-memory mock Gecko Bootloader stream for XMODEM-CRC tests
 // ---------------------------------------------------------------------------
 class MockGeckoBootloaderIo {
-  constructor({ nakBlocks = new Map(), canAtBlock = null } = {}) {
+  constructor({ nakBlocks = new Map(), canAtBlock = null, postUploadBanner = null } = {}) {
     this.rxQueue = [];
     this.state = 'idle'; // idle -> menu -> upload -> post_upload -> booted
     this.receivedPayload = [];
@@ -55,6 +140,8 @@ class MockGeckoBootloaderIo {
     this.blockCounter = 0;
     this.nakBlocks = nakBlocks; // Map<1-based blockIndex, remainingNakCount>
     this.canAtBlock = canAtBlock;
+    this.postUploadBanner =
+      postUploadBanner ?? '\r\nSerial upload complete\r\nGecko Bootloader v2.04.03\r\nBL > ';
     this.booted = false;
   }
 
@@ -91,7 +178,7 @@ class MockGeckoBootloaderIo {
       if (data.length === 1 && data[0] === EOT) {
         this.state = 'post_upload';
         this._push(Uint8Array.of(ACK));
-        this._push(enc.encode('\r\nSerial upload complete\r\nGecko Bootloader v2.04.03\r\nBL > '));
+        this._push(enc.encode(this.postUploadBanner));
         return;
       }
 
@@ -298,10 +385,7 @@ describe('xmodem.js', () => {
 
   it('flashes Gecko Bootloader happy path across 300+ blocks with seq wraparound', async () => {
     const totalBytes = 302 * BLOCK_SIZE + 17; // 303 blocks -> crosses 255 -> 0 -> 1
-    const firmware = new Uint8Array(totalBytes);
-    for (let i = 0; i < totalBytes; i += 1) {
-      firmware[i] = (i * 37 + 11) & 0xff;
-    }
+    const firmware = makeValidGbl(totalBytes);
 
     const mockIo = new MockGeckoBootloaderIo();
     const progressEvents = [];
@@ -336,7 +420,7 @@ describe('xmodem.js', () => {
   });
 
   it('recovers from NAK retries up to maxRetries and fails when retries are exhausted', async () => {
-    const firmware = new Uint8Array(3 * BLOCK_SIZE).fill(0x5a);
+    const firmware = makeValidGbl(3 * BLOCK_SIZE);
 
     // 2 NAKs on block 2 -> recovers cleanly
     const mockRecover = new MockGeckoBootloaderIo({ nakBlocks: new Map([[2, 2]]) });
@@ -363,7 +447,7 @@ describe('xmodem.js', () => {
   });
 
   it('aborts immediately on receiver CAN', async () => {
-    const firmware = new Uint8Array(4 * BLOCK_SIZE).fill(0xa5);
+    const firmware = makeValidGbl(4 * BLOCK_SIZE);
     const mockCan = new MockGeckoBootloaderIo({ canAtBlock: 2 });
     await assert.rejects(
       () => flashGeckoBootloader(mockCan, firmware, null, {
@@ -480,7 +564,7 @@ describe('xmodem.js', () => {
     try {
       await assert.rejects(
         () =>
-          flashGeckoBootloader(io, new Uint8Array(BLOCK_SIZE).fill(0xaa), null, {
+          flashGeckoBootloader(io, makeValidGbl(BLOCK_SIZE), null, {
             promptAttempts: 10,
             promptTimeoutMs: 5000,
             crcTimeoutMs: 10000,
@@ -494,6 +578,30 @@ describe('xmodem.js', () => {
     } finally {
       await io.release();
     }
+  });
+
+  it('validateGblImage accepts valid 0x03A617EB header and rejects .bin or out-of-range files', () => {
+    assert.equal(validateGblImage(makeValidGbl(256)), true);
+    assert.throws(() => validateGblImage(makeValidAppBin(512)), /Invalid \.gbl header magic/i);
+    assert.throws(() => validateGblImage(new Uint8Array(8)), /Invalid \.gbl size/i);
+    assert.throws(() => validateGblImage(new Uint8Array(1536 * 1024 + 1)), /Invalid \.gbl size/i);
+  });
+
+  it('flashGeckoBootloader rejects "Serial upload aborted" before sending boot command', async () => {
+    const firmware = makeValidGbl(2 * BLOCK_SIZE);
+    const mockAborted = new MockGeckoBootloaderIo({
+      postUploadBanner: '\r\nSerial upload aborted\r\nGecko Bootloader v2.04.03\r\nBL > ',
+    });
+    await assert.rejects(
+      () =>
+        flashGeckoBootloader(mockAborted, firmware, null, {
+          promptTimeoutMs: 50,
+          crcTimeoutMs: 200,
+          packetTimeoutMs: 200,
+        }),
+      /upload failure before boot/i
+    );
+    assert.equal(mockAborted.booted, false);
   });
 });
 
@@ -559,6 +667,31 @@ describe('zbt2_protocol.js', () => {
     await enterEsp32DownloadMode(port, { stepDelayMs: 0, sleepFn: noopSleep });
     assert.deepEqual(port.baudHistory, [150, 300, 1200]);
     assert.deepEqual(port.writes, ['be']);
+    assert.equal(port.isOpen, false);
+  });
+
+  it('enterEsp32DownloadMode tolerates NetworkError when ESP32-S3 disconnects immediately on "be"', async () => {
+    const port = new MockWebSerialPort();
+    const origOpen = port.open.bind(port);
+    port.open = async (opts) => {
+      await origOpen(opts);
+      if (opts.baudRate === 1200) {
+        port.writable = {
+          getWriter() {
+            return {
+              async write() {
+                const err = new Error('The device has been lost.');
+                err.name = 'NetworkError';
+                throw err;
+              },
+              releaseLock() {},
+            };
+          },
+        };
+      }
+    };
+    await enterEsp32DownloadMode(port, { stepDelayMs: 0, sleepFn: noopSleep });
+    assert.deepEqual(port.baudHistory, [150, 300, 1200]);
     assert.equal(port.isOpen, false);
   });
 
@@ -642,8 +775,50 @@ describe('zbt2_protocol.js', () => {
 // 3. ESP32-S3 flasher plan & wrapper tests
 // ---------------------------------------------------------------------------
 describe('esp32_flasher.js', () => {
+  it('md5Hex matches RFC 1321 test vectors', () => {
+    assert.equal(md5Hex(enc.encode('')), 'd41d8cd98f00b204e9800998ecf8427e');
+    assert.equal(md5Hex(enc.encode('abc')), '900150983cd24fb0d6963f7d28e17f72');
+    assert.equal(md5Hex(enc.encode('1234567890')), 'e807f1fcf82d132f9bb018ca6738a19f');
+    assert.equal(md5Hex('abc'), '900150983cd24fb0d6963f7d28e17f72');
+  });
+
+  it('validateEsp32MergedImage accepts valid merged image and rejects app binary at 0x0', () => {
+    assert.equal(validateEsp32MergedImage(makeValidMergedBin()), true);
+
+    // App-only binary placed in 0x0 slot (padded to >= 0x30100) must be rejected
+    const appInMergedSlot = makeValidAppBin(0x30200);
+    assert.throws(
+      () => validateEsp32MergedImage(appInMergedSlot),
+      /App-only binary detected/i
+    );
+
+    // Too small
+    assert.throws(() => validateEsp32MergedImage(new Uint8Array(1024)), /Invalid ESP32-S3 merged image size/i);
+
+    // Missing partition table magic
+    const noPt = makeValidMergedBin();
+    noPt[0x8000] = 0x00;
+    assert.throws(() => validateEsp32MergedImage(noPt), /partition table magic/i);
+  });
+
+  it('validateEsp32OtaData accepts 8192 B of 0xFF and rejects wrong size or 0xE9', () => {
+    assert.equal(validateEsp32OtaData(makeValidOtaData()), true);
+    assert.throws(() => validateEsp32OtaData(new Uint8Array(4096).fill(0xff)), /expected exactly 8192/i);
+    assert.throws(() => validateEsp32OtaData(makeValidAppBin(8192)), /executable image detected/i);
+    const badByte = makeValidOtaData();
+    badByte[100] = 0x00;
+    assert.throws(() => validateEsp32OtaData(badByte), /expected all 0xFF/i);
+  });
+
+  it('validateEsp32AppImage accepts valid ESP32-S3 app and rejects merged, >2 MB, or non-S3', () => {
+    assert.equal(validateEsp32AppImage(makeValidAppBin(4096)), true);
+    assert.throws(() => validateEsp32AppImage(makeValidMergedBin()), /missing ESP_APP_DESC magic/i);
+    assert.throws(() => validateEsp32AppImage(makeValidAppBin(0x200001)), /Invalid ESP32-S3 app image size/i);
+    assert.throws(() => validateEsp32AppImage(makeValidAppBin(4096, 0x0005)), /chip ID 0x0009/i);
+  });
+
   it('buildEsp32FlashPlan builds factory (0x0) and safe upgrade (0x29000 + 0x30000) plans', () => {
-    const merged = Uint8Array.of(1, 2, 3);
+    const merged = makeValidMergedBin();
     const factory = buildEsp32FlashPlan('factory', { mergedBin: merged });
     assert.equal(factory.mode, 'factory');
     assert.equal(factory.flashMode, 'dio');
@@ -651,8 +826,8 @@ describe('esp32_flasher.js', () => {
     assert.equal(factory.flashFreq, '80m');
     assert.deepEqual(factory.segments, [{ address: 0x0, data: merged }]);
 
-    const otaData = Uint8Array.of(4, 5);
-    const app = Uint8Array.of(6, 7, 8);
+    const otaData = makeValidOtaData();
+    const app = makeValidAppBin(4096);
     const upgrade = buildEsp32FlashPlan('upgrade', { otaDataBin: otaData, appBin: app });
     assert.equal(upgrade.mode, 'upgrade');
     assert.deepEqual(upgrade.segments, [
@@ -661,7 +836,7 @@ describe('esp32_flasher.js', () => {
     ]);
   });
 
-  it('buildEsp32FlashPlan structurally refuses any upgrade write below 0x29000', () => {
+  it('buildEsp32FlashPlan structurally refuses any upgrade write below 0x29000, unaligned, or overlapping segments', () => {
     const dummy = Uint8Array.of(0xff);
     for (const forbiddenAddr of [0x0, 0x8000, 0x9000, 0x28fff, -1]) {
       assert.throws(
@@ -669,10 +844,27 @@ describe('esp32_flasher.js', () => {
         /forbids writing below 0x29000/i
       );
     }
+    assert.throws(
+      () => buildEsp32FlashPlan('upgrade', { segments: [{ address: 0x29100, data: dummy }] }),
+      /not 4 KB sector-aligned/i
+    );
+    assert.throws(
+      () =>
+        buildEsp32FlashPlan('upgrade', {
+          segments: [
+            { address: 0x40000, data: new Uint8Array(0x2000) },
+            { address: 0x41000, data: new Uint8Array(0x1000) },
+          ],
+        }),
+      /Overlapping flash segments/i
+    );
   });
 
-  it('flashEsp32S3 reads/normalizes eFuse MAC, passes dio/8MB/80m, and handles watchdog reset', async () => {
+  it('flashEsp32S3 reads/normalizes eFuse MAC, passes dio/8MB/80m + calculateMD5Hash + 115200 + main("no_reset"), checks partition table, and handles watchdog reset', async () => {
     let capturedFlashOpts = null;
+    let capturedMainMode = null;
+    let capturedLoaderOpts = null;
+    let readFlashArgs = null;
     let afterMode = null;
     let disconnected = false;
 
@@ -688,13 +880,22 @@ describe('esp32_flasher.js', () => {
     class MockESPLoader {
       constructor(opts) {
         this.opts = opts;
+        capturedLoaderOpts = opts;
         this.chip = {
+          CHIP_NAME: 'ESP32-S3',
           async readMac() {
             return 'a0:b1:c2:d3:e4:f5';
           },
         };
       }
-      async main() {}
+      async main(mode) {
+        capturedMainMode = mode;
+        return 'ESP32-S3';
+      }
+      async readFlash(addr, size) {
+        readFlashArgs = [addr, size];
+        return makeValidPartitionTable();
+      }
       async writeFlash(opts) {
         capturedFlashOpts = opts;
         opts.reportProgress(0, 100, 100);
@@ -708,13 +909,16 @@ describe('esp32_flasher.js', () => {
     const res = await flashEsp32S3(
       {},
       'upgrade',
-      { otaDataBin: Uint8Array.of(0xaa, 0xbb), appBin: Uint8Array.of(0xcc, 0xdd, 0xee) },
+      { otaDataBin: makeValidOtaData(), appBin: makeValidAppBin(4096) },
       {
         onProgress: (p) => progress.push(p),
         esptoolLoader: async () => ({ ESPLoader: MockESPLoader, Transport: MockTransport }),
       }
     );
 
+    assert.equal(capturedLoaderOpts.baudrate, 115200);
+    assert.equal(capturedMainMode, 'no_reset');
+    assert.deepEqual(readFlashArgs, [0x8000, 0x1000]);
     assert.equal(res.mac12, 'A0B1C2D3E4F5');
     assert.equal(res.needsManualReplug, false);
     assert.equal(res.segmentsWritten, 2);
@@ -722,6 +926,7 @@ describe('esp32_flasher.js', () => {
     assert.equal(capturedFlashOpts.flashMode, 'dio');
     assert.equal(capturedFlashOpts.flashSize, '8MB');
     assert.equal(capturedFlashOpts.flashFreq, '80m');
+    assert.equal(capturedFlashOpts.calculateMD5Hash, md5Hex);
     assert.equal(capturedFlashOpts.fileArray[0].address, 0x29000);
     assert.ok(capturedFlashOpts.fileArray[0].data instanceof Uint8Array);
     assert.equal(capturedFlashOpts.fileArray[1].address, 0x30000);
@@ -730,6 +935,48 @@ describe('esp32_flasher.js', () => {
     assert.equal(disconnected, true);
     assert.equal(progress.length, 1);
     assert.equal(progress[0].percent, 100);
+  });
+
+  it('flashEsp32S3 rejects non-ESP32-S3 chip (e.g. ESP32-C3) before calling writeFlash', async () => {
+    let writeCalled = false;
+    class MockTransport {
+      async disconnect() {}
+    }
+    class MockWrongChipLoader {
+      constructor() {
+        this.chip = {
+          CHIP_NAME: 'ESP32-C3',
+          async readMac() {
+            return 'aa:bb:cc:dd:ee:ff';
+          },
+        };
+      }
+      async main() {
+        return 'ESP32-C3';
+      }
+      async writeFlash() {
+        writeCalled = true;
+      }
+    }
+
+    await assert.rejects(
+      () =>
+        flashEsp32S3(
+          {},
+          'factory',
+          { mergedBin: makeValidMergedBin() },
+          { esptoolLoader: async () => ({ ESPLoader: MockWrongChipLoader, Transport: MockTransport }) }
+        ),
+      /Unsupported chip detected.*ESP32-C3/i
+    );
+    assert.equal(writeCalled, false);
+  });
+
+  it('verifyOnChipPartitionTable rejects stock/missing dual-OTA layout', () => {
+    assert.equal(verifyOnChipPartitionTable(makeValidPartitionTable()), true);
+    const badPt = new Uint8Array(0x1000).fill(0xff);
+    writePartitionEntry(badPt, 0, 0x01, 0x02, 0x9000, 0x6000, 'nvs');
+    assert.throws(() => verifyOnChipPartitionTable(badPt), /dual-OTA layout/i);
   });
 
   it('flashEsp32S3 uses Transport(port, false) and RTC WDT writeReg reset (treating final USB disconnect as clean reset)', async () => {
@@ -747,12 +994,15 @@ describe('esp32_flasher.js', () => {
     class MockESPLoader {
       constructor() {
         this.chip = {
+          CHIP_NAME: 'ESP32-S3',
           async readMac() {
             return '11:22:33:44:55:66';
           },
         };
       }
-      async main() {}
+      async main() {
+        return 'ESP32-S3';
+      }
       async writeFlash() {}
       async writeReg(addr, val) {
         regWrites.push([addr, val]);
@@ -765,7 +1015,7 @@ describe('esp32_flasher.js', () => {
     const res = await flashEsp32S3(
       {},
       'factory',
-      { mergedBin: Uint8Array.of(0x01, 0x02) },
+      { mergedBin: makeValidMergedBin() },
       { esptoolLoader: async () => ({ ESPLoader: MockESPLoader, Transport: MockTransport }) }
     );
 
@@ -790,12 +1040,15 @@ describe('esp32_flasher.js', () => {
     class MockESPLoaderCleanAck {
       constructor() {
         this.chip = {
+          CHIP_NAME: 'ESP32-S3',
           async readMac() {
             return '11:22:33:44:55:66';
           },
         };
       }
-      async main() {}
+      async main() {
+        return 'ESP32-S3';
+      }
       async writeFlash() {}
       async writeReg(addr, val) {
         regWrites.push([addr, val]);
@@ -805,7 +1058,7 @@ describe('esp32_flasher.js', () => {
     const res = await flashEsp32S3(
       {},
       'factory',
-      { mergedBin: Uint8Array.of(0x01, 0x02) },
+      { mergedBin: makeValidMergedBin() },
       { esptoolLoader: async () => ({ ESPLoader: MockESPLoaderCleanAck, Transport: MockTransport }) }
     );
 
@@ -828,12 +1081,15 @@ describe('esp32_flasher.js', () => {
     class MockESPLoaderNoWriteReg {
       constructor() {
         this.chip = {
+          CHIP_NAME: 'ESP32-S3',
           async readMac() {
             return 'aa:bb:cc:dd:ee:ff';
           },
         };
       }
-      async main() {}
+      async main() {
+        return 'ESP32-S3';
+      }
       async writeFlash() {}
       async hardReset() {
         hardResetCalled = true;
@@ -843,7 +1099,7 @@ describe('esp32_flasher.js', () => {
     const resNoWriteReg = await flashEsp32S3(
       {},
       'factory',
-      { mergedBin: Uint8Array.of(0x01) },
+      { mergedBin: makeValidMergedBin() },
       { esptoolLoader: async () => ({ ESPLoader: MockESPLoaderNoWriteReg, Transport: MockTransport }) }
     );
     assert.equal(resNoWriteReg.needsManualReplug, true);
@@ -852,12 +1108,15 @@ describe('esp32_flasher.js', () => {
     class MockESPLoaderWriteRegFailsEarly {
       constructor() {
         this.chip = {
+          CHIP_NAME: 'ESP32-S3',
           async readMac() {
             return 'aa:bb:cc:dd:ee:ff';
           },
         };
       }
-      async main() {}
+      async main() {
+        return 'ESP32-S3';
+      }
       async writeFlash() {}
       async writeReg() {
         throw new Error('Timeout writing register');
@@ -867,7 +1126,7 @@ describe('esp32_flasher.js', () => {
     const resEarlyFail = await flashEsp32S3(
       {},
       'factory',
-      { mergedBin: Uint8Array.of(0x01) },
+      { mergedBin: makeValidMergedBin() },
       { esptoolLoader: async () => ({ ESPLoader: MockESPLoaderWriteRegFailsEarly, Transport: MockTransport }) }
     );
     assert.equal(resEarlyFail.needsManualReplug, true);

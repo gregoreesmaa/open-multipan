@@ -271,9 +271,10 @@ export async function probeZbt2Port(port, options = {}) {
     sleepFn = defaultSleep,
   } = options;
 
+  let textReader = null;
   await baudKnockCommandMode(port, { stepDelayMs, sleepFn });
-  const textReader = createPortTextReader(port);
   try {
+    textReader = createPortTextReader(port);
     // Drain any initial "cmd> " prompt
     await textReader.readText(120);
 
@@ -296,7 +297,7 @@ export async function probeZbt2Port(port, options = {}) {
     }
     return parsed;
   } finally {
-    await textReader.release();
+    await textReader?.release?.();
     await safeClose(port);
   }
 }
@@ -346,6 +347,14 @@ export async function enterEsp32DownloadMode(port, options = {}) {
   try {
     await writeBytes(port, textEncoder.encode('be'));
     await sleepFn(stepDelayMs);
+  } catch (err) {
+    const msg = String(err?.message || err || '');
+    const isExpectedDisconnect =
+      err?.name === 'NetworkError' ||
+      /device has been lost|disconnected|break|framing/i.test(msg);
+    if (!isExpectedDisconnect) {
+      throw err;
+    }
   } finally {
     await safeClose(port);
   }

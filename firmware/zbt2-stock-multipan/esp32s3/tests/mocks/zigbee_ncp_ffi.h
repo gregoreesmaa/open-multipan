@@ -81,6 +81,30 @@ void zigbee_ncp_set_ot_stream_raw_meta(ZigbeeNcpHandle *handle, bool enabled);
 
 void zigbee_ncp_set_znp_tx_batching(ZigbeeNcpHandle *handle, bool enabled);
 
+#ifdef ZIGBEE_NCP_ESP32S3_HW_AES
+extern void esp32s3_hw_aes128_ecb_encrypt(
+    const uint8_t key[16],
+    const uint8_t input[16],
+    uint8_t output[16]);
+
+extern void esp32s3_hw_aes128_ecb_encrypt_blocks(
+    const uint8_t key[16],
+    const uint8_t *in_blocks,
+    uint8_t *out_blocks,
+    size_t num_blocks);
+
+extern void esp32s3_hw_aes128_ccm_star_crypt(
+    const uint8_t key[16],
+    const uint8_t nonce[13],
+    const uint8_t *aad,
+    size_t aad_len,
+    uint8_t *buf,
+    size_t buf_len,
+    uint8_t mic_len,
+    bool encrypt,
+    uint8_t *mic_out);
+#endif /* ZIGBEE_NCP_ESP32S3_HW_AES */
+
 #ifdef __cplusplus
 }
 #endif
