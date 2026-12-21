@@ -19,7 +19,7 @@ Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Conn
 | **Open-MultiPAN** | 1x Connect ZBT-2 | Uses your ZBT-2; stock HA (no extra add-on); independent Thread & Zigbee restarts | Shared radio & channel; single point of failure; early-stage unofficial firmware & custom Zigbee stack (Web Flasher updates) |
 | **Two separate sticks** | 2 USB sticks | Separate radios & channels; independent failure domains; official HA recommendation | Extra stick (~$25–40); 2 USB ports & cables |
 | **Dual-radio box** (SLZB-MR1–MR3) | 1 Ethernet/USB box | Separate radios & channels; Ethernet/PoE placement; no USB passthrough (great for VMs) | New hardware to buy; separate box web UI & firmware |
-| **Silicon Labs add-on** *(discontinued)* | 1 radio chip (ZBT-1, ZBDongle-E, Yellow) | Works on older single-chip sticks | Retired by HA (community forks only); coupled add-on (restarts drop both networks); shared channel & stability issues |
+| **Silicon Labs add-on** *(HA add-on retired)* | 1 radio chip (ZBT-1, ZBDongle-E, iHost, Yellow) | Works on older single-chip sticks | Official HA add-on retired (active SONOFF/iHost fork is Zigbee2MQTT-only); coupled add-on (restarts drop both networks); shared channel & stability issues |
 
 > **Quick pick:** Already own a ZBT-2, can share one channel, and don't mind early-stage unofficial firmware? Follow the 3 steps below to try **Open-MultiPAN**. Want official set-and-forget support or separate channels? Adding a second ~$30 stick is usually the safer bet (or a **dual-radio box** if you run HA in a VM or want Ethernet/PoE placement).
 

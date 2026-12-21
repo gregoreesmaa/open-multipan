@@ -18,7 +18,7 @@
         <span id="release-meta" class="release-meta" aria-live="polite">Loading...</span>
       </div>
       <ol id="wizard-steps" class="steps" aria-label="Flashing steps">
-        <li class="step-item is-active" data-step-indicator="1">1. Prepare</li>
+        <li class="step-item is-active" data-step-indicator="1" aria-current="step">1. Prepare</li>
         <li class="step-sep" aria-hidden="true">&middot;</li>
         <li class="step-item" data-step-indicator="2">2. Connect</li>
         <li class="step-sep" aria-hidden="true">&middot;</li>
@@ -41,6 +41,9 @@
           <li><strong>Align channels:</strong> Put Thread and Zigbee on one <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier" target="_blank" rel="noopener noreferrer">2.4 GHz channel</a>.</li>
           <li><strong>Back up Home Assistant:</strong> Save a full <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes" target="_blank" rel="noopener noreferrer">Thread and Zigbee backup</a> (2 min).</li>
         </ol>
+        <p class="small muted">
+          Install prerequisites once (<code>pip install pyserial universal-silabs-flasher esptool</code>), then clone the repo (or download <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/scripts/zbt2_flash.py" target="_blank" rel="noopener noreferrer"><code>scripts/zbt2_flash.py</code></a>) and run:
+        </p>
         <div class="code-block">
           <div class="code-head">
             <span>Install</span>
@@ -50,20 +53,21 @@
         </div>
         <div class="code-block">
           <div class="code-head">
-            <span>Safe upgrade</span>
+            <span>Upgrade (keeps Zigbee devices)</span>
             <button type="button" class="btn-link" data-copy-text="python3 scripts/zbt2_flash.py upgrade">Copy</button>
           </div>
           <pre><code>python3 scripts/zbt2_flash.py upgrade</code></pre>
         </div>
         <p class="small muted fallback-note">
           Need manual commands? See the <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-3--install-firmware-on-your-zbt-2" target="_blank" rel="noopener noreferrer">manual guide</a>.
+          To return to stock firmware, download official Nabu Casa binaries via <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/REVERT_TO_STOCK.md" target="_blank" rel="noopener noreferrer">Revert to Stock</a> first, then run <code>python3 scripts/zbt2_flash.py revert --mg24-gbl &lt;STOCK_MG24.gbl&gt; --esp32-bin &lt;STOCK_ESP32.bin&gt;</code>.
         </p>
       </section>
 
       <!-- Step 1: Prepare -->
       <section id="step-1" class="step-section">
-        <h2 class="section-heading">Before you start</h2>
-        <p class="lead">Two quick steps before connecting your Connect ZBT-2 (desktop Chrome or Edge).</p>
+        <h2 class="section-heading" tabindex="-1">Before you start</h2>
+        <p class="lead">Two quick steps before plugging in your Connect ZBT-2.</p>
 
         <ol class="prep-list">
           <li><strong>Align channels:</strong> Put Thread and Zigbee on one <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier" target="_blank" rel="noopener noreferrer">2.4 GHz channel</a>.</li>
@@ -87,7 +91,7 @@
 
       <!-- Step 2: Connect -->
       <section id="step-2" class="step-section" hidden>
-        <h2 class="section-heading">Connect your ZBT-2</h2>
+        <h2 class="section-heading" tabindex="-1">Connect your ZBT-2</h2>
         <p class="lead">Plug your Connect ZBT-2 into this computer, then click Connect.</p>
         <p class="small muted">If two ZBT-2 ports appear, pick the first / lower-numbered one. On Linux, ensure your user is in the <code>dialout</code> group and <code>ModemManager</code> is not claiming the port.</p>
 
@@ -132,6 +136,7 @@
 
       <!-- Step 3: Choose action -->
       <section id="step-3" class="step-section" hidden>
+        <h2 class="section-heading" tabindex="-1">Choose action</h2>
         <p id="detected-line" class="detected-line"></p>
 
         <fieldset class="action-list">
@@ -163,7 +168,7 @@
             </span>
           </label>
           <div id="upgrade-options" class="inline-option" hidden>
-            <p id="upgrade-download-note" class="small muted" hidden>Upgrade requires an existing Open-MultiPAN Onboard NCP stick; Stock sticks must use Install.</p>
+            <p id="upgrade-download-note" class="small muted" hidden>Upgrade requires an existing Open-MultiPAN Onboard NCP stick; stock sticks must use Install.</p>
             <label class="check-row">
               <input id="chk-skip-mg24" type="checkbox">
               <span>Skip MG24 radio</span>
@@ -183,7 +188,7 @@
               <input id="file-revert-gbl" type="file" accept=".gbl">
               <span id="file-revert-gbl-status" class="file-status">Skipped</span>
             </label>
-            <p class="small muted">Without a .gbl, this only enters download mode (no changes made) – unplug and replug anytime to exit.</p>
+            <p class="small muted">Without a <code>.gbl</code>, this only enters download mode (no changes made) – unplug and replug anytime to exit.</p>
             <p class="small muted">
               Download official stock binaries from
               <a href="https://github.com/NabuCasa/silabs-firmware-builder/releases" target="_blank" rel="noopener noreferrer">silabs-firmware-builder</a> (MG24 <code>.gbl</code>)
@@ -202,10 +207,10 @@
 
       <!-- Step 4: Flash -->
       <section id="step-4" class="step-section" hidden>
-        <h2 id="flash-heading" class="section-heading">Flashing</h2>
+        <h2 id="flash-heading" class="section-heading" tabindex="-1">Flashing</h2>
 
         <div class="progress-wrap">
-          <div id="progress-bar" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div id="progress-bar" class="progress-track" role="progressbar" aria-labelledby="flash-heading" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
             <div id="progress-fill" class="progress-fill"></div>
           </div>
           <div class="progress-meta">
@@ -214,7 +219,7 @@
           </div>
         </div>
 
-        <div id="port-handoff-box" class="handoff-panel" hidden>
+        <div id="port-handoff-box" class="handoff-panel" role="status" aria-live="polite" hidden>
           <p class="small">
             Stick is in download mode (<code>303a:0009</code>). Select it to continue.
           </p>
@@ -245,9 +250,9 @@
 
       <!-- Step 5: Done -->
       <section id="step-5" class="step-section" hidden>
-        <h2 id="done-heading" class="section-heading">Done</h2>
+        <h2 id="done-heading" class="section-heading" tabindex="-1">Done</h2>
 
-        <p id="done-replug-alert" class="inline-warning" hidden>
+        <p id="done-replug-alert" class="inline-warning" role="alert" hidden>
           Unplug and replug your ZBT-2 to boot.
         </p>
 
@@ -301,7 +306,7 @@
               <summary>Zigbee2MQTT</summary>
               <div class="disclosure-body">
                 <div class="code-head">
-                  <span class="muted small">configuration.yaml</span>
+                  <span class="muted small">Add-on Configuration (serial:) / configuration.yaml</span>
                   <button id="btn-copy-z2m" type="button" class="btn-link">Copy</button>
                 </div>
                 <pre><code id="snippet-z2m"></code></pre>
@@ -312,7 +317,7 @@
           <div class="done-section">
             <h3 class="done-subtitle">Next steps</h3>
             <p class="small muted">
-              Follow <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-4--connect-thread-if00" target="_blank" rel="noopener noreferrer">Quickstart Steps 4–6</a> to connect Thread and Zigbee in Home Assistant, then run the <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-6--2-minute-check" target="_blank" rel="noopener noreferrer">2-minute check</a>.
+              Unplug your ZBT-2 from this computer and plug it into Home Assistant via a black USB 2.0 port + 1–2 m USB 2.0 extension cable. Then follow <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-4--connect-thread-if00" target="_blank" rel="noopener noreferrer">Quickstart Steps 4–6</a> to connect Thread and Zigbee in Home Assistant, and run the <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/QUICKSTART_HOME_ASSISTANT.md#step-6--2-minute-check" target="_blank" rel="noopener noreferrer">2-minute check</a>.
             </p>
           </div>
 

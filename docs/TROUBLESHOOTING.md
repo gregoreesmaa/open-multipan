@@ -145,7 +145,17 @@ Quick 3-step check to confirm your stick is alive:
 
 ---
 
-## 9. What to include in a bug report
+## 9. My `-if02` port disappeared (reverted to a single `Nabu_Casa_ZBT-2` port)
+
+If your stick suddenly shows up as a single `/dev/serial/by-id/usb-Nabu_Casa_ZBT-2_*` port instead of `-if00` and `-if02`, Home Assistant or the OpenThread Border Router (OTBR) add-on auto-flashed stock single-protocol firmware over Open-MultiPAN.
+
+**Fix:**
+1. Open **Settings → Add-ons → OpenThread Border Router → Configuration** and make sure `autoflash_firmware: false` is set, then decline any Home Assistant ZBT-2 firmware update prompts.
+2. Stop OTBR (and ZHA/Zigbee2MQTT), then re-install Open-MultiPAN using the [Web Flasher](https://gregoreesmaa.github.io/open-multipan/) or `python3 scripts/zbt2_flash.py install` (see [Quickstart Step 3](QUICKSTART_HOME_ASSISTANT.md#step-3--install-firmware-on-your-zbt-2)).
+
+---
+
+## 10. What to include in a bug report
 
 Before opening an issue (using [zbt2_runtime_bug.yml](../.github/ISSUE_TEMPLATE/zbt2_runtime_bug.yml)), please include:
 
@@ -175,6 +185,8 @@ docker exec app_core_openthread_border_router ot-ctl counters mac
 docker exec app_core_openthread_border_router ot-ctl rcp version
 ```
 - **ZHA:** Enable debug logging for `zha`, `zigpy`, and `zigpy_znp` while reproducing.
-- **Zigbee2MQTT:** Set `advanced.log_level: debug` and run `docker logs addon_45df7312_zigbee2mqtt --tail 200 2>&1`.
+- **Zigbee2MQTT:** Set `advanced.log_level: debug` and run `docker logs app_45df7312_zigbee2mqtt --tail 200 2>&1`.
+
+*(On older Home Assistant OS installs, replace `app_*` container names with `addon_*`.)*
 
 </details>

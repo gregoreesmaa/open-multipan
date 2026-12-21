@@ -134,6 +134,7 @@ pre code {
 
 .header-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
@@ -165,6 +166,7 @@ pre code {
 
 .step-item {
   color: var(--muted);
+  white-space: nowrap;
 }
 
 .step-item.is-active {
@@ -231,6 +233,7 @@ p {
   cursor: not-allowed;
 }
 
+a:focus-visible,
 .btn:focus-visible,
 .btn-link:focus-visible,
 input:focus-visible,
@@ -281,6 +284,7 @@ summary:focus-visible {
 
 .footer-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 16px;
   margin-top: 20px;
@@ -524,6 +528,7 @@ summary:focus-visible {
 
 .handoff-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 16px;
   margin-top: 10px;
@@ -640,4 +645,23 @@ summary:focus-visible {
   gap: 6px;
   font-size: 12.5px;
   color: var(--muted);
+}
+
+@media (max-width: 480px) {
+  .page {
+    padding: 24px 16px 48px;
+  }
+
+  .steps {
+    font-size: 12px;
+    gap: 4px 10px;
+  }
+
+  .step-sep {
+    display: none;
+  }
+
+  .inline-option {
+    padding-left: 16px;
+  }
 }

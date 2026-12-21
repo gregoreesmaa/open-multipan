@@ -130,6 +130,17 @@ class MockElement {
     this._attrs.set(key, String(value));
   }
 
+  removeAttribute(name) {
+    const key = String(name).toLowerCase();
+    this._attrs.delete(key);
+  }
+
+  focus() {
+    if (this.ownerDocument) {
+      this.ownerDocument.activeElement = this;
+    }
+  }
+
   addEventListener(type, fn) {
     if (!this._listeners.has(type)) {
       this._listeners.set(type, []);
@@ -191,9 +202,12 @@ function extractInnerHtml(html, tagName, openTagEnd) {
 function createDocumentFromHtml(html) {
   const byId = new Map();
   const allElements = [];
+  const titleMatch = /<title>([\s\S]*?)<\/title>/i.exec(html);
 
   const doc = {
     _allElements: allElements,
+    title: titleMatch ? titleMatch[1].trim() : '',
+    activeElement: null,
     body: {
       appendChild() {},
     },
@@ -904,6 +918,10 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     assert.ok(fallbackMatch, 'Expected #browser-fallback section in index.html');
     assert.match(fallbackMatch[0], /CHANNEL_ALIGNMENT\.md#which-one-should-i-move-which-is-easier/);
     assert.match(fallbackMatch[0], /BACKUP_AND_RESTORE\.md#step-1--take-a-full-home-assistant-backup-2-minutes/);
+    assert.match(fallbackMatch[0], /scripts\/zbt2_flash\.py/);
+    assert.match(fallbackMatch[0], /Upgrade \(keeps Zigbee devices\)/);
+    assert.match(fallbackMatch[0], /REVERT_TO_STOCK\.md/);
+    assert.match(fallbackMatch[0], /zbt2_flash\.py revert/);
   });
 
   it('T2: Happy path - Stock ZBT-2 full 2-phase install (MG24 XMODEM + ESP32 0x0 + RTC WDT reset + HA paths)', async () => {
@@ -961,6 +979,8 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     assert.equal(runtimePort.beSent, true);
     assert.equal(doc.getElementById('port-handoff-box').hidden, false);
     assert.equal(doc.getElementById('btn-select-download-port').disabled, false);
+    assert.equal(doc.activeElement, doc.getElementById('btn-select-download-port'));
+    assert.equal(doc.title, 'Flashing - Open-MultiPAN');
 
     // Step 4 -> Step 5: Select 303a:0009 download port -> Phase 2 ESP32-S3 flash
     await clickEl(doc.getElementById('btn-select-download-port'));
@@ -985,6 +1005,7 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
 
     // Step 5 verification
     assert.equal(doc.getElementById('step-5').hidden, false);
+    assert.equal(doc.title, 'Done - Open-MultiPAN');
     assert.equal(doc.getElementById('done-replug-alert').hidden, true);
     assert.equal(doc.getElementById('done-ha-config').hidden, false);
     assert.equal(doc.getElementById('done-revert-panel').hidden, true);
@@ -1353,6 +1374,8 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     assert.equal(app.state.step, 4);
     assert.equal(doc.getElementById('port-handoff-box').hidden, false);
     assert.equal(doc.getElementById('btn-select-download-port').disabled, false);
+    assert.equal(doc.activeElement, doc.getElementById('btn-select-download-port'));
+    assert.equal(doc.title, 'Flashing - Open-MultiPAN');
     assert.equal(doc.getElementById('flash-error-actions').hidden, false);
     assert.match(doc.getElementById('flash-status').textContent, /cancelled/i);
 
@@ -1452,7 +1475,9 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     assert.equal(doc.getElementById('step-1').hidden, false);
     assert.equal(doc.getElementById('step-2').hidden, true);
     assert.equal(indicators[0].classList.contains('is-active'), true);
+    assert.equal(indicators[0].getAttribute('aria-current'), 'step');
     assert.equal(indicators[1].classList.contains('is-active'), false);
+    assert.equal(indicators[1].getAttribute('aria-current'), null);
 
     // Continue -> Step 2 (Connect)
     await clickEl(doc.getElementById('btn-prepare-continue'));
@@ -1460,7 +1485,9 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     assert.equal(doc.getElementById('step-1').hidden, true);
     assert.equal(doc.getElementById('step-2').hidden, false);
     assert.equal(indicators[0].classList.contains('is-done'), true);
+    assert.equal(indicators[0].getAttribute('aria-current'), null);
     assert.equal(indicators[1].classList.contains('is-active'), true);
+    assert.equal(indicators[1].getAttribute('aria-current'), 'step');
 
     // Back -> Step 1 (Prepare)
     await clickEl(doc.getElementById('btn-connect-back'));
@@ -1468,7 +1495,9 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     assert.equal(doc.getElementById('step-1').hidden, false);
     assert.equal(doc.getElementById('step-2').hidden, true);
     assert.equal(indicators[0].classList.contains('is-active'), true);
+    assert.equal(indicators[0].getAttribute('aria-current'), 'step');
     assert.equal(indicators[0].classList.contains('is-done'), false);
+    assert.equal(indicators[1].getAttribute('aria-current'), null);
 
     // Skip -> Step 2 (Connect)
     await clickEl(doc.getElementById('btn-prepare-skip'));
@@ -2173,5 +2202,49 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     assert.equal(app.state.step, 3);
     assert.equal(doc.getElementById('chk-skip-mg24').checked, false);
     assert.equal(doc.getElementById('chk-skip-mg24').disabled, true);
+  });
+
+  it('T31: A11y polish - Step 3 heading, tabindex=-1 headings, ARIA roles/labels, and dynamic doc.title', async () => {
+    const fixture = await createMockFirmwareFixture();
+    const { doc, app } = createHarness({ fetchImpl: fixture.fetchImpl });
+    const initialTitle = doc.title;
+    assert.match(initialTitle, /Open-MultiPAN/);
+
+    // Static HTML a11y checks
+    assert.match(
+      INDEX_HTML,
+      /<section id="step-3"[\s\S]*?<h2 class="section-heading" tabindex="-1">Choose action<\/h2>\s*<p id="detected-line"/
+    );
+    const stepHeadingMatches = INDEX_HTML.match(/<h2[^>]*class="section-heading"[^>]*tabindex="-1"[^>]*>/g) || [];
+    assert.equal(stepHeadingMatches.length, 5, 'All 5 step headings must have tabindex="-1"');
+
+    assert.equal(doc.getElementById('progress-bar').getAttribute('aria-labelledby'), 'flash-heading');
+    assert.equal(doc.getElementById('port-handoff-box').getAttribute('role'), 'status');
+    assert.equal(doc.getElementById('port-handoff-box').getAttribute('aria-live'), 'polite');
+    assert.equal(doc.getElementById('done-replug-alert').getAttribute('role'), 'alert');
+
+    // Dynamic doc.title & aria-current="step" across all 5 steps
+    await app.init();
+    const indicators = doc.querySelectorAll('[data-step-indicator]');
+    assert.equal(doc.title, initialTitle);
+    assert.equal(indicators[0].getAttribute('aria-current'), 'step');
+
+    app.setStep(3);
+    assert.equal(doc.title, initialTitle);
+    assert.equal(indicators[2].getAttribute('aria-current'), 'step');
+    assert.equal(indicators[0].getAttribute('aria-current'), null);
+
+    app.setStep(4);
+    assert.equal(doc.title, 'Flashing - Open-MultiPAN');
+    assert.equal(indicators[3].getAttribute('aria-current'), 'step');
+
+    app.setStep(5);
+    assert.equal(doc.title, 'Done - Open-MultiPAN');
+    assert.equal(indicators[4].getAttribute('aria-current'), 'step');
+
+    app.setStep(2);
+    assert.equal(doc.title, initialTitle);
+    assert.equal(indicators[1].getAttribute('aria-current'), 'step');
+    assert.equal(indicators[4].getAttribute('aria-current'), null);
   });
 });

@@ -62,7 +62,7 @@ RUSTFLAGS="-D warnings" cargo run --release -p virtual-rf-sim -- --bench
 On Windows PowerShell, set `$env:RUSTFLAGS = "-D warnings"` and `$env:RUSTDOCFLAGS = "-D warnings"` before running the `cargo` commands above.
 
 ### Benchmark Regression Discipline
-If your change touches a hot path–`ieee802154-core` (AES-128-CCM*, frame parsing/building, CRC), `esp32s3-bridge` (HDLC-Lite, `SpscRing`, mux), `multipan-rcp` (`SourceMatchTable`, `BCMATCH` Enh-Ack path, `TxArbiter`), or `zigbee-host` (`StormShaper`, NWK crypto)–run `cargo run --release -p virtual-rf-sim -- --bench` before and after your change and include the delta in your PR description.
+If your change touches a hot path – `ieee802154-core` (AES-128-CCM*, frame parsing/building, CRC), `esp32s3-bridge` (HDLC-Lite, `SpscRing`, mux), `multipan-rcp` (`SourceMatchTable`, `BCMATCH` Enh-Ack path, `TxArbiter`), or `zigbee-host` (`StormShaper`, NWK crypto) – run `cargo run --release -p virtual-rf-sim -- --bench` before and after your change and include the delta in your PR description.
 
 ---
 
@@ -70,10 +70,10 @@ If your change touches a hot path–`ieee802154-core` (AES-128-CCM*, frame parsi
 
 `multipan-rcp` and `esp32s3-bridge` are deliberately decoupled from vendor SDKs through clean Rust traits (`RadioHal` in `crates/multipan-rcp/src/hal.rs` and byte/frame rings in `crates/esp32s3-bridge`). Contributions implementing hardware backends are especially welcome:
 
-- **Silicon Labs EFR32MG24 (ZBT-2 target)**: `RadioHal` implementation over RAIL / `efr32mg24` PAC with atomic hardware CCA+TX, internal CSMA/MAC retry, hardware AES-ECB, and `BCMATCH` ISR wiring (`on_header_prefix` -> `transmit_at(rx_end_us + 192)`).
-- **Espressif ESP32-S3**: Splitting `DualCdcBridge` into separate USB-core and Radio-core halves over `SpscRing::split()`, wired to TinyUSB / `embassy-usb` dual CDC-ACM (`HostPort::Thread` / `HostPort::Zigbee`) with USB NAK backpressure and UART DMA.
-- **Espressif ESP32-H2**: RISC-V `RadioHal` backend using the ESP32-H2 IEEE 802.15.4 radio peripheral, atomic CCA+TX, and hardware auto-ACK/Enh-Ack hooks.
-- **Nordic nRF54L15 / nRF52840**: `RadioHal` backend using `RADIO` + `DPPI`/`TIMER` microsecond hardware timestamping, atomic CCA+TX, and `BCMATCH` event-to-task shortcuts.
+- **Silicon Labs EFR32MG24 *(implemented for ZBT-2)***: `RadioHal` implementation over RAIL / `efr32mg24` PAC with atomic hardware CCA+TX, internal CSMA/MAC retry, hardware AES-ECB, and `BCMATCH` ISR wiring (`on_header_prefix` -> `transmit_at(rx_end_us + 192)`).
+- **Espressif ESP32-S3 *(implemented for ZBT-2)***: Splitting `DualCdcBridge` into separate USB-core and Radio-core halves over `SpscRing::split()`, wired to TinyUSB / `embassy-usb` dual CDC-ACM (`HostPort::Thread` / `HostPort::Zigbee`) with USB NAK backpressure and UART DMA.
+- **Espressif ESP32-H2 *(future `RadioHal` target)***: RISC-V `RadioHal` backend using the ESP32-H2 IEEE 802.15.4 radio peripheral, atomic CCA+TX, and hardware auto-ACK/Enh-Ack hooks.
+- **Nordic nRF54L15 / nRF52840 *(future `RadioHal` target)***: `RadioHal` backend using `RADIO` + `DPPI`/`TIMER` microsecond hardware timestamping, atomic CCA+TX, and `BCMATCH` event-to-task shortcuts.
 
 ---
 
@@ -83,7 +83,7 @@ Open-MultiPAN works alongside upstream projects that have strict support boundar
 
 - **`Nerivec/zigbee-on-host` (`zoh`):** Upstream's `AI_POLICY.md` requires **100% human-authored issues and pull requests** (no LLM-generated bug reports, comments, or patches). Never open `zigbee-on-host` issues directly from an Open-MultiPAN ZBT-2 setup unless you have isolated and reproduced the issue independently as a human contributor on a supported setup.
 - **Nabu Casa (Home Assistant / Connect ZBT-2 / OTBR):** Open-MultiPAN is unofficial community firmware. **Do not open Nabu Casa support tickets, GitHub issues, or warranty requests while running Open-MultiPAN firmware.** Always flash official stock firmware back first (see [docs/REVERT_TO_STOCK.md](docs/REVERT_TO_STOCK.md)) and confirm whether the issue reproduces on stock firmware before contacting Nabu Casa.
-- **Zigbee2MQTT:** File ZBT-2 MultiPAN bridge or RCP issues in **this repository** first using the ZBT-2 Runtime Bug template so we can triage whether the fault is in our firmware/Spinel layer before involving upstream maintainers.
+- **Zigbee2MQTT:** File ZBT-2 MultiPAN bridge or RCP issues in **this repository** first using the ZBT-2 Bug Report template so we can triage whether the fault is in our firmware/Spinel layer before involving upstream maintainers.
 
 ---
 

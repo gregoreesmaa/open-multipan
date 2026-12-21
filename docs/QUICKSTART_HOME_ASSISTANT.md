@@ -73,21 +73,21 @@ docker exec app_core_openthread_border_router ot-ctl channel
 Pick the method that fits your setup:
 
 - **Web Flasher (Recommended – desktop Chrome / Edge, zero installs):** Open the **[Open-MultiPAN Web Flasher](https://gregoreesmaa.github.io/open-multipan/)**, connect your ZBT-2, select **Install**, and click **Continue**. It flashes both chips in the right order and prints your exact `/dev/serial/by-id/...` paths.
-- **1-Command CLI (`zbt2_flash.py` – headless Linux, SSH, Firefox, or Safari):** Run:
+- **1-Command CLI (`zbt2_flash.py` – headless Linux, SSH, Firefox, or Safari):** Install prerequisites once (`pip install pyserial universal-silabs-flasher esptool`), then run:
   ```bash
   python3 scripts/zbt2_flash.py install
   ```
-  Auto-downloads `v0.1.0`, verifies SHA-256 checksums, flashes both chips in order, and prints your exact Home Assistant port paths.
+  Auto-downloads the latest release, verifies SHA-256 checksums, flashes both chips in order, and prints your exact Home Assistant port paths.
 - **Manual commands (scripting, custom builds, or air-gapped installs):** Expand the section below to flash each chip individually with `universal-silabs-flasher` and `esptool`.
 
 <details>
 <summary>Manual flashing commands (advanced)</summary>
 
-Download two files from the [v0.1.0 Release](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0):
-1. Radio firmware: [`open_multipan_zbt2.gbl`](https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/open_multipan_zbt2.gbl)
-2. USB bridge firmware: [`zbt2_multipan_bridge_ncp_merged.bin`](https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/zbt2_multipan_bridge_ncp_merged.bin)
+Download two files from the [latest release](https://github.com/gregoreesmaa/open-multipan/releases/latest):
+1. Radio firmware: [`open_multipan_zbt2.gbl`](https://github.com/gregoreesmaa/open-multipan/releases/latest/download/open_multipan_zbt2.gbl)
+2. USB bridge firmware: [`zbt2_multipan_bridge_ncp_merged.bin`](https://github.com/gregoreesmaa/open-multipan/releases/latest/download/zbt2_multipan_bridge_ncp_merged.bin)
 
-Optional: download [`SHA256SUMS.txt`](https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/SHA256SUMS.txt) and verify with `sha256sum --ignore-missing -c SHA256SUMS.txt`.
+Optional: download [`SHA256SUMS.txt`](https://github.com/gregoreesmaa/open-multipan/releases/latest/download/SHA256SUMS.txt) and verify with `sha256sum --ignore-missing -c SHA256SUMS.txt`.
 
 Install the flashing tools once on your computer:
 
@@ -108,7 +108,7 @@ universal-silabs-flasher --device <PORT> flash --firmware open_multipan_zbt2.gbl
 
 #### Phase 2 – USB Bridge Firmware (Second)
 
-1. Put the ZBT-2 into update mode using [scripts/zbt2_enter_bootloader.py](../scripts/zbt2_enter_bootloader.py) *(if already on Open-MultiPAN, always target **`if00`**)*:
+1. Put the ZBT-2 into update mode using [scripts/zbt2_enter_bootloader.py](../scripts/zbt2_enter_bootloader.py) *(already on Open-MultiPAN? Use [Upgrading to a Newer Release Later](#upgrading-to-a-newer-release-later) instead to preserve your paired Zigbee devices; only target **`if00`** here for an intentional full wipe)*:
    ```bash
    python3 scripts/zbt2_enter_bootloader.py --port <PORT> --mode esp32
    ```
@@ -150,7 +150,7 @@ ls -l /dev/serial/by-id/*ZBT-2_Open-MultiPAN*
 <details>
 <summary>Optional: Linux / Home Assistant OS <code>udev</code> rules</summary>
 
-Download [`70-open-multipan-zbt2.rules`](https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/70-open-multipan-zbt2.rules) to block ModemManager probing on standard Linux and create `/dev/open-multipan-thread` and `/dev/open-multipan-zigbee` symlinks. On Home Assistant OS, ModemManager is not installed, so this is optional (import via `CONFIG/udev/70-open-multipan-zbt2.rules` on a `CONFIG`-labeled FAT32 USB stick under **Settings → System → Hardware → Import from USB**).
+Download [`70-open-multipan-zbt2.rules`](https://github.com/gregoreesmaa/open-multipan/releases/latest/download/70-open-multipan-zbt2.rules) to block ModemManager probing on standard Linux and create `/dev/open-multipan-thread` and `/dev/open-multipan-zigbee` symlinks. On Home Assistant OS, ModemManager is not installed, so this is optional (import via `CONFIG/udev/70-open-multipan-zbt2.rules` on a `CONFIG`-labeled FAT32 USB stick under **Settings → System → Hardware → Import from USB**).
 
 </details>
 
@@ -188,9 +188,9 @@ Run **either** ZHA **or** Zigbee2MQTT – never both at the same time.
          skip_bootloader: false
    ```
 2. > [!IMPORTANT]
-   > Ignore the ZBT-2 auto-discovery popup – it picks `if00` (Thread). Add ZHA manually at **Settings → Devices & services → + Add Integration → Zigbee Home Automation → Enter Manually**, then select `...-if02`, Radio Type **ZNP**, speed **`460800`**, and flow control **`None`**.
+   > **New ZHA setup:** Ignore the ZBT-2 auto-discovery popup – it picks `if00` (Thread). Add ZHA manually at **Settings → Devices & services → + Add Integration → Zigbee Home Automation → Enter Manually**, then select `...-if02`, Radio Type **ZNP**, speed **`460800`**, and flow control **`None`**.
 3. **Migrating an existing Zigbee network** (see [Restoring Zigbee in ZHA](BACKUP_AND_RESTORE.md#restoring-zigbee-in-zha), then return to [Step 6](#step-6--2-minute-check)):
-   - **Existing ZHA:** Re-enable ZHA, then go to **Settings → Devices & services → Zigbee Home Automation → Configure → Backup and restore → Migrate adapter → Migrate → Migrate manually → Upload a manual backup** and select `...-if02` (**ZNP**, `460800`, `None`).
+   - **Existing ZHA:** Re-enable ZHA, then go to **Settings → Devices & services → Zigbee Home Automation → Configure → Backup and restore → Migrate → Migrate to a new adapter → Migrate manually → Upload a manual backup** and select `...-if02` (**ZNP**, `460800`, `None`).
    - **Zero-re-pair from Zigbee2MQTT:** Stop and disable Zigbee2MQTT, then pick **Keep adapter network settings** during ZHA setup. To roll back in `< 2 min`, disable ZHA and restart Zigbee2MQTT – your stick's saved network settings stay intact.
 
 ### Path B: Zigbee2MQTT
@@ -216,7 +216,7 @@ Keep the **Add-on UI `serial:` box** separate from `configuration.yaml`'s `advan
 <summary>Advanced / Legacy: Zigbee2MQTT Spinel Passthrough (<code>adapter: zoh</code>)</summary>
 
 If you specifically want host-side Zigbee (`adapter: zoh`) instead of the onboard NCP:
-- Flash [`zbt2_multipan_bridge_merged.bin`](https://github.com/gregoreesmaa/open-multipan/releases/download/v0.1.0/zbt2_multipan_bridge_merged.bin) at `0x0` in Phase 2 instead of `zbt2_multipan_bridge_ncp_merged.bin`.
+- Flash [`zbt2_multipan_bridge_merged.bin`](https://github.com/gregoreesmaa/open-multipan/releases/latest/download/zbt2_multipan_bridge_merged.bin) at `0x0` in Phase 2 instead of `zbt2_multipan_bridge_ncp_merged.bin`.
 - **Home Assistant OS Add-on UI gotcha:** Leave the add-on UI `serial:` box empty (the Supervisor regex rejects `zoh`) and put both `serial:` and `advanced:` in `configuration.yaml`:
   ```yaml
   serial:
@@ -261,10 +261,10 @@ docker exec app_core_openthread_border_router ot-ctl counters mac # Expect TxErr
 
 ## Upgrading to a Newer Release Later
 
-Stop OTBR and Zigbee2MQTT (and disable ZHA), then pick your upgrade method – all three flash the MG24 radio first and write **only** `0x29000` + `0x30000` on the ESP32-S3 so `0x9000` NVS (your paired Zigbee devices) is never touched:
+Stop OTBR and Zigbee2MQTT (and disable ZHA), then pick your upgrade method – all three flash the MG24 radio first and update only the bridge firmware on the ESP32-S3 so your paired Zigbee devices are never touched:
 
 - **Web Flasher (Recommended – desktop Chrome / Edge, zero installs):** Open the **[Open-MultiPAN Web Flasher](https://gregoreesmaa.github.io/open-multipan/)** and choose **Upgrade**.
-- **1-Command CLI (`zbt2_flash.py` – headless Linux, SSH, Firefox, or Safari):** Run:
+- **1-Command CLI (`zbt2_flash.py` – headless Linux, SSH, Firefox, or Safari):** Install prerequisites once (`pip install pyserial universal-silabs-flasher esptool`), then run:
   ```bash
   python3 scripts/zbt2_flash.py upgrade
   ```
@@ -275,6 +275,8 @@ Stop OTBR and Zigbee2MQTT (and disable ZHA), then pick your upgrade method – a
 
 > [!CAUTION]
 > **Don't use the `_merged.bin` file (`0x0`) when upgrading** – it overwrites `0x9000` and wipes your paired Zigbee devices. Always enter update mode on **`if00`** only, flash the MG24 radio first, and then flash only the two separate bridge update files (`0x29000` + `0x30000`).
+
+Download `open_multipan_zbt2.gbl`, `zbt2_multipan_bridge_ncp_ota_data_initial.bin`, and `zbt2_multipan_bridge_ncp.bin` from the [latest release](https://github.com/gregoreesmaa/open-multipan/releases/latest) (optional: verify with [`SHA256SUMS.txt`](https://github.com/gregoreesmaa/open-multipan/releases/latest/download/SHA256SUMS.txt)).
 
 1. **Phase 1 – Radio firmware upgrade (`.gbl` – MUST be first):**
    ```bash

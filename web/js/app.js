@@ -60,6 +60,10 @@ export function createFlasherApp(deps = {}) {
   const sleepFn = deps.sleepFn ?? defaultSleep;
 
   const downloadFilter = protocol.ZBT2_USB_FILTERS[1]; // 303a:0009
+  const defaultTitle =
+    doc && typeof doc.title === 'string' && doc.title
+      ? doc.title
+      : 'Open-MultiPAN Web Flasher - Connect ZBT-2';
 
   const state = {
     step: STEP.PREPARE,
@@ -209,10 +213,27 @@ export function createFlasherApp(deps = {}) {
       const items = doc.querySelectorAll('[data-step-indicator]');
       for (const item of items) {
         const num = Number.parseInt(item.getAttribute('data-step-indicator'), 10);
-        item.classList.toggle('is-active', num === activeStep);
+        const isActive = num === activeStep;
+        item.classList.toggle('is-active', isActive);
         item.classList.toggle('is-done', num < activeStep);
+        if (isActive) {
+          item.setAttribute('aria-current', 'step');
+        } else {
+          item.removeAttribute?.('aria-current');
+        }
       }
     }
+    if (doc) {
+      if (activeStep === STEP.FLASH) {
+        doc.title = 'Flashing - Open-MultiPAN';
+      } else if (activeStep === STEP.DONE) {
+        doc.title = 'Done - Open-MultiPAN';
+      } else {
+        doc.title = defaultTitle;
+      }
+    }
+    const activeSection = steps[activeStep - 1];
+    activeSection?.querySelector?.('.section-heading')?.focus?.({ preventScroll: true });
     win?.scrollTo?.(0, 0);
   }
 
@@ -757,6 +778,7 @@ export function createFlasherApp(deps = {}) {
         }
         if (el.btnSelectDownloadPort) {
           el.btnSelectDownloadPort.disabled = false;
+          el.btnSelectDownloadPort.focus?.();
         }
       } else {
         state.isBusy = false;
@@ -916,6 +938,7 @@ export function createFlasherApp(deps = {}) {
       }
       if (el.btnSelectDownloadPort) {
         el.btnSelectDownloadPort.disabled = false;
+        el.btnSelectDownloadPort.focus?.();
       }
       return true;
     } catch (err) {
