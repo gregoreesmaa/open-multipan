@@ -900,6 +900,10 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     for (let i = 1; i <= 5; i += 1) {
       assert.equal(doc.getElementById(`step-${i}`).hidden, true, `Expected #step-${i} to be hidden`);
     }
+    const fallbackMatch = INDEX_HTML.match(/<section id="browser-fallback"[\s\S]*?<\/section>/);
+    assert.ok(fallbackMatch, 'Expected #browser-fallback section in index.html');
+    assert.match(fallbackMatch[0], /CHANNEL_ALIGNMENT\.md#which-one-should-i-move-which-is-easier/);
+    assert.match(fallbackMatch[0], /BACKUP_AND_RESTORE\.md#step-1--take-a-full-home-assistant-backup-2-minutes/);
   });
 
   it('T2: Happy path - Stock ZBT-2 full 2-phase install (MG24 XMODEM + ESP32 0x0 + RTC WDT reset + HA paths)', async () => {

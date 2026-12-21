@@ -35,8 +35,12 @@
       <section id="browser-fallback" class="panel" hidden>
         <h2>WebSerial unavailable</h2>
         <p class="muted">
-          Use desktop Chrome or Edge, or flash via CLI:
+          Use desktop Chrome or Edge, or flash via CLI. Before flashing, make sure you:
         </p>
+        <ol class="prep-list">
+          <li><strong>Align channels:</strong> Put Thread and Zigbee on one <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier" target="_blank" rel="noopener noreferrer">2.4 GHz channel</a>.</li>
+          <li><strong>Back up Home Assistant:</strong> Save a full <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes" target="_blank" rel="noopener noreferrer">Thread and Zigbee backup</a> (2 min).</li>
+        </ol>
         <div class="code-block">
           <div class="code-head">
             <span>Install</span>
