@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/badge/release-v0.1.0-blue)](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0)
 
-Run **Thread (for Matter)** and **Zigbee** at the same time on a single **Home Assistant Connect ZBT-2** USB stick. Works with standard Home Assistant **Thread** and **Zigbee Home Automation (ZHA)** or **Zigbee2MQTT** — no extra helper add-ons needed. Tested daily on a real 76-device home network (99.9% Thread reliability), and easy to undo: switch back to official Nabu Casa firmware in under a minute without opening the stick.
+Run **Thread (for Matter)** and **Zigbee** at the same time on a single **Home Assistant Connect ZBT-2** USB stick. Works with standard Home Assistant **Thread** and **Zigbee Home Automation (ZHA)** or **Zigbee2MQTT** — no extra helper add-ons needed. Tested daily on a real 76-device home network (99.9% Thread reliability), and reversible in under a minute without opening the stick.
 
 After installing, your Connect ZBT-2 appears to Home Assistant as two USB ports — one for Thread and one for Zigbee — sharing its built-in 2.4 GHz radio.
 
@@ -19,21 +19,21 @@ After installing, your Connect ZBT-2 appears to Home Assistant as two USB ports 
 
 1. **Back up & download:** Back up your Thread and Zigbee networks in Home Assistant, then download the two firmware files from the [v0.1.0 Release](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0).
 2. **Install & connect:** Follow the [Quickstart Guide](docs/QUICKSTART_HOME_ASSISTANT.md) to install the firmware on your ZBT-2 and point Home Assistant's Thread and ZHA (or Zigbee2MQTT) integrations to its two USB ports.
-3. **Test — or switch back anytime:** Run the 5-minute check in the guide, or return to official Nabu Casa firmware anytime with the [Revert to Stock Guide](docs/REVERT_TO_STOCK.md).
+3. **Test — or switch back anytime:** Run the 2-minute check in the guide, or return to official Nabu Casa firmware anytime with the [Revert to Stock Guide](docs/REVERT_TO_STOCK.md).
 
 ## Good to Know Before You Install
 
 - **Shared 2.4 GHz wireless channel:** Thread and Zigbee must run on the same 2.4 GHz channel. If you need different channels, use two sticks.
 - **Easy to undo (with one caveat):** Normally reversible in software in under a minute; if power is lost partway through the first-time install, you may need to open the plastic case and press the internal recovery button.
 - **Safe future upgrades:** When upgrading to a newer release later, follow the upgrade steps in the [Quickstart Guide](docs/QUICKSTART_HOME_ASSISTANT.md) so you keep your paired Zigbee devices.
-- **Unofficial & experimental:** Not affiliated with Nabu Casa, voids official FCC/CE radio certification, and switch back to official firmware before asking Nabu Casa for support.
+- **Unofficial & experimental:** Not affiliated with Nabu Casa and voids official FCC/CE radio certification. Switch back to official firmware before asking Nabu Casa for support.
 
 ## Guides & Docs
 
 - **[Quickstart Guide](docs/QUICKSTART_HOME_ASSISTANT.md)** — Step-by-step backup, install, Home Assistant setup, and safe upgrades
 - **[Revert to Stock](docs/REVERT_TO_STOCK.md)** — Return your ZBT-2 to official Nabu Casa firmware
 - **[Troubleshooting](docs/TROUBLESHOOTING.md)** — Fixes for installing, USB ports, Home Assistant setup, and Wi-Fi interference
-- **[Changelog](CHANGELOG.md)** — Release notes, file sizes, and checksums
+- **[Changelog](CHANGELOG.md)** — Release notes and version history
 
 **Developer & hardware docs:** [Architecture](ARCHITECTURE.md) · [Testing](docs/TESTING.md) · [Hardware Reference](docs/ZBT2_HARDWARE_REFERENCE.md) · [Board Guide](docs/ZBT2_MIGRATION_AND_BSP_GUIDE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-Party Licenses](THIRD_PARTY_LICENSES.md)
 

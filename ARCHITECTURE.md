@@ -1,5 +1,9 @@
 # Open-MultiPAN Architecture
 
+## How it fits together
+
+Inside the Home Assistant Connect ZBT-2 are two chips working as a team: an ESP32-S3 handling USB and an EFR32MG24 handling the 2.4 GHz radio. The ESP32-S3 presents two separate USB serial ports to your host—one for Thread (OpenThread Border Router) and one for Zigbee (Home Assistant ZHA or Zigbee2MQTT)—so both stock integrations plug straight in without any extra bridge daemon. Behind the scenes, the two chips multiplex both networks onto the single EFR32MG24 radio on a shared channel, letting your Thread and Zigbee devices coexist cleanly on one antenna.
+
 Open-MultiPAN is a clean-room Rust IEEE 802.15.4 Multi-PAN (Thread + Zigbee) firmware architecture and virtual-RF verification harness designed to run **stock `otbr-agent`** (Thread, `IID 0`) and **stock Zigbee2MQTT (`adapter: zstack`) or stock Home Assistant ZHA (`zigpy-znp`, `radio_type: znp`)** via onboard ESP32-S3 `zigbee-ncp` — or `adapter: zoh` Spinel passthrough — (Zigbee, `IID 1`) concurrently on a single 2.4 GHz radio without host-side `cpcd` indirection.
 
 ```

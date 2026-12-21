@@ -2,16 +2,16 @@ blank_issues_enabled: false
 contact_links:
   - name: Troubleshooting Guide
     url: https://github.com/gregoreesmaa/open-multipan/blob/main/docs/TROUBLESHOOTING.md
-    about: Check common ZBT-2 flashing, USB CDC, OTBR, ZHA, and Zigbee2MQTT diagnostics before opening an issue.
-  - name: Report a Security Vulnerability (Private)
+    about: Common fixes for flashing, USB detection, Thread (OTBR), ZHA, and Zigbee2MQTT issues.
+  - name: Report a Security Issue (Private)
     url: https://github.com/gregoreesmaa/open-multipan/security/advisories/new
-    about: Do not open public issues for security bugs. Report privately via GitHub Security Advisories (see SECURITY.md).
-  - name: Setup Q&A & Community Discussions
+    about: Please report security issues privately here instead of opening a public issue (see SECURITY.md).
+  - name: Questions & Community Discussions
     url: https://github.com/gregoreesmaa/open-multipan/discussions
-    about: Ask Home Assistant / ZBT-2 setup, channel planning, or general usage questions in GitHub Discussions instead of opening an issue.
-  - name: Architecture & Protocol Design
+    about: Ask setup, channel, or general Home Assistant questions in GitHub Discussions instead of opening an issue.
+  - name: How It Works (Architecture)
     url: https://github.com/gregoreesmaa/open-multipan/blob/main/ARCHITECTURE.md
-    about: Read the deep dive into same-channel MultiPAN, BCMATCH Enh-Ack, and O(1) source matching.
-  - name: Contributing & Hardware Bring-Up Guide
+    about: Learn how Open-MultiPAN runs Thread and Zigbee at the same time on one radio.
+  - name: Contributing Guide
     url: https://github.com/gregoreesmaa/open-multipan/blob/main/CONTRIBUTING.md
-    about: Guidelines for minimal-dependency no_std contributions, upstream etiquette, and RadioHal implementation.
+    about: Want to help out or add support for another radio? Start here.

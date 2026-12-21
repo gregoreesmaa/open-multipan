@@ -1,6 +1,8 @@
 # Contributing to Open-MultiPAN
 
-Thank you for your interest in contributing to Open-MultiPAN. This workspace is engineered as a lean, deterministic embedded systems stack; please follow the invariants and verification gates below before opening a pull request.
+Welcome, and thank you for helping improve Open-MultiPAN! Whether you are fixing a typo, reporting a bug, adding a test, or porting a new radio backend, we are glad you are here.
+
+Because this stack runs directly on resource-constrained microcontrollers with tight radio timing, a few simple guardrails keep everything fast, deterministic, and safe. Please review the rules and checks below before opening a pull request.
 
 ---
 
@@ -16,7 +18,19 @@ Thank you for your interest in contributing to Open-MultiPAN. This workspace is 
 
 ## Local Verification Checklist
 
-Run the full CI gate locally before submitting changes:
+The easiest way to run the local test suite is the unified runner:
+
+```bash
+# Fast local verification (default: formatting, clippy, no_std, unit tests, RF sim)
+bash scripts/run_all_tests.sh
+
+# Optional deeper tiers
+bash scripts/run_all_tests.sh --firmware  # Also build real EFR32MG24 .gbl + ESP32-S3 .bin images
+bash scripts/run_all_tests.sh --docker    # Also run the live Docker E2E suites
+bash scripts/run_all_tests.sh --all       # Run all 5 tiers end-to-end
+```
+
+You can also run each CI gate directly with `cargo`:
 
 ```bash
 # 1. Format check
@@ -45,16 +59,16 @@ RUSTFLAGS="-D warnings" cargo run --release -p virtual-rf-sim
 RUSTFLAGS="-D warnings" cargo run --release -p virtual-rf-sim -- --bench
 ```
 
-On Windows PowerShell, set `$env:RUSTFLAGS = "-D warnings"` and `$env:RUSTDOCFLAGS = "-D warnings"` prior to running the `cargo` commands.
+On Windows PowerShell, set `$env:RUSTFLAGS = "-D warnings"` and `$env:RUSTDOCFLAGS = "-D warnings"` before running the `cargo` commands above.
 
 ### Benchmark Regression Discipline
-Whenever modifying `ieee802154-core` (AES-128-CCM*, frame parsing/building, CRC), `esp32s3-bridge` (HDLC-Lite, `SpscRing`, mux), `multipan-rcp` (`SourceMatchTable`, `BCMATCH` Enh-Ack path, `TxArbiter`), or `zigbee-host` (`StormShaper`, NWK crypto), compare `cargo run --release -p virtual-rf-sim -- --bench` before and after your change and include the delta in your PR description.
+If your change touches a hot path—`ieee802154-core` (AES-128-CCM*, frame parsing/building, CRC), `esp32s3-bridge` (HDLC-Lite, `SpscRing`, mux), `multipan-rcp` (`SourceMatchTable`, `BCMATCH` Enh-Ack path, `TxArbiter`), or `zigbee-host` (`StormShaper`, NWK crypto)—run `cargo run --release -p virtual-rf-sim -- --bench` before and after your change and include the delta in your PR description.
 
 ---
 
 ## Hardware-HAL Roadmap
 
-`multipan-rcp` and `esp32s3-bridge` are deliberately decoupled from vendor SDKs via clean Rust traits (`RadioHal` in `crates/multipan-rcp/src/hal.rs` and byte/frame rings in `crates/esp32s3-bridge`). Contributions implementing hardware backends are especially welcome:
+`multipan-rcp` and `esp32s3-bridge` are deliberately decoupled from vendor SDKs through clean Rust traits (`RadioHal` in `crates/multipan-rcp/src/hal.rs` and byte/frame rings in `crates/esp32s3-bridge`). Contributions implementing hardware backends are especially welcome:
 
 - **Silicon Labs EFR32MG24 (ZBT-2 target)**: `RadioHal` implementation over RAIL / `efr32mg24` PAC with atomic hardware CCA+TX, internal CSMA/MAC retry, hardware AES-ECB, and `BCMATCH` ISR wiring (`on_header_prefix` -> `transmit_at(rx_end_us + 192)`).
 - **Espressif ESP32-S3**: Splitting `DualCdcBridge` into separate USB-core and Radio-core halves over `SpscRing::split()`, wired to TinyUSB / `embassy-usb` dual CDC-ACM (`HostPort::Thread` / `HostPort::Zigbee`) with USB NAK backpressure and UART DMA.
@@ -65,7 +79,7 @@ Whenever modifying `ieee802154-core` (AES-128-CCM*, frame parsing/building, CRC)
 
 ## Upstream Etiquette
 
-Open-MultiPAN integrates with upstream projects that have strict support boundaries and contribution policies. Please respect them:
+Open-MultiPAN works alongside upstream projects that have strict support boundaries and contribution policies. Please respect them:
 
 - **`Nerivec/zigbee-on-host` (`zoh`):** Upstream's `AI_POLICY.md` requires **100% human-authored issues and pull requests** (no LLM-generated bug reports, comments, or patches). Never open `zigbee-on-host` issues directly from an Open-MultiPAN ZBT-2 setup unless you have isolated and reproduced the issue independently as a human contributor on a supported setup.
 - **Nabu Casa (Home Assistant / Connect ZBT-2 / OTBR):** Open-MultiPAN is unofficial community firmware. **Do not open Nabu Casa support tickets, GitHub issues, or warranty requests while running Open-MultiPAN firmware.** Always flash official stock firmware back first (see [docs/REVERT_TO_STOCK.md](docs/REVERT_TO_STOCK.md)) and confirm whether the issue reproduces on stock firmware before contacting Nabu Casa.
