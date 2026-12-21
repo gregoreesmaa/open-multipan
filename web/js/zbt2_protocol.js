@@ -16,7 +16,7 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
 
 const VERSION_RE = /version\s+([^\r\n]+)/i;
-const STATS_KV_RE = /([a-zA-Z0-9_]+)=([0-9,-]+)/g;
+const STATS_KV_RE = /([a-zA-Z0-9_]+)=([a-zA-Z0-9,_-]+)/g;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const MAC12_RE = /^[0-9A-F]{12}$/;
 
@@ -188,8 +188,10 @@ export function parseBridgeInfo(infoText = '', statsText = '') {
     return {
       firmwareKind: 'wrong_port',
       version: null,
+      variant: null,
       isOpenMultiPan: false,
       isStock: false,
+      isPassthrough: false,
       isWrongPort: true,
       telemetry: Object.create(null),
       rawInfo,
@@ -216,9 +218,13 @@ export function parseBridgeInfo(infoText = '', statsText = '') {
       telemetry.usb_tx_drops_if02 = Number.parseInt(if02, 10);
       hasOpenMultiPanStats = true;
     } else {
-      const num = Number.parseInt(val, 10);
-      telemetry[key] = Number.isNaN(num) ? val : num;
-      if (key === 'uart_tx_drops' || key === 'nvs_writes' || key === 'min_free_heap') {
+      telemetry[key] = /^-?\d+$/.test(val) ? Number.parseInt(val, 10) : val;
+      if (
+        key === 'uart_tx_drops' ||
+        key === 'nvs_writes' ||
+        key === 'min_free_heap' ||
+        key === 'variant'
+      ) {
         hasOpenMultiPanStats = true;
       }
     }
@@ -234,11 +240,15 @@ export function parseBridgeInfo(infoText = '', statsText = '') {
     firmwareKind = 'stock';
   }
 
+  const variant = typeof telemetry.variant === 'string' ? telemetry.variant : null;
+
   return {
     firmwareKind,
     version,
+    variant,
     isOpenMultiPan: firmwareKind === 'open-multipan',
     isStock: firmwareKind === 'stock',
+    isPassthrough: variant === 'passthrough',
     isWrongPort: false,
     telemetry,
     rawInfo,
@@ -421,6 +431,7 @@ export function formatHaByIdPaths(mac12) {
     `device: ${threadById}`,
     'baudrate: "460800"',
     'flow_control: false',
+    'autoflash_firmware: false',
   ].join('\n');
 
   const zhaSnippet = [

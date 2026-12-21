@@ -570,7 +570,7 @@ static void ncp_spinel_tx_cb(const uint8_t *data, size_t len, void *ctx)
     }
 
     s_uart_tx_fn(encoded, enc_len);
-    secure_zero(encoded, sizeof(encoded));
+    secure_zero(encoded, enc_len);
     s_need_uart_notify = true;
 }
 

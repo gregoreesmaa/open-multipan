@@ -67,6 +67,13 @@ uint32_t bridge_ctrl_on_line_coding(
             /* Duplicate of current magic stage (e.g. OS repeating 300 baud): ignore cleanly */
             return BRIDGE_ACT_NONE;
         }
+        if ((baud == 9600U) || (baud == 115200U)) {
+            /* Ignore intervening OS-default CDC-ACM open baudrates (9600/115200)
+             * while sequencing 150 -> 300 -> 1200 (even in MG24 bootloader mode);
+             * normal magic_stage == 0 opens in boot mode still apply UART coding,
+             * and operational/other baudrates or the 5 s timeout still abort cleanly. */
+            return BRIDGE_ACT_NONE;
+        }
         /* Intervening non-magic baudrate aborts any partial magic sequence so it
          * cannot accidentally arm command mode / bootloader entry later. */
         fsm->magic_stage = 0U;

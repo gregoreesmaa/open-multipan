@@ -30,7 +30,7 @@ MAGIC_BAUDS: Tuple[int, int, int] = (150, 300, 1200)
 DEFAULT_STEP_DELAY_S: float = 0.08
 DEFAULT_READ_TIMEOUT_S: float = 0.6
 
-_STATS_KV_RE = re.compile(r"([a-zA-Z0-9_]+)=([0-9,-]+)")
+_STATS_KV_RE = re.compile(r"([a-zA-Z0-9_]+)=([a-zA-Z0-9,_-]+)")
 _VERSION_RE = re.compile(r"version\s+([^\r\n]+)", re.IGNORECASE)
 
 
@@ -285,7 +285,7 @@ class _MockZbt2Serial:
         elif data == b"s":
             self._rx_queue.append(
                 b"usb_tx_drops=0,0 uart_tx_drops=0 uart_rx_ovf=0 "
-                b"nvs_writes=42 nvs_max_write_us=1850 min_free_heap=148224 reset_reason=1\r\n"
+                b"nvs_writes=42 nvs_max_write_us=1850 min_free_heap=148224 reset_reason=1 variant=ncp\r\n"
             )
         elif data in (b"bz", b"be", b"x"):
             self.cmd_mode_active = False
@@ -371,6 +371,7 @@ def run_self_test() -> int:
     assert telem["uart_tx_drops"] == 0 and telem["uart_rx_ovf"] == 0
     assert telem["nvs_writes"] == 42 and telem["nvs_max_write_us"] == 1850
     assert telem["min_free_heap"] == 148224 and telem["reset_reason"] == 1
+    assert telem["variant"] == "ncp", f"Bad variant: {telem}"
 
     print("SELF-TEST PASS: 3/3 modes verified (mg24=bz, esp32=be, stats=i/s/x + parser).")
     return 0

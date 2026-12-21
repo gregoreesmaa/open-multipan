@@ -11,7 +11,7 @@
  *      -DESP32S3_HOST_TEST \
  *      -DCONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE \
  *      -DCONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP \
- *      -Itests/mocks -Imain -Iprebuilt/include \
+ *      -Itests/mocks -Imain \
  *      main/spinel_iid_mux.c main/cmd_mode_parser.c main/bridge_ctrl_fsm.c \
  *      main/usb_uart_bridge_main.c main/zigbee_ncp_task.c \
  *      tests/test_esp32s3_audit_regressions.c \
@@ -517,15 +517,97 @@ uint8_t aes_hal_setkey(const uint8_t *key, uint8_t key_bytes, int mode)
     }
     return 0U;
 }
+/* Compact reference FIPS-197 AES-128-ECB block encrypt (test-only) */
+static const uint8_t k_aes_sbox[256] = {
+    0x63U, 0x7CU, 0x77U, 0x7BU, 0xF2U, 0x6BU, 0x6FU, 0xC5U, 0x30U, 0x01U, 0x67U, 0x2BU, 0xFEU, 0xD7U, 0xABU, 0x76U,
+    0xCAU, 0x82U, 0xC9U, 0x7DU, 0xFAU, 0x59U, 0x47U, 0xF0U, 0xADU, 0xD4U, 0xA2U, 0xAFU, 0x9CU, 0xA4U, 0x72U, 0xC0U,
+    0xB7U, 0xFDU, 0x93U, 0x26U, 0x36U, 0x3FU, 0xF7U, 0xCCU, 0x34U, 0xA5U, 0xE5U, 0xF1U, 0x71U, 0xD8U, 0x31U, 0x15U,
+    0x04U, 0xC7U, 0x23U, 0xC3U, 0x18U, 0x96U, 0x05U, 0x9AU, 0x07U, 0x12U, 0x80U, 0xE2U, 0xEBU, 0x27U, 0xB2U, 0x75U,
+    0x09U, 0x83U, 0x2CU, 0x1AU, 0x1BU, 0x6EU, 0x5AU, 0xA0U, 0x52U, 0x3BU, 0xD6U, 0xB3U, 0x29U, 0xE3U, 0x2FU, 0x84U,
+    0x53U, 0xD1U, 0x00U, 0xEDU, 0x20U, 0xFCU, 0xB1U, 0x5BU, 0x6AU, 0xCBU, 0xBEU, 0x39U, 0x4AU, 0x4CU, 0x58U, 0xCFU,
+    0xD0U, 0xEFU, 0xAAU, 0xFBU, 0x43U, 0x4DU, 0x33U, 0x85U, 0x45U, 0xF9U, 0x02U, 0x7FU, 0x50U, 0x3CU, 0x9FU, 0xA8U,
+    0x51U, 0xA3U, 0x40U, 0x8FU, 0x92U, 0x9DU, 0x38U, 0xF5U, 0xBCU, 0xB6U, 0xDAU, 0x21U, 0x10U, 0xFFU, 0xF3U, 0xD2U,
+    0xCDU, 0x0CU, 0x13U, 0xECU, 0x5FU, 0x97U, 0x44U, 0x17U, 0xC4U, 0xA7U, 0x7EU, 0x3DU, 0x64U, 0x5DU, 0x19U, 0x73U,
+    0x60U, 0x81U, 0x4FU, 0xDCU, 0x22U, 0x2AU, 0x90U, 0x88U, 0x46U, 0xEEU, 0xB8U, 0x14U, 0xDEU, 0x5EU, 0x0BU, 0xDBU,
+    0xE0U, 0x32U, 0x3AU, 0x0AU, 0x49U, 0x06U, 0x24U, 0x5CU, 0xC2U, 0xD3U, 0xACU, 0x62U, 0x91U, 0x95U, 0xE4U, 0x79U,
+    0xE7U, 0xC8U, 0x37U, 0x6DU, 0x8DU, 0xD5U, 0x4EU, 0xA9U, 0x6CU, 0x56U, 0xF4U, 0xEAU, 0x65U, 0x7AU, 0xAEU, 0x08U,
+    0xBAU, 0x78U, 0x25U, 0x2EU, 0x1CU, 0xA6U, 0xB4U, 0xC6U, 0xE8U, 0xDDU, 0x74U, 0x1FU, 0x4BU, 0xBDU, 0x8BU, 0x8AU,
+    0x70U, 0x3EU, 0xB5U, 0x66U, 0x48U, 0x03U, 0xF6U, 0x0EU, 0x61U, 0x35U, 0x57U, 0xB9U, 0x86U, 0xC1U, 0x1DU, 0x9EU,
+    0xE1U, 0xF8U, 0x98U, 0x11U, 0x69U, 0xD9U, 0x8EU, 0x94U, 0x9BU, 0x1EU, 0x87U, 0xE9U, 0xCEU, 0x55U, 0x28U, 0xDFU,
+    0x8CU, 0xA1U, 0x89U, 0x0DU, 0xBFU, 0xE6U, 0x42U, 0x68U, 0x41U, 0x99U, 0x2DU, 0x0FU, 0xB0U, 0x54U, 0xBBU, 0x16U
+};
+
+static const uint8_t k_aes_rcon[10] = {
+    0x01U, 0x02U, 0x04U, 0x08U, 0x10U, 0x20U, 0x40U, 0x80U, 0x1BU, 0x36U
+};
+
+static uint8_t aes_xtime(uint8_t x)
+{
+    return (uint8_t)((x << 1) ^ (((x & 0x80U) != 0U) ? 0x1BU : 0x00U));
+}
+
 void aes_hal_transform_block(const void *input_block, void *output_block)
 {
     g_mock_aes_transform_calls++;
     const uint8_t *in = (const uint8_t *)input_block;
     uint8_t *out = (uint8_t *)output_block;
-    for (size_t i = 0U; i < 16U; i++) {
-        uint8_t v = (uint8_t)(in[i] ^ g_mock_aes_key[i] ^ (uint8_t)(0x5AU + (i * 17U)));
-        out[i] = (uint8_t)((v << 3) | (v >> 5));
+
+    uint8_t rk[176];
+    memcpy(rk, g_mock_aes_key, 16U);
+    for (size_t i = 4U; i < 44U; i++) {
+        uint8_t t0 = rk[(i - 1U) * 4U + 0U];
+        uint8_t t1 = rk[(i - 1U) * 4U + 1U];
+        uint8_t t2 = rk[(i - 1U) * 4U + 2U];
+        uint8_t t3 = rk[(i - 1U) * 4U + 3U];
+        if ((i % 4U) == 0U) {
+            uint8_t tmp = t0;
+            t0 = (uint8_t)(k_aes_sbox[t1] ^ k_aes_rcon[(i / 4U) - 1U]);
+            t1 = k_aes_sbox[t2];
+            t2 = k_aes_sbox[t3];
+            t3 = k_aes_sbox[tmp];
+        }
+        rk[i * 4U + 0U] = (uint8_t)(rk[(i - 4U) * 4U + 0U] ^ t0);
+        rk[i * 4U + 1U] = (uint8_t)(rk[(i - 4U) * 4U + 1U] ^ t1);
+        rk[i * 4U + 2U] = (uint8_t)(rk[(i - 4U) * 4U + 2U] ^ t2);
+        rk[i * 4U + 3U] = (uint8_t)(rk[(i - 4U) * 4U + 3U] ^ t3);
     }
+
+    uint8_t s[16];
+    for (size_t i = 0U; i < 16U; i++) {
+        s[i] = (uint8_t)(in[i] ^ rk[i]);
+    }
+
+    for (size_t round = 1U; round <= 10U; round++) {
+        uint8_t t[16];
+        for (size_t i = 0U; i < 16U; i++) {
+            t[i] = k_aes_sbox[s[i]];
+        }
+        /* ShiftRows */
+        s[0]  = t[0];  s[1]  = t[5];  s[2]  = t[10]; s[3]  = t[15];
+        s[4]  = t[4];  s[5]  = t[9];  s[6]  = t[14]; s[7]  = t[3];
+        s[8]  = t[8];  s[9]  = t[13]; s[10] = t[2];  s[11] = t[7];
+        s[12] = t[12]; s[13] = t[1];  s[14] = t[6];  s[15] = t[11];
+
+        if (round < 10U) {
+            for (size_t c = 0U; c < 4U; c++) {
+                uint8_t a0 = s[4U * c + 0U];
+                uint8_t a1 = s[4U * c + 1U];
+                uint8_t a2 = s[4U * c + 2U];
+                uint8_t a3 = s[4U * c + 3U];
+                uint8_t xr = (uint8_t)(a0 ^ a1 ^ a2 ^ a3);
+                s[4U * c + 0U] = (uint8_t)(a0 ^ xr ^ aes_xtime((uint8_t)(a0 ^ a1)));
+                s[4U * c + 1U] = (uint8_t)(a1 ^ xr ^ aes_xtime((uint8_t)(a1 ^ a2)));
+                s[4U * c + 2U] = (uint8_t)(a2 ^ xr ^ aes_xtime((uint8_t)(a2 ^ a3)));
+                s[4U * c + 3U] = (uint8_t)(a3 ^ xr ^ aes_xtime((uint8_t)(a3 ^ a0)));
+            }
+        }
+
+        for (size_t i = 0U; i < 16U; i++) {
+            s[i] ^= rk[round * 16U + i];
+        }
+    }
+
+    memcpy(out, s, 16U);
 }
 
 void bootloader_random_enable(void) {}
@@ -673,7 +755,12 @@ static void test_mp16_mp17_magic_baud_and_stats_command(void)
     ASSERT_TRUE(stats != NULL);
     const char *expected =
         "usb_tx_drops=1,2 uart_tx_drops=3 uart_rx_ovf=4 "
-        "nvs_writes=42 nvs_max_write_us=1337 min_free_heap=65536 reset_reason=1\r\n";
+        "nvs_writes=42 nvs_max_write_us=1337 min_free_heap=65536 reset_reason=1"
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+        " variant=ncp\r\n";
+#else
+        " variant=passthrough\r\n";
+#endif
     ASSERT_EQ_U(stats_len, strlen(expected));
     ASSERT_TRUE(memcmp(stats, expected, stats_len) == 0);
     vRingbufferReturnItem(&g_usb_tx_rb[0], stats);
@@ -1192,6 +1279,190 @@ static void test_mp20_hw_aes_ccm_star_validation_and_roundtrip(void)
 }
 
 /* ---------------------------------------------------------------------------
+ * R1-F2: RFC 3610 & IEEE 802.15.4-2006 Annex C AES-128-CCM* Known-Answer Tests
+ * --------------------------------------------------------------------------- */
+static void test_r1_hw_aes_ccm_star_rfc3610_and_802154_annex_c_kat(void)
+{
+    fixture_reset(4096U, 4096U);
+
+    const uint8_t rfc_key[16] = {
+        0xC0U, 0xC1U, 0xC2U, 0xC3U, 0xC4U, 0xC5U, 0xC6U, 0xC7U,
+        0xC8U, 0xC9U, 0xCAU, 0xCBU, 0xCCU, 0xCDU, 0xCEU, 0xCFU
+    };
+
+    /* 1) RFC 3610 Section 8 Packet Vector #1 (M=8, L=2, 13B nonce, 8B AAD, 23B payload) */
+    const uint8_t rfc_nonce[13] = {
+        0x00U, 0x00U, 0x00U, 0x03U, 0x02U, 0x01U, 0x00U,
+        0xA0U, 0xA1U, 0xA2U, 0xA3U, 0xA4U, 0xA5U
+    };
+    const uint8_t rfc_aad[8] = {
+        0x00U, 0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U
+    };
+    const uint8_t rfc_pt[23] = {
+        0x08U, 0x09U, 0x0AU, 0x0BU, 0x0CU, 0x0DU, 0x0EU, 0x0FU,
+        0x10U, 0x11U, 0x12U, 0x13U, 0x14U, 0x15U, 0x16U, 0x17U,
+        0x18U, 0x19U, 0x1AU, 0x1BU, 0x1CU, 0x1DU, 0x1EU
+    };
+    const uint8_t rfc_expected_ct[23] = {
+        0x58U, 0x8CU, 0x97U, 0x9AU, 0x61U, 0xC6U, 0x63U, 0xD2U,
+        0xF0U, 0x66U, 0xD0U, 0xC2U, 0xC0U, 0xF9U, 0x89U, 0x80U,
+        0x6DU, 0x5FU, 0x6BU, 0x61U, 0xDAU, 0xC3U, 0x84U
+    };
+    const uint8_t rfc_expected_mic8[8] = {
+        0x17U, 0xE8U, 0xD1U, 0x2CU, 0xFDU, 0xF9U, 0x26U, 0xE0U
+    };
+
+    uint8_t work[23];
+    uint8_t mic8[8] = {0};
+    memcpy(work, rfc_pt, sizeof(rfc_pt));
+    esp32s3_hw_aes128_ccm_star_crypt(
+        rfc_key, rfc_nonce, rfc_aad, sizeof(rfc_aad), work, sizeof(work), 8U, true, mic8
+    );
+    ASSERT_TRUE(memcmp(work, rfc_expected_ct, sizeof(rfc_expected_ct)) == 0);
+    ASSERT_TRUE(memcmp(mic8, rfc_expected_mic8, sizeof(rfc_expected_mic8)) == 0);
+
+    uint8_t dec_mic8[8] = {0};
+    esp32s3_hw_aes128_ccm_star_crypt(
+        rfc_key, rfc_nonce, rfc_aad, sizeof(rfc_aad), work, sizeof(work), 8U, false, dec_mic8
+    );
+    ASSERT_TRUE(memcmp(work, rfc_pt, sizeof(rfc_pt)) == 0);
+    ASSERT_TRUE(memcmp(dec_mic8, rfc_expected_mic8, sizeof(rfc_expected_mic8)) == 0);
+
+    /* 2) 4-byte MIC (M=4, L=2, Zigbee/Thread standard MIC-32) on RFC 3610 #1 inputs */
+    const uint8_t expected_mic4[4] = {0x50U, 0x19U, 0x8BU, 0xBCU};
+    uint8_t mic4[4] = {0};
+    memcpy(work, rfc_pt, sizeof(rfc_pt));
+    esp32s3_hw_aes128_ccm_star_crypt(
+        rfc_key, rfc_nonce, rfc_aad, sizeof(rfc_aad), work, sizeof(work), 4U, true, mic4
+    );
+    ASSERT_TRUE(memcmp(work, rfc_expected_ct, sizeof(rfc_expected_ct)) == 0);
+    ASSERT_TRUE(memcmp(mic4, expected_mic4, sizeof(expected_mic4)) == 0);
+
+    uint8_t dec_mic4[4] = {0};
+    esp32s3_hw_aes128_ccm_star_crypt(
+        rfc_key, rfc_nonce, rfc_aad, sizeof(rfc_aad), work, sizeof(work), 4U, false, dec_mic4
+    );
+    ASSERT_TRUE(memcmp(work, rfc_pt, sizeof(rfc_pt)) == 0);
+    ASSERT_TRUE(memcmp(dec_mic4, expected_mic4, sizeof(expected_mic4)) == 0);
+
+    /* 3) IEEE 802.15.4-2006 Annex C.2.1 (MAC Beacon, AAD-only / empty payload, M=8) */
+    const uint8_t c21_nonce[13] = {
+        0xACU, 0xDEU, 0x48U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U,
+        0x00U, 0x00U, 0x00U, 0x05U, 0x02U
+    };
+    const uint8_t c21_aad[26] = {
+        0x08U, 0xD0U, 0x84U, 0x21U, 0x43U, 0x01U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x48U, 0xDEU, 0xACU, 0x02U, 0x05U, 0x00U,
+        0x00U, 0x00U, 0x55U, 0xCFU, 0x00U, 0x00U, 0x51U, 0x52U,
+        0x53U, 0x54U
+    };
+    const uint8_t c21_expected_mic[8] = {
+        0x22U, 0x3BU, 0xC1U, 0xECU, 0x84U, 0x1AU, 0xB5U, 0x53U
+    };
+    memset(mic8, 0, sizeof(mic8));
+    esp32s3_hw_aes128_ccm_star_crypt(
+        rfc_key, c21_nonce, c21_aad, sizeof(c21_aad), NULL, 0U, 8U, true, mic8
+    );
+    ASSERT_TRUE(memcmp(mic8, c21_expected_mic, sizeof(c21_expected_mic)) == 0);
+
+    /* 4) IEEE 802.15.4-2006 Annex C.2.3 (MAC Command, Enc+Auth M=8, 1-byte payload) */
+    const uint8_t c23_nonce[13] = {
+        0xACU, 0xDEU, 0x48U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U,
+        0x00U, 0x00U, 0x00U, 0x05U, 0x06U
+    };
+    const uint8_t c23_aad[27] = {
+        0x2BU, 0xDCU, 0xA4U, 0xDEU, 0x43U, 0x02U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x48U, 0xDEU, 0xACU, 0x01U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x48U, 0xDEU, 0xACU, 0x06U, 0x05U, 0x00U,
+        0x00U, 0x00U, 0x01U
+    };
+    uint8_t c23_buf[1] = {0xCEU};
+    const uint8_t c23_expected_mic[8] = {
+        0x75U, 0xADU, 0x97U, 0x76U, 0x8BU, 0x68U, 0x40U, 0x1EU
+    };
+    memset(mic8, 0, sizeof(mic8));
+    esp32s3_hw_aes128_ccm_star_crypt(
+        rfc_key, c23_nonce, c23_aad, sizeof(c23_aad), c23_buf, sizeof(c23_buf), 8U, true, mic8
+    );
+    ASSERT_EQ_U(c23_buf[0], 0xD8U);
+    ASSERT_TRUE(memcmp(mic8, c23_expected_mic, sizeof(c23_expected_mic)) == 0);
+}
+
+/* ---------------------------------------------------------------------------
+ * R1-F2: Magic baud-knock ignores OS-default open bauds (9600/115200) while
+ * operational baudrate (460800) aborts partial sequence
+ * --------------------------------------------------------------------------- */
+static void test_r1_magic_baud_ignores_os_default_open_bauds(void)
+{
+    fixture_reset(4096U, 4096U);
+
+    /* 150 -> 9600 -> 300 -> 9600 -> 1200 enters command mode cleanly */
+    bridge_test_line_coding_cb(0, 150U, 0U, 0U, 8U);
+    ASSERT_EQ_U(bridge_test_get_fsm()->magic_stage, 1U);
+    g_mock_time_us += 50000LL;
+    bridge_test_line_coding_cb(0, 9600U, 0U, 0U, 8U);
+    ASSERT_EQ_U(bridge_test_get_fsm()->magic_stage, 1U);
+    g_mock_time_us += 50000LL;
+    bridge_test_line_coding_cb(0, 300U, 0U, 0U, 8U);
+    ASSERT_EQ_U(bridge_test_get_fsm()->magic_stage, 2U);
+    g_mock_time_us += 50000LL;
+    bridge_test_line_coding_cb(0, 9600U, 0U, 0U, 8U);
+    ASSERT_EQ_U(bridge_test_get_fsm()->magic_stage, 2U);
+    g_mock_time_us += 50000LL;
+    bridge_test_line_coding_cb(0, 1200U, 0U, 0U, 8U);
+    ASSERT_TRUE(bridge_test_get_cmd_mode());
+    ASSERT_TRUE(bridge_test_get_fsm()->cmd_mode_enabled);
+
+    /* Exit command mode and verify 150 -> 115200 -> 300 -> 115200 -> 1200 also works */
+    fixture_reset(4096U, 4096U);
+    bridge_test_line_coding_cb(0, 150U, 0U, 0U, 8U);
+    bridge_test_line_coding_cb(0, 115200U, 0U, 0U, 8U);
+    ASSERT_EQ_U(bridge_test_get_fsm()->magic_stage, 1U);
+    bridge_test_line_coding_cb(0, 300U, 0U, 0U, 8U);
+    bridge_test_line_coding_cb(0, 115200U, 0U, 0U, 8U);
+    ASSERT_EQ_U(bridge_test_get_fsm()->magic_stage, 2U);
+    bridge_test_line_coding_cb(0, 1200U, 0U, 0U, 8U);
+    ASSERT_TRUE(bridge_test_get_cmd_mode());
+
+    /* Operational baudrate (460800) aborts partial sequence: 150 -> 460800 -> 300 -> 1200 */
+    fixture_reset(4096U, 4096U);
+    bridge_test_line_coding_cb(0, 150U, 0U, 0U, 8U);
+    ASSERT_EQ_U(bridge_test_get_fsm()->magic_stage, 1U);
+    bridge_test_line_coding_cb(0, 460800U, 0U, 0U, 8U);
+    ASSERT_EQ_U(bridge_test_get_fsm()->magic_stage, 0U);
+    bridge_test_line_coding_cb(0, 300U, 0U, 0U, 8U);
+    ASSERT_EQ_U(bridge_test_get_fsm()->magic_stage, 0U);
+    bridge_test_line_coding_cb(0, 1200U, 0U, 0U, 8U);
+    ASSERT_TRUE(!bridge_test_get_cmd_mode());
+
+    /* R2-F2: In MG24 bootloader mode (in_boot = true):
+     * - magic_stage == 0 + 115200 queues UART coding change on g_ctrl_q normally
+     * - 150 -> 115200 -> 300 -> 115200 -> 1200 enters command mode without queueing UART coding */
+    fixture_reset(4096U, 4096U);
+    bridge_test_enter_mg24_bootloader();
+    ASSERT_TRUE(bridge_test_get_fsm()->in_boot);
+    xQueueReset(&g_ctrl_q);
+
+    bridge_test_line_coding_cb(0, 115200U, 0U, 0U, 8U);
+    ASSERT_EQ_U(g_ctrl_q.count, 1U);
+    ASSERT_TRUE(!bridge_test_get_cmd_mode());
+
+    xQueueReset(&g_ctrl_q);
+    bridge_test_line_coding_cb(0, 150U, 0U, 0U, 8U);
+    ASSERT_EQ_U(bridge_test_get_fsm()->magic_stage, 1U);
+    bridge_test_line_coding_cb(0, 115200U, 0U, 0U, 8U);
+    ASSERT_EQ_U(bridge_test_get_fsm()->magic_stage, 1U);
+    bridge_test_line_coding_cb(0, 300U, 0U, 0U, 8U);
+    ASSERT_EQ_U(bridge_test_get_fsm()->magic_stage, 2U);
+    bridge_test_line_coding_cb(0, 115200U, 0U, 0U, 8U);
+    ASSERT_EQ_U(bridge_test_get_fsm()->magic_stage, 2U);
+    bridge_test_line_coding_cb(0, 1200U, 0U, 0U, 8U);
+    ASSERT_EQ_U(g_ctrl_q.count, 0U);
+    ASSERT_TRUE(bridge_test_get_cmd_mode());
+    ASSERT_TRUE(bridge_test_get_fsm()->cmd_mode_enabled);
+}
+
+/* ---------------------------------------------------------------------------
  * R4: atomic_exchange_explicit on _Atomic uint8_t preserves non-boolean byte values
  * --------------------------------------------------------------------------- */
 static void test_r4_atomic_exchange_uint8_preserves_full_byte_value(void)
@@ -1223,6 +1494,8 @@ int main(void)
     RUN_TEST(test_mp18_uart_tx_iid1_gated_during_boot);
     RUN_TEST(test_mp20_ncp_nv_read_invalid_length_returns_minus2);
     RUN_TEST(test_mp20_hw_aes_ccm_star_validation_and_roundtrip);
+    RUN_TEST(test_r1_hw_aes_ccm_star_rfc3610_and_802154_annex_c_kat);
+    RUN_TEST(test_r1_magic_baud_ignores_os_default_open_bauds);
     RUN_TEST(test_r4_atomic_exchange_uint8_preserves_full_byte_value);
 
     printf("\nESP32-S3 audit regression suite: %d run, %d failed\n", g_tests_run, g_tests_failed);

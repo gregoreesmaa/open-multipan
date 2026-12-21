@@ -81,7 +81,7 @@ jobs:
             -o /tmp/rail_hal_shim.o
           exported_count="$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c ' T ')"
           echo "rail_hal_shim.o exported T symbols: ${exported_count}"
-          test "${exported_count}" -eq 25
+          test "${exported_count}" -eq 27
           cc -std=c99 -Wall -Wextra -Werror \
             -DEFR32MG24_GSDK_PRESENT \
             -DRAIL_HAL_HOST_TEST \
@@ -104,6 +104,20 @@ jobs:
             firmware/zbt2-stock-multipan/esp32s3/tests/test_uart_460800_saturation.c \
             -o /tmp/test_uart_460800_saturation
           /tmp/test_uart_460800_saturation
+          cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 \
+            -DESP32S3_HOST_TEST \
+            -DCONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE \
+            -DCONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP \
+            -Ifirmware/zbt2-stock-multipan/esp32s3/tests/mocks \
+            -Ifirmware/zbt2-stock-multipan/esp32s3/main \
+            firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
+            firmware/zbt2-stock-multipan/esp32s3/main/cmd_mode_parser.c \
+            firmware/zbt2-stock-multipan/esp32s3/main/bridge_ctrl_fsm.c \
+            firmware/zbt2-stock-multipan/esp32s3/main/usb_uart_bridge_main.c \
+            firmware/zbt2-stock-multipan/esp32s3/main/zigbee_ncp_task.c \
+            firmware/zbt2-stock-multipan/esp32s3/tests/test_esp32s3_audit_regressions.c \
+            -o /tmp/test_esp32s3_audit_regressions
+          /tmp/test_esp32s3_audit_regressions
 
       - name: Tier 3 - Host tooling, web flasher, udev, shell syntax & LF hygiene
         if: matrix.os == 'ubuntu-latest'

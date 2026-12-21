@@ -18,7 +18,7 @@ Subcommands:
            at ``0x9000`` by flashing only ``0x29000`` otadata + ``0x30000`` app).
   revert   Guided revert to stock Nabu Casa firmware: optional MG24 ``.gbl`` flash,
            reboot ESP32-S3 into ``303a:0009`` download mode, and flash ``--esp32-bin``
-           at ``0x0`` or direct the user to the official Nabu Casa Web Flasher.
+           at ``0x0`` or direct the user to ``NabuCasa/zwave-esp-bridge/releases``.
 
 Run ``python3 scripts/zbt2_flash.py --self-test`` to run the full hardware-free test suite.
 """
@@ -30,6 +30,7 @@ import contextlib
 import dataclasses
 import hashlib
 import hmac
+import http.client
 import importlib.util
 import io
 import json
@@ -62,7 +63,8 @@ from typing import (
 GITHUB_REPO = "gregoreesmaa/open-multipan"
 GITHUB_API_LATEST_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_DOWNLOAD_BASE_URL = f"https://github.com/{GITHUB_REPO}/releases/download"
-NABU_CASA_WEB_FLASHER_URL = "https://connectzbt2.home-assistant.io/"
+NABU_CASA_MG24_RELEASES_URL = "https://github.com/NabuCasa/silabs-firmware-builder/releases"
+NABU_CASA_ESP32_RELEASES_URL = "https://github.com/NabuCasa/zwave-esp-bridge/releases"
 
 ZBT2_VID = 0x303A
 ZBT2_PID_APP = 0x831A
@@ -86,7 +88,7 @@ OFFSET_OTADATA = "0x29000"
 OFFSET_NCP_APP = "0x30000"
 MIN_NVS_SAFE_OFFSET = 0x29000
 
-_STATS_KV_RE = re.compile(r"([a-zA-Z0-9_]+)=([0-9,-]+)")
+_STATS_KV_RE = re.compile(r"([a-zA-Z0-9_]+)=([a-zA-Z0-9,_-]+)")
 _VERSION_RE = re.compile(r"version\s+([^\r\n]+)", re.IGNORECASE)
 _SHA256_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+[* ]?(.+?)\s*$")
 _ESPTOOL_VER_RE = re.compile(r"esptool(?:\.py)?\s+v?(\d+)(?:\.(\d+))?", re.IGNORECASE)
@@ -393,6 +395,11 @@ def select_target_device(
                             f"Port {explicit_port} is ZBT-2 interface if02 (Zigbee), not if00 (Thread/command mode).\n"
                             f"Use the if00 port instead: {dev.if00_port}"
                         )
+                    if dev.mode == "download" and not allow_download_mode:
+                        raise Zbt2Error(
+                            f"Port {explicit_port} is in ESP32-S3 ROM Download Mode (303a:0009).\n"
+                            "Unplug and replug the stick (or pass --esp32-only to recover ESP32-S3 directly)."
+                        )
                     return dev
         # Explicit port not in pyserial list (e.g., custom symlink or non-USB path): accept as-is.
         if _BYID_IF_RE.search(explicit_port):
@@ -463,6 +470,15 @@ def _default_serial_factory(port: str, baudrate: int, timeout: float) -> SerialL
     )
 
 
+def _serial_port_error(port: str, action: str, exc: OSError) -> Zbt2Error:
+    return Zbt2Error(
+        f"Failed to {action} serial port {port}: {exc}\n"
+        "Hints:\n"
+        "  - Stop OTBR, ZHA, Zigbee2MQTT, or any serial monitor holding the port open.\n"
+        "  - On Linux, check 'dialout'/'uucp' group membership and udev/70-open-multipan-zbt2.rules."
+    )
+
+
 def enter_command_mode(
     port: str,
     *,
@@ -472,7 +488,10 @@ def enter_command_mode(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> SerialLike:
     """Execute the 150 -> 300 -> 1200 baud knock on CDC 0 (if00) and return the open port."""
-    ser = serial_factory(port, MAGIC_BAUDS[0], read_timeout_s)
+    try:
+        ser = serial_factory(port, MAGIC_BAUDS[0], read_timeout_s)
+    except OSError as exc:
+        raise _serial_port_error(port, "open", exc) from exc
     try:
         sleep_fn(step_delay_s)
         for baud in MAGIC_BAUDS[1:]:
@@ -480,6 +499,12 @@ def enter_command_mode(
             sleep_fn(step_delay_s)
         ser.reset_input_buffer()
         return ser
+    except OSError as exc:
+        try:
+            ser.close()
+        except Exception:
+            pass
+        raise _serial_port_error(port, "configure", exc) from exc
     except Exception:
         try:
             ser.close()
@@ -587,6 +612,8 @@ def send_bootloader_command(
         ser.write(cmd)
         ser.flush()
         env.sleep(step_delay_s)
+    except OSError as exc:
+        raise _serial_port_error(port, "write bootloader command to", exc) from exc
     finally:
         try:
             ser.close()
@@ -942,7 +969,7 @@ def _default_resolve_latest_tag() -> str:
             payload = json.loads(buf.getvalue().decode("utf-8"))
     except Zbt2Error:
         raise
-    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, json.JSONDecodeError) as exc:
         raise Zbt2Error(
             f"Failed to query latest Open-MultiPAN release from {GITHUB_API_LATEST_URL}: {exc}\n"
             "Tip: pass --version v0.1.0 or --firmware-dir <local_dir>."
@@ -977,6 +1004,7 @@ def _default_download_file(
     )
     opener = _https_opener()
     tmp_path: Optional[pathlib.Path] = None
+    moved = False
     try:
         with tempfile.NamedTemporaryFile(
             mode="wb",
@@ -989,20 +1017,17 @@ def _default_download_file(
             with opener.open(req, timeout=60) as resp:
                 _copy_stream_with_limit(resp, tmp_file, limit, url)
         tmp_path.replace(dest)
+        moved = True
     except Zbt2Error:
-        if tmp_path is not None and tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
         raise
-    except (urllib.error.URLError, OSError) as exc:
-        if tmp_path is not None and tmp_path.exists():
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        raise Zbt2Error(f"Failed to download {url}: {exc}") from exc
+    finally:
+        if not moved and tmp_path is not None and tmp_path.exists():
             try:
                 tmp_path.unlink()
             except OSError:
                 pass
-        raise Zbt2Error(f"Failed to download {url}: {exc}") from exc
 
 
 def prepare_firmware_files(
@@ -1093,6 +1118,8 @@ def print_haos_next_steps(
     print(f"       device: {if00_path}")
     print('       baudrate: "460800"')
     print("       flow_control: false")
+    print("       autoflash_firmware: false")
+    print("     (Decline any Home Assistant ZBT-2 firmware auto-update prompt so OTBR does not overwrite Open-MultiPAN.)")
     if variant == "ncp":
         print("  3. Zigbee (ZHA recommended - ignore ZBT-2 auto-discovery popup, which picks if00):")
         print("       Settings -> Devices & services -> + Add Integration -> Zigbee Home Automation -> Enter Manually")
@@ -1111,8 +1138,7 @@ def print_haos_next_steps(
 
 
 def cmd_status(args: argparse.Namespace, env: ToolEnv) -> int:
-    ports = [] if args.dry_run and args.port else env.list_ports()
-    dev = select_target_device(ports, args.port, allow_download_mode=True)
+    dev = _select_device_for_cmd(args, env, allow_download_mode=True, dry_run_default_mode="unknown")
 
     probe: Optional[Dict[str, Any]] = None
     effective_mode = dev.mode
@@ -1168,13 +1194,37 @@ def cmd_status(args: argparse.Namespace, env: ToolEnv) -> int:
     return 0
 
 
+def _select_device_for_cmd(
+    args: argparse.Namespace,
+    env: ToolEnv,
+    *,
+    allow_download_mode: bool,
+    dry_run_default_mode: str,
+) -> Zbt2Device:
+    """Select target ZBT-2, preserving -if02 and multi-dongle errors even under --dry-run."""
+    if not args.dry_run:
+        ports = env.list_ports()
+        return select_target_device(ports, args.port, allow_download_mode=allow_download_mode)
+
+    try:
+        ports = env.list_ports()
+    except Zbt2Error:
+        ports = []
+
+    if not args.port and not discover_zbt2_devices(ports):
+        return Zbt2Device(None, dry_run_default_mode, "<AUTO_DETECTED_IF00>", None, None, ())
+
+    return select_target_device(ports, args.port, allow_download_mode=allow_download_mode)
+
+
 def cmd_install(args: argparse.Namespace, env: ToolEnv) -> int:
     esp32_filename = (
         ESP32_NCP_MERGED_FILENAME
         if args.variant == "ncp"
         else ESP32_PASSTHROUGH_MERGED_FILENAME
     )
-    required_files = [MG24_GBL_FILENAME, esp32_filename]
+    esp32_only = bool(getattr(args, "esp32_only", False))
+    required_files = [esp32_filename] if esp32_only else [MG24_GBL_FILENAME, esp32_filename]
 
     # 1. Fail-closed SHA-256 verification BEFORE touching serial!
     fw_label, files = prepare_firmware_files(
@@ -1186,32 +1236,46 @@ def cmd_install(args: argparse.Namespace, env: ToolEnv) -> int:
     )
 
     # 2. Detect ZBT-2 & enforce multi-dongle safety
-    if args.dry_run:
-        try:
-            ports = env.list_ports()
-            dev = select_target_device(ports, args.port, allow_download_mode=False)
-        except Zbt2Error:
-            if args.port:
-                dev = Zbt2Device(None, "unknown", args.port, None, None, ())
-            else:
-                dev = Zbt2Device(None, "stock", "<AUTO_DETECTED_IF00>", None, None, ())
-    else:
-        ports = env.list_ports()
-        dev = select_target_device(ports, args.port, allow_download_mode=False)
+    allow_dl = esp32_only
+    dev = _select_device_for_cmd(
+        args, env, allow_download_mode=allow_dl, dry_run_default_mode="stock"
+    )
 
+    in_download = dev.mode == "download"
     if00_port = dev.if00_port
-    assert if00_port is not None
+    if not in_download:
+        assert if00_port is not None
 
     # 3. NVS-wipe interlock: refuse to flash 0x0 merged image onto an already-running Open-MultiPAN stick
     is_open_multipan = dev.mode == "open-multipan"
-    if not is_open_multipan and not args.dry_run:
+    if not is_open_multipan and not in_download and not args.dry_run:
+        assert if00_port is not None
+        probe_verified = False
+        probe_err: Optional[str] = None
         try:
             probe = probe_bridge_status(if00_port, env)
-            ver = str(probe.get("telemetry", {}).get("version", ""))
-            if "open-multipan" in ver.lower():
+            telem = probe.get("telemetry", {})
+            ver = str(telem.get("version", ""))
+            has_omp_stats = any(
+                k in telem for k in ("uart_tx_drops", "nvs_writes", "min_free_heap", "usb_tx_drops_if00", "variant")
+            )
+            if "open-multipan" in ver.lower() or has_omp_stats:
                 is_open_multipan = True
-        except Exception:
-            pass
+                probe_verified = True
+            elif telem:
+                probe_verified = True
+        except Exception as exc:
+            probe_err = str(exc)
+
+        if dev.mode == "unknown" and not probe_verified and not args.force_wipe_nvs:
+            detail = f" ({probe_err})" if probe_err else " (empty telemetry response)"
+            raise Zbt2Error(
+                f"Could not verify firmware identity on {if00_port}{detail}.\n"
+                "Refusing to flash 0x0 (_merged.bin) onto an unverified port because it could wipe "
+                "paired Zigbee devices (NVS at 0x9000) on an Open-MultiPAN stick.\n"
+                "  - Ensure OTBR/ZHA/Zigbee2MQTT are stopped and you targeted the if00 port.\n"
+                "  - Or pass --force-wipe-nvs to override and flash 0x0 anyway."
+            )
 
     if is_open_multipan and not args.force_wipe_nvs:
         raise Zbt2Error(
@@ -1226,7 +1290,7 @@ def cmd_install(args: argparse.Namespace, env: ToolEnv) -> int:
     # 4. Locate external tools
     if args.dry_run:
         try:
-            usf_cmd = env.find_usf()
+            usf_cmd = env.find_usf() if not esp32_only else []
         except Zbt2Error:
             usf_cmd = ["universal-silabs-flasher"]
         try:
@@ -1234,51 +1298,70 @@ def cmd_install(args: argparse.Namespace, env: ToolEnv) -> int:
         except Zbt2Error:
             esptool_cmd, esptool_major = (["esptool"], 5)
     else:
-        usf_cmd = env.find_usf()
+        usf_cmd = env.find_usf() if not esp32_only else []
         esptool_cmd, esptool_major = env.find_esptool()
 
-    mg24_cmd = build_mg24_flash_cmd(usf_cmd, if00_port, files[MG24_GBL_FILENAME])
     esp32_segments = [(OFFSET_FACTORY, files[esp32_filename])]
+    planned_dl_port = dev.download_port if in_download and dev.download_port else "<303a:0009_PORT>"
     planned_esp_cmd = build_esptool_flash_cmd(
-        esptool_cmd, esptool_major, "<303a:0009_PORT>", esp32_segments
+        esptool_cmd, esptool_major, planned_dl_port, esp32_segments
     )
 
     if args.dry_run:
-        print(f"[dry-run] Open-MultiPAN Install ({fw_label}, variant={args.variant})")
+        print(f"[dry-run] Open-MultiPAN Install ({fw_label}, variant={args.variant}, esp32_only={esp32_only})")
         print(f"  1. Verify SHA-256 against {SHA256SUMS_FILENAME} for: {', '.join(required_files)}")
-        print(f"  2. Send 150->300->1200 + 'bz' on {if00_port}")
-        print(f"  3. Run MG24 flash : {' '.join(mg24_cmd)}")
-        print(f"  4. Send 150->300->1200 + 'be' on {if00_port}")
-        print("  5. Poll up to 10.0s for ESP32-S3 ROM Download Mode (303a:0009)")
-        print(f"  6. Run ESP32 flash: {' '.join(planned_esp_cmd)}")
+        step = 2
+        if not esp32_only:
+            assert if00_port is not None
+            mg24_cmd = build_mg24_flash_cmd(usf_cmd, if00_port, files[MG24_GBL_FILENAME])
+            print(f"  {step}. Send 150->300->1200 + 'bz' on {if00_port}")
+            step += 1
+            print(f"  {step}. Run MG24 flash : {' '.join(mg24_cmd)}")
+            step += 1
+        if not in_download:
+            print(f"  {step}. Send 150->300->1200 + 'be' on {if00_port}")
+            step += 1
+            print(f"  {step}. Poll up to 10.0s for ESP32-S3 ROM Download Mode (303a:0009)")
+            step += 1
+        print(f"  {step}. Run ESP32 flash: {' '.join(planned_esp_cmd)}")
         print_haos_next_steps(dev.serial_number, variant=args.variant, is_upgrade=False)
         return 0
 
+    target_label = dev.download_port if in_download else if00_port
     confirm_action(
-        f"Install Open-MultiPAN ({fw_label}, variant={args.variant}) onto ZBT-2 on {if00_port}?",
+        f"Install Open-MultiPAN ({fw_label}, variant={args.variant}) onto ZBT-2 on {target_label}?",
         assume_yes=args.yes,
         dry_run=args.dry_run,
     )
 
     # Phase 1: MG24 Gecko Bootloader + .gbl flash
-    print(f"[Phase 1/2] Entering EFR32MG24 Gecko Bootloader on {if00_port} (150->300->1200 + 'bz') ...")
-    send_bootloader_command(if00_port, b"bz", env)
-    print(f"[Phase 1/2] Flashing MG24 firmware ({MG24_GBL_FILENAME}) ...")
-    rc, out = env.run_cmd(mg24_cmd, False)
-    if rc != 0:
-        raise Zbt2Error(f"MG24 flash failed with exit code {rc}.\n{out.strip()}")
+    if not esp32_only:
+        assert if00_port is not None
+        mg24_cmd = build_mg24_flash_cmd(usf_cmd, if00_port, files[MG24_GBL_FILENAME])
+        print(f"[Phase 1/2] Entering EFR32MG24 Gecko Bootloader on {if00_port} (150->300->1200 + 'bz') ...")
+        send_bootloader_command(if00_port, b"bz", env)
+        print(f"[Phase 1/2] Flashing MG24 firmware ({MG24_GBL_FILENAME}) ...")
+        rc, out = env.run_cmd(mg24_cmd, False)
+        if rc != 0:
+            raise Zbt2Error(f"MG24 flash failed with exit code {rc}.\n{out.strip()}")
 
     # Phase 2: ESP32-S3 ROM Download Mode + 0x0 merged flash
-    existing_dl = [
-        p.device
-        for p in env.list_ports()
-        if p.vid == ZBT2_VID and p.pid == ZBT2_PID_DOWNLOAD
-    ]
-    print(f"[Phase 2/2] Rebooting ESP32-S3 into ROM Download Mode on {if00_port} (150->300->1200 + 'be') ...")
-    send_bootloader_command(if00_port, b"be", env)
-    print("[Phase 2/2] Waiting up to 10s for ESP32-S3 ROM Download Mode (303a:0009) ...")
-    dl_port = wait_for_download_port(env, existing_download_ports=existing_dl)
-    print(f"[Phase 2/2] Detected 303a:0009 on {dl_port}. Flashing {esp32_filename} at 0x0 ...")
+    phase_prefix = "[ESP32-S3]" if esp32_only else "[Phase 2/2]"
+    if in_download and dev.download_port:
+        dl_port = dev.download_port
+        print(f"{phase_prefix} ZBT-2 already in ROM Download Mode (303a:0009 on {dl_port}). Flashing {esp32_filename} at 0x0 ...")
+    else:
+        assert if00_port is not None
+        existing_dl = [
+            p.device
+            for p in env.list_ports()
+            if p.vid == ZBT2_VID and p.pid == ZBT2_PID_DOWNLOAD
+        ]
+        print(f"{phase_prefix} Rebooting ESP32-S3 into ROM Download Mode on {if00_port} (150->300->1200 + 'be') ...")
+        send_bootloader_command(if00_port, b"be", env)
+        print(f"{phase_prefix} Waiting up to 10s for ESP32-S3 ROM Download Mode (303a:0009) ...")
+        dl_port = wait_for_download_port(env, existing_download_ports=existing_dl)
+        print(f"{phase_prefix} Detected 303a:0009 on {dl_port}. Flashing {esp32_filename} at 0x0 ...")
     esp_cmd = build_esptool_flash_cmd(esptool_cmd, esptool_major, dl_port, esp32_segments)
     rc, esp_out = env.run_cmd(esp_cmd, False)
     if rc != 0:
@@ -1330,22 +1413,65 @@ def cmd_upgrade(args: argparse.Namespace, env: ToolEnv) -> int:
     ]
     _assert_nvs_safe_segments(esp32_segments)
 
-    # 2. Detect ZBT-2
-    if args.dry_run:
-        try:
-            ports = env.list_ports()
-            dev = select_target_device(ports, args.port, allow_download_mode=False)
-        except Zbt2Error:
-            if args.port:
-                dev = Zbt2Device(None, "open-multipan", args.port, None, None, ())
-            else:
-                dev = Zbt2Device(None, "open-multipan", "<AUTO_DETECTED_IF00>", None, None, ())
-    else:
-        ports = env.list_ports()
-        dev = select_target_device(ports, args.port, allow_download_mode=False)
+    # 2. Detect ZBT-2 (allow 303a:0009 download mode directly when --esp32-only is set)
+    allow_dl = bool(args.esp32_only)
+    dev = _select_device_for_cmd(
+        args, env, allow_download_mode=allow_dl, dry_run_default_mode="open-multipan"
+    )
 
+    in_download = dev.mode == "download"
     if00_port = dev.if00_port
-    assert if00_port is not None
+
+    # Stock & passthrough interlock: upgrade writes 0x29000 + 0x30000 and requires the 8 MB dual-OTA NCP partition table
+    if dev.mode == "stock":
+        raise Zbt2Error(
+            "Refusing to run 'upgrade' (0x29000 + 0x30000) on a Stock Connect ZBT-2.\n"
+            "Stock firmware does not have the 8 MB Open-MultiPAN dual-OTA partition table yet.\n"
+            "Run first-time install instead:\n"
+            "  python3 scripts/zbt2_flash.py install"
+        )
+
+    if not args.dry_run and not in_download:
+        assert if00_port is not None
+        try:
+            probe = probe_bridge_status(if00_port, env)
+        except Exception as exc:
+            raise Zbt2Error(
+                f"Failed to probe ZBT-2 firmware on {if00_port}: {exc}\n"
+                "Refusing to run 'upgrade' (0x29000 + 0x30000) without positively confirming "
+                "Open-MultiPAN onboard NCP firmware (ensure OTBR/ZHA/Zigbee2MQTT are stopped and target if00)."
+            ) from exc
+
+        telem = probe.get("telemetry", {})
+        if not telem:
+            raise Zbt2Error(
+                f"No command-mode telemetry received from {if00_port}.\n"
+                "Refusing to run 'upgrade' (0x29000 + 0x30000) without positively confirming "
+                "Open-MultiPAN onboard NCP firmware (ensure you targeted if00, not if02)."
+            )
+
+        ver = str(telem.get("version", ""))
+        variant_val = str(telem.get("variant", "")).lower()
+        has_omp_stats = any(
+            k in telem for k in ("uart_tx_drops", "nvs_writes", "min_free_heap", "usb_tx_drops_if00", "variant")
+        )
+        if variant_val == "passthrough":
+            raise Zbt2Error(
+                "Refusing to run 'upgrade' (0x29000 + 0x30000) on an Open-MultiPAN passthrough stick.\n"
+                "Switching from passthrough (adapter: zoh) to onboard NCP (adapter: zstack / ZHA ZNP) "
+                "requires a full 0x0 install:\n"
+                "  python3 scripts/zbt2_flash.py install --force-wipe-nvs"
+            )
+        if "open-multipan" not in ver.lower() and not has_omp_stats:
+            ver_label = f" ({ver})" if ver else ""
+            raise Zbt2Error(
+                f"Refusing to run 'upgrade' (0x29000 + 0x30000) on Stock ZBT-2 firmware{ver_label}.\n"
+                "Run first-time install instead:\n"
+                "  python3 scripts/zbt2_flash.py install"
+            )
+
+    if not in_download:
+        assert if00_port is not None
 
     # 3. Locate external tools
     if args.dry_run:
@@ -1361,8 +1487,9 @@ def cmd_upgrade(args: argparse.Namespace, env: ToolEnv) -> int:
         usf_cmd = env.find_usf() if not args.esp32_only else []
         esptool_cmd, esptool_major = env.find_esptool()
 
+    planned_dl_port = dev.download_port if in_download and dev.download_port else "<303a:0009_PORT>"
     planned_esp_cmd = build_esptool_flash_cmd(
-        esptool_cmd, esptool_major, "<303a:0009_PORT>", esp32_segments
+        esptool_cmd, esptool_major, planned_dl_port, esp32_segments
     )
 
     if args.dry_run:
@@ -1370,26 +1497,30 @@ def cmd_upgrade(args: argparse.Namespace, env: ToolEnv) -> int:
         print(f"  1. Verify SHA-256 against {SHA256SUMS_FILENAME} for: {', '.join(required_files)}")
         step = 2
         if not args.esp32_only:
+            assert if00_port is not None
             mg24_cmd = build_mg24_flash_cmd(usf_cmd, if00_port, files[MG24_GBL_FILENAME])
             print(f"  {step}. Send 150->300->1200 + 'bz' on {if00_port}")
             step += 1
             print(f"  {step}. Run MG24 flash : {' '.join(mg24_cmd)}")
             step += 1
-        print(f"  {step}. Send 150->300->1200 + 'be' on {if00_port}")
-        step += 1
-        print(f"  {step}. Poll up to 10.0s for ESP32-S3 ROM Download Mode (303a:0009)")
-        step += 1
+        if not in_download:
+            print(f"  {step}. Send 150->300->1200 + 'be' on {if00_port}")
+            step += 1
+            print(f"  {step}. Poll up to 10.0s for ESP32-S3 ROM Download Mode (303a:0009)")
+            step += 1
         print(f"  {step}. Run NVS-safe ESP32 flash (0x29000 + 0x30000): {' '.join(planned_esp_cmd)}")
         print_haos_next_steps(dev.serial_number, variant="ncp", is_upgrade=True)
         return 0
 
+    target_label = dev.download_port if in_download else if00_port
     confirm_action(
-        f"Run NVS-safe upgrade ({fw_label}) on ZBT-2 ({if00_port})? (Zigbee NVS at 0x9000 will be preserved)",
+        f"Run NVS-safe upgrade ({fw_label}) on ZBT-2 ({target_label})? (Zigbee NVS at 0x9000 will be preserved)",
         assume_yes=args.yes,
         dry_run=args.dry_run,
     )
 
     if not args.esp32_only:
+        assert if00_port is not None
         mg24_cmd = build_mg24_flash_cmd(usf_cmd, if00_port, files[MG24_GBL_FILENAME])
         print(f"[Phase 1/2] Entering EFR32MG24 Gecko Bootloader on {if00_port} (150->300->1200 + 'bz') ...")
         send_bootloader_command(if00_port, b"bz", env)
@@ -1398,17 +1529,22 @@ def cmd_upgrade(args: argparse.Namespace, env: ToolEnv) -> int:
         if rc != 0:
             raise Zbt2Error(f"MG24 flash failed with exit code {rc}.\n{out.strip()}")
 
-    existing_dl = [
-        p.device
-        for p in env.list_ports()
-        if p.vid == ZBT2_VID and p.pid == ZBT2_PID_DOWNLOAD
-    ]
     phase_prefix = "[ESP32-S3]" if args.esp32_only else "[Phase 2/2]"
-    print(f"{phase_prefix} Rebooting ESP32-S3 into ROM Download Mode on {if00_port} (150->300->1200 + 'be') ...")
-    send_bootloader_command(if00_port, b"be", env)
-    print(f"{phase_prefix} Waiting up to 10s for ESP32-S3 ROM Download Mode (303a:0009) ...")
-    dl_port = wait_for_download_port(env, existing_download_ports=existing_dl)
-    print(f"{phase_prefix} Detected 303a:0009 on {dl_port}. Flashing NVS-safe otadata (0x29000) + app (0x30000) ...")
+    if in_download and dev.download_port:
+        dl_port = dev.download_port
+        print(f"{phase_prefix} ZBT-2 already in ROM Download Mode (303a:0009 on {dl_port}). Flashing NVS-safe otadata (0x29000) + app (0x30000) ...")
+    else:
+        assert if00_port is not None
+        existing_dl = [
+            p.device
+            for p in env.list_ports()
+            if p.vid == ZBT2_VID and p.pid == ZBT2_PID_DOWNLOAD
+        ]
+        print(f"{phase_prefix} Rebooting ESP32-S3 into ROM Download Mode on {if00_port} (150->300->1200 + 'be') ...")
+        send_bootloader_command(if00_port, b"be", env)
+        print(f"{phase_prefix} Waiting up to 10s for ESP32-S3 ROM Download Mode (303a:0009) ...")
+        dl_port = wait_for_download_port(env, existing_download_ports=existing_dl)
+        print(f"{phase_prefix} Detected 303a:0009 on {dl_port}. Flashing NVS-safe otadata (0x29000) + app (0x30000) ...")
     esp_cmd = build_esptool_flash_cmd(esptool_cmd, esptool_major, dl_port, esp32_segments)
     rc, esp_out = env.run_cmd(esp_cmd, False)
     if rc != 0:
@@ -1433,16 +1569,9 @@ def cmd_revert(args: argparse.Namespace, env: ToolEnv) -> int:
             raise Zbt2Error(f"--esp32-bin file not found: {esp32_bin}")
 
     allow_dl = mg24_gbl is None
-    if args.dry_run:
-        try:
-            ports = env.list_ports()
-            dev = select_target_device(ports, args.port, allow_download_mode=allow_dl)
-        except Zbt2Error:
-            port_name = args.port or "<AUTO_DETECTED_IF00>"
-            dev = Zbt2Device(None, "open-multipan", port_name, None, None, ())
-    else:
-        ports = env.list_ports()
-        dev = select_target_device(ports, args.port, allow_download_mode=allow_dl)
+    dev = _select_device_for_cmd(
+        args, env, allow_download_mode=allow_dl, dry_run_default_mode="open-multipan"
+    )
 
     usf_cmd: List[str] = []
     if mg24_gbl is not None:
@@ -1485,7 +1614,8 @@ def cmd_revert(args: argparse.Namespace, env: ToolEnv) -> int:
             )
             print(f"  {step}. Run ESP32 stock flash at 0x0: {' '.join(esp_cmd)}")
         else:
-            print(f"  {step}. Open official Nabu Casa Web Flasher: {NABU_CASA_WEB_FLASHER_URL}")
+            print(f"  {step}. Download official stock ESP32-S3 image from {NABU_CASA_ESP32_RELEASES_URL}")
+            print("     and flash with: python3 scripts/zbt2_flash.py revert --esp32-bin <STOCK_BIN>")
         return 0
 
     confirm_action(
@@ -1529,8 +1659,12 @@ def cmd_revert(args: argparse.Namespace, env: ToolEnv) -> int:
         print("\nRevert complete! Point OTBR/ZHA/Zigbee2MQTT back to /dev/serial/by-id/usb-Nabu_Casa_ZBT-2_*.")
     else:
         print(f"\nZBT-2 is now in ESP32-S3 ROM Download Mode (303a:0009 on {dl_port}).")
-        print("Finish restoring official Nabu Casa firmware in Chrome/Edge at:")
-        print(f"  {NABU_CASA_WEB_FLASHER_URL}")
+        print("Download the official stock ESP32-S3 merged binary from:")
+        print(f"  {NABU_CASA_ESP32_RELEASES_URL}")
+        print(f"(Official MG24 .gbl images: {NABU_CASA_MG24_RELEASES_URL})")
+        print("Then flash it with:")
+        print("  python3 scripts/zbt2_flash.py revert --esp32-bin <zbt2_stock_esp32s3_merged.bin>")
+        print("Or see docs/REVERT_TO_STOCK.md for manual esptool commands.")
     return 0
 
 
@@ -1549,6 +1683,7 @@ class _MockZbt2Serial:
         timeout: float,
         *,
         version: str = "0.1.0-open-multipan",
+        variant: Optional[str] = "ncp",
         on_command: Optional[Callable[[bytes], None]] = None,
     ) -> None:
         self.port = port
@@ -1561,6 +1696,7 @@ class _MockZbt2Serial:
         self._magic_idx = 1 if baudrate == MAGIC_BAUDS[0] else 0
         self._rx_queue: List[bytes] = []
         self._version = version
+        self._variant = variant
         self._on_command = on_command
 
     @property
@@ -1588,10 +1724,14 @@ class _MockZbt2Serial:
             if data == b"i":
                 self._rx_queue.append(f"USB2UART bridge\r\nversion {self._version}\r\n".encode("utf-8"))
             elif data == b"s":
-                self._rx_queue.append(
-                    b"usb_tx_drops=0,0 uart_tx_drops=0 uart_rx_ovf=0 "
-                    b"nvs_writes=12 min_free_heap=150000 reset_reason=1\r\n"
-                )
+                if "open-multipan" in self._version.lower():
+                    variant_kv = f" variant={self._variant}" if self._variant else ""
+                    self._rx_queue.append(
+                        (
+                            "usb_tx_drops=0,0 uart_tx_drops=0 uart_rx_ovf=0 "
+                            f"nvs_writes=12 min_free_heap=150000 reset_reason=1{variant_kv}\r\n"
+                        ).encode("utf-8")
+                    )
             elif data in (b"bz", b"be", b"x"):
                 self.cmd_mode_active = False
             if self._on_command:
@@ -1686,6 +1826,18 @@ def run_self_test() -> int:
         raise AssertionError("Expected if02 port to be rejected")
     except Zbt2Error as exc:
         assert "if02" in str(exc) and "COM5" in str(exc)
+
+    # Explicit download-mode port (303a:0009) must be rejected when allow_download_mode=False
+    dl_only_ports = [
+        PortInfo("/dev/ttyACM9", ZBT2_VID, ZBT2_PID_DOWNLOAD, "AABBCCDDEEFF", location="1-2:1.0")
+    ]
+    try:
+        select_target_device(dl_only_ports, explicit_port="/dev/ttyACM9", allow_download_mode=False)
+        raise AssertionError("Expected explicit download-mode port to be rejected when allow_download_mode=False")
+    except Zbt2Error as exc:
+        assert "303a:0009" in str(exc)
+    dev_dl_explicit = select_target_device(dl_only_ports, explicit_port="/dev/ttyACM9", allow_download_mode=True)
+    assert dev_dl_explicit.mode == "download" and dev_dl_explicit.download_port == "/dev/ttyACM9"
     checks_passed += 1
 
     # 4. Multi-dongle refusal
@@ -1731,7 +1883,11 @@ def run_self_test() -> int:
                 return [PortInfo("/dev/ttyACM9", ZBT2_VID, ZBT2_PID_DOWNLOAD, "AABBCCDDEEFF", location="1-2:1.0")]
             return list(linux_ports)
 
-        def make_env(version: str = "0.1.0-open-multipan", ports_fn: Optional[PortLister] = None) -> ToolEnv:
+        def make_env(
+            version: str = "0.1.0-open-multipan",
+            ports_fn: Optional[PortLister] = None,
+            variant: Optional[str] = "ncp",
+        ) -> ToolEnv:
             clock = {"t": 0.0}
 
             def _ser_factory(port: str, baud: int, timeout: float) -> SerialLike:
@@ -1741,7 +1897,9 @@ def run_self_test() -> int:
                     if cmd == b"be":
                         in_download_mode["active"] = True
 
-                return _MockZbt2Serial(port, baud, timeout, version=version, on_command=_on_cmd)
+                return _MockZbt2Serial(
+                    port, baud, timeout, version=version, variant=variant, on_command=_on_cmd
+                )
 
             def _runner(argv: Sequence[str], capture: bool) -> Tuple[int, str]:
                 ran_cmds.append(list(argv))
@@ -1836,6 +1994,44 @@ def run_self_test() -> int:
         with contextlib.redirect_stdout(io.StringIO()):
             assert cmd_upgrade(args_up_esp, env_omp) == 0
         assert len(ran_cmds) == 1 and OFFSET_OTADATA in ran_cmds[0] and OFFSET_NCP_APP in ran_cmds[0]
+
+        # 7c. upgrade refuses Stock ZBT-2 and Passthrough Open-MultiPAN sticks
+        in_download_mode["active"] = False
+        ran_cmds.clear()
+        args_up_stock = parser.parse_args(["upgrade", "--firmware-dir", str(fw_dir), "--yes"])
+        try:
+            cmd_upgrade(args_up_stock, env_stock)
+            raise AssertionError("Expected upgrade to refuse Stock ZBT-2")
+        except Zbt2Error as exc:
+            assert "Stock" in str(exc) and "install" in str(exc)
+        assert not ran_cmds
+
+        env_pt = make_env(version="0.1.0-open-multipan", variant="passthrough")
+        try:
+            cmd_upgrade(args_up_stock, env_pt)
+            raise AssertionError("Expected upgrade to refuse passthrough Open-MultiPAN stick")
+        except Zbt2Error as exc:
+            assert "passthrough" in str(exc) and "--force-wipe-nvs" in str(exc)
+        assert not ran_cmds
+
+        # 7d. upgrade --esp32-only and install --esp32-only accept download mode (303a:0009) directly
+        env_dl = make_env(ports_fn=lambda: list(dl_only_ports))
+        serial_opens.clear()
+        ran_cmds.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_upgrade(args_up_esp, env_dl) == 0
+        assert not serial_opens, f"Direct download-mode upgrade must not open serial: {serial_opens}"
+        assert len(ran_cmds) == 1 and "/dev/ttyACM9" in ran_cmds[0]
+        assert OFFSET_OTADATA in ran_cmds[0] and OFFSET_NCP_APP in ran_cmds[0]
+
+        serial_opens.clear()
+        ran_cmds.clear()
+        args_inst_esp = parser.parse_args(["install", "--firmware-dir", str(fw_dir), "--esp32-only", "--yes"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_install(args_inst_esp, env_dl) == 0
+        assert not serial_opens, f"Direct download-mode install must not open serial: {serial_opens}"
+        assert len(ran_cmds) == 1 and "/dev/ttyACM9" in ran_cmds[0]
+        assert OFFSET_FACTORY in ran_cmds[0] and ran_cmds[0][-1].endswith(ESP32_NCP_MERGED_FILENAME)
         checks_passed += 1
 
         # 8. status & revert subcommands
@@ -1856,7 +2052,7 @@ def run_self_test() -> int:
         with contextlib.redirect_stdout(rev_buf):
             assert cmd_revert(args_rev_web, env_omp) == 0
         assert in_download_mode["active"] and not ran_cmds
-        assert NABU_CASA_WEB_FLASHER_URL in rev_buf.getvalue()
+        assert NABU_CASA_ESP32_RELEASES_URL in rev_buf.getvalue()
 
         in_download_mode["active"] = False
         ran_cmds.clear()
@@ -1908,11 +2104,130 @@ def run_self_test() -> int:
             assert "exceeded maximum allowed size" in str(exc)
         checks_passed += 1
 
+        # 10. Fail-closed unknown-probe interlock (install & upgrade) and --dry-run -if02/multi-dongle propagation
+        class _SilentSerial(_MockZbt2Serial):
+            def write(self, data: bytes) -> int:
+                self.writes.append(data)
+                if data in (b"bz", b"be", b"x"):
+                    self.cmd_mode_active = False
+                if self._on_command:
+                    self._on_command(data)
+                return len(data)
+
+        def _make_unresponsive_env(raise_on_open: bool = False) -> ToolEnv:
+            clock = {"t": 0.0}
+
+            def _ser(port: str, baud: int, timeout: float) -> SerialLike:
+                if raise_on_open:
+                    raise OSError("Device busy")
+                return _SilentSerial(port, baud, timeout)
+
+            return ToolEnv(
+                list_ports=lambda: [],
+                serial_factory=_ser,
+                run_cmd=lambda argv, capture: (ran_cmds.append(list(argv)) or (0, "MAC: aa:bb:cc:dd:ee:ff\n")),
+                sleep=lambda sec: clock.__setitem__("t", clock["t"] + sec),
+                monotonic=lambda: clock["t"],
+                find_esptool=lambda: (["esptool"], 5),
+                find_usf=lambda: ["universal-silabs-flasher"],
+            )
+
+        for err_mode in (False, True):
+            env_unknown = _make_unresponsive_env(raise_on_open=err_mode)
+            ran_cmds.clear()
+            args_unk_inst = parser.parse_args(
+                ["install", "--port", "/dev/custom_zbt2", "--firmware-dir", str(fw_dir), "--yes"]
+            )
+            try:
+                cmd_install(args_unk_inst, env_unknown)
+                raise AssertionError("Expected install to fail closed on unverified unknown port")
+            except Zbt2Error as exc:
+                assert "--force-wipe-nvs" in str(exc)
+            assert not ran_cmds
+
+            args_unk_up = parser.parse_args(
+                ["upgrade", "--port", "/dev/custom_zbt2", "--firmware-dir", str(fw_dir), "--yes"]
+            )
+            try:
+                cmd_upgrade(args_unk_up, env_unknown)
+                raise AssertionError("Expected upgrade to fail closed when probe fails or returns empty")
+            except Zbt2Error as exc:
+                assert "upgrade" in str(exc)
+            assert not ran_cmds
+
+        # --dry-run must still reject explicit -if02 and multi-dongle ambiguity (including status)
+        env_empty = make_env(ports_fn=lambda: [])
+        for subcmd in ("status", "install", "upgrade", "revert"):
+            args_dry_if02 = parser.parse_args(
+                [subcmd, "--dry-run", "--port", "/dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_AABBCCDDEEFF-if02"]
+            )
+            try:
+                if subcmd == "status":
+                    cmd_status(args_dry_if02, env_empty)
+                elif subcmd == "install":
+                    cmd_install(args_dry_if02, env_empty)
+                elif subcmd == "upgrade":
+                    cmd_upgrade(args_dry_if02, env_empty)
+                else:
+                    cmd_revert(args_dry_if02, env_empty)
+                raise AssertionError(f"Expected {subcmd} --dry-run to reject -if02")
+            except Zbt2Error as exc:
+                assert "if02" in str(exc)
+
+        # status --dry-run works stdlib-only (even when list_ports raises Zbt2Error due to missing pyserial)
+        def _missing_pyserial() -> List[PortInfo]:
+            raise Zbt2Error("pyserial is required to auto-detect ZBT-2 serial ports.")
+
+        env_no_pyserial = make_env(ports_fn=_missing_pyserial)
+        dry_st_buf = io.StringIO()
+        with contextlib.redirect_stdout(dry_st_buf):
+            assert cmd_status(parser.parse_args(["status", "--dry-run", "--json"]), env_no_pyserial) == 0
+        dry_st_json = json.loads(dry_st_buf.getvalue())
+        assert dry_st_json["mode"] == "unknown" and dry_st_json["if00_port"] == "<AUTO_DETECTED_IF00>"
+
+        # OSError during serial open or bootloader command write must surface as actionable Zbt2Error
+        try:
+            enter_command_mode(
+                "/dev/ttyACM0",
+                serial_factory=lambda p, b, t: (_ for _ in ()).throw(PermissionError("Permission denied")),
+                sleep_fn=lambda _s: None,
+            )
+            raise AssertionError("Expected enter_command_mode to wrap PermissionError as Zbt2Error")
+        except Zbt2Error as exc:
+            msg = str(exc)
+            assert "/dev/ttyACM0" in msg and "OTBR" in msg and "dialout" in msg and "70-open-multipan-zbt2.rules" in msg
+
+        class _WriteFailSerial(_MockZbt2Serial):
+            def write(self, data: bytes) -> int:
+                raise OSError("I/O write error")
+
+        env_write_fail = ToolEnv(
+            list_ports=lambda: [],
+            serial_factory=lambda p, b, t: _WriteFailSerial(p, b, t),
+            run_cmd=lambda argv, capture: (0, ""),
+            sleep=lambda _s: None,
+            monotonic=lambda: 0.0,
+        )
+        try:
+            send_bootloader_command("/dev/ttyACM0", b"bz", env_write_fail)
+            raise AssertionError("Expected send_bootloader_command to wrap write OSError as Zbt2Error")
+        except Zbt2Error as exc:
+            msg = str(exc)
+            assert "/dev/ttyACM0" in msg and "OTBR" in msg and "dialout" in msg and "70-open-multipan-zbt2.rules" in msg
+
+        env_multi = make_env(ports_fn=lambda: list(dual_dongle_ports))
+        try:
+            cmd_install(parser.parse_args(["install", "--dry-run"]), env_multi)
+            raise AssertionError("Expected install --dry-run to propagate multi-dongle error")
+        except Zbt2Error as exc:
+            assert "Multiple Connect ZBT-2 devices" in str(exc)
+        checks_passed += 1
+
     print(
-        f"SELF-TEST PASS: {checks_passed}/9 suites verified "
+        f"SELF-TEST PASS: {checks_passed}/10 suites verified "
         "(by-id formatting, esptool v4/v5, if00/if02 selection, multi-dongle refusal, "
         "fail-closed SHA-256, NVS-wipe interlock, NVS-safe 0x29000+0x30000 upgrade, status/revert, "
-        "tag/redirect/size-cap hardening)."
+        "tag/redirect/size-cap hardening, unknown-probe & dry-run guards)."
     )
     return 0
 
@@ -1968,6 +2283,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--force-wipe-nvs",
         action="store_true",
         help="Allow flashing 0x0 (_merged.bin) onto an already-running Open-MultiPAN stick (WIPES Zigbee NVS).",
+    )
+    p_install.add_argument(
+        "--esp32-only",
+        action="store_true",
+        help="Skip MG24 .gbl flash and install only the ESP32-S3 image (also allows direct 303a:0009 recovery).",
     )
     p_install.add_argument("--port", help="Explicit ZBT-2 if00 serial port (required if >1 ZBT-2 attached).")
     p_install.add_argument("--dry-run", action="store_true", help="Print planned steps without touching serial.")

@@ -25,6 +25,9 @@ USB 3.0 ports and cables leak radio noise across the exact 2.4 GHz band used by 
 1. Plug the ZBT-2 into a **black USB 2.0 port** (not a blue USB 3.0 port).
 2. Connect it through a **1–2 m shielded USB 2.0 extension cable** so the stick sits away from the Pi, SSDs/NVMe HATs, and Wi-Fi routers.
 
+> [!NOTE]
+> **Legacy Aqara/Xiaomi battery sensors:** Some older Aqara end devices hard-pin their parent to coordinator `0x0000` (or refuse to re-route after a coordinator migration) and may need a quick in-place re-pair (press the pairing button while Permit Join is active; entity IDs stay intact).
+
 <details>
 <summary>How to check your local 2.4 GHz noise floor</summary>
 

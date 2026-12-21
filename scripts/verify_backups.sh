@@ -252,7 +252,7 @@ verify_dir() {
         printf '\nPRE-FLASH BACKUP VERIFICATION: PASS (safe to proceed with flash)\n'
         return 0
     else
-        printf '\nPRE-FLASH BACKUP VERIFICATION: FAIL (%d check(s) failed — DO NOT FLASH)\n' "$FAILURES" >&2
+        printf '\nPRE-FLASH BACKUP VERIFICATION: FAIL (%d check(s) failed - DO NOT FLASH)\n' "$FAILURES" >&2
         return 1
     fi
 }

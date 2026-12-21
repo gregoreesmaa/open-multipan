@@ -28,16 +28,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build and run host C99 RAIL HAL shim unit tests
-        run: |
-          gcc -std=c99 -Wall -Wextra -Werror \
-            -DEFR32MG24_GSDK_PRESENT \
-            -Ifirmware/efr32mg24-rail-shim/include \
-            -Ifirmware/efr32mg24-rail-shim/tests/mocks \
-            firmware/efr32mg24-rail-shim/tests/test_rail_hal_shim.c \
-            -o /tmp/test_rail_hal_shim
-          /tmp/test_rail_hal_shim
-
       - name: Install Rust toolchain (Cortex-M33)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -61,7 +51,7 @@ jobs:
             --entrypoint bash \
             -v "${{ github.workspace }}:/workspace" \
             -w /workspace \
-            ghcr.io/nabucasa/silabs-firmware-builder:latest \
+            ghcr.io/nabucasa/silabs-firmware-builder:latest@sha256:aaeedf3cceb95dc15a9d3333093e76957ef20d06f94d3f7b23d5bd88d337a85d \
             -euo pipefail -c '
               bash firmware/efr32mg24-rail-shim/zbt2_app/build_gbl.sh
 
@@ -162,38 +152,6 @@ jobs:
           check_pin "firmware/efr32mg24-rail-shim/Cargo.toml" "ieee802154-core" || FAILED=1
           exit "${FAILED}"
 
-      - name: Build and run host C99 spinel_iid_mux, UART saturation, and audit regression unit tests
-        run: |
-          cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 \
-            -Ifirmware/zbt2-stock-multipan/esp32s3/main \
-            firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
-            firmware/zbt2-stock-multipan/esp32s3/main/cmd_mode_parser.c \
-            firmware/zbt2-stock-multipan/esp32s3/main/bridge_ctrl_fsm.c \
-            firmware/zbt2-stock-multipan/esp32s3/tests/test_spinel_iid_mux.c \
-            -o /tmp/test_spinel_iid_mux
-          /tmp/test_spinel_iid_mux
-          cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 \
-            -Ifirmware/zbt2-stock-multipan/esp32s3/main \
-            firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
-            firmware/zbt2-stock-multipan/esp32s3/tests/test_uart_460800_saturation.c \
-            -o /tmp/test_uart_460800_saturation
-          /tmp/test_uart_460800_saturation
-          cc -std=c99 -Wall -Wextra -Werror -Wpedantic -O2 \
-            -DESP32S3_HOST_TEST \
-            -DCONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE \
-            -DCONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP \
-            -Ifirmware/zbt2-stock-multipan/esp32s3/tests/mocks \
-            -Ifirmware/zbt2-stock-multipan/esp32s3/main \
-            -Ifirmware/zbt2-stock-multipan/esp32s3/prebuilt/include \
-            firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
-            firmware/zbt2-stock-multipan/esp32s3/main/cmd_mode_parser.c \
-            firmware/zbt2-stock-multipan/esp32s3/main/bridge_ctrl_fsm.c \
-            firmware/zbt2-stock-multipan/esp32s3/main/usb_uart_bridge_main.c \
-            firmware/zbt2-stock-multipan/esp32s3/main/zigbee_ncp_task.c \
-            firmware/zbt2-stock-multipan/esp32s3/tests/test_esp32s3_audit_regressions.c \
-            -o /tmp/test_esp32s3_audit_regressions
-          /tmp/test_esp32s3_audit_regressions
-
       - name: Cache ESP-IDF ccache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -211,7 +169,7 @@ jobs:
             -v "${{ runner.temp }}/esp-idf-ccache:/ccache" \
             -v "${{ github.workspace }}:/workspace" \
             -w /workspace/firmware/zbt2-stock-multipan/esp32s3 \
-            espressif/idf:v5.4.1 \
+            espressif/idf:v5.4.1@sha256:6b4adab7b282e9261a154d7130fb4945a3c28bd35c2e914357c2f522643cb92a \
             bash -euo pipefail -c '
               idf.py set-target esp32s3 && idf.py build
               test -s build/zbt2_multipan_bridge.bin

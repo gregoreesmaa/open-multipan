@@ -13,7 +13,6 @@ export const BLOCK_SIZE = 128;
 export const PACKET_SIZE = 133;
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder('utf-8', { fatal: false });
 
 /**
  * Compute CRC-16/XMODEM (poly 0x1021, init 0x0000, no reflection, no final XOR).
@@ -119,7 +118,7 @@ export function createWebSerialIo(port) {
           pendingRead = null;
         }
         if (!result || result.done) {
-          return null;
+          throw new Error('Serial port stream closed unexpectedly');
         }
         return result.value instanceof Uint8Array ? result.value : new Uint8Array(result.value);
       } finally {
@@ -182,20 +181,6 @@ class BufferedByteReader {
       }
     }
   }
-
-  async drainAvailable(waitMs = 50) {
-    const out = [];
-    while (this.queue.length > 0) {
-      out.push(this.queue.shift());
-    }
-    const chunk = await this.io.read(waitMs);
-    if (chunk && chunk.length > 0) {
-      for (let i = 0; i < chunk.length; i += 1) {
-        out.push(chunk[i]);
-      }
-    }
-    return Uint8Array.from(out);
-  }
 }
 
 async function waitForPrompt(reader, io, prompt, {
@@ -203,6 +188,7 @@ async function waitForPrompt(reader, io, prompt, {
   attemptTimeoutMs = 500,
   pokeBytes = null,
 } = {}) {
+  const textDecoder = new TextDecoder('utf-8', { fatal: false });
   let text = '';
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     if (pokeBytes && pokeBytes.length > 0) {
@@ -325,13 +311,11 @@ export async function flashGeckoBootloader(io, gblBytes, onProgress = null, opti
     const slice = gblBytes.subarray(start, end);
     const packet = buildXmodemPacket(seq, slice);
 
-    let acked = false;
     let attempts = 0;
     while (attempts <= maxRetries) {
       await io.write(packet);
       const resp = await waitForControlByte(reader, packetTimeoutMs);
       if (resp === ACK) {
-        acked = true;
         break;
       }
       if (resp === CAN) {
@@ -344,10 +328,6 @@ export async function flashGeckoBootloader(io, gblBytes, onProgress = null, opti
           `XMODEM block ${blockIdx + 1}/${totalBlocks} (seq ${seq}) failed after ${maxRetries} retries (last: ${reason})`
         );
       }
-    }
-
-    if (!acked) {
-      throw new Error(`XMODEM block ${blockIdx + 1}/${totalBlocks} was not acknowledged`);
     }
 
     seq = (seq + 1) & 0xff;

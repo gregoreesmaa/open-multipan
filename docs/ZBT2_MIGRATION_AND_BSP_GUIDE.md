@@ -82,7 +82,7 @@ IEEE 802.15.4 mandates `A_TURNAROUND_TIME_US = 192 us` (`MAX_ACK_GEN_BUDGET_US =
        ghcr.io/nabucasa/silabs-firmware-builder:latest \
        -euo pipefail -c 'bash firmware/efr32mg24-rail-shim/zbt2_app/build_gbl.sh'
      ```
-  This links `open_multipan_zbt2.elf` at `0x08006000`, enforces `0` `__rust_alloc`, `0` `nvm3_`, `0` software AES (`fixslice`), `0` `sl_se_aes_crypt_ecb`, and required `RAIL_*` / `sli_aes_crypt_ecb_radio` symbols, and emits CRC32-validated `firmware/efr32mg24-rail-shim/zbt2_app/dist/open_multipan_zbt2.gbl`.
+  This links `open_multipan_zbt2.elf` at `0x08006000`, enforces `0` `__rust_alloc`, `0` `nvm3_`, `0` `sl_se_aes_crypt_ecb` (while intentionally linking `SW_AES_CACHE` cached fixslice AES-128 in thread mode for zero-ISR-blackout host TX), and required `RAIL_*` / `sli_aes_crypt_ecb_radio` symbols, and emits CRC32-validated `firmware/efr32mg24-rail-shim/zbt2_app/dist/open_multipan_zbt2.gbl`.
 - **Flash via Gecko Bootloader (XMODEM):**
   ```bash
   universal-silabs-flasher --device /dev/ttyACM0 flash \
@@ -196,7 +196,7 @@ On Home Assistant OS (and standard Linux), install the mandatory [`udev/70-open-
     transmit_power: 6
   ```
   - **MultiPAN stability tuning (`adapter_concurrent: 2`, `adapter_delay: 25`):** Bounding Zigbee2MQTT to `2` concurrent adapter transactions with a `25 ms` inter-command pacing delay prevents Zigbee command bursts from saturating the shared single-radio TDM channel and `460,800 bps` Spinel UART, preserving deterministic Thread CSL/Enh-Ack timing.
-  - *(HAOS add-on note: the official `45df7312_zigbee2mqtt` Supervisor add-on UI schema regex currently lists `zstack|deconz|zigate|ezsp|ember|zboss` and rejects `zoh` in the add-on UI `serial.adapter` field; configure `serial.adapter: zoh` directly in `/config/zigbee2mqtt/configuration.yaml` instead and leave the add-on UI `serial` override empty – Zigbee2MQTT 2.14.4+ / `zigbee-herdsman 11.3.0+` loads `zoh` cleanly from `configuration.yaml`.)*
+  - *(HAOS add-on note: the official `45df7312_zigbee2mqtt` Supervisor add-on UI schema regex currently lists `zstack|deconz|zigate|ezsp|ember|zboss` and rejects `zoh` in the add-on UI `serial.adapter` field; configure `serial.adapter: zoh` directly in `/addon_configs/45df7312_zigbee2mqtt/configuration.yaml` (or `/config/zigbee2mqtt/configuration.yaml` on legacy installs) instead and leave the add-on UI `serial` override empty – Zigbee2MQTT 2.14.4+ / `zigbee-herdsman 11.3.0+` loads `zoh` cleanly from `configuration.yaml`.)*
 - **ESP32-S3 Recovery PID:** Triggering `150 -> 300 -> 1200` + `'be'` on CDC 0 re-enumerates the dongle as **`303a:0009`** (ESP32-S3 USB-OTG ROM Download Mode, **8 MB** SPI flash) for `esptool` recovery without opening the enclosure.
 
 ### 3.2 Real ZBT-2 Hardware Lessons Learned (2026-12-05)
@@ -208,7 +208,7 @@ Live silicon bring-up on a production ZBT-2 surfaced six hardware/ecosystem deta
 3. **`NCP_VERSION` Semicolon Format for `aiospinel`:** Home Assistant's `aiospinel` / `universal-silabs-flasher` probes parse `SPINEL_PROP_NCP_VERSION` via `version.split(";", 1)`. Formatting as `OPENTHREAD/0.1.0-open-multipan; EFR32MG24; 2026-12-07-microhop` restores 100% compatibility across `otbr-agent`, `zoh`, and `universal-silabs-flasher`.
 4. **`RAIL_GetRxIncomingPacketInfo` vs. `RAIL_RX_PACKET_HANDLE_NEWEST`:** Inside the mid-frame `BCMATCH` (`RAIL_EVENT_RX_FIFO_ALMOST_FULL`) ISR, `RAIL_RX_PACKET_HANDLE_NEWEST` only resolves *completed* packets; peeking the live in-flight MAC header requires `RAIL_GetRxIncomingPacketInfo()`.
 5. **CSMA-Backoff ACK Preemption:** When an incoming frame requiring a 192 µs Imm-Ack/Enh-Ack arrives while `multipan-rcp` is waiting in a CSMA-CA backoff window, the ACK must preempt the pending backoff TX immediately (`RAIL_HAL_TX_COMPLETE_PREEMPTED` -> `RadioBusy` front-requeue) rather than dropping the ACK.
-6. **HAOS Zigbee2MQTT Add-on Schema for `zoh`:** Configure `serial.adapter: zoh` in `/config/zigbee2mqtt/configuration.yaml` (not the Supervisor add-on UI schema field, which omits `zoh` from its regex).
+6. **HAOS Zigbee2MQTT Add-on Schema for `zoh`:** Configure `serial.adapter: zoh` in `/addon_configs/45df7312_zigbee2mqtt/configuration.yaml` (or `/config/zigbee2mqtt/configuration.yaml` on legacy installs) rather than the Supervisor add-on UI schema field, which omits `zoh` from its regex.
 
 #### Live Production ZBT-2 Verification (`v0.1.0`, Simultaneous OTBR 3.5.0 + Matter 9.3.0 + Home Assistant ZHA `radio_type: znp` on Channel 15)
 

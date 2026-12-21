@@ -1342,12 +1342,12 @@ static void test_j_p1_1_csma_clamping_and_wraparound(void)
 
     const uint8_t frame[5] = { 0x02u, 0x00u, 0x01u, 0x11u, 0x22u };
 
-    /* Case 1: max_backoffs=255 (uint8_t wraparound!), min_be=0/max_be=5 -> tries=15, min_be=1, max_be=5. */
-    const rail_hal_csma_t c1 = { .max_backoffs = 255u, .min_be = 0u, .max_be = 5u, .cca_enabled = true };
+    /* Case 1: max_backoffs=255 (uint8_t wraparound!), min_be=0/max_be=4 -> tries=15, min_be=1, max_be=4. */
+    const rail_hal_csma_t c1 = { .max_backoffs = 255u, .min_be = 0u, .max_be = 4u, .cca_enabled = true };
     assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &c1) == RAIL_HAL_OK);
     assert(mock_last_csma_cfg.csmaTries == RAIL_MAX_LBT_TRIES);
     assert(mock_last_csma_cfg.csmaMinBoExp == 1u);
-    assert(mock_last_csma_cfg.csmaMaxBoExp == 5u);
+    assert(mock_last_csma_cfg.csmaMaxBoExp == 4u);
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
 
     /* Case 2: max_be=12 clamped to 8, min_be=10 clamped to 8, max_backoffs=0 -> tries=1. */
@@ -1373,6 +1373,15 @@ static void test_j_p1_1_csma_clamping_and_wraparound(void)
     assert(mock_last_csma_cfg.csmaTries == 5u);
     assert(mock_last_csma_cfg.csmaMinBoExp == 4u);
     assert(mock_last_csma_cfg.csmaMaxBoExp == 6u);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    /* Case 5: max_backoffs=10 with min_be=3, max_be=5 allows 10 tries via exact sum
+     * (2368 + 4928 + 8*10048 + 5000 = 92.68 ms <= 95 ms; 11 tries = 102.73 ms > 95 ms). */
+    const rail_hal_csma_t c5 = { .max_backoffs = 10u, .min_be = 3u, .max_be = 5u, .cca_enabled = true };
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &c5) == RAIL_HAL_OK);
+    assert(mock_last_csma_cfg.csmaTries == 10u);
+    assert(mock_last_csma_cfg.csmaMinBoExp == 3u);
+    assert(mock_last_csma_cfg.csmaMaxBoExp == 5u);
     mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
 
     printf("[PASS] test_j_p1_1_csma_clamping_and_wraparound\n");
@@ -1502,33 +1511,38 @@ static void test_m_cal_config_event_and_tx_to_rx_timing(void)
     assert(mock_calibrate_calls == 1);
     assert(g_cal_needed == true);
 
+    /* Fast non-blocking rail_hal_poll_tx_complete() must NEVER run calibration. */
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_calibrate_calls == 1);
+    assert(g_cal_needed == true);
+
     /* When idle in RX (RAIL_RF_STATE_RX_ACTIVE && !g_rx_in_progress) and RAIL_Calibrate
      * returns error, keep g_cal_needed=true for retry and still restore RX after RAIL_Idle(). */
     mock_calibrate_ret = RAIL_STATUS_INVALID_STATE;
     int idle_before = mock_idle_calls;
-    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    rail_hal_service_calibration(true);
     assert(mock_idle_calls == idle_before + 1 && mock_last_idle_mode == RAIL_IDLE);
     assert(mock_calibrate_calls == 2);
     assert(g_cal_needed == true);
     assert(mock_start_rx_calls == rx_starts_after_init + 1);
 
-    /* Immediate poll within 1 s retry backoff must NOT tight-loop RAIL_Idle/RAIL_Calibrate. */
+    /* Immediate call within 1 s retry backoff must NOT tight-loop RAIL_Idle/RAIL_Calibrate. */
     mock_calibrate_ret = RAIL_STATUS_NO_ERROR;
-    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    rail_hal_service_calibration(true);
     assert(mock_calibrate_calls == 2);
     assert(g_cal_needed == true);
 
     /* After 1,000,000 us retry backoff, RAIL_Calibrate retries, succeeds, and clears g_cal_needed. */
     mock_time_us += 1000000u;
-    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    rail_hal_service_calibration(true);
     assert(mock_calibrate_calls == 3);
     assert(mock_calibrate_last_values == NULL);
     assert(mock_calibrate_last_force == RAIL_CAL_ALL_PENDING);
     assert(g_cal_needed == false);
     assert(mock_start_rx_calls == rx_starts_after_init + 2);
 
-    /* Subsequent poll does not re-run calibration (and hits lock-free fast-path). */
-    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    /* Subsequent call does not re-run calibration (and hits lock-free fast-path). */
+    rail_hal_service_calibration(true);
     assert(mock_calibrate_calls == 3);
     assert(mock_atomic_depth == 0);
 
@@ -1823,6 +1837,8 @@ static void test_s_ack_abort_tx_and_csma_preemption(void)
     mock_registered_cb(g_rail_handle, RAIL_EVENT_CAL_NEEDED);
     assert(g_cal_needed == true);
     assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_calibrate_calls == cal_before);
+    rail_hal_service_calibration(true);
     assert(mock_calibrate_calls == cal_before + 1);
     assert(g_cal_needed == false);
 
@@ -2495,21 +2511,21 @@ static void test_aa_abort_tx_ack_guard_in_flight_tx_power_cache_and_hardening(vo
     int cal_before = mock_calibrate_calls;
     int idle_before = mock_idle_calls;
     mock_registered_cb(g_rail_handle, RAIL_EVENT_CAL_NEEDED);
-    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    rail_hal_service_calibration(true);
     assert(mock_calibrate_calls == cal_before + 1);
     assert(mock_idle_calls == idle_before + 1);
     assert(g_cal_needed == true);
 
     /* Within 1 s backoff: must NOT tight-loop RAIL_Idle() / RAIL_Calibrate(). */
     mock_time_us = 100000u + 500000u;
-    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    rail_hal_service_calibration(true);
     assert(mock_calibrate_calls == cal_before + 1);
     assert(mock_idle_calls == idle_before + 1);
 
     /* Past 1 s backoff with success: retries once and clears g_cal_needed. */
     mock_calibrate_ret = RAIL_STATUS_NO_ERROR;
     mock_time_us = 100000u + 1000000u;
-    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    rail_hal_service_calibration(true);
     assert(mock_calibrate_calls == cal_before + 2);
     assert(g_cal_needed == false);
     assert(mock_atomic_depth == 0);
@@ -2587,7 +2603,7 @@ static void test_ab_blind_e_atomic_rx_watchdog_cal_idle_and_init_power_clamp(voi
     int idle_before = mock_idle_calls;
     int cal_before = mock_calibrate_calls;
     mock_registered_cb(g_rail_handle, RAIL_EVENT_CAL_NEEDED);
-    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    rail_hal_service_calibration(true);
     assert(mock_idle_calls == idle_before + 1);
     assert(mock_last_idle_mode == RAIL_IDLE);
     assert(mock_last_idle_wait == false);
@@ -2653,6 +2669,8 @@ static void test_ac_round4_deferred_rx_watchdog_bounded_cal_idle_and_tx_abort_fi
     /* Clear calibration backoff for subsequent subtests. */
     g_cal_needed = false;
     g_cal_retry_after_us = 0ULL;
+    g_cal_retry_after_32 = 0u;
+    g_cal_retry_backoff_active = false;
 
     /* 3. g_pending_tx_aborts_to_ignore swallows ONLY pure RAIL_EVENT_TX_ABORTED; compound events
      *    (e.g. TX_ABORTED | TX_UNDERFLOW or TX_BLOCKED or TX_SCHEDULED_TX_MISSED) are NOT swallowed. */
@@ -4160,6 +4178,132 @@ static void test_aq_r4_back_to_back_rx_without_sync1_refreshes_rx_start_watchdog
     printf("[PASS] test_aq_r4_back_to_back_rx_without_sync1_refreshes_rx_start_watchdog\n");
 }
 
+static void test_ar_r1_f2_poll_tx_complete_split_from_calibration(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_OK);
+
+    /* Arm calibration and complete a host TX. */
+    const uint8_t frame[5] = { 0x02u, 0x00u, 0x01u, 0x11u, 0x22u };
+    assert(rail_hal_transmit_immediate(frame, sizeof(frame)) == RAIL_HAL_OK);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_CAL_NEEDED);
+    assert(g_cal_needed == true);
+
+    /* rail_hal_poll_tx_complete() consumes TX completion without calling RAIL_Idle/RAIL_Calibrate. */
+    int idle_before = mock_idle_calls;
+    int cal_before = mock_calibrate_calls;
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_OK);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
+    assert(mock_idle_calls == idle_before);
+    assert(mock_calibrate_calls == cal_before);
+    assert(g_cal_needed == true);
+
+    /* rail_hal_service_calibration(false) suppresses calibration; true runs it cleanly. */
+    rail_hal_service_calibration(false);
+    assert(mock_calibrate_calls == cal_before);
+    assert(g_cal_needed == true);
+
+    rail_hal_service_calibration(true);
+    assert(mock_idle_calls == idle_before + 1);
+    assert(mock_calibrate_calls == cal_before + 1);
+    assert(g_cal_needed == false);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_ar_r1_f2_poll_tx_complete_split_from_calibration\n");
+}
+
+static uint64_t calc_csma_worst_case_us(const RAIL_CsmaConfig_t *cfg)
+{
+    uint64_t total_us = 0ULL;
+    for (uint8_t k = 0u; k < cfg->csmaTries; k++) {
+        uint8_t be = (uint8_t)(((uint16_t)cfg->csmaMinBoExp + k <= cfg->csmaMaxBoExp)
+            ? (cfg->csmaMinBoExp + k)
+            : cfg->csmaMaxBoExp);
+        total_us += ((uint64_t)((1u << be) - 1u) * 320ULL) + (uint64_t)RAIL_HAL_CCA_DURATION_US;
+    }
+    return total_us;
+}
+
+static void test_as_r2_f2_exact_csma_clamp_and_needs_tx_poll(void)
+{
+    reset_mocks();
+    rail_hal_rx_callbacks_t cbs = make_test_callbacks();
+    assert(rail_hal_init(&cbs, 15u, 0) == RAIL_HAL_OK);
+
+    const uint8_t frame[5] = { 0x02u, 0x00u, 0x01u, 0x11u, 0x22u };
+
+    /* 1) (min_be=4, max_be=8, max_backoffs=4): max_be clamped <= 6, worst-case + 5 ms <= 95 ms. */
+    const rail_hal_csma_t v1 = { .max_backoffs = 4u, .min_be = 4u, .max_be = 8u, .cca_enabled = true };
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &v1) == RAIL_HAL_OK);
+    assert(mock_last_csma_cfg.csmaTries >= 1u && mock_last_csma_cfg.csmaTries <= 5u);
+    assert(mock_last_csma_cfg.csmaMaxBoExp <= 6u);
+    assert(calc_csma_worst_case_us(&mock_last_csma_cfg) + 5000ULL <= RAIL_HAL_HOST_TX_WATCHDOG_US);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    /* 2) (min_be=5, max_be=7, max_backoffs=4): clamped to 4 tries, worst-case + 5 ms <= 95 ms. */
+    const rail_hal_csma_t v2 = { .max_backoffs = 4u, .min_be = 5u, .max_be = 7u, .cca_enabled = true };
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &v2) == RAIL_HAL_OK);
+    assert(mock_last_csma_cfg.csmaTries == 4u);
+    assert(mock_last_csma_cfg.csmaMinBoExp == 5u);
+    assert(mock_last_csma_cfg.csmaMaxBoExp == 6u);
+    assert(calc_csma_worst_case_us(&mock_last_csma_cfg) + 5000ULL <= RAIL_HAL_HOST_TX_WATCHDOG_US);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+
+    /* 3) (min_be=6, max_be=6, max_backoffs=4): 5 tries would be 106.44 ms > 95 ms -> clamped to 4 tries. */
+    const rail_hal_csma_t v3 = { .max_backoffs = 4u, .min_be = 6u, .max_be = 6u, .cca_enabled = true };
+    assert(rail_hal_transmit_with_cca(false, 0u, frame, sizeof(frame), &v3) == RAIL_HAL_OK);
+    assert(mock_last_csma_cfg.csmaTries == 4u);
+    assert(mock_last_csma_cfg.csmaMinBoExp == 6u);
+    assert(mock_last_csma_cfg.csmaMaxBoExp == 6u);
+    assert(calc_csma_worst_case_us(&mock_last_csma_cfg) + 5000ULL <= RAIL_HAL_HOST_TX_WATCHDOG_US);
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_TX_PACKET_SENT);
+    assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_OK);
+
+    /* 4) rail_hal_needs_tx_poll() lock-free fast-path checks. */
+    assert(rail_hal_needs_tx_poll() == false);
+
+    /* Active RX under 5 ms watchdog -> false; over 5 ms -> true. */
+    mock_time_us = 20000u;
+    mock_registered_cb(g_rail_handle, RAIL_EVENT_RX_SYNC1_DETECT);
+    mock_time_us = 22000u;
+    assert(rail_hal_needs_tx_poll() == false);
+    mock_time_us = 26000u;
+    assert(rail_hal_needs_tx_poll() == true);
+    g_rx_in_progress = false;
+    assert(rail_hal_needs_tx_poll() == false);
+
+    /* Deferred sync / active TX / latched completion flags each return true. */
+    g_pending_rx_channel_sync = true;
+    assert(rail_hal_needs_tx_poll() == true);
+    g_pending_rx_channel_sync = false;
+
+    g_pending_tx_power_sync = true;
+    assert(rail_hal_needs_tx_poll() == true);
+    g_pending_tx_power_sync = false;
+
+    g_pending_rx_fifo_reset = true;
+    assert(rail_hal_needs_tx_poll() == true);
+    g_pending_rx_fifo_reset = false;
+
+    g_ack_tx_in_flight = true;
+    assert(rail_hal_needs_tx_poll() == true);
+    g_ack_tx_in_flight = false;
+
+    g_host_tx_in_flight = true;
+    assert(rail_hal_needs_tx_poll() == true);
+    g_host_tx_in_flight = false;
+
+    g_tx_poll_state = RAIL_HAL_TX_COMPLETE_OK;
+    assert(rail_hal_needs_tx_poll() == true);
+    g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+    assert(rail_hal_needs_tx_poll() == false);
+    assert(mock_atomic_depth == 0);
+
+    printf("[PASS] test_as_r2_f2_exact_csma_clamp_and_needs_tx_poll\n");
+}
+
 int main(void)
 {
     test_a_init_configures_pa_and_tx_power();
@@ -4220,6 +4364,8 @@ int main(void)
     }
     test_ap_r4_sample_energy_rearms_rx_fifo_threshold_on_channel_switch();
     test_aq_r4_back_to_back_rx_without_sync1_refreshes_rx_start_watchdog();
-    printf("ALL 43 C99 REGRESSION TESTS PASSED\n");
+    test_ar_r1_f2_poll_tx_complete_split_from_calibration();
+    test_as_r2_f2_exact_csma_clamp_and_needs_tx_poll();
+    printf("ALL 45 C99 REGRESSION TESTS PASSED\n");
     return 0;
 }

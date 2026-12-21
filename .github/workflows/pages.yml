@@ -3,6 +3,9 @@ name: Deploy Web Flasher to GitHub Pages
 on:
   release:
     types: [published]
+  workflow_run:
+    workflows: ["Release Firmware"]
+    types: [completed]
   push:
     branches: [main]
     paths:
@@ -22,6 +25,7 @@ concurrency:
 jobs:
   deploy:
     name: Build & Deploy GitHub Pages
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
@@ -125,6 +129,10 @@ jobs:
                       "size": asset_path.stat().st_size,
                   }
           else:
+              if tag:
+                  raise SystemExit(
+                      f"Refusing to generate manifest for release {tag}: SHA256SUMS.txt is missing"
+                  )
               for asset_path in sorted(fw_dir.iterdir()):
                   if asset_path.is_file() and asset_path.name != "manifest.json":
                       validate_filename(asset_path.name)

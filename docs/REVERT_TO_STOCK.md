@@ -16,32 +16,25 @@ Free up the ZBT-2 USB ports in Home Assistant before flashing:
 
 ## Easiest Way (Replaces Steps 2 & 3)
 
-- **Browser (Chrome / Edge, zero installs):** Open the **[Open-MultiPAN Web Flasher](https://gregoreesmaa.github.io/open-multipan/)** and select **Revert to Stock** mode to restore both chips in order.
-- **1-Command CLI:** Run `python3 scripts/zbt2_flash.py revert` to restore stock firmware automatically.
+Download the official Nabu Casa firmware images first:
+- **Radio (MG24 `.gbl`):** [NabuCasa/silabs-firmware-builder](https://github.com/NabuCasa/silabs-firmware-builder/releases) (`zbt2_openthread_rcp_*.gbl` or `zbt2_zigbee_ncp_*.gbl`)
+- **USB Bridge (ESP32-S3 `.bin`):** [NabuCasa/zwave-esp-bridge](https://github.com/NabuCasa/zwave-esp-bridge/releases) (`zbt2_stock_esp32s3_merged.bin`)
+
+Then pick either guided helper:
+- **1-Command CLI (full revert):** Run `python3 scripts/zbt2_flash.py revert --mg24-gbl <STOCK_MG24.gbl> --esp32-bin <STOCK_ESP32.bin>` to flash both stock chips in order.
+- **Browser (Chrome / Edge):** Open the **[Open-MultiPAN Web Flasher](https://gregoreesmaa.github.io/open-multipan/)**, select **Revert to stock**, optionally attach your downloaded stock MG24 `.gbl`, and let it place the ESP32-S3 into download mode (`303a:0009`) for the final `esptool` step below.
 
 Prefer manual commands? Follow Steps 2 and 3 below.
 
 ## Step 2: Restore the Radio Firmware
 
-Download the official Connect ZBT-2 firmware from Nabu Casa ([silabs-firmware-builder](https://github.com/NabuCasa/silabs-firmware-builder/releases) – pick `zbt2_openthread_rcp_*.gbl` for Thread or `zbt2_zigbee_ncp_*.gbl` for Zigbee) and flash it on `-if00`:
-
-```bash
-universal-silabs-flasher --device <PORT-IF00> flash \
-  --firmware zbt2_openthread_rcp_official.gbl
-```
-
-<details>
-<summary>If the radio doesn't enter update mode automatically</summary>
-
-Trigger the radio bootloader manually with [scripts/zbt2_enter_bootloader.py](../scripts/zbt2_enter_bootloader.py), then flash with `--probe-method bootloader`:
+Download the official Connect ZBT-2 radio firmware from [NabuCasa/silabs-firmware-builder](https://github.com/NabuCasa/silabs-firmware-builder/releases) (`zbt2_openthread_rcp_*.gbl` for Thread or `zbt2_zigbee_ncp_*.gbl` for Zigbee), enter the MG24 Gecko Bootloader on `-if00`, and flash with `--probe-method bootloader`:
 
 ```bash
 python3 scripts/zbt2_enter_bootloader.py --port <PORT-IF00> --mode mg24
 universal-silabs-flasher --device <PORT-IF00> --probe-method bootloader flash \
   --firmware zbt2_openthread_rcp_official.gbl
 ```
-
-</details>
 
 ## Step 3: Restore the USB Bridge Firmware
 
@@ -59,10 +52,11 @@ universal-silabs-flasher --device <PORT-IF00> --probe-method bootloader flash \
    python3 -c '
    import serial, time
    port = "/dev/ttyACM0"  # your -if00 port (macOS: /dev/cu.usbmodem*)
-   for baud in (150, 300, 1200):
-       s = serial.Serial(port, baudrate=baud); time.sleep(0.15); s.close(); time.sleep(0.15)
-   with serial.Serial(port, baudrate=115200, timeout=1) as s:
-       s.write(b"be"); time.sleep(0.2)
+   with serial.Serial(port, baudrate=150, timeout=1) as s:
+       time.sleep(0.15)
+       for baud in (300, 1200):
+           s.baudrate = baud; time.sleep(0.15)
+       s.write(b"be"); s.flush(); time.sleep(0.2)
    '
    ```
 
@@ -79,14 +73,13 @@ universal-silabs-flasher --device <PORT-IF00> --probe-method bootloader flash \
 
    </details>
 
-2. Wait ~2 seconds for the stick to reconnect in download mode (the USB/COM port name may change – check your port list before running `esptool`), then restore the stock bridge firmware using **either** method:
-   - **Browser (easiest):** Open the **[Nabu Casa Web Flasher](https://connectzbt2.home-assistant.io/)** in Chrome/Edge and follow the prompts.
-   - **Command line:** Download `zbt2_stock_esp32s3_merged.bin` from [zwave-esp-bridge releases](https://github.com/NabuCasa/zwave-esp-bridge/releases) and run:
-     ```bash
-     esptool --chip esp32s3 --port <PORT> --before default-reset --after watchdog-reset \
-       write-flash --flash-mode dio --flash-size 8MB --flash-freq 80m \
-       0x0 zbt2_stock_esp32s3_merged.bin
-     ```
+2. Wait ~2 seconds for the stick to reconnect in ESP32-S3 ROM Download Mode (`303a:0009`; the USB/COM port name may change – check your port list before running `esptool`), then flash the official stock ESP32-S3 image from [NabuCasa/zwave-esp-bridge releases](https://github.com/NabuCasa/zwave-esp-bridge/releases):
+   ```bash
+   esptool --chip esp32s3 --port <PORT> --before default-reset --after watchdog-reset \
+     write-flash --flash-mode dio --flash-size 8MB --flash-freq 80m \
+     0x0 zbt2_stock_esp32s3_merged.bin
+   ```
+   *(Or run `python3 scripts/zbt2_flash.py revert --esp32-bin zbt2_stock_esp32s3_merged.bin` directly while the stick is in `303a:0009` download mode.)*
 
    <details>
    <summary>Using older esptool.py v4.x?</summary>

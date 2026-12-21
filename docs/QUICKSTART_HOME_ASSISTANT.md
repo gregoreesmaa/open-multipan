@@ -72,7 +72,7 @@ docker exec app_core_openthread_border_router ot-ctl channel
 
 Pick the method that fits your setup:
 
-- **Web Flasher (Recommended – desktop Chrome / Edge, zero installs):** Open the **[Open-MultiPAN Web Flasher](https://gregoreesmaa.github.io/open-multipan/)**, connect your ZBT-2, and click **Install Open-MultiPAN**. It flashes both chips in the right order and prints your exact `/dev/serial/by-id/...` paths.
+- **Web Flasher (Recommended – desktop Chrome / Edge, zero installs):** Open the **[Open-MultiPAN Web Flasher](https://gregoreesmaa.github.io/open-multipan/)**, connect your ZBT-2, select **Install**, and click **Continue**. It flashes both chips in the right order and prints your exact `/dev/serial/by-id/...` paths.
 - **1-Command CLI (`zbt2_flash.py` – headless Linux, SSH, Firefox, or Safari):** Run:
   ```bash
   python3 scripts/zbt2_flash.py install
@@ -118,15 +118,16 @@ universal-silabs-flasher --device <PORT> flash --firmware open_multipan_zbt2.gbl
      python3 -c '
      import serial, time
      port = "/dev/ttyACM0"  # macOS: /dev/cu.usbmodem*
-     for baud in (150, 300, 1200):
-         s = serial.Serial(port, baudrate=baud); time.sleep(0.15); s.close(); time.sleep(0.15)
-     with serial.Serial(port, baudrate=115200, timeout=1) as s:
-         s.write(b"be"); time.sleep(0.2)
+     with serial.Serial(port, baudrate=150, timeout=1) as s:
+         time.sleep(0.15)
+         for baud in (300, 1200):
+             s.baudrate = baud; time.sleep(0.15)
+         s.write(b"be"); s.flush(); time.sleep(0.2)
      '
      ```
    - **Windows (PowerShell):**
      ```powershell
-     python -c "import serial, time; port='COM5'; [((s:=serial.Serial(port, b)), time.sleep(0.15), s.close(), time.sleep(0.15)) for b in (150,300,1200)]; s=serial.Serial(port, 115200, timeout=1); s.write(b'be'); time.sleep(0.2); s.close()"
+     python -c "import serial, time; s=serial.Serial('COM5', 150, timeout=1); time.sleep(0.15); [setattr(s, 'baudrate', b) or time.sleep(0.15) for b in (300, 1200)]; s.write(b'be'); s.flush(); time.sleep(0.2); s.close()"
      ```
 2. Wait **2 seconds** (the USB/COM port name may change in download mode – check your port list before running `esptool`), then install the USB bridge firmware (passing `--after watchdog-reset` auto-restarts the ZBT-2 cleanly into MultiPAN mode without unplugging):
    ```bash
@@ -161,7 +162,11 @@ In Home Assistant, open **Settings → Add-ons → OpenThread Border Router → 
 device: /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<YOUR_SERIAL>-if00
 baudrate: "460800"
 flow_control: false
+autoflash_firmware: false
 ```
+
+> [!WARNING]
+> Keep `autoflash_firmware: false` and decline any Home Assistant ZBT-2 firmware auto-update prompts so OTBR does not overwrite Open-MultiPAN with stock single-protocol firmware.
 
 Start **OpenThread Border Router** first and confirm your Thread mesh comes online.
 
@@ -258,7 +263,7 @@ docker exec app_core_openthread_border_router ot-ctl counters mac # Expect TxErr
 
 Stop OTBR and Zigbee2MQTT (and disable ZHA), then pick your upgrade method – all three flash the MG24 radio first and write **only** `0x29000` + `0x30000` on the ESP32-S3 so `0x9000` NVS (your paired Zigbee devices) is never touched:
 
-- **Web Flasher (Recommended – desktop Chrome / Edge, zero installs):** Open the **[Open-MultiPAN Web Flasher](https://gregoreesmaa.github.io/open-multipan/)** and choose **Upgrade safely**.
+- **Web Flasher (Recommended – desktop Chrome / Edge, zero installs):** Open the **[Open-MultiPAN Web Flasher](https://gregoreesmaa.github.io/open-multipan/)** and choose **Upgrade**.
 - **1-Command CLI (`zbt2_flash.py` – headless Linux, SSH, Firefox, or Safari):** Run:
   ```bash
   python3 scripts/zbt2_flash.py upgrade

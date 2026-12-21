@@ -663,7 +663,7 @@ static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
 #endif
                 uint32_t min_free_heap = esp_get_minimum_free_heap_size();
                 int reset_reason = (int)esp_reset_reason();
-                char stats_buf[224];
+                char stats_buf[256];
                 int len = snprintf(
                     stats_buf, sizeof(stats_buf),
                     "usb_tx_drops=%" PRIu32 ",%" PRIu32
@@ -672,7 +672,12 @@ static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
                     " nvs_writes=%" PRIu32
                     " nvs_max_write_us=%" PRIu32
                     " min_free_heap=%" PRIu32
-                    " reset_reason=%d\r\n",
+                    " reset_reason=%d"
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+                    " variant=ncp\r\n",
+#else
+                    " variant=passthrough\r\n",
+#endif
                     usb_drops0, usb_drops1, uart_tx_drops, uart_rx_ovf,
                     nvs_writes, nvs_max_write_us, min_free_heap, reset_reason
                 );

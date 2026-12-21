@@ -59,7 +59,6 @@ export function createFlasherApp(deps = {}) {
   const esp32 = deps.esp32 ?? defaultEsp32;
   const sleepFn = deps.sleepFn ?? defaultSleep;
 
-  const runtimeFilter = protocol.ZBT2_USB_FILTERS[0]; // 303a:831a
   const downloadFilter = protocol.ZBT2_USB_FILTERS[1]; // 303a:0009
 
   const state = {
@@ -91,7 +90,6 @@ export function createFlasherApp(deps = {}) {
       repoLink: byId('repo-link'),
       wizardSteps: byId('wizard-steps'),
       browserFallback: byId('browser-fallback'),
-      webserialControls: byId('webserial-controls'),
 
       step1: byId('step-1'),
       step2: byId('step-2'),
@@ -149,7 +147,6 @@ export function createFlasherApp(deps = {}) {
 
       doneHeading: byId('done-heading'),
       doneReplugAlert: byId('done-replug-alert'),
-      doneLedNote: byId('done-led-note'),
       doneHaConfig: byId('done-ha-config'),
       doneRollback: byId('done-rollback'),
       btnRollbackReconnect: byId('btn-rollback-reconnect'),
@@ -254,13 +251,18 @@ export function createFlasherApp(deps = {}) {
     }
   }
 
+  const copyOriginalLabels = new WeakMap();
+  const copyResetTimers = new WeakMap();
+
   async function copyText(text, buttonEl) {
     if (!text) {
       return;
     }
+    let copied = false;
     try {
       if (nav?.clipboard?.writeText) {
         await nav.clipboard.writeText(text);
+        copied = true;
       } else if (doc?.createElement && doc?.body) {
         const area = doc.createElement('textarea');
         area.value = text;
@@ -268,18 +270,27 @@ export function createFlasherApp(deps = {}) {
         area.style.opacity = '0';
         doc.body.appendChild(area);
         area.select();
-        doc.execCommand?.('copy');
+        copied = Boolean(doc.execCommand?.('copy'));
         area.remove();
       }
     } catch {
       // Ignore clipboard permission errors
     }
-    if (buttonEl) {
-      const prev = buttonEl.textContent;
+    if (copied && buttonEl) {
+      if (!copyOriginalLabels.has(buttonEl)) {
+        copyOriginalLabels.set(buttonEl, buttonEl.textContent);
+      }
+      const prevTimer = copyResetTimers.get(buttonEl);
+      if (prevTimer !== undefined) {
+        clearTimeout(prevTimer);
+      }
+      const origLabel = copyOriginalLabels.get(buttonEl);
       buttonEl.textContent = 'Copied';
-      setTimeout(() => {
-        buttonEl.textContent = prev;
+      const timerId = setTimeout(() => {
+        buttonEl.textContent = origLabel;
+        copyResetTimers.delete(buttonEl);
       }, 1200);
+      copyResetTimers.set(buttonEl, timerId);
     }
   }
 
@@ -312,6 +323,7 @@ export function createFlasherApp(deps = {}) {
       if (el.localFilesDetails) {
         el.localFilesDetails.open = true;
       }
+      updateChooseUi();
       return null;
     }
 
@@ -349,6 +361,8 @@ export function createFlasherApp(deps = {}) {
           'No online release found. Pick custom .gbl and .bin files.';
       }
       return null;
+    } finally {
+      updateChooseUi();
     }
   }
 
@@ -375,11 +389,17 @@ export function createFlasherApp(deps = {}) {
 
     const isMultiPan = Boolean(state.probe.isOpenMultiPan);
     const isStock = Boolean(state.probe.isStock);
+    const isPassthrough = Boolean(state.probe.isPassthrough);
+    const isDownloadMode = Boolean(state.probe.isDownloadMode);
+    const upgradeBlocked = !isDownloadMode && (!isMultiPan || isPassthrough);
 
     if (el.detectedLine) {
-      if (isMultiPan) {
+      if (isDownloadMode) {
+        el.detectedLine.textContent = `Detected: ${state.probe.label || 'ESP32-S3 Download Mode (303a:0009)'}`;
+      } else if (isMultiPan) {
         const ver = state.probe.version ? ` (${state.probe.version})` : '';
-        el.detectedLine.textContent = `Detected: Open-MultiPAN${ver}`;
+        const variantSuffix = isPassthrough ? ' [passthrough]' : '';
+        el.detectedLine.textContent = `Detected: Open-MultiPAN${ver}${variantSuffix}`;
       } else if (isStock) {
         const ver = state.probe.version ? ` (${state.probe.version})` : '';
         el.detectedLine.textContent = `Detected: Stock Connect ZBT-2${ver}`;
@@ -390,10 +410,26 @@ export function createFlasherApp(deps = {}) {
     }
 
     if (el.radioUpgrade) {
-      el.radioUpgrade.disabled = isStock;
+      el.radioUpgrade.disabled = upgradeBlocked;
     }
     if (el.upgradeStockNote) {
-      el.upgradeStockNote.hidden = !isStock;
+      el.upgradeStockNote.hidden = !upgradeBlocked;
+      if (isPassthrough) {
+        el.upgradeStockNote.textContent = 'Passthrough build requires Install (0x0) to switch to Onboard NCP.';
+      } else {
+        el.upgradeStockNote.textContent = 'Requires Open-MultiPAN.';
+      }
+    }
+    if (el.radioRevert) {
+      el.radioRevert.disabled = isDownloadMode;
+    }
+    if (el.chkSkipMg24) {
+      if (isDownloadMode) {
+        el.chkSkipMg24.checked = true;
+        el.chkSkipMg24.disabled = true;
+      } else {
+        el.chkSkipMg24.disabled = false;
+      }
     }
 
     const selected = getSelectedAction();
@@ -405,13 +441,15 @@ export function createFlasherApp(deps = {}) {
       el.upgradeOptions.hidden = selected !== 'upgrade';
     }
     if (el.revertOptions) {
-      el.revertOptions.hidden = selected !== 'revert';
+      el.revertOptions.hidden = selected !== 'revert' || isDownloadMode;
     }
 
     const wipeBlocked = selected === 'factory' && isMultiPan && !el.chkConfirmWipe?.checked;
-    const stockUpgradeBlocked = selected === 'upgrade' && isStock;
+    const stockUpgradeBlocked = selected === 'upgrade' && upgradeBlocked;
+    const revertBlocked = selected === 'revert' && isDownloadMode;
     const needMg24 =
-      selected === 'factory' || (selected === 'upgrade' && !el.chkSkipMg24?.checked);
+      !isDownloadMode &&
+      (selected === 'factory' || (selected === 'upgrade' && !el.chkSkipMg24?.checked));
     const offlineMissing =
       !state.manifest &&
       ((selected === 'factory' &&
@@ -424,7 +462,8 @@ export function createFlasherApp(deps = {}) {
       el.offlineMissingNote.hidden = !offlineMissing;
     }
     if (el.btnStart) {
-      el.btnStart.disabled = state.isBusy || wipeBlocked || stockUpgradeBlocked || offlineMissing;
+      el.btnStart.disabled =
+        state.isBusy || wipeBlocked || stockUpgradeBlocked || revertBlocked || offlineMissing;
     }
   }
 
@@ -440,6 +479,9 @@ export function createFlasherApp(deps = {}) {
     if (el.btnConnect) {
       el.btnConnect.disabled = true;
     }
+    if (el.btnConnectBack) {
+      el.btnConnectBack.disabled = true;
+    }
     setProbeStatus('Checking...', 'info');
 
     try {
@@ -448,7 +490,7 @@ export function createFlasherApp(deps = {}) {
       state.probe = result;
       setProbeStatus('', 'info');
 
-      if (result.isOpenMultiPan) {
+      if (result.isOpenMultiPan && !result.isPassthrough) {
         if (el.radioUpgrade) {
           el.radioUpgrade.checked = true;
         }
@@ -479,20 +521,37 @@ export function createFlasherApp(deps = {}) {
       if (el.btnConnect) {
         el.btnConnect.disabled = false;
       }
+      if (el.btnConnectBack) {
+        el.btnConnectBack.disabled = false;
+      }
       updateChooseUi();
     }
   }
 
   async function handleConnectClick() {
-    if (!nav || !('serial' in nav)) {
+    if (state.isBusy || !nav || !('serial' in nav)) {
       return null;
     }
+    state.isBusy = true;
+    if (el.btnConnect) {
+      el.btnConnect.disabled = true;
+    }
+    if (el.btnConnectBack) {
+      el.btnConnectBack.disabled = true;
+    }
+    let port = null;
     try {
-      const port = await nav.serial.requestPort({
-        filters: [runtimeFilter],
+      port = await nav.serial.requestPort({
+        filters: protocol.ZBT2_USB_FILTERS,
       });
-      return await inspectSelectedPort(port);
     } catch (err) {
+      state.isBusy = false;
+      if (el.btnConnect) {
+        el.btnConnect.disabled = false;
+      }
+      if (el.btnConnectBack) {
+        el.btnConnectBack.disabled = false;
+      }
       if (err && (err.name === 'NotFoundError' || err.name === 'AbortError')) {
         setProbeStatus('Cancelled.', 'info');
         return null;
@@ -500,6 +559,39 @@ export function createFlasherApp(deps = {}) {
       setProbeStatus(`WebSerial error: ${err?.message || err}`, 'error');
       return null;
     }
+
+    if (port?.getInfo?.()?.usbProductId === 0x0009) {
+      state.port = port;
+      state.probe = {
+        isDownloadMode: true,
+        isOpenMultiPan: false,
+        isStock: false,
+        isPassthrough: false,
+        label: 'ESP32-S3 Download Mode (303a:0009)',
+      };
+      if (el.chkConfirmWipe) {
+        el.chkConfirmWipe.checked = false;
+      }
+      if (el.chkSkipMg24) {
+        el.chkSkipMg24.checked = true;
+      }
+      if (el.radioFactory) {
+        el.radioFactory.checked = true;
+      }
+      setProbeStatus('', 'info');
+      state.isBusy = false;
+      if (el.btnConnect) {
+        el.btnConnect.disabled = false;
+      }
+      if (el.btnConnectBack) {
+        el.btnConnectBack.disabled = false;
+      }
+      updateChooseUi();
+      setStep(STEP.CHOOSE);
+      return state.probe;
+    }
+
+    return await inspectSelectedPort(port);
   }
 
   async function fetchAndVerifyAsset(localEntry, manifestCandidates, suffixFallback, label) {
@@ -574,6 +666,80 @@ export function createFlasherApp(deps = {}) {
     await sleepFn(350);
   }
 
+  async function runEsp32Flash(downloadPort, job, { showHandoffOnError = true } = {}) {
+    setFlashStatus('Connecting to ESP32-S3...');
+    appendLog(`Starting ESP32-S3 flash (mode=${job.mode})...`);
+
+    const segSizes =
+      job.mode === 'factory'
+        ? [job.images.mergedBin.length]
+        : [job.images.otaDataBin.length, job.images.appBin.length];
+    const totalEspBytes = segSizes.reduce((a, b) => a + b, 0);
+    const base = job.espProgressBase || 0;
+    const span = 100 - base;
+
+    try {
+      const result = await esp32.flashEsp32S3(downloadPort, job.mode, job.images, {
+        onLog: (line) => appendLog(`[esptool] ${line}`),
+        onProgress: ({ fileIndex, written, total }) => {
+          let completedBefore = 0;
+          for (let i = 0; i < fileIndex && i < segSizes.length; i += 1) {
+            completedBefore += segSizes[i];
+          }
+          const segFrac = total > 0 ? Math.min(1, written / total) : 1;
+          const overallWritten = completedBefore + segFrac * (segSizes[fileIndex] || 0);
+          const espFrac = totalEspBytes > 0 ? Math.min(1, overallWritten / totalEspBytes) : 1;
+          setProgress(base + espFrac * span);
+
+          const segLabel =
+            job.mode === 'factory'
+              ? '0x0 merged'
+              : fileIndex === 0
+                ? '0x29000 ota_data'
+                : '0x30000 app';
+          setFlashStatus(`Writing ${segLabel} (${formatBytes(written)} / ${formatBytes(total)})...`);
+        },
+      });
+
+      setProgress(100);
+      setFlashStatus('Done.');
+      appendLog(
+        `ESP32-S3 flash complete: segments=${result.segmentsWritten}, MAC=${result.mac12}, needsManualReplug=${result.needsManualReplug}`
+      );
+      state.pendingEspJob = null;
+      state.isBusy = false;
+      showFlashDone(result);
+      return result;
+    } catch (err) {
+      appendLog(`ERROR during ESP32-S3 flash: ${err?.message || err}`);
+      setFlashStatus(`Flash failed: ${err?.message || err}`, true);
+      if (showHandoffOnError) {
+        if (el.portHandoffBox) {
+          el.portHandoffBox.hidden = false;
+        }
+        if (el.btnSelectDownloadPort) {
+          el.btnSelectDownloadPort.disabled = false;
+        }
+      } else {
+        state.isBusy = false;
+        state.pendingEspJob = null;
+        updateChooseUi();
+      }
+      if (el.flashErrorActions) {
+        el.flashErrorActions.hidden = false;
+      }
+      if (el.techLogDetails) {
+        el.techLogDetails.open = true;
+      }
+      try {
+        await downloadPort?.close?.();
+      } catch {
+        // Ignore already-closed port
+      }
+      return null;
+    }
+  }
+
   async function startFlashWorkflow(modeArg) {
     const mode = modeArg || getSelectedAction();
     if (!state.port || state.isBusy) {
@@ -583,12 +749,17 @@ export function createFlasherApp(deps = {}) {
     if (mode === 'factory' && state.probe?.isOpenMultiPan && !el.chkConfirmWipe?.checked) {
       return false;
     }
-    // Safety interlock: refuse safe upgrade on Stock ZBT-2 (no dual-OTA partition table yet)
-    if (mode === 'upgrade' && state.probe?.isStock) {
+    // Safety interlock: refuse safe upgrade unless Open-MultiPAN NCP (or direct 303a:0009 recovery)
+    if (mode === 'upgrade' && !state.probe?.isDownloadMode && (!state.probe?.isOpenMultiPan || state.probe?.isPassthrough)) {
+      return false;
+    }
+    // Safety interlock: refuse revert when already in download mode (use Install/Upgrade or manual esptool)
+    if (mode === 'revert' && state.probe?.isDownloadMode) {
       return false;
     }
 
-    const skipMg24 = mode === 'upgrade' && Boolean(el.chkSkipMg24?.checked);
+    const isDownloadMode = Boolean(state.probe?.isDownloadMode);
+    const skipMg24 = isDownloadMode || (mode === 'upgrade' && Boolean(el.chkSkipMg24?.checked));
     const heading =
       mode === 'factory'
         ? 'Installing'
@@ -666,6 +837,17 @@ export function createFlasherApp(deps = {}) {
         }
       }
 
+      // Direct ESP32-S3 recovery when connected directly in ROM Download Mode (303a:0009)
+      if (isDownloadMode) {
+        appendLog('Connected in ESP32-S3 ROM Download Mode (303a:0009); skipping MG24 and flashing ESP32-S3 directly.');
+        const res = await runEsp32Flash(
+          state.port,
+          { mode, images: espImages, espProgressBase: 0 },
+          { showHandoffOnError: false }
+        );
+        return Boolean(res);
+      }
+
       // Phase 1: MG24 (if needed)
       if (mg24Bytes) {
         await runMg24Phase(mg24Bytes, mode === 'revert' ? 90 : 50);
@@ -714,8 +896,12 @@ export function createFlasherApp(deps = {}) {
   }
 
   async function handleSelectDownloadPort() {
-    if (!state.pendingEspJob || !nav || !('serial' in nav)) {
+    if (!state.pendingEspJob || !nav || !('serial' in nav) || el.btnSelectDownloadPort?.disabled) {
       return null;
+    }
+
+    if (el.btnSelectDownloadPort) {
+      el.btnSelectDownloadPort.disabled = true;
     }
 
     let downloadPort = null;
@@ -724,6 +910,12 @@ export function createFlasherApp(deps = {}) {
         filters: [downloadFilter],
       });
     } catch (err) {
+      if (el.btnSelectDownloadPort) {
+        el.btnSelectDownloadPort.disabled = false;
+      }
+      if (el.flashErrorActions) {
+        el.flashErrorActions.hidden = false;
+      }
       if (err && (err.name === 'NotFoundError' || err.name === 'AbortError')) {
         setFlashStatus('Cancelled. Click "Select download port" to continue.');
         return null;
@@ -734,77 +926,13 @@ export function createFlasherApp(deps = {}) {
     }
 
     const job = state.pendingEspJob;
-    if (el.btnSelectDownloadPort) {
-      el.btnSelectDownloadPort.disabled = true;
-    }
     if (el.portHandoffBox) {
       el.portHandoffBox.hidden = true;
     }
-    setFlashStatus('Connecting to ESP32-S3...');
-    appendLog(`Starting ESP32-S3 flash (mode=${job.mode})...`);
-
-    const segSizes =
-      job.mode === 'factory'
-        ? [job.images.mergedBin.length]
-        : [job.images.otaDataBin.length, job.images.appBin.length];
-    const totalEspBytes = segSizes.reduce((a, b) => a + b, 0);
-    const base = job.espProgressBase || 0;
-    const span = 100 - base;
-
-    try {
-      const result = await esp32.flashEsp32S3(downloadPort, job.mode, job.images, {
-        onLog: (line) => appendLog(`[esptool] ${line}`),
-        onProgress: ({ fileIndex, written, total }) => {
-          let completedBefore = 0;
-          for (let i = 0; i < fileIndex && i < segSizes.length; i += 1) {
-            completedBefore += segSizes[i];
-          }
-          const segFrac = total > 0 ? Math.min(1, written / total) : 1;
-          const overallWritten = completedBefore + segFrac * (segSizes[fileIndex] || 0);
-          const espFrac = totalEspBytes > 0 ? Math.min(1, overallWritten / totalEspBytes) : 1;
-          setProgress(base + espFrac * span);
-
-          const segLabel =
-            job.mode === 'factory'
-              ? '0x0 merged'
-              : fileIndex === 0
-                ? '0x29000 ota_data'
-                : '0x30000 app';
-          setFlashStatus(`Writing ${segLabel} (${formatBytes(written)} / ${formatBytes(total)})...`);
-        },
-      });
-
-      setProgress(100);
-      setFlashStatus('Done.');
-      appendLog(
-        `ESP32-S3 flash complete: segments=${result.segmentsWritten}, MAC=${result.mac12}, needsManualReplug=${result.needsManualReplug}`
-      );
-      state.pendingEspJob = null;
-      state.isBusy = false;
-      showFlashDone(result);
-      return result;
-    } catch (err) {
-      appendLog(`ERROR during ESP32-S3 flash: ${err?.message || err}`);
-      setFlashStatus(`Flash failed: ${err?.message || err}`, true);
-      if (el.portHandoffBox) {
-        el.portHandoffBox.hidden = false;
-      }
-      if (el.btnSelectDownloadPort) {
-        el.btnSelectDownloadPort.disabled = false;
-      }
-      if (el.flashErrorActions) {
-        el.flashErrorActions.hidden = false;
-      }
-      if (el.techLogDetails) {
-        el.techLogDetails.open = true;
-      }
-      try {
-        await downloadPort?.close?.();
-      } catch {
-        // Ignore already-closed port
-      }
-      return null;
+    if (el.flashErrorActions) {
+      el.flashErrorActions.hidden = true;
     }
+    return await runEsp32Flash(downloadPort, job, { showHandoffOnError: true });
   }
 
   function showFlashDone(result) {
@@ -970,6 +1098,9 @@ export function createFlasherApp(deps = {}) {
     el.btnPrepareSkip?.addEventListener('click', () => setStep(STEP.CONNECT));
     el.btnConnect?.addEventListener('click', handleConnectClick);
     el.btnConnectBack?.addEventListener('click', () => {
+      if (state.isBusy) {
+        return;
+      }
       setProbeStatus('', 'info');
       setStep(STEP.PREPARE);
     });
@@ -989,6 +1120,10 @@ export function createFlasherApp(deps = {}) {
     el.btnSelectDownloadPort?.addEventListener('click', handleSelectDownloadPort);
 
     el.btnBackToActions?.addEventListener('click', () => {
+      if (state.pendingEspJob) {
+        resetWizard(STEP.CONNECT);
+        return;
+      }
       state.isBusy = false;
       state.pendingEspJob = null;
       setStep(STEP.CHOOSE);

@@ -1688,10 +1688,10 @@ static void test_bridge_ctrl_intervening_baud_resets_magic_stage(void)
     bridge_ctrl_fsm_t fsm;
     bridge_ctrl_init(&fsm, BRIDGE_CTRL_DEFAULT_BAUD);
 
-    /* 1) Intervening non-magic baud after stage 1 (150) resets magic_stage to 0 */
+    /* 1) Intervening operational/unexpected baud after stage 1 (150) resets magic_stage to 0 */
     ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 1000000ULL), BRIDGE_ACT_NONE);
     ASSERT_EQ_U(fsm.magic_stage, 1U);
-    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 9600U, 1200000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 460800U, 1200000ULL), BRIDGE_ACT_NONE);
     ASSERT_EQ_U(fsm.magic_stage, 0U);
     ASSERT_EQ_U(fsm.magic_start_us, 0ULL);
 
@@ -1702,11 +1702,11 @@ static void test_bridge_ctrl_intervening_baud_resets_magic_stage(void)
     ASSERT_EQ_U(fsm.magic_stage, 0U);
     ASSERT_TRUE(!fsm.cmd_mode_enabled);
 
-    /* 2) Intervening non-magic baud after stage 2 (150 -> 300) resets magic_stage to 0 */
+    /* 2) Intervening unexpected baud after stage 2 (150 -> 300) resets magic_stage to 0 */
     ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 2000000ULL), BRIDGE_ACT_NONE);
     ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 2200000ULL), BRIDGE_ACT_NONE);
     ASSERT_EQ_U(fsm.magic_stage, 2U);
-    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 115200U, 2400000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 57600U, 2400000ULL), BRIDGE_ACT_NONE);
     ASSERT_EQ_U(fsm.magic_stage, 0U);
     ASSERT_EQ_U(fsm.magic_start_us, 0ULL);
 
@@ -1715,9 +1715,15 @@ static void test_bridge_ctrl_intervening_baud_resets_magic_stage(void)
     ASSERT_TRUE(!fsm.cmd_mode_enabled);
     ASSERT_EQ_U(fsm.magic_stage, 0U);
 
-    /* 3) Clean fresh 150 -> 300 -> 1200 immediately after still succeeds */
+    /* 3) Intervening OS-default open bauds (9600/115200) in normal mode are ignored cleanly */
     ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 3000000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 1U);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 9600U, 3050000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 1U);
     ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 3100000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 2U);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 115200U, 3150000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 2U);
     ASSERT_EQ_U(
         bridge_ctrl_on_line_coding(&fsm, 0U, 1200U, 3200000ULL),
         BRIDGE_ACT_ENTER_CMD_MODE | BRIDGE_ACT_RESET_CMD_PARSER
@@ -1725,12 +1731,40 @@ static void test_bridge_ctrl_intervening_baud_resets_magic_stage(void)
     ASSERT_TRUE(fsm.cmd_mode_enabled);
     ASSERT_EQ_U(fsm.magic_stage, 0U);
 
-    /* 4) In bootloader mode, intervening non-magic baud resets magic_stage AND applies UART coding */
+    /* 4) In bootloader mode:
+     *    - magic_stage == 0 + 115200 still applies UART coding normally
+     *    - 150 -> 115200 -> 300 -> 115200 -> 1200 ignores OS-default open bauds and enters cmd mode
+     *    - non-magic, non-OS-default baud (57600) during magic_stage > 0 aborts AND applies UART coding */
     bridge_ctrl_enter_boot(&fsm);
+    ASSERT_EQ_U(
+        bridge_ctrl_on_line_coding(&fsm, 0U, 115200U, 3900000ULL),
+        BRIDGE_ACT_APPLY_UART_CODING
+    );
+    ASSERT_EQ_U(fsm.magic_stage, 0U);
+    ASSERT_TRUE(fsm.in_boot);
+    ASSERT_TRUE(!fsm.cmd_mode_enabled);
+
     ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 4000000ULL), BRIDGE_ACT_NONE);
     ASSERT_EQ_U(fsm.magic_stage, 1U);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 115200U, 4050000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 1U);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 300U, 4100000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 2U);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 115200U, 4150000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 2U);
     ASSERT_EQ_U(
-        bridge_ctrl_on_line_coding(&fsm, 0U, 115200U, 4100000ULL),
+        bridge_ctrl_on_line_coding(&fsm, 0U, 1200U, 4200000ULL),
+        BRIDGE_ACT_ENTER_CMD_MODE | BRIDGE_ACT_RESET_CMD_PARSER
+    );
+    ASSERT_TRUE(fsm.cmd_mode_enabled);
+    ASSERT_TRUE(fsm.in_boot);
+    ASSERT_EQ_U(fsm.magic_stage, 0U);
+
+    bridge_ctrl_enter_boot(&fsm);
+    ASSERT_EQ_U(bridge_ctrl_on_line_coding(&fsm, 0U, 150U, 4500000ULL), BRIDGE_ACT_NONE);
+    ASSERT_EQ_U(fsm.magic_stage, 1U);
+    ASSERT_EQ_U(
+        bridge_ctrl_on_line_coding(&fsm, 0U, 57600U, 4600000ULL),
         BRIDGE_ACT_APPLY_UART_CODING
     );
     ASSERT_EQ_U(fsm.magic_stage, 0U);

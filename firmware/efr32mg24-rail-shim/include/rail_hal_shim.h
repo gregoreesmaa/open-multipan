@@ -66,7 +66,7 @@ typedef enum {
     RAIL_HAL_TX_COMPLETE_OK = 1,        /**< Some(Ok(())) */
     RAIL_HAL_TX_COMPLETE_CHANNEL_BUSY = 2, /**< Some(Err(HalError::ChannelBusy)) */
     RAIL_HAL_TX_COMPLETE_FAULT = 3,     /**< Some(Err(HalError::HardwareFault)) */
-    RAIL_HAL_TX_COMPLETE_PREEMPTED = 4, /**< Some(Err(HalError::RadioBusy)) — preempted by ACK TX */
+    RAIL_HAL_TX_COMPLETE_PREEMPTED = 4, /**< Some(Err(HalError::RadioBusy)) - preempted by ACK TX */
 } rail_hal_tx_poll_t;
 
 /**
@@ -220,12 +220,31 @@ void rail_hal_on_rx_frame_start(void);
 /** Radio ISR lifecycle hook invoked on frame reception end/abort (release RX handle). */
 void rail_hal_on_rx_frame_end(void);
 
-/** Non-blocking poll for asynchronous DMA TX completion (always allows deferred cal). */
+/**
+ * Lock-free fast-path predicate returning true when `rail_hal_poll_tx_complete()`
+ * has pending TX completion, active TX watchdog, stuck-RX watchdog, or deferred
+ * channel/power/FIFO sync work. Lets idle/active-RX ticks skip BASEPRI masking.
+ */
+bool rail_hal_needs_tx_poll(void);
+
+/**
+ * Fast, non-blocking poll for asynchronous DMA TX completion and deferred
+ * TX/RX sync maintenance. Does NOT run RF calibration, so it is safe to call
+ * inside a nested BASEPRI critical section.
+ */
 rail_hal_tx_poll_t rail_hal_poll_tx_complete(void);
 
 /**
- * Non-blocking poll for asynchronous DMA TX completion with explicit calibration
- * gate (`allow_cal = false` while awaiting an over-the-air ACK).
+ * Service pending RAIL RF calibrations (`RAIL_EVENT_CAL_NEEDED`) in thread mode
+ * with IRQs unmasked (`allow_cal = false` while awaiting an over-the-air ACK or
+ * during active TX bursts).
+ */
+void rail_hal_service_calibration(bool allow_cal);
+
+/**
+ * Compatibility helper combining `rail_hal_poll_tx_complete()` and
+ * `rail_hal_service_calibration(allow_cal)` for thread-mode callers with IRQs
+ * unmasked.
  */
 rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal);
 

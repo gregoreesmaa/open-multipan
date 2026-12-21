@@ -2,7 +2,7 @@
 # Unified 5-tier test runner for open-multipan.
 #
 # Usage:
-#   bash scripts/run_all_tests.sh            # Fast local verification (Tiers 1 + 3, plus Tier 2 if cc present)
+#   bash scripts/run_all_tests.sh            # Fast local verification (Tiers 1–3: Rust, C99 harnesses, tooling & web)
 #   bash scripts/run_all_tests.sh --fast     # Same as default
 #   bash scripts/run_all_tests.sh --firmware # Include Tier 4 real hardware builds (EFR32MG24 .gbl + ESP32-S3 .bin)
 #   bash scripts/run_all_tests.sh --docker   # Include Tier 5 9-suite live Docker E2E
@@ -111,9 +111,6 @@ tier1_rust() {
 }
 
 tier2_c99_host() {
-    if [[ ! -f firmware/zbt2-stock-multipan/esp32s3/prebuilt/include/zigbee_ncp_ffi.h ]]; then
-        bash scripts/fetch_zigbee_ncp.sh
-    fi
     local cc_bin="${CC:-cc}"
     if ! command -v "${cc_bin}" >/dev/null 2>&1; then
         if ! command -v docker >/dev/null 2>&1; then
@@ -125,7 +122,7 @@ tier2_c99_host() {
             cc -std=c99 -Wall -Wextra -Werror -Wpedantic -Wstrict-prototypes -Wmissing-prototypes \
                 -I/workspace/firmware/efr32mg24-rail-shim/include \
                 -c /workspace/firmware/efr32mg24-rail-shim/src/rail_hal_shim.c -o /tmp/rail_hal_shim.o
-            test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c " T ")" -eq 25
+            test "$(nm -g --defined-only /tmp/rail_hal_shim.o | grep -c " T ")" -eq 27
             cc -std=c99 -Wall -Wextra -Werror -DEFR32MG24_GSDK_PRESENT -DRAIL_HAL_HOST_TEST \
                 -I/workspace/firmware/efr32mg24-rail-shim/include \
                 -I/workspace/firmware/efr32mg24-rail-shim/tests/mocks \
@@ -149,7 +146,6 @@ tier2_c99_host() {
                 -DCONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP \
                 -I/workspace/firmware/zbt2-stock-multipan/esp32s3/tests/mocks \
                 -I/workspace/firmware/zbt2-stock-multipan/esp32s3/main \
-                -I/workspace/firmware/zbt2-stock-multipan/esp32s3/prebuilt/include \
                 /workspace/firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
                 /workspace/firmware/zbt2-stock-multipan/esp32s3/main/cmd_mode_parser.c \
                 /workspace/firmware/zbt2-stock-multipan/esp32s3/main/bridge_ctrl_fsm.c \
@@ -164,12 +160,12 @@ tier2_c99_host() {
 
     local tmp_dir
     tmp_dir="$(mktemp -d)"
-    trap 'rm -rf "${tmp_dir}"' RETURN
+    trap 'rm -rf "${tmp_dir}"' EXIT
 
     "${cc_bin}" -std=c99 -Wall -Wextra -Werror -Wpedantic -Wstrict-prototypes -Wmissing-prototypes \
         -Ifirmware/efr32mg24-rail-shim/include \
         -c firmware/efr32mg24-rail-shim/src/rail_hal_shim.c -o "${tmp_dir}/rail_hal_shim.o"
-    test "$(nm -g --defined-only "${tmp_dir}/rail_hal_shim.o" | grep -c ' T ')" -eq 25
+    test "$(nm -g --defined-only "${tmp_dir}/rail_hal_shim.o" | grep -c ' T ')" -eq 27
 
     "${cc_bin}" -std=c99 -Wall -Wextra -Werror -DEFR32MG24_GSDK_PRESENT -DRAIL_HAL_HOST_TEST \
         -Ifirmware/efr32mg24-rail-shim/include \
@@ -197,7 +193,6 @@ tier2_c99_host() {
         -DCONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP \
         -Ifirmware/zbt2-stock-multipan/esp32s3/tests/mocks \
         -Ifirmware/zbt2-stock-multipan/esp32s3/main \
-        -Ifirmware/zbt2-stock-multipan/esp32s3/prebuilt/include \
         firmware/zbt2-stock-multipan/esp32s3/main/spinel_iid_mux.c \
         firmware/zbt2-stock-multipan/esp32s3/main/cmd_mode_parser.c \
         firmware/zbt2-stock-multipan/esp32s3/main/bridge_ctrl_fsm.c \
@@ -215,7 +210,13 @@ tier3_tooling() {
     fi
     "${py_bin}" scripts/zbt2_canary_check.py --self-test
     "${py_bin}" scripts/zbt2_enter_bootloader.py --self-test
+    "${py_bin}" scripts/zbt2_flash.py --self-test
     "${py_bin}" scripts/analyze_mg24_elf.py --self-test
+    if ! command -v node >/dev/null 2>&1; then
+        echo "ERROR: 'node' not found on PATH. Install Node.js (>= 20) to run Web Flasher tests and retry." >&2
+        return 1
+    fi
+    node --test web/tests/*.test.mjs
     bash scripts/verify_backups.sh --self-test
     for f in docker/*.sh scripts/*.sh firmware/efr32mg24-rail-shim/zbt2_app/build_gbl.sh firmware/zbt2-stock-multipan/efr32mg24/build_mg24_gbl.sh; do
         bash -n "$f"
@@ -268,7 +269,7 @@ tier5_docker_e2e() {
 
 run_gate "Tier 1: Rust Workspace, no_std, small-crc & Sim" tier1_rust
 if [[ "${RUN_TIER2_C99}" -eq 1 ]]; then
-    run_gate "Tier 2: C99 RAIL + ESP32 + Audit (7) + UART460k + ABI" tier2_c99_host
+    run_gate "Tier 2: C99 RAIL + ESP32 + Audit (13) + UART460k + ABI" tier2_c99_host
 fi
 run_gate "Tier 3: Canary, Bootloader, Backups, ELF & HW Gate" tier3_tooling
 if [[ "${RUN_TIER4_FIRMWARE}" -eq 1 ]]; then

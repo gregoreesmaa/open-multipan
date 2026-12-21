@@ -1464,9 +1464,18 @@ rail_hal_status_t rail_hal_transmit_with_cca(
     } else {
         RAIL_CsmaConfig_t standard = RAIL_CSMA_CONFIG_802_15_4_2003_2p4_GHz_OQPSK_CSMA;
         rail_csma = standard;
+        uint16_t requested_tries = (uint16_t)csma->max_backoffs + 1u;
+        if (requested_tries > RAIL_MAX_LBT_TRIES) {
+            requested_tries = RAIL_MAX_LBT_TRIES;
+        }
         uint8_t max_be = csma->max_be;
         if (max_be > RAIL_MAX_CSMA_EXPONENT) {
             max_be = RAIL_MAX_CSMA_EXPONENT;
+        }
+        if (requested_tries > 1u && max_be > 6u) {
+            /* Keep single-backoff upper bound <= 63*320 us = 20.16 ms on multi-try
+             * CSMA so a 255*320 us (81.6 ms) backoff cannot overflow the 95 ms watchdog. */
+            max_be = 6u;
         }
         uint8_t min_be = csma->min_be;
         if (min_be > max_be) {
@@ -1475,17 +1484,23 @@ rail_hal_status_t rail_hal_transmit_with_cca(
         if (min_be == 0u && max_be > 0u) {
             min_be = 1u;
         }
-        uint8_t max_backoffs = csma->max_backoffs;
-        if (max_be >= 6u && max_backoffs > 4u) {
-            /* Keep 5-try widened CSMA burst (<= 80.1 ms at max_be=6) strictly
-             * inside RAIL_HAL_HOST_TX_WATCHDOG_US (95 ms). */
-            max_backoffs = 4u;
+        /* Exact worst-case CSMA backoff + CCA sum clamp: keep total backoff/CCA
+         * duration plus 5 ms max-length frame margin strictly within
+         * RAIL_HAL_HOST_TX_WATCHDOG_US (95 ms). */
+        uint64_t worst_case_us = 0ULL;
+        uint16_t tries = 0u;
+        for (uint16_t k = 0u; k < requested_tries; k++) {
+            uint8_t be = (uint8_t)((min_be + k <= max_be) ? (min_be + k) : max_be);
+            uint64_t try_us =
+                ((uint64_t)((1u << be) - 1u) * 320ULL) + (uint64_t)RAIL_HAL_CCA_DURATION_US;
+            if (tries > 0u && (worst_case_us + try_us + 5000ULL) > RAIL_HAL_HOST_TX_WATCHDOG_US) {
+                break;
+            }
+            worst_case_us += try_us;
+            tries++;
         }
-        uint16_t tries = (uint16_t)max_backoffs + 1u;
         if (tries < 1u) {
             tries = 1u;
-        } else if (tries > RAIL_MAX_LBT_TRIES) {
-            tries = RAIL_MAX_LBT_TRIES;
         }
         rail_csma.csmaMinBoExp = min_be;
         rail_csma.csmaMaxBoExp = max_be;
@@ -1572,30 +1587,31 @@ RAIL_HAL_RAMFUNC void rail_hal_on_rx_frame_end(void)
     /* RAIL auto-transitions back to RX per `rxTransitions.success = RAIL_RF_STATE_RX`. */
 }
 
-rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
+bool rail_hal_needs_tx_poll(void)
 {
 #ifdef EFR32MG24_GSDK_PRESENT
-    /* Lock-free fast-path: skip PRIMASK critical section when completely idle
-     * (or during normal <5 ms active RX when no TX/cal/deferred-sync work is pending). */
     bool rx_watchdog_due = g_rx_in_progress
         && g_rail_handle != NULL
         && ((uint32_t)(RAIL_GetTime() - (uint32_t)g_rx_start_us)
             > (uint32_t)RAIL_HAL_RX_IN_PROGRESS_WATCHDOG_US);
-    bool cal_due = allow_cal
-        && g_cal_needed
-        && !g_rx_in_progress
-        && !g_bcmatch_fired
-        && (!g_cal_retry_backoff_active
-            || (g_rail_handle != NULL
-                && (int32_t)(RAIL_GetTime() - g_cal_retry_after_32) >= 0));
-    if (g_tx_poll_state == RAIL_HAL_TX_IN_FLIGHT
-        && !cal_due
-        && !g_ack_tx_in_flight
-        && !g_host_tx_in_flight
-        && !rx_watchdog_due
-        && !g_pending_rx_channel_sync
-        && !g_pending_tx_power_sync
-        && !g_pending_rx_fifo_reset) {
+    return g_tx_poll_state != RAIL_HAL_TX_IN_FLIGHT
+        || g_ack_tx_in_flight
+        || g_host_tx_in_flight
+        || rx_watchdog_due
+        || g_pending_rx_channel_sync
+        || g_pending_tx_power_sync
+        || g_pending_rx_fifo_reset;
+#else
+    return g_tx_poll_state != RAIL_HAL_TX_IN_FLIGHT;
+#endif
+}
+
+rail_hal_tx_poll_t rail_hal_poll_tx_complete(void)
+{
+#ifdef EFR32MG24_GSDK_PRESENT
+    /* Lock-free fast-path: skip BASEPRI critical section when completely idle
+     * (or during normal <5 ms active RX when no TX/deferred-sync work is pending). */
+    if (!rail_hal_needs_tx_poll()) {
         return RAIL_HAL_TX_IN_FLIGHT;
     }
 
@@ -1682,6 +1698,38 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
             }
         }
     }
+    CORE_EXIT_ATOMIC();
+    return st;
+#else
+    rail_hal_tx_poll_t st = g_tx_poll_state;
+    if (st != RAIL_HAL_TX_IN_FLIGHT) {
+        g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
+    }
+    return st;
+#endif
+}
+
+void rail_hal_service_calibration(bool allow_cal)
+{
+#ifdef EFR32MG24_GSDK_PRESENT
+    if (!allow_cal
+        || !g_cal_needed
+        || g_rail_handle == NULL
+        || g_rx_in_progress
+        || g_bcmatch_fired
+        || g_ack_tx_in_flight
+        || g_host_tx_in_flight
+        || (g_cal_retry_backoff_active
+            && (int32_t)(RAIL_GetTime() - g_cal_retry_after_32) < 0)) {
+        return;
+    }
+
+    CORE_DECLARE_IRQ_STATE;
+    CORE_ENTER_ATOMIC();
+    uint64_t now = rail_hal_now_us_locked();
+    RAIL_RadioState_t rstate = (g_rail_handle != NULL)
+        ? RAIL_GetRadioState(g_rail_handle)
+        : RAIL_RF_STATE_INACTIVE;
     /* Found on real ZBT-2 hardware (2026-12-05): Never run RAIL_Calibrate mid-RX or
      * while awaiting an ACK (allow_cal == false), and explicitly idle the radio
      * before calibrating so RAIL_Calibrate succeeds cleanly. */
@@ -1777,20 +1825,16 @@ rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
             CORE_EXIT_ATOMIC();
         }
     }
-    return st;
 #else
     (void)allow_cal;
-    rail_hal_tx_poll_t st = g_tx_poll_state;
-    if (st != RAIL_HAL_TX_IN_FLIGHT) {
-        g_tx_poll_state = RAIL_HAL_TX_IN_FLIGHT;
-    }
-    return st;
 #endif
 }
 
-rail_hal_tx_poll_t rail_hal_poll_tx_complete(void)
+rail_hal_tx_poll_t rail_hal_poll_tx_complete_ex(bool allow_cal)
 {
-    return rail_hal_poll_tx_complete_ex(true);
+    rail_hal_tx_poll_t st = rail_hal_poll_tx_complete();
+    rail_hal_service_calibration(allow_cal);
+    return st;
 }
 
 void rail_hal_service_rx_watchdog(void)

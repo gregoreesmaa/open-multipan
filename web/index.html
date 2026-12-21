@@ -167,7 +167,7 @@
             <input id="radio-revert" type="radio" name="flash-action" value="revert">
             <span class="action-body">
               <span class="action-title">Revert to stock</span>
-              <span class="action-desc">Enter download mode to restore stock firmware.</span>
+              <span class="action-desc">Optionally flash a stock MG24 <code>.gbl</code>, then enter ESP32-S3 download mode (<code>303a:0009</code>).</span>
             </span>
           </label>
           <div id="revert-options" class="inline-option" hidden>
@@ -177,8 +177,9 @@
               <span id="file-revert-gbl-status" class="file-status">Skipped</span>
             </label>
             <p class="small muted">
-              Flasher:
-              <a href="https://connectzbt2.home-assistant.io/" target="_blank" rel="noopener noreferrer">connectzbt2.home-assistant.io</a>
+              Download official stock binaries from
+              <a href="https://github.com/NabuCasa/silabs-firmware-builder/releases" target="_blank" rel="noopener noreferrer">silabs-firmware-builder</a> (MG24 <code>.gbl</code>)
+              and <a href="https://github.com/NabuCasa/zwave-esp-bridge/releases" target="_blank" rel="noopener noreferrer">zwave-esp-bridge</a> (ESP32-S3 <code>.bin</code>).
             </p>
           </div>
         </fieldset>
@@ -311,13 +312,13 @@
 
         <div id="done-revert-panel" class="panel" hidden>
           <p class="small">
-            In download mode (<code>303a:0009</code>). Use the official flasher to restore stock, or replug to boot.
+            Stick is in ESP32-S3 ROM Download Mode (<code>303a:0009</code>). Flash the official stock ESP32-S3 image from
+            <a href="https://github.com/NabuCasa/zwave-esp-bridge/releases" target="_blank" rel="noopener noreferrer">NabuCasa/zwave-esp-bridge</a>
+            with <code>esptool</code> (or <code>zbt2_flash.py revert --esp32-bin ...</code>), or unplug and replug to boot normally.
           </p>
-          <a class="btn btn-primary" href="https://connectzbt2.home-assistant.io/" target="_blank" rel="noopener noreferrer">
-            Open official flasher
-          </a>
           <p class="small muted fallback-note">
-            See <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/REVERT_TO_STOCK.md" target="_blank" rel="noopener noreferrer">Revert to Stock</a> to restore your Home Assistant backup afterward.
+            Official MG24 images: <a href="https://github.com/NabuCasa/silabs-firmware-builder/releases" target="_blank" rel="noopener noreferrer">NabuCasa/silabs-firmware-builder</a>.
+            Follow <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/REVERT_TO_STOCK.md" target="_blank" rel="noopener noreferrer">Revert to Stock</a> for full commands and backup restore steps.
           </p>
         </div>
 

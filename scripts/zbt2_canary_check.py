@@ -1162,7 +1162,7 @@ def _run_docker_cmd(
     except subprocess.TimeoutExpired:
         return 124, "", f"command timed out after {timeout_s:.1f}s: {' '.join(argv)}"
     except FileNotFoundError:
-        return 127, "", f"'{argv[0]}' not found on PATH — install {argv[0]} and retry"
+        return 127, "", f"'{argv[0]}' not found on PATH - install {argv[0]} and retry"
     except OSError as exc:
         return 127, "", f"failed to execute {' '.join(argv)}: {exc}"
 

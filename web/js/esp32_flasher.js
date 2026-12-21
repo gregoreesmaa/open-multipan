@@ -23,26 +23,9 @@ const RTC_CNTL_WDTWPROTECT_REG = 0x600080b0;
 const RTC_CNTL_WDT_WKEY_VALUE = 0x50d83aa1;
 const RTC_CNTL_WDTSTAGE0HOLD_REG = 0x6000809c;
 const RTC_CNTL_WDTCONFIG0_REG = 0x60008098;
-const RTC_CNTL_WDTCONFIG0_RESET = 0xd0001600;
-
-/**
- * Convert a Uint8Array to a Latin-1 binary string (legacy esptool-js@0.4.x helper) without
- * hitting call-stack argument limits on large firmware images.
- * @param {Uint8Array} bytes
- * @returns {string}
- */
-export function uint8ArrayToBinaryString(bytes) {
-  if (!(bytes instanceof Uint8Array)) {
-    throw new TypeError('Expected Uint8Array');
-  }
-  const chunkSize = 0x8000;
-  const parts = [];
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
-    parts.push(String.fromCharCode.apply(null, sub));
-  }
-  return parts.join('');
-}
+const RTC_CNTL_OPTION1_REG = 0x6000812c;
+// WDT_EN (BIT 31) | WDT_STG0=4 (0x40000000) | PROCPU_RESET_EN (BIT 11) | APPCPU_RESET_EN (BIT 12)
+const RTC_CNTL_WDTCONFIG0_RESET = 0xc0001800;
 
 /**
  * Normalize MAC address returned by esptool-js (string like "aa:bb:cc:dd:ee:ff" or 6-byte array)
@@ -212,10 +195,13 @@ export async function flashEsp32S3(port, mode, images, options = {}) {
       if (typeof espLoader.chip?.watchdogReset === 'function') {
         await espLoader.chip.watchdogReset(espLoader);
       } else if (typeof espLoader.writeReg === 'function') {
+        await espLoader.writeReg(RTC_CNTL_OPTION1_REG, 0);
         await espLoader.writeReg(RTC_CNTL_WDTWPROTECT_REG, RTC_CNTL_WDT_WKEY_VALUE);
         await espLoader.writeReg(RTC_CNTL_WDTSTAGE0HOLD_REG, 2000);
         try {
           await espLoader.writeReg(RTC_CNTL_WDTCONFIG0_REG, RTC_CNTL_WDTCONFIG0_RESET);
+          // A clean SLIP WRITE_REG ACK arrives in ~1 ms before the 13-22 ms RTC WDT fires,
+          // so both clean return and immediate USB disconnect indicate a successful reboot.
         } catch {
           // Expected immediate USB disconnect as the ESP32-S3 resets
         }

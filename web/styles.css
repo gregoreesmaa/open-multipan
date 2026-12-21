@@ -279,10 +279,6 @@ summary:focus-visible {
   cursor: not-allowed;
 }
 
-.controls {
-  margin-bottom: 16px;
-}
-
 .footer-actions {
   display: flex;
   align-items: center;

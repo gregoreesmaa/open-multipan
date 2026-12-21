@@ -111,7 +111,7 @@ Whether you are moving your existing network onto Open-MultiPAN or returning to 
 4. **Start** Zigbee2MQTT – your devices will check back in automatically without re-pairing.
 
 > [!NOTE]
-> Zigbee2MQTT's `coordinator_backup.json` restore is same-stack only (`zstack → zstack` or `ember → ember`); moving cross-stack (`ember ↔ zstack`) requires re-pairing or migrating via ZHA.
+> Zigbee2MQTT's `coordinator_backup.json` restore is same-stack only (`zstack → zstack` or `ember → ember`); moving cross-stack (`ember ↔ zstack`) requires re-pairing or migrating via ZHA. Legacy Aqara/Xiaomi battery sensors pinned directly to coordinator `0x0000` may also need a quick in-place re-pair after migrating coordinators.
 
 ### Restoring Thread
 

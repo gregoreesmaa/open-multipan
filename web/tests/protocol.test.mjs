@@ -449,36 +449,97 @@ describe('xmodem.js', () => {
       await io.release();
     }
   });
+
+  it('createWebSerialIo throws immediately on stream EOF so flashGeckoBootloader aborts without busy-spinning', async () => {
+    let readCalls = 0;
+    const eofPort = {
+      readable: {
+        getReader() {
+          return {
+            async read() {
+              readCalls += 1;
+              return { value: undefined, done: true };
+            },
+            async cancel() {},
+            releaseLock() {},
+          };
+        },
+      },
+      writable: {
+        getWriter() {
+          return {
+            async write() {},
+            releaseLock() {},
+          };
+        },
+      },
+    };
+
+    const io = createWebSerialIo(eofPort);
+    const startMs = Date.now();
+    try {
+      await assert.rejects(
+        () =>
+          flashGeckoBootloader(io, new Uint8Array(BLOCK_SIZE).fill(0xaa), null, {
+            promptAttempts: 10,
+            promptTimeoutMs: 5000,
+            crcTimeoutMs: 10000,
+            packetTimeoutMs: 5000,
+          }),
+        /Serial port stream closed unexpectedly/i
+      );
+      const elapsedMs = Date.now() - startMs;
+      assert.equal(readCalls, 1, 'Must abort on the very first EOF read instead of spinning');
+      assert.ok(elapsedMs < 500, `Expected immediate abort on EOF, took ${elapsedMs}ms`);
+    } finally {
+      await io.release();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
 // 2. ZBT-2 protocol, SHA-256, and by-id formatter tests
 // ---------------------------------------------------------------------------
 describe('zbt2_protocol.js', () => {
-  it('parseBridgeInfo distinguishes Open-MultiPAN, Stock ZBT-2, and empty if02', () => {
+  it('parseBridgeInfo distinguishes Open-MultiPAN (ncp & passthrough), Stock ZBT-2, and empty if02', () => {
     const omp = parseBridgeInfo(
       'USB2UART bridge\r\nversion 0.1.0-open-multipan\r\n',
-      'usb_tx_drops=0,2 uart_tx_drops=0 uart_rx_ovf=0 nvs_writes=42 nvs_max_write_us=1850 min_free_heap=148224 reset_reason=1\r\n'
+      'usb_tx_drops=0,2 uart_tx_drops=0 uart_rx_ovf=0 nvs_writes=42 nvs_max_write_us=1850 min_free_heap=148224 reset_reason=1 variant=ncp\r\n'
     );
     assert.equal(omp.firmwareKind, 'open-multipan');
     assert.equal(omp.isOpenMultiPan, true);
     assert.equal(omp.isStock, false);
     assert.equal(omp.isWrongPort, false);
+    assert.equal(omp.variant, 'ncp');
+    assert.equal(omp.isPassthrough, false);
     assert.equal(omp.version, '0.1.0-open-multipan');
     assert.equal(omp.telemetry.usb_tx_drops_if00, 0);
     assert.equal(omp.telemetry.usb_tx_drops_if02, 2);
     assert.equal(omp.telemetry.nvs_writes, 42);
 
+    const pt = parseBridgeInfo(
+      'USB2UART bridge\r\nversion 0.1.0-open-multipan\r\n',
+      'usb_tx_drops=0,0 uart_tx_drops=0 variant=passthrough\r\n'
+    );
+    assert.equal(pt.firmwareKind, 'open-multipan');
+    assert.equal(pt.isOpenMultiPan, true);
+    assert.equal(pt.variant, 'passthrough');
+    assert.equal(pt.isPassthrough, true);
+
     const stock = parseBridgeInfo('USB2UART bridge\r\nversion 1.2.3\r\n', '');
     assert.equal(stock.firmwareKind, 'stock');
     assert.equal(stock.isStock, true);
     assert.equal(stock.isOpenMultiPan, false);
+    assert.equal(stock.isPassthrough, false);
+    assert.equal(stock.variant, null);
     assert.equal(stock.isWrongPort, false);
     assert.equal(stock.version, '1.2.3');
 
     const wrongPort = parseBridgeInfo('', '');
     assert.equal(wrongPort.firmwareKind, 'wrong_port');
     assert.equal(wrongPort.isWrongPort, true);
+    assert.equal(wrongPort.isPassthrough, false);
+    assert.equal(wrongPort.variant, null);
     assert.match(wrongPort.errorMessage, /if02/i);
     assert.match(wrongPort.errorMessage, /other ZBT-2 serial port/i);
   });
@@ -556,6 +617,7 @@ describe('zbt2_protocol.js', () => {
       '/dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_AABBCC1122FF-if02'
     );
     assert.match(out.otbrSnippet, /AABBCC1122FF-if00/);
+    assert.match(out.otbrSnippet, /autoflash_firmware: false/);
     assert.match(out.zhaSnippet, /AABBCC1122FF-if02/);
     assert.match(out.z2mSnippet, /adapter: zstack/);
 
@@ -711,9 +773,48 @@ describe('esp32_flasher.js', () => {
     assert.equal(res.mac12, '112233445566');
     assert.equal(res.needsManualReplug, false);
     assert.deepEqual(regWrites, [
+      [0x6000812c, 0],
       [0x600080b0, 0x50d83aa1],
       [0x6000809c, 2000],
-      [0x60008098, 0xd0001600],
+      [0x60008098, 0xc0001800],
+    ]);
+  });
+
+  it('flashEsp32S3 keeps needsManualReplug=false when final RTC WDT writeReg returns cleanly (SLIP ACK before WDT fire)', async () => {
+    const regWrites = [];
+
+    class MockTransport {
+      async disconnect() {}
+    }
+
+    class MockESPLoaderCleanAck {
+      constructor() {
+        this.chip = {
+          async readMac() {
+            return '11:22:33:44:55:66';
+          },
+        };
+      }
+      async main() {}
+      async writeFlash() {}
+      async writeReg(addr, val) {
+        regWrites.push([addr, val]);
+      }
+    }
+
+    const res = await flashEsp32S3(
+      {},
+      'factory',
+      { mergedBin: Uint8Array.of(0x01, 0x02) },
+      { esptoolLoader: async () => ({ ESPLoader: MockESPLoaderCleanAck, Transport: MockTransport }) }
+    );
+
+    assert.equal(res.needsManualReplug, false);
+    assert.deepEqual(regWrites, [
+      [0x6000812c, 0],
+      [0x600080b0, 0x50d83aa1],
+      [0x6000809c, 2000],
+      [0x60008098, 0xc0001800],
     ]);
   });
 

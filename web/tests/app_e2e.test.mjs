@@ -290,19 +290,21 @@ async function attachLocalFile(inputEl, name, bytes) {
 // ---------------------------------------------------------------------------
 class SimulatedZbt2Port {
   /**
-   * @param {{ kind: 'stock' | 'open-multipan' | 'wrong_port', version?: string }} opts
+   * @param {{ kind: 'stock' | 'open-multipan' | 'wrong_port' | 'unknown', version?: string, variant?: string }} opts
    */
-  constructor({ kind = 'stock', version = null } = {}) {
+  constructor({ kind = 'stock', version = null, variant = 'ncp' } = {}) {
     this.kind = kind;
     this.infoResponse =
       kind === 'open-multipan'
         ? `USB2UART bridge\r\nversion ${version || '0.2.4-open-multipan'}\r\n`
         : kind === 'stock'
           ? `USB2UART bridge\r\nversion ${version || '1.2.3'}\r\n`
-          : '';
+          : kind === 'unknown'
+            ? 'Custom bridge banner\r\n'
+            : '';
     this.statsResponse =
       kind === 'open-multipan'
-        ? 'usb_tx_drops=0,0 uart_tx_drops=0 uart_rx_ovf=0 nvs_writes=17 min_free_heap=148224 reset_reason=1\r\n'
+        ? `usb_tx_drops=0,0 uart_tx_drops=0 uart_rx_ovf=0 nvs_writes=17 min_free_heap=148224 reset_reason=1${variant ? ` variant=${variant}` : ''}\r\n`
         : '';
 
     this.isOpen = false;
@@ -489,6 +491,9 @@ class SimulatedDownloadPort {
   constructor() {
     this.closed = false;
   }
+  getInfo() {
+    return { usbVendorId: 0x303a, usbProductId: 0x0009 };
+  }
   async close() {
     this.closed = true;
   }
@@ -629,11 +634,11 @@ function createMockEsptool({
           return mac;
         },
       };
-      if (resetMode === 'writeReg') {
+      if (resetMode === 'writeReg' || resetMode === 'writeRegNoDisconnect') {
         this.writeReg = async (addr, val) => {
           recorded.regWrites.push([addr, val]);
           // Final RTC WDT trigger drops USB-OTG immediately on real ESP32-S3 hardware
-          if (addr === 0x60008098) {
+          if (resetMode === 'writeReg' && addr === 0x60008098) {
             throw new Error('The device has been lost.');
           }
         };
@@ -841,8 +846,11 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     // Step 2 -> Step 3: Connect and probe Stock ZBT-2
     await clickEl(doc.getElementById('btn-connect'));
 
+    assert.equal(requestPortFilters[0].filters.length, 2);
     assert.equal(requestPortFilters[0].filters[0].usbVendorId, 0x303a);
     assert.equal(requestPortFilters[0].filters[0].usbProductId, 0x831a);
+    assert.equal(requestPortFilters[0].filters[1].usbVendorId, 0x303a);
+    assert.equal(requestPortFilters[0].filters[1].usbProductId, 0x0009);
     assert.deepEqual(runtimePort.cmdWrites, ['i', 's', 'x']);
     assert.equal(doc.getElementById('step-2').hidden, true);
     assert.equal(doc.getElementById('step-3').hidden, false);
@@ -887,9 +895,10 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     assert.equal(espRecorded.writeFlashCalls[0].flashFreq, '80m');
     assert.equal(espRecorded.writeFlashCalls[0].compress, true);
     assert.deepEqual(espRecorded.regWrites, [
+      [0x6000812c, 0],
       [0x600080b0, 0x50d83aa1],
       [0x6000809c, 2000],
-      [0x60008098, 0xd0001600],
+      [0x60008098, 0xc0001800],
     ]);
 
     // Step 5 verification
@@ -907,6 +916,7 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     );
     assert.match(doc.getElementById('snippet-otbr').textContent, /AABBCCDDEEFF-if00/);
     assert.match(doc.getElementById('snippet-otbr').textContent, /460800/);
+    assert.match(doc.getElementById('snippet-otbr').textContent, /autoflash_firmware: false/);
     assert.match(doc.getElementById('snippet-zha').textContent, /AABBCCDDEEFF-if02/);
     assert.match(doc.getElementById('snippet-z2m').textContent, /AABBCCDDEEFF-if02/);
     assert.match(doc.getElementById('snippet-z2m').textContent, /adapter: zstack/);
@@ -1158,7 +1168,8 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
       assert.equal(doc.getElementById('done-revert-panel').hidden, false);
       assert.equal(doc.getElementById('done-ha-config').hidden, true);
       assert.equal(doc.getElementById('done-replug-alert').hidden, true);
-      assert.match(doc.getElementById('done-revert-panel').innerHTML, /connectzbt2\.home-assistant\.io/);
+      assert.match(doc.getElementById('done-revert-panel').innerHTML, /NabuCasa\/zwave-esp-bridge\/releases/);
+      assert.doesNotMatch(doc.getElementById('done-revert-panel').innerHTML, /connectzbt2\.home-assistant\.io/);
     }
 
     // Case B: Without local stock .gbl -> skips MG24 -> sends 'be' -> revert done
@@ -1253,11 +1264,12 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     await clickEl(doc.getElementById('btn-start'));
     assert.equal(doc.getElementById('port-handoff-box').hidden, false);
 
-    // Cancel on Step 4 download port handoff
+    // Cancel on Step 4 download port handoff -> reveals Back action so user isn't trapped
     await clickEl(doc.getElementById('btn-select-download-port'));
     assert.equal(app.state.step, 4);
     assert.equal(doc.getElementById('port-handoff-box').hidden, false);
     assert.equal(doc.getElementById('btn-select-download-port').disabled, false);
+    assert.equal(doc.getElementById('flash-error-actions').hidden, false);
     assert.match(doc.getElementById('flash-status').textContent, /cancelled/i);
 
     // Retry download port handoff -> completes cleanly on Step 5
@@ -1631,5 +1643,168 @@ describe('Web Flasher E2E (real index.html + app.js + protocol + xmodem + esp32_
     assert.deepEqual(fetchedUrls, ['./firmware/latest/manifest.json']);
     assert.equal(runtimePort.totalWrites, writesAfterProbe);
     assert.match(doc.getElementById('flash-status').textContent, /Invalid manifest asset path/i);
+  });
+
+  it('T19: Passthrough Open-MultiPAN disables Upgrade radio and blocks startFlashWorkflow("upgrade")', async () => {
+    const fixture = await createMockFirmwareFixture();
+    const ptPort = new SimulatedZbt2Port({ kind: 'open-multipan', variant: 'passthrough' });
+    const { doc, app } = createHarness({
+      requestPortQueue: [ptPort],
+      fetchImpl: fixture.fetchImpl,
+    });
+
+    await app.init();
+    await advancePrepareToConnect(doc);
+    await clickEl(doc.getElementById('btn-connect'));
+
+    assert.equal(app.state.step, 3);
+    assert.equal(app.state.probe.isPassthrough, true);
+    assert.equal(doc.getElementById('radio-upgrade').disabled, true);
+    assert.equal(doc.getElementById('upgrade-stock-note').hidden, false);
+    assert.equal(doc.getElementById('radio-factory').checked, true);
+
+    const blocked = await app.startFlashWorkflow('upgrade');
+    assert.equal(blocked, false);
+    assert.equal(app.state.step, 3);
+  });
+
+  it('T20: Direct 303a:0009 download-mode recovery skips probe/MG24 and flashes ESP32-S3 directly', async () => {
+    const fixture = await createMockFirmwareFixture();
+
+    // Case A: Direct 303a:0009 Install (0x0)
+    {
+      const dlPort = new SimulatedDownloadPort();
+      const esptool = createMockEsptool({ mac: '12:34:56:78:9a:bc', resetMode: 'writeReg' });
+      const { doc, app, espRecorded } = createHarness({
+        requestPortQueue: [dlPort],
+        fetchImpl: fixture.fetchImpl,
+        esptool,
+      });
+
+      await app.init();
+      await advancePrepareToConnect(doc);
+      await clickEl(doc.getElementById('btn-connect'));
+
+      assert.equal(app.state.step, 3);
+      assert.equal(app.state.probe.isDownloadMode, true);
+      assert.match(doc.getElementById('detected-line').textContent, /303a:0009/);
+      assert.equal(doc.getElementById('chk-skip-mg24').checked, true);
+      assert.equal(doc.getElementById('chk-skip-mg24').disabled, true);
+      assert.equal(doc.getElementById('radio-revert').disabled, true);
+      assert.equal(doc.getElementById('radio-factory').checked, true);
+
+      await clickEl(doc.getElementById('btn-start'));
+      assert.equal(app.state.step, 5);
+      assert.deepEqual(espRecorded.writeFlashCalls[0].segments, [
+        { address: 0x0, length: fixture.mergedBytes.length },
+      ]);
+    }
+
+    // Case B: Direct 303a:0009 Upgrade (0x29000 + 0x30000)
+    {
+      const dlPort = new SimulatedDownloadPort();
+      const esptool = createMockEsptool({ mac: '12:34:56:78:9a:bc', resetMode: 'writeReg' });
+      const { doc, app, espRecorded } = createHarness({
+        requestPortQueue: [dlPort],
+        fetchImpl: fixture.fetchImpl,
+        esptool,
+      });
+
+      await app.init();
+      await advancePrepareToConnect(doc);
+      await clickEl(doc.getElementById('btn-connect'));
+      await selectRadio(doc.getElementById('radio-upgrade'));
+      await clickEl(doc.getElementById('btn-start'));
+
+      assert.equal(app.state.step, 5);
+      assert.deepEqual(espRecorded.writeFlashCalls[0].segments, [
+        { address: 0x29000, length: fixture.otaDataBytes.length },
+        { address: 0x30000, length: fixture.appBytes.length },
+      ]);
+    }
+  });
+
+  it('T21: Step 4 Back (#btn-back-to-actions) when pendingEspJob is active resets wizard to Step 2 Connect', async () => {
+    const fixture = await createMockFirmwareFixture();
+    const runtimePort = new SimulatedZbt2Port({ kind: 'stock' });
+    const cancelErr = Object.assign(new Error('User cancelled'), { name: 'NotFoundError' });
+    const { doc, app } = createHarness({
+      requestPortQueue: [runtimePort, cancelErr],
+      fetchImpl: fixture.fetchImpl,
+    });
+
+    await app.init();
+    await advancePrepareToConnect(doc);
+    await clickEl(doc.getElementById('btn-connect'));
+    await clickEl(doc.getElementById('btn-start'));
+    assert.ok(app.state.pendingEspJob);
+
+    // Cancel port picker -> reveals #btn-back-to-actions -> clicking it resets to Step 2 Connect
+    await clickEl(doc.getElementById('btn-select-download-port'));
+    assert.equal(doc.getElementById('flash-error-actions').hidden, false);
+    await clickEl(doc.getElementById('btn-back-to-actions'));
+
+    assert.equal(app.state.step, 2);
+    assert.equal(doc.getElementById('step-2').hidden, false);
+    assert.equal(app.state.port, null);
+    assert.equal(app.state.probe, null);
+    assert.equal(app.state.pendingEspJob, null);
+    assert.equal(app.state.isBusy, false);
+  });
+
+  it('T22: Final RTC WDT writeReg returning cleanly (SLIP ACK before WDT reset) keeps needsManualReplug=false (#done-replug-alert hidden)', async () => {
+    const fixture = await createMockFirmwareFixture();
+    const runtimePort = new SimulatedZbt2Port({ kind: 'stock' });
+    const downloadPort = new SimulatedDownloadPort();
+    const esptool = createMockEsptool({
+      mac: 'aa:bb:cc:dd:ee:ff',
+      resetMode: 'writeRegNoDisconnect',
+    });
+
+    const { doc, app, espRecorded } = createHarness({
+      requestPortQueue: [runtimePort, downloadPort],
+      fetchImpl: fixture.fetchImpl,
+      esptool,
+    });
+
+    await app.init();
+    await advancePrepareToConnect(doc);
+    await clickEl(doc.getElementById('btn-connect'));
+    await clickEl(doc.getElementById('btn-start'));
+    await clickEl(doc.getElementById('btn-select-download-port'));
+
+    assert.deepEqual(espRecorded.regWrites, [
+      [0x6000812c, 0],
+      [0x600080b0, 0x50d83aa1],
+      [0x6000809c, 2000],
+      [0x60008098, 0xc0001800],
+    ]);
+    assert.equal(doc.getElementById('step-5').hidden, false);
+    assert.equal(doc.getElementById('done-replug-alert').hidden, true);
+  });
+
+  it('T23: Unknown firmwareKind fails closed by disabling Upgrade radio and blocking startFlashWorkflow("upgrade")', async () => {
+    const fixture = await createMockFirmwareFixture();
+    const unknownPort = new SimulatedZbt2Port({ kind: 'unknown' });
+    const { doc, app } = createHarness({
+      requestPortQueue: [unknownPort],
+      fetchImpl: fixture.fetchImpl,
+    });
+
+    await app.init();
+    await advancePrepareToConnect(doc);
+    await clickEl(doc.getElementById('btn-connect'));
+
+    assert.equal(app.state.step, 3);
+    assert.equal(app.state.probe.firmwareKind, 'unknown');
+    assert.equal(app.state.probe.isOpenMultiPan, false);
+    assert.equal(app.state.probe.isStock, false);
+    assert.equal(doc.getElementById('radio-upgrade').disabled, true);
+    assert.equal(doc.getElementById('upgrade-stock-note').hidden, false);
+    assert.equal(doc.getElementById('radio-factory').checked, true);
+
+    const blocked = await app.startFlashWorkflow('upgrade');
+    assert.equal(blocked, false);
+    assert.equal(app.state.step, 3);
   });
 });

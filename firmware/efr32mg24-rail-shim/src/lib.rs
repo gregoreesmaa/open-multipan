@@ -182,7 +182,9 @@ extern "C" {
     ) -> RailHalStatus;
     fn rail_hal_on_rx_frame_start();
     fn rail_hal_on_rx_frame_end();
-    fn rail_hal_poll_tx_complete_ex(allow_cal: bool) -> RailHalTxPoll;
+    fn rail_hal_needs_tx_poll() -> bool;
+    fn rail_hal_poll_tx_complete() -> RailHalTxPoll;
+    fn rail_hal_service_calibration(allow_cal: bool);
     fn rail_hal_service_rx_watchdog();
     fn rail_hal_get_diag_counters(out: *mut RailHalDiagCounters);
 
@@ -912,6 +914,8 @@ static UART_TX_RING_DROPS: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(test)]
 static CRIT_SECTION_DEPTH: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+static CRIT_SECTION_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 
 /// Returns the number of RX Spinel packets dropped because `RX_SPINEL_RING` was full.
 #[inline]
@@ -983,6 +987,7 @@ fn with_critical_section<R>(f: impl FnOnce() -> R) -> R {
         #[cfg(test)]
         let _crit_guard = {
             CRIT_SECTION_DEPTH.fetch_add(1, Ordering::SeqCst);
+            CRIT_SECTION_ENTRIES.fetch_add(1, Ordering::SeqCst);
             CritGuard
         };
         compiler_fence(Ordering::SeqCst);
@@ -1378,27 +1383,40 @@ pub extern "C" fn open_multipan_rcp_tick() {
 
     // Lock-free calibration gate: updated under BASEPRI on every `pending_ack_wait`
     // transition so idle ticks avoid a critical-section toggle. Also suppress calibration
-    // whenever `TX_POLL_NEEDED` is armed so `RAIL_Calibrate` never fires mid-burst.
-    let allow_cal =
-        !HAS_PENDING_ACK_WAIT.load(Ordering::Acquire) && !TX_POLL_NEEDED.load(Ordering::Acquire);
+    // whenever `TX_POLL_NEEDED` is armed or a TX completion is latched in `LAST_TX_POLL`
+    // so `RAIL_Calibrate` never fires mid-burst.
+    let allow_cal = !HAS_PENDING_ACK_WAIT.load(Ordering::Acquire)
+        && !TX_POLL_NEEDED.load(Ordering::Acquire)
+        && LAST_TX_POLL.load(Ordering::Acquire) == RailHalTxPoll::InFlight as u8;
 
-    // Service deferred radio TX-completion state and pending RAIL calibrations
-    // (`RAIL_EVENT_CAL_NEEDED`) in thread mode with IRQs enabled (never inside
-    // the radio ISR or critical section), gated on `!has_pending_ack_wait()`
-    // and `!TX_POLL_NEEDED`.
+    // Service pending RAIL calibrations (`RAIL_EVENT_CAL_NEEDED`) in thread mode
+    // with IRQs unmasked (never inside `with_critical_section`), gated on `allow_cal`.
+    // SAFETY: `RCP_INITIALIZED` is true and `rail_hal_service_calibration` is
+    // designed for thread-mode invocation with IRQs enabled.
+    unsafe { rail_hal_service_calibration(allow_cal) };
+
+    // Atomically transfer any completed RAIL TX poll result into `LAST_TX_POLL`
+    // inside `with_critical_section` so no RAIL RX ISR can preempt in the gap
+    // between clearing `g_tx_poll_state` in C and storing `LAST_TX_POLL` in Rust.
     // Found on real ZBT-2 hardware (2026-12-05): Only load a new completion into
     // `LAST_TX_POLL` if the previous slot was already consumed (`InFlight`), and
     // run up to 2 `poll_tx_with_spinel` passes so an early `pending_tx_done` drain
     // never leaves `LAST_TX_POLL` stale across ticks.
-    if LAST_TX_POLL.load(Ordering::Acquire) == RailHalTxPoll::InFlight as u8 {
-        // SAFETY: `RCP_INITIALIZED` is true and `rail_hal_poll_tx_complete_ex` is
-        // designed for thread-mode polling.
-        let polled = unsafe { rail_hal_poll_tx_complete_ex(allow_cal) };
-        if polled != RailHalTxPoll::InFlight {
-            LAST_TX_POLL.store(polled as u8, Ordering::Release);
-            TX_POLL_NEEDED.store(true, Ordering::Release);
-            TX_POLL_THROTTLED.store(false, Ordering::Release);
-        }
+    if LAST_TX_POLL.load(Ordering::Acquire) == RailHalTxPoll::InFlight as u8
+        && unsafe { rail_hal_needs_tx_poll() }
+    {
+        with_critical_section(|| {
+            if LAST_TX_POLL.load(Ordering::Acquire) == RailHalTxPoll::InFlight as u8 {
+                // SAFETY: `RCP_INITIALIZED` is true and `rail_hal_poll_tx_complete` is
+                // fast, non-blocking, and safe under a nested BASEPRI critical section.
+                let polled = unsafe { rail_hal_poll_tx_complete() };
+                if polled != RailHalTxPoll::InFlight {
+                    LAST_TX_POLL.store(polled as u8, Ordering::Release);
+                    TX_POLL_NEEDED.store(true, Ordering::Release);
+                    TX_POLL_THROTTLED.store(false, Ordering::Release);
+                }
+            }
+        });
     }
 
     // Service any deferred RX watchdog abort outside any `&mut MultipanRcp` borrow.
@@ -2010,13 +2028,26 @@ mod preemption_watermark_tests {
     extern "C" fn rail_hal_on_rx_frame_end() {}
 
     #[no_mangle]
-    extern "C" fn rail_hal_poll_tx_complete_ex(allow_cal: bool) -> RailHalTxPoll {
+    extern "C" fn rail_hal_service_calibration(allow_cal: bool) {
         assert_eq!(
             CRIT_SECTION_DEPTH.load(Ordering::SeqCst),
             0,
-            "TEST-02: rail_hal_poll_tx_complete_ex must run outside with_critical_section()"
+            "TEST-02: rail_hal_service_calibration must run outside with_critical_section()"
         );
         LAST_ALLOW_CAL.store(allow_cal, Ordering::Release);
+    }
+
+    #[no_mangle]
+    extern "C" fn rail_hal_needs_tx_poll() -> bool {
+        MOCK_TX_PENDING.load(Ordering::Acquire) != RailHalTxPoll::InFlight as u8
+    }
+
+    #[no_mangle]
+    extern "C" fn rail_hal_poll_tx_complete() -> RailHalTxPoll {
+        assert!(
+            CRIT_SECTION_DEPTH.load(Ordering::SeqCst) > 0,
+            "R1-F2: rail_hal_poll_tx_complete() -> LAST_TX_POLL.store() must run inside with_critical_section()"
+        );
         let v = MOCK_TX_PENDING.swap(RailHalTxPoll::InFlight as u8, Ordering::AcqRel);
         if v != RailHalTxPoll::InFlight as u8 {
             HW_TX_POLLED_NON_INFLIGHT.fetch_add(1, Ordering::Relaxed);
@@ -4204,5 +4235,34 @@ mod preemption_watermark_tests {
             }
         }
         assert!(saw_off_channel, "expected off-channel ED sample on ch 20");
+    }
+
+    #[test]
+    fn r2_f2_idle_tick_skips_critical_section_via_needs_tx_poll() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_mock_state();
+        open_multipan_rcp_init();
+
+        let mut cap = UartCapture::new();
+        cap.drain_all_irregular();
+
+        // Completely idle tick: `rail_hal_needs_tx_poll()` is false -> 0 critical section entries.
+        let entries_before = CRIT_SECTION_ENTRIES.load(Ordering::SeqCst);
+        open_multipan_rcp_tick();
+        assert_eq!(
+            CRIT_SECTION_ENTRIES.load(Ordering::SeqCst),
+            entries_before,
+            "R2-F2: idle open_multipan_rcp_tick() must not enter with_critical_section()"
+        );
+
+        // Once a TX completion is pending in RAIL, `rail_hal_needs_tx_poll()` returns true
+        // and `open_multipan_rcp_tick()` enters `with_critical_section()` to poll it.
+        MOCK_TX_PENDING.store(RailHalTxPoll::CompleteOk as u8, Ordering::Release);
+        open_multipan_rcp_tick();
+        assert!(
+            CRIT_SECTION_ENTRIES.load(Ordering::SeqCst) > entries_before,
+            "R2-F2: pending TX completion must trigger critical-section poll"
+        );
+        assert_eq!(HW_TX_POLLED_NON_INFLIGHT.load(Ordering::Acquire), 1);
     }
 }
