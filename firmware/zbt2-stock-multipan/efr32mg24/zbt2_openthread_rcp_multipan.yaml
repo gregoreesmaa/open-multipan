@@ -1,7 +1,13 @@
-# Derived verbatim from NabuCasa/silabs-firmware-builder:
+# SPDX-FileCopyrightText: Nabu Casa, Inc.
+# SPDX-FileCopyrightText: 2026 Open-MultiPAN Contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# NOTICE OF MODIFICATION (Apache-2.0 Section 4(b)):
+# Derived from NabuCasa/silabs-firmware-builder:
 #   manifests/nabucasa/zbt2/zbt2_openthread_rcp.yaml
-# with OpenThread MultiPAN / Multi-IID RCP defines enabled per Silicon Labs
-# Simplicity SDK (`protocol/openthread/sample-apps/ot-ncp/rcp-uart-802154.slcp`,
+# Modified by Open-MultiPAN Contributors to enable OpenThread MultiPAN /
+# Multi-IID RCP defines per Silicon Labs Simplicity SDK
+# (`protocol/openthread/sample-apps/ot-ncp/rcp-uart-802154.slcp`,
 # `protocol/openthread/config/sl_openthread_features_config.h`) and
 # `src/openthread_rcp/app.c`.
 #

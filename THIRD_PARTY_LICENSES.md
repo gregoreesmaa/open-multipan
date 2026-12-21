@@ -11,9 +11,16 @@ All original Rust crates (`crates/*`), C shims (`firmware/*`), scripts (`scripts
 - **MIT License** ([LICENSE-MIT](LICENSE-MIT))
 - **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 
-at your option.
+at your option, **except** the following files derived from Apache-2.0 upstream sources, which are licensed under **Apache-2.0 only** (not MIT):
 
-Workspace Rust dependencies are limited to well-vetted `#![no_std]` RustCrypto crates (`aes`, `subtle`, `zeroize`) and the external companion crates [`zigbee-host`](https://github.com/gregoreesmaa/zigbee-host) and `ieee802154-core`, all of which are dual-licensed under **MIT / Apache-2.0**.
+- `firmware/zbt2-stock-multipan/esp32s3/main/usb_uart_bridge_main.c`
+- `firmware/zbt2-stock-multipan/efr32mg24/zbt2_openthread_rcp_multipan.yaml`
+
+Workspace Rust dependencies are limited to well-vetted `#![no_std]` crates:
+
+- `aes`, `zeroize`, [`zigbee-host`](https://github.com/gregoreesmaa/zigbee-host), and `ieee802154-core`: dual-licensed under **MIT / Apache-2.0**
+- `subtle`: **BSD-3-Clause**
+- `generic-array`: **MIT**
 
 ---
 
@@ -30,7 +37,7 @@ Prebuilt `.gbl` binaries for the Silicon Labs `EFR32MG24A420F1536IM40` radio SoC
 
 ## 3. Prebuilt ESP32-S3 Bridge Binaries (`zbt2_multipan_bridge_ncp*.bin` / `zbt2_multipan_bridge_merged.bin` / `zbt2_multipan_bridge.bin`)
 
-Prebuilt `.bin` binaries for the Espressif `ESP32-S3` dual-CDC USB bridge (including the onboard Zigbee 3.0 NCP images linking `zigbee-host v0.2.4` / `84e9ec4`) are built with **ESP-IDF v5.4.1** and **TinyUSB**:
+Prebuilt `.bin` binaries for the Espressif `ESP32-S3` dual-CDC USB bridge (including the onboard Zigbee 3.0 NCP images linking `zigbee-host v0.2.5`) are built with **ESP-IDF v5.4.1** and **TinyUSB**:
 
 | Component | Upstream Repository | License |
 | :--- | :--- | :--- |
@@ -40,11 +47,20 @@ Prebuilt `.bin` binaries for the Espressif `ESP32-S3` dual-CDC USB bridge (inclu
 
 ---
 
-## 4. Upstream Projects & Hardware/Ecosystem Attributions
+## 4. Web Flasher & Build Tooling
+
+| Component | Upstream / Publisher | License |
+| :--- | :--- | :--- |
+| **`esptool-js@0.7.1`** | Espressif Systems (<https://github.com/espressif/esptool-js>) | **Apache-2.0** (runtime deps: `esp-flasher-stub` Apache-2.0 / MIT, `pako` MIT / Zlib, `atob-lite` MIT / Apache-2.0) |
+| **`pygbl`** | <https://github.com/NabuCasa/pygbl> | **Apache-2.0** |
+
+---
+
+## 5. Upstream Projects & Hardware/Ecosystem Attributions
 
 Open-MultiPAN is an **unofficial community project** and is **not affiliated with, endorsed by, or supported by Nabu Casa, Inc., Silicon Labs, Espressif, or the Zigbee2MQTT / zigbee-on-host maintainers**. We gratefully acknowledge the following upstream projects and open-source work:
 
-- **Nabu Casa, Inc.** (*Home Assistant* and *Home Assistant Connect ZBT-2* are trademarks of Nabu Casa, Inc.):
+- **Nabu Casa, Inc.:**
   - [`NabuCasa/silabs-firmware-builder`](https://github.com/NabuCasa/silabs-firmware-builder) – ZBT-2 hardware manifests, SDK patches, and Docker build toolchain (`ghcr.io/nabucasa/silabs-firmware-builder`).
   - [`NabuCasa/zwave-esp-bridge`](https://github.com/NabuCasa/zwave-esp-bridge) – Reference ESP32-S3 bridge pinout and `150 → 300 → 1200` magic baudrate bootloader recovery protocol (`puddly/zbt2-final`).
   - [`NabuCasa/universal-silabs-flasher`](https://github.com/NabuCasa/universal-silabs-flasher) – Safe XMODEM-CRC `.gbl` flashing over the EFR32 Gecko Bootloader.
@@ -55,3 +71,9 @@ Open-MultiPAN is an **unofficial community project** and is **not affiliated wit
   - BSD-3-Clause; Spinel protocol specification and stock `otbr-agent` running on CDC 0 (`IID 0`).
 - **Koenkk – Zigbee2MQTT:**
   - [`Koenkk/zigbee2mqtt`](https://github.com/Koenkk/zigbee2mqtt) (GPL-3.0); host Zigbee coordinator consumer (`adapter: zstack` / `adapter: zoh`).
+
+---
+
+## 6. Trademarks
+
+*Home Assistant* and *Home Assistant Connect ZBT-2* are trademarks of Nabu Casa, Inc. *Zigbee* and *Matter* are trademarks of the Connectivity Standards Alliance (CSA), and *Thread* is a trademark of the Thread Group, Inc. All third-party trademarks are referenced solely for nominative compatibility identification; Open-MultiPAN is not certified by or affiliated with Nabu Casa, CSA, or the Thread Group.

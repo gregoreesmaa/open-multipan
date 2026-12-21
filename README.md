@@ -34,7 +34,7 @@ Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Conn
 - **Shared radio & 2.4 GHz channel:** Thread and Zigbee share one radio and channel – moving one to match usually takes a few minutes (if an Apple/Google hub locks Thread's channel, move Zigbee instead; see the [Channel Alignment Guide](docs/CHANNEL_ALIGNMENT.md)).
 - **Reversible in under a minute (one caveat):** Usually done in software without opening the stick; if power fails mid-way through the first-time install, you may need to open the case and press the internal recovery button.
 - **Upgrading without re-pairing:** Use the Web Flasher's **Upgrade** or `python3 scripts/zbt2_flash.py upgrade` to update newer releases while automatically keeping your paired Zigbee devices.
-- **Unofficial & experimental:** Not affiliated with Nabu Casa and voids FCC/CE radio certification – revert to official firmware before asking Nabu Casa for support.
+- **Unofficial & experimental:** Non-commercial AS-IS community software, not affiliated with Nabu Casa, uncertified by CSA or Thread Group, and voids FCC/CE radio certification (with ZBT-2's `+4.16 dBi` antenna, you are responsible for complying with local 2.4 GHz TX-power limits) – revert to official firmware before asking Nabu Casa for support.
 
 ## Guides & Docs
 

@@ -6,21 +6,21 @@
   <meta name="color-scheme" content="light dark">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
-  <title>Open-MultiPAN Web Flasher – Connect ZBT-2</title>
-  <meta name="description" content="Flash Open-MultiPAN firmware onto Home Assistant Connect ZBT-2 directly from your browser via WebSerial for simultaneous Thread and Zigbee (ZHA / Z2M) on one adapter.">
+  <title>Open-MultiPAN Web Flasher (Unofficial) – Connect ZBT-2</title>
+  <meta name="description" content="Unofficial browser flasher for Open-MultiPAN firmware on Home Assistant Connect ZBT-2 via WebSerial for simultaneous Thread and Zigbee (ZHA / Z2M) on one adapter.">
   <link rel="canonical" href="https://gregoreesmaa.github.io/open-multipan/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Open-MultiPAN">
   <meta property="og:url" content="https://gregoreesmaa.github.io/open-multipan/">
-  <meta property="og:title" content="Open-MultiPAN Web Flasher - Connect ZBT-2">
-  <meta property="og:description" content="Run Thread (OTBR) and Zigbee (ZHA / Zigbee2MQTT) simultaneously on a single Home Assistant Connect ZBT-2. Flash directly in your browser via WebSerial.">
+  <meta property="og:title" content="Open-MultiPAN Web Flasher (Unofficial) - Connect ZBT-2">
+  <meta property="og:description" content="Unofficial browser flasher to run Thread (OTBR) and Zigbee (ZHA / Zigbee2MQTT) simultaneously on a single Home Assistant Connect ZBT-2 via WebSerial.">
   <meta property="og:image" content="https://gregoreesmaa.github.io/open-multipan/og-image.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
   <meta property="og:image:alt" content="Open-MultiPAN Web Flasher for Home Assistant Connect ZBT-2 running Thread and Zigbee simultaneously">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Open-MultiPAN Web Flasher - Connect ZBT-2">
-  <meta name="twitter:description" content="Run Thread (OTBR) and Zigbee (ZHA / Zigbee2MQTT) simultaneously on a single Home Assistant Connect ZBT-2 via browser WebSerial.">
+  <meta name="twitter:title" content="Open-MultiPAN Web Flasher (Unofficial) - Connect ZBT-2">
+  <meta name="twitter:description" content="Unofficial browser flasher to run Thread (OTBR) and Zigbee (ZHA / Zigbee2MQTT) simultaneously on a single Home Assistant Connect ZBT-2 via WebSerial.">
   <meta name="twitter:image" content="https://gregoreesmaa.github.io/open-multipan/og-image.png">
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./styles.css">
@@ -56,6 +56,10 @@
           <li><strong>Align channels:</strong> Put Thread and Zigbee on one <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier" target="_blank" rel="noopener noreferrer">2.4 GHz channel</a>.</li>
           <li><strong>Back up Home Assistant:</strong> Save a full <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes" target="_blank" rel="noopener noreferrer">Thread and Zigbee backup</a> (2 min).</li>
         </ol>
+
+        <p class="small muted">
+          Unofficial community firmware, not affiliated with Nabu Casa / Home Assistant; uncertified, voids FCC/CE radio certification, provided AS-IS, and reversible via <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/REVERT_TO_STOCK.md" target="_blank" rel="noopener noreferrer">Revert to Stock</a>.
+        </p>
         <p class="small muted">
           Install prerequisites once (<code>pip install pyserial universal-silabs-flasher esptool</code>), then clone the repo (or download <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/scripts/zbt2_flash.py" target="_blank" rel="noopener noreferrer"><code>scripts/zbt2_flash.py</code></a>) and run:
         </p>
@@ -88,6 +92,10 @@
           <li><strong>Align channels:</strong> Put Thread and Zigbee on one <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier" target="_blank" rel="noopener noreferrer">2.4 GHz channel</a>.</li>
           <li><strong>Back up Home Assistant:</strong> Save a full <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes" target="_blank" rel="noopener noreferrer">Thread and Zigbee backup</a> (2 min).</li>
         </ol>
+
+        <p class="small muted">
+          Unofficial community firmware, not affiliated with Nabu Casa / Home Assistant; uncertified, voids FCC/CE radio certification, provided AS-IS, and reversible via <a href="https://github.com/gregoreesmaa/open-multipan/blob/main/docs/REVERT_TO_STOCK.md" target="_blank" rel="noopener noreferrer">Revert to Stock</a>.
+        </p>
 
         <div class="footer-actions">
           <button id="btn-prepare-continue" type="button" class="btn btn-primary">I'm ready, continue</button>
@@ -364,11 +372,17 @@
     </main>
 
     <footer class="footer">
-      <span>Open-MultiPAN</span>
+      <span>Open-MultiPAN (unofficial, not affiliated with Nabu Casa / Home Assistant)</span>
       <span aria-hidden="true">&middot;</span>
       <span>WebSerial + SHA-256</span>
       <span aria-hidden="true">&middot;</span>
       <a href="https://github.com/gregoreesmaa/open-multipan" id="repo-link" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <span aria-hidden="true">&middot;</span>
+      <a href="./THIRD_PARTY_LICENSES.md" target="_blank" rel="noopener noreferrer">Third-Party Licenses</a>
+      <span>(Silicon Labs MSLA hardware-only <code>.gbl</code>)</span>
+      <span aria-hidden="true">&middot;</span>
+      <a href="./LICENSE-APACHE" target="_blank" rel="noopener noreferrer">Apache-2.0</a>
+      <span>(<code>esptool-js</code>)</span>
     </footer>
   </div>
 
