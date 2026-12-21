@@ -8,7 +8,7 @@ Open-MultiPAN shares your Connect ZBT-2's single 2.4 GHz radio between Thread (M
 > - **ZHA:** **Settings → Devices & services → Zigbee Home Automation → Configure → Network information** → note the **Channel**.
 > - **Zigbee2MQTT:** **Zigbee2MQTT → Settings → Settings → Advanced → Zigbee channel**.
 >
-> If both networks already match (and aren't on Channel `26`), you can skip straight to the **[Backup & Restore Guide](BACKUP_AND_RESTORE.md)**.
+> If both networks already match (and aren't on Channel `26`), continue to [Step 1 of the Backup & Restore Guide](BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes).
 
 ---
 
@@ -96,7 +96,7 @@ docker exec app_core_openthread_border_router ot-ctl neighbor table
 *Choose this guide when Apple or Google shares your Thread network, or when your Zigbee mesh is new or small.*
 
 > [!IMPORTANT]
-> **[Back up Zigbee first](BACKUP_AND_RESTORE.md)** before changing channels so you always have a clean safety net.
+> If you haven't backed up Zigbee yet, follow [Step 3 of the Backup & Restore Guide](BACKUP_AND_RESTORE.md#step-3--back-up-zigbee-pick-the-app-you-use) as a safety net, then return here to change the channel. (After the channel move finishes, take a fresh backup so it records your new channel.)
 
 ### Option 1 – Home Assistant ZHA
 
@@ -130,5 +130,5 @@ docker exec app_core_openthread_border_router ot-ctl neighbor table
 
 ## Next Steps
 
-- Ready to save your network keys before flashing? Follow the **[Backup & Restore Guide](BACKUP_AND_RESTORE.md)**.
-- Channels already matched and backups saved? Jump into the **[Home Assistant Quickstart Guide](QUICKSTART_HOME_ASSISTANT.md)**.
+- Ready to save your network keys before flashing? Continue to [Step 1 of the Backup & Restore Guide](BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes).
+- Channels already matched and backups saved? Jump straight to [Step 3 of the Quickstart Guide (Install Firmware)](QUICKSTART_HOME_ASSISTANT.md#step-3--install-firmware-on-your-zbt-2).

@@ -11,7 +11,7 @@ This guide walks you through installing **Open-MultiPAN** on a **Home Assistant 
 ## Step 1 – Put Thread and Zigbee on the Same Channel
 
 > [!TIP]
-> See the **[Channel Alignment Guide](CHANNEL_ALIGNMENT.md)** for full step-by-step Thread, ZHA, and Zigbee2MQTT channel-change instructions and 2.4 GHz Wi-Fi overlap tips.
+> See the **[Channel Alignment Guide](CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier)** for full step-by-step Thread, ZHA, and Zigbee2MQTT channel-change instructions and 2.4 GHz Wi-Fi overlap tips, then return to [Step 2](#step-2--back-up-your-networks-2-minutes).
 
 Because one radio can only tune to one channel at a time, both networks must match. **Which one should I move?**
 
@@ -24,7 +24,7 @@ Because one radio can only tune to one channel at a time, both networks must mat
 To move a Home Assistant-owned Thread network, go to **Settings → Devices & services → Thread → Configure → click `⋮` next to your OpenThread Border Router → Change channel** and wait **5 minutes** for the scheduled switch to complete.
 
 > [!WARNING]
-> **Do not change the Thread channel** if an **Apple HomePod** or **Google Nest** shares your Thread network – they may override the change or split the mesh. Move Zigbee to their channel instead (see the [Channel Alignment Guide](CHANNEL_ALIGNMENT.md); only use two separate sticks if you strictly require separate channels simultaneously).
+> **Do not change the Thread channel** if an **Apple HomePod** or **Google Nest** shares your Thread network – they may override the change or split the mesh. Move Zigbee to their channel instead (see [Guide B of the Channel Alignment Guide](CHANNEL_ALIGNMENT.md#guide-b--moving-zigbee-to-a-new-channel), then return to [Step 2](#step-2--back-up-your-networks-2-minutes); only use two separate sticks if you strictly require separate channels simultaneously).
 
 <details>
 <summary>Alternative: Move Thread via command line (<code>ot-ctl</code>)</summary>
@@ -49,7 +49,7 @@ Wait ~60–90 seconds, then confirm `docker exec app_core_openthread_border_rout
 ## Step 2 – Back Up Your Networks (2 Minutes)
 
 > [!TIP]
-> See the full **[Backup & Restore Guide](BACKUP_AND_RESTORE.md)** for click-by-click instructions, including creating a Full Home Assistant Backup and an offline Emergency Kit.
+> See [Step 1 of the Backup & Restore Guide](BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes) for click-by-click instructions, including creating a Full Home Assistant Backup and an offline Emergency Kit, then return to [Step 3](#step-3--install-firmware-on-your-zbt-2).
 
 - **Thread:** Copy `/config/.storage/thread.datasets` from Home Assistant and note your active Thread channel.
 - **Zigbee (ZHA):** Go to **Settings → Devices & services → Zigbee Home Automation → Configure → Backup and restore → Download backup**, and also copy `/config/zigbee.db`.
@@ -70,14 +70,15 @@ docker exec app_core_openthread_border_router ot-ctl channel
 > [!IMPORTANT]
 > Stop the **OpenThread Border Router (OTBR)** and **Zigbee2MQTT** add-ons – and **Disable** **ZHA** (**Settings → Devices & services → Zigbee Home Automation → ⋮ → Disable**) – before installing so nothing holds the USB port open.
 
-Pick the easiest option for your setup:
+Pick the method that fits your setup:
 
-- **Option 1 (Easiest – Chrome / Edge, zero installs):** Open the **[Open-MultiPAN Web Flasher](https://gregoreesmaa.github.io/open-multipan/)**, connect your ZBT-2, and click **Install Open-MultiPAN**. It flashes both chips in the right order and prints your exact `/dev/serial/by-id/...` paths.
-- **Option 2 (1-Command CLI – Linux / macOS / Windows):** Run:
+- **Web Flasher (Recommended – desktop Chrome / Edge, zero installs):** Open the **[Open-MultiPAN Web Flasher](https://gregoreesmaa.github.io/open-multipan/)**, connect your ZBT-2, and click **Install Open-MultiPAN**. It flashes both chips in the right order and prints your exact `/dev/serial/by-id/...` paths.
+- **1-Command CLI (`zbt2_flash.py` – headless Linux, SSH, Firefox, or Safari):** Run:
   ```bash
   python3 scripts/zbt2_flash.py install
   ```
-  This auto-downloads `v0.1.0`, verifies SHA-256 checksums, flashes both chips in order, and prints your exact Home Assistant port paths.
+  Auto-downloads `v0.1.0`, verifies SHA-256 checksums, flashes both chips in order, and prints your exact Home Assistant port paths.
+- **Manual commands (scripting, custom builds, or air-gapped installs):** Expand the section below to flash each chip individually with `universal-silabs-flasher` and `esptool`.
 
 <details>
 <summary>Manual flashing commands (advanced)</summary>
@@ -183,7 +184,7 @@ Run **either** ZHA **or** Zigbee2MQTT – never both at the same time.
    ```
 2. > [!IMPORTANT]
    > Ignore the ZBT-2 auto-discovery popup – it picks `if00` (Thread). Add ZHA manually at **Settings → Devices & services → + Add Integration → Zigbee Home Automation → Enter Manually**, then select `...-if02`, Radio Type **ZNP**, speed **`460800`**, and flow control **`None`**.
-3. **Migrating an existing Zigbee network** (see the [Backup & Restore Guide](BACKUP_AND_RESTORE.md) for full steps):
+3. **Migrating an existing Zigbee network** (see [Restoring Zigbee in ZHA](BACKUP_AND_RESTORE.md#restoring-zigbee-in-zha), then return to [Step 6](#step-6--2-minute-check)):
    - **Existing ZHA:** Re-enable ZHA, then go to **Settings → Devices & services → Zigbee Home Automation → Configure → Backup and restore → Migrate adapter → Migrate → Migrate manually → Upload a manual backup** and select `...-if02` (**ZNP**, `460800`, `None`).
    - **Zero-re-pair from Zigbee2MQTT:** Stop and disable Zigbee2MQTT, then pick **Keep adapter network settings** during ZHA setup. To roll back in `< 2 min`, disable ZHA and restart Zigbee2MQTT – your stick's saved network settings stay intact.
 
@@ -204,7 +205,7 @@ Keep the **Add-on UI `serial:` box** separate from `configuration.yaml`'s `advan
     channel: 15         # Must match your Thread channel
     transmit_power: 6   # EU/ETSI: 6 dBm; FCC/US: up to 8 dBm
   ```
-- **Migrating from existing Zigbee2MQTT:** Copy your backed-up `coordinator_backup.json` and `database.db` into Zigbee2MQTT's data directory and start the add-on – your devices restore automatically with no re-pairing. See the [Backup & Restore Guide](BACKUP_AND_RESTORE.md) for detailed Z2M restore steps.
+- **Migrating from existing Zigbee2MQTT:** Copy your backed-up `coordinator_backup.json` and `database.db` into Zigbee2MQTT's data directory and start the add-on – your devices restore automatically with no re-pairing. See [Restoring Zigbee in Zigbee2MQTT](BACKUP_AND_RESTORE.md#restoring-zigbee-in-zigbee2mqtt), then return to [Step 6](#step-6--2-minute-check).
 
 <details>
 <summary>Advanced / Legacy: Zigbee2MQTT Spinel Passthrough (<code>adapter: zoh</code>)</summary>
@@ -239,6 +240,8 @@ If you specifically want host-side Zigbee (`adapter: zoh`) instead of the onboar
 3. **Toggle both:** Turn a Matter-over-Thread device and a Zigbee device on/off back-to-back and confirm both respond promptly.
 4. **Restart isolation:** Reload ZHA (**⋮ → Reload**) or restart Zigbee2MQTT and confirm your Thread devices stay online.
 
+Hit a snag? See [Troubleshooting](TROUBLESHOOTING.md).
+
 <details>
 <summary>Optional: Thread radio diagnostics (<code>ot-ctl</code>)</summary>
 
@@ -253,13 +256,14 @@ docker exec app_core_openthread_border_router ot-ctl counters mac # Expect TxErr
 
 ## Upgrading to a Newer Release Later
 
-Stop OTBR and Zigbee2MQTT (and disable ZHA), then use either safe upgrade option – both flash the MG24 radio first and write **only** `0x29000` + `0x30000` on the ESP32-S3 so `0x9000` NVS (your paired Zigbee devices) is never touched:
+Stop OTBR and Zigbee2MQTT (and disable ZHA), then pick your upgrade method – all three flash the MG24 radio first and write **only** `0x29000` + `0x30000` on the ESP32-S3 so `0x9000` NVS (your paired Zigbee devices) is never touched:
 
-- **Option 1 (Web Flasher – Chrome / Edge):** Open the **[Open-MultiPAN Web Flasher](https://gregoreesmaa.github.io/open-multipan/)** and choose **Upgrade Safely**.
-- **Option 2 (1-Command CLI):** Run:
+- **Web Flasher (Recommended – desktop Chrome / Edge, zero installs):** Open the **[Open-MultiPAN Web Flasher](https://gregoreesmaa.github.io/open-multipan/)** and choose **Upgrade safely**.
+- **1-Command CLI (`zbt2_flash.py` – headless Linux, SSH, Firefox, or Safari):** Run:
   ```bash
   python3 scripts/zbt2_flash.py upgrade
   ```
+- **Manual commands (scripting, custom builds, or air-gapped installs):** Expand the section below to run the two-phase upgrade directly.
 
 <details>
 <summary>Manual upgrade commands (advanced)</summary>

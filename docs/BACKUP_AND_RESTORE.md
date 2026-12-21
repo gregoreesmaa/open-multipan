@@ -1,14 +1,14 @@
 # Back Up and Restore Your Home Assistant Networks
 
 > [!TIP]
-> **Starting fresh with no existing Thread or Zigbee devices?** You can skip this page and jump straight to the [Quickstart Guide](QUICKSTART_HOME_ASSISTANT.md)!
+> **Starting fresh with no existing Thread or Zigbee devices?** You can skip this page and jump straight to [Step 3 of the Quickstart Guide (Install Firmware)](QUICKSTART_HOME_ASSISTANT.md#step-3--install-firmware-on-your-zbt-2)!
 
 Backing up your existing networks takes about 3 minutes in the Home Assistant UI – no terminal needed – and lets you migrate to Open-MultiPAN or return to stock firmware anytime without re-pairing your devices.
 
 > [!WARNING]
 > **4 Quick Gotchas to Avoid**
 > - **Save copies off your Home Assistant device:** Store both your `.tar` backup and your **Emergency kit** on another computer or cloud drive.
-> - **Match channels *before* migrating:** Thread and Zigbee must share one 2.4 GHz channel on a single ZBT-2 – align them first (usually by moving Zigbee to your Thread channel, or moving a Home Assistant-owned Thread network to Zigbee's channel; see the [Channel Alignment Guide](CHANNEL_ALIGNMENT.md)).
+> - **Match channels *before* taking your final pre-flash backup:** Thread and Zigbee must share one 2.4 GHz channel on a single ZBT-2 – align them first with the [Channel Alignment Guide](CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier), then return here so your backup captures the final channel.
 > - **Never run ZHA and Zigbee2MQTT at the same time** on one stick – they will fight over the same USB port.
 > - **Unplug your old Zigbee stick after migrating:** Never leave two Zigbee sticks (coordinators) plugged in with the same network keys.
 
@@ -160,5 +160,5 @@ The script verifies all three files together and exits `0` only when every check
 
 ## Next Steps
 
-- Ready to install Open-MultiPAN? Continue to the **[Quickstart Guide](QUICKSTART_HOME_ASSISTANT.md)**.
-- Need to switch your Connect ZBT-2 back to official Nabu Casa firmware? See the **[Revert to Stock Guide](REVERT_TO_STOCK.md)**.
+- Ready to install Open-MultiPAN? Continue to [Step 3 of the Quickstart Guide (Install Firmware)](QUICKSTART_HOME_ASSISTANT.md#step-3--install-firmware-on-your-zbt-2).
+- Need to switch your Connect ZBT-2 back to official Nabu Casa firmware? Continue to [Step 1 of the Revert to Stock Guide](REVERT_TO_STOCK.md#step-1-pause-your-home-assistant-radio-apps).

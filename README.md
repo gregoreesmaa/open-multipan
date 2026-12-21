@@ -14,15 +14,15 @@ Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Conn
 
 ## How to Try It (3 Steps)
 
-1. **Back up:** [Back up your Thread and Zigbee networks in Home Assistant](docs/BACKUP_AND_RESTORE.md) (2 minutes).
-2. **Flash & connect:** Flash your ZBT-2 with the **[Web Flasher](https://gregoreesmaa.github.io/open-multipan/)** (Chrome/Edge, zero installs) or `python3 scripts/zbt2_flash.py install`, then follow the [Quickstart Guide](docs/QUICKSTART_HOME_ASSISTANT.md) to point Thread and ZHA (or Zigbee2MQTT) at its two USB ports.
-3. **Verify – or revert anytime:** Run the 2-minute check in the guide, or return to official Nabu Casa firmware anytime with [Revert to Stock](docs/REVERT_TO_STOCK.md).
+1. **Align channels & back up:** Make sure Thread and Zigbee share one 2.4 GHz channel ([Channel Alignment Guide](docs/CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier)), then [back up your networks](docs/BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes) (3 minutes).
+2. **Flash & connect:** Use the **[Web Flasher](https://gregoreesmaa.github.io/open-multipan/)** (recommended – desktop Chrome/Edge, zero installs), or `python3 scripts/zbt2_flash.py install` (headless Linux, SSH, Firefox/Safari) / [manual commands](docs/QUICKSTART_HOME_ASSISTANT.md#step-3--install-firmware-on-your-zbt-2), then follow [Steps 4–6 of the Quickstart Guide](docs/QUICKSTART_HOME_ASSISTANT.md#step-4--connect-thread-if00) to connect Thread and ZHA (or Zigbee2MQTT).
+3. **Verify – or revert anytime:** Run the [2-minute check](docs/QUICKSTART_HOME_ASSISTANT.md#step-6--2-minute-check), or return to official Nabu Casa firmware anytime with [Revert to Stock](docs/REVERT_TO_STOCK.md).
 
 ## Good to Know
 
 - **Shared 2.4 GHz channel & airtime:** Thread and Zigbee share one radio and channel – moving Thread or Zigbee to match usually takes a few minutes (see the [Channel Alignment Guide](docs/CHANNEL_ALIGNMENT.md); only use a second stick if you strictly require separate channels simultaneously).
 - **Reversible in under a minute (one caveat):** Usually done in software without opening the stick; if power fails mid-way through the first-time install, you may need to open the case and press the internal recovery button.
-- **Upgrading without re-pairing:** Use the Web Flasher's **Safe Upgrade** or `python3 scripts/zbt2_flash.py upgrade` to update newer releases while automatically keeping your paired Zigbee devices.
+- **Upgrading without re-pairing:** Use the Web Flasher's **Upgrade safely** or `python3 scripts/zbt2_flash.py upgrade` to update newer releases while automatically keeping your paired Zigbee devices.
 - **Unofficial & experimental:** Not affiliated with Nabu Casa and voids FCC/CE radio certification – revert to official firmware before asking Nabu Casa for support.
 
 ## Guides & Docs

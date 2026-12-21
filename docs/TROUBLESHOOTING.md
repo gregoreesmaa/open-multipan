@@ -46,7 +46,7 @@ Quiet channels typically read `-80 dBm` to `-95 dBm`. Readings above `-65 dBm` p
 
 If you already have an Apple HomePod or Google Nest Thread network on another channel, move Zigbee to match your Thread channel (only use two separate sticks if you strictly require separate channels simultaneously).
 
-See the **[Channel Alignment Guide](CHANNEL_ALIGNMENT.md)** for step-by-step instructions on moving Thread or Zigbee to a matching channel.
+See [Which One Should I Move?](CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier) in the Channel Alignment Guide for step-by-step instructions on moving Thread or Zigbee to a matching channel.
 
 <details>
 <summary>What about off-channel scans?</summary>
