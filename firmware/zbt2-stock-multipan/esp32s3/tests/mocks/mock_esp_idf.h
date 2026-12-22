@@ -63,6 +63,14 @@
 #define CONFIG_TINYUSB_DESC_CDC_STRING          "Open-MultiPAN ZBT-2"
 #endif
 
+/* esp_attr.h */
+#ifndef IRAM_ATTR
+#define IRAM_ATTR
+#endif
+#ifndef DRAM_ATTR
+#define DRAM_ATTR
+#endif
+
 /* esp_err.h */
 typedef int esp_err_t;
 #define ESP_OK                          0
