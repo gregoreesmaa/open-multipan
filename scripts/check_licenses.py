@@ -118,6 +118,8 @@ def check_manifest_licenses(manifest: pathlib.Path) -> tuple[int, list[str]]:
         "metadata",
         "--format-version",
         "1",
+        "--all-features",
+        "--locked",
         "--manifest-path",
         str(manifest),
     ]

@@ -590,7 +590,7 @@ fn rw13_neighbor_foreign_pan_0xbeef_flood_on_shared_ch15() {
     assert_eq!(h.medium.borrow().collision_count(), 0, "0 RF collisions");
 }
 
-/// RW-17: High-gain gravity well defense — 20 sleepy Zigbee sensors (RFDs) send Beacon Requests
+/// RW-17: High-gain gravity well defense - 20 sleepy Zigbee sensors (RFDs) send Beacon Requests
 /// and RFD Association Requests to the MultiPAN coordinator while Permit-Join is OPEN -> verifies
 /// every Beacon replies with `end_device_capacity = false` (`router_capacity = true`) and every
 /// RFD Association is rejected (`PAN_AT_CAPACITY`, `assigned_short = 0xFFFF`) so SEDs attach to
@@ -952,7 +952,7 @@ fn rw38_cross_pan_short_addr_collision_0x1001_isolation() {
     tick_zigbee_and_step(&mut h, t, t + 40_000);
     t += 45_000;
 
-    // Phase 3: Reverse isolation — remove `0x1001` from Thread (IID 0) and insert `0x1001` into
+    // Phase 3: Reverse isolation - remove `0x1001` from Thread (IID 0) and insert `0x1001` into
     // Zigbee (IID 1), then poll both again -> Thread must now get FPB=0, Zigbee must get FPB=1!
     let mut rm_buf = [0u8; 32];
     let rm_len = encode_spinel_frame(
@@ -1065,7 +1065,7 @@ fn rw38_cross_pan_short_addr_collision_0x1001_isolation() {
     assert_eq!(h.medium.borrow().collision_count(), 0, "0 RF collisions");
 }
 
-/// Scenario 12 (SIM-01 / SIM-03 / SIM-06 / SIM-07 / SIM-10):
+/// Scenario 12:
 /// Unified >200-light Matter-over-Thread + Dual-Stack + 6LoWPAN + Mutation-Proof suite.
 ///
 /// Verifies:

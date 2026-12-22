@@ -2051,68 +2051,68 @@ static void test_bridge_ctrl_2m_boot_exit_cmd_auto_exit_and_umount(void)
 }
 
 /* =========================================================================
- * SIM-05: Deterministic UART FIFO overrun & single-byte drop regression tests
+ * Deterministic UART FIFO overrun & single-byte drop regression tests
  * ========================================================================= */
 
-#define SIM05_BYTE_TIME_2MBPS_NS    (5000ULL)
-#define SIM05_BYTE_TIME_460K8_NS    (21701ULL)
-#define SIM05_MG24_RX_FIFO_CAP      (16U)
-#define SIM05_ESP32_RX_FIFO_CAP     (128U)
-#define SIM05_MG24_RTS_HIGH_WATER   (12U)
-#define SIM05_ESP32_RTS_HIGH_WATER  (96U)
-#define SIM05_RAIL_PREEMPT_MIN_NS   (100000ULL)
-#define SIM05_RAIL_PREEMPT_MAX_NS   (150000ULL)
-#define SIM05_RADIO_TX_TIMEOUT_NS   (5000000000ULL)
+#define UART_SIM_BYTE_TIME_2MBPS_NS    (5000ULL)
+#define UART_SIM_BYTE_TIME_460K8_NS    (21701ULL)
+#define UART_SIM_MG24_RX_FIFO_CAP      (16U)
+#define UART_SIM_ESP32_RX_FIFO_CAP     (128U)
+#define UART_SIM_MG24_RTS_HIGH_WATER   (12U)
+#define UART_SIM_ESP32_RTS_HIGH_WATER  (96U)
+#define UART_SIM_RAIL_PREEMPT_MIN_NS   (100000ULL)
+#define UART_SIM_RAIL_PREEMPT_MAX_NS   (150000ULL)
+#define UART_SIM_RADIO_TX_TIMEOUT_NS   (5000000000ULL)
 
-#define SIM05_CMD_PROP_VALUE_SET    ((uint8_t)0x03U)
-#define SIM05_CMD_PROP_VALUE_IS     ((uint8_t)0x06U)
-#define SIM05_PROP_LAST_STATUS      ((uint8_t)0x00U)
-#define SIM05_PROP_STREAM_RAW       ((uint8_t)0x71U)
-#define SIM05_STATUS_OK             ((uint8_t)0x00U)
-#define SIM05_STATUS_PARSE_ERROR    ((uint8_t)0x02U)
+#define UART_SIM_CMD_PROP_VALUE_SET    ((uint8_t)0x03U)
+#define UART_SIM_CMD_PROP_VALUE_IS     ((uint8_t)0x06U)
+#define UART_SIM_PROP_LAST_STATUS      ((uint8_t)0x00U)
+#define UART_SIM_PROP_STREAM_RAW       ((uint8_t)0x71U)
+#define UART_SIM_STATUS_OK             ((uint8_t)0x00U)
+#define UART_SIM_STATUS_PARSE_ERROR    ((uint8_t)0x02U)
 
 typedef enum {
-    SIM05_FLOW_CTRL_NONE = 0,
-    SIM05_FLOW_CTRL_RTS_CTS = 1
-} sim05_flow_ctrl_t;
+    UART_SIM_FLOW_CTRL_NONE = 0,
+    UART_SIM_FLOW_CTRL_RTS_CTS = 1
+} uart_sim_flow_ctrl_t;
 
 typedef struct {
     uint64_t now_ns;
     uint32_t rng_state;
     uint64_t byte_time_ns;
-    sim05_flow_ctrl_t flow_ctrl;
-    uint8_t mg24_fifo[SIM05_MG24_RX_FIFO_CAP];
+    uart_sim_flow_ctrl_t flow_ctrl;
+    uint8_t mg24_fifo[UART_SIM_MG24_RX_FIFO_CAP];
     size_t mg24_fifo_len;
-    uint8_t esp32_fifo[SIM05_ESP32_RX_FIFO_CAP];
+    uint8_t esp32_fifo[UART_SIM_ESP32_RX_FIFO_CAP];
     size_t esp32_fifo_len;
     uint64_t mg24_preempt_until_ns;
     uint64_t next_rail_preempt_ns;
     uint32_t mg24_rx_overruns;
     uint32_t esp32_rx_overruns;
     uint32_t rts_stalls;
-} sim05_uart_link_t;
+} uart_sim_uart_link_t;
 
-static uint64_t sim05_rng_range(uint32_t *state, uint64_t lo, uint64_t hi)
+static uint64_t uart_sim_rng_range(uint32_t *state, uint64_t lo, uint64_t hi)
 {
     uint64_t span = hi - lo + 1ULL;
     return lo + ((uint64_t)sim_rng_next(state) % span);
 }
 
-static void sim05_uart_init(
-    sim05_uart_link_t *link,
+static void uart_sim_uart_init(
+    uart_sim_uart_link_t *link,
     uint32_t seed,
     uint64_t byte_time_ns,
-    sim05_flow_ctrl_t flow_ctrl)
+    uart_sim_flow_ctrl_t flow_ctrl)
 {
     memset(link, 0, sizeof(*link));
     link->rng_state = (seed != 0U) ? seed : 0x6D2B79F5U;
     link->byte_time_ns = byte_time_ns;
     link->flow_ctrl = flow_ctrl;
-    link->next_rail_preempt_ns = sim05_rng_range(&link->rng_state, 25000ULL, 75000ULL);
+    link->next_rail_preempt_ns = uart_sim_rng_range(&link->rng_state, 25000ULL, 75000ULL);
 }
 
-static size_t sim05_uart_transmit_h2r(
-    sim05_uart_link_t *link,
+static size_t uart_sim_uart_transmit_h2r(
+    uart_sim_uart_link_t *link,
     const uint8_t *wire,
     size_t wire_len,
     uint8_t *delivered,
@@ -2121,8 +2121,8 @@ static size_t sim05_uart_transmit_h2r(
     size_t out_len = 0U;
 
     for (size_t i = 0U; i < wire_len; i++) {
-        if ((link->flow_ctrl == SIM05_FLOW_CTRL_RTS_CTS) &&
-            (link->mg24_fifo_len >= SIM05_MG24_RTS_HIGH_WATER)) {
+        if ((link->flow_ctrl == UART_SIM_FLOW_CTRL_RTS_CTS) &&
+            (link->mg24_fifo_len >= UART_SIM_MG24_RTS_HIGH_WATER)) {
             if (link->now_ns < link->mg24_preempt_until_ns) {
                 link->now_ns = link->mg24_preempt_until_ns;
             }
@@ -2139,15 +2139,15 @@ static size_t sim05_uart_transmit_h2r(
 
         if ((link->now_ns >= link->next_rail_preempt_ns) &&
             (link->now_ns >= link->mg24_preempt_until_ns)) {
-            uint64_t dur = sim05_rng_range(
-                &link->rng_state, SIM05_RAIL_PREEMPT_MIN_NS, SIM05_RAIL_PREEMPT_MAX_NS
+            uint64_t dur = uart_sim_rng_range(
+                &link->rng_state, UART_SIM_RAIL_PREEMPT_MIN_NS, UART_SIM_RAIL_PREEMPT_MAX_NS
             );
             link->mg24_preempt_until_ns = link->now_ns + dur;
-            uint64_t gap = sim05_rng_range(&link->rng_state, 40000ULL, 120000ULL);
+            uint64_t gap = uart_sim_rng_range(&link->rng_state, 40000ULL, 120000ULL);
             link->next_rail_preempt_ns = link->mg24_preempt_until_ns + gap;
         }
 
-        if (link->mg24_fifo_len < SIM05_MG24_RX_FIFO_CAP) {
+        if (link->mg24_fifo_len < UART_SIM_MG24_RX_FIFO_CAP) {
             link->mg24_fifo[link->mg24_fifo_len++] = wire[i];
         } else {
             link->mg24_rx_overruns++;
@@ -2175,21 +2175,21 @@ static size_t sim05_uart_transmit_h2r(
     return out_len;
 }
 
-static size_t sim05_uart_transmit_r2h(
-    sim05_uart_link_t *link,
+static size_t uart_sim_uart_transmit_r2h(
+    uart_sim_uart_link_t *link,
     const uint8_t *wire,
     size_t wire_len,
     uint8_t *delivered,
     size_t delivered_cap)
 {
     size_t out_len = 0U;
-    uint64_t esp_dur = sim05_rng_range(&link->rng_state, 30000ULL, 80000ULL);
+    uint64_t esp_dur = uart_sim_rng_range(&link->rng_state, 30000ULL, 80000ULL);
     uint64_t esp_start = link->now_ns + (link->byte_time_ns * 4ULL);
     uint64_t esp_end = esp_start + esp_dur;
 
     for (size_t i = 0U; i < wire_len; i++) {
-        if ((link->flow_ctrl == SIM05_FLOW_CTRL_RTS_CTS) &&
-            (link->esp32_fifo_len >= SIM05_ESP32_RTS_HIGH_WATER)) {
+        if ((link->flow_ctrl == UART_SIM_FLOW_CTRL_RTS_CTS) &&
+            (link->esp32_fifo_len >= UART_SIM_ESP32_RTS_HIGH_WATER)) {
             if (link->now_ns < esp_end) {
                 link->now_ns = esp_end;
             }
@@ -2204,7 +2204,7 @@ static size_t sim05_uart_transmit_r2h(
 
         link->now_ns += link->byte_time_ns;
 
-        if (link->esp32_fifo_len < SIM05_ESP32_RX_FIFO_CAP) {
+        if (link->esp32_fifo_len < UART_SIM_ESP32_RX_FIFO_CAP) {
             link->esp32_fifo[link->esp32_fifo_len++] = wire[i];
         } else {
             link->esp32_rx_overruns++;
@@ -2229,7 +2229,7 @@ static size_t sim05_uart_transmit_r2h(
     return out_len;
 }
 
-static size_t sim05_build_stream_raw(
+static size_t uart_sim_build_stream_raw(
     uint8_t iid,
     uint8_t tid,
     uint32_t seq,
@@ -2245,8 +2245,8 @@ static size_t sim05_build_stream_raw(
     }
 
     out[0] = (uint8_t)(SPINEL_HEADER_FLG_VALID | ((iid & 0x03U) << SPINEL_HEADER_IID_SHIFT) | (tid & 0x0FU));
-    out[1] = SIM05_CMD_PROP_VALUE_SET;
-    out[2] = SIM05_PROP_STREAM_RAW;
+    out[1] = UART_SIM_CMD_PROP_VALUE_SET;
+    out[2] = UART_SIM_PROP_STREAM_RAW;
     out[3] = (uint8_t)(psdu_len & 0xFFU);
     out[4] = (uint8_t)((psdu_len >> 8) & 0xFFU);
     out[5] = (uint8_t)(seq & 0xFFU);
@@ -2263,7 +2263,7 @@ static size_t sim05_build_stream_raw(
     return 5U + psdu_len;
 }
 
-static int sim05_parse_mg24_stream_raw(
+static int uart_sim_parse_mg24_stream_raw(
     const uint8_t *frame,
     size_t len,
     uint8_t *out_iid,
@@ -2275,7 +2275,7 @@ static int sim05_parse_mg24_stream_raw(
     if ((frame[0] & SPINEL_HEADER_FLG_MASK) != SPINEL_HEADER_FLG_VALID) {
         return 0;
     }
-    if ((frame[1] != SIM05_CMD_PROP_VALUE_SET) || (frame[2] != SIM05_PROP_STREAM_RAW)) {
+    if ((frame[1] != UART_SIM_CMD_PROP_VALUE_SET) || (frame[2] != UART_SIM_PROP_STREAM_RAW)) {
         return 0;
     }
     size_t declared = (size_t)frame[3] | ((size_t)frame[4] << 8);
@@ -2295,15 +2295,15 @@ typedef struct {
     uint32_t bridge_uart_fcs_errors;
     uint32_t radio_tx_timeouts;
     uint32_t rts_stalls;
-} sim05_burst_result_t;
+} uart_sim_burst_result_t;
 
-static sim05_burst_result_t sim05_run_light_burst(
+static uart_sim_burst_result_t uart_sim_run_light_burst(
     uint64_t byte_time_ns,
-    sim05_flow_ctrl_t flow_ctrl,
+    uart_sim_flow_ctrl_t flow_ctrl,
     uint32_t exchanges)
 {
-    sim05_uart_link_t link;
-    sim05_uart_init(&link, 0x51A00505U, byte_time_ns, flow_ctrl);
+    uart_sim_uart_link_t link;
+    uart_sim_uart_init(&link, 0x51A00505U, byte_time_ns, flow_ctrl);
 
     spinel_hdlc_decoder_t dec_cdc[SPINEL_MUX_NUM_PORTS];
     spinel_hdlc_decoder_t dec_mg24;
@@ -2316,7 +2316,7 @@ static sim05_burst_result_t sim05_run_light_burst(
     spinel_hdlc_decoder_init(&dec_host[0]);
     spinel_hdlc_decoder_init(&dec_host[1]);
 
-    sim05_burst_result_t res;
+    uart_sim_burst_result_t res;
     memset(&res, 0, sizeof(res));
 
     uint8_t host_payload[256];
@@ -2338,7 +2338,7 @@ static sim05_burst_result_t sim05_run_light_burst(
         uint8_t tid = (uint8_t)((seq % 15U) + 1U);
         size_t psdu_len = 48U + ((size_t)(seq * 7U) % 48U);
 
-        size_t plen = sim05_build_stream_raw(0U, tid, seq, psdu_len, host_payload, sizeof(host_payload));
+        size_t plen = uart_sim_build_stream_raw(0U, tid, seq, psdu_len, host_payload, sizeof(host_payload));
         size_t wlen = spinel_hdlc_encode(host_payload, plen, host_wire, sizeof(host_wire));
 
         /* Host CDC -> bridge decoder -> IID stamping -> UART HDLC encode */
@@ -2359,7 +2359,7 @@ static sim05_burst_result_t sim05_run_light_burst(
         size_t ulen = spinel_hdlc_encode(muxed, mlen, uart_tx_wire, sizeof(uart_tx_wire));
 
         uint64_t tx_start_ns = link.now_ns;
-        size_t dlen = sim05_uart_transmit_h2r(
+        size_t dlen = uart_sim_uart_transmit_h2r(
             &link, uart_tx_wire, ulen, mg24_rx_wire, sizeof(mg24_rx_wire)
         );
 
@@ -2374,18 +2374,18 @@ static sim05_burst_result_t sim05_run_light_burst(
             if (r == SPINEL_HDLC_RESULT_FRAME_OK) {
                 uint8_t rx_iid = 0xFFU;
                 uint8_t rx_tid = 0U;
-                uint8_t status = sim05_parse_mg24_stream_raw(mg24_frame, flen, &rx_iid, &rx_tid)
-                    ? SIM05_STATUS_OK
-                    : SIM05_STATUS_PARSE_ERROR;
-                if ((status == SIM05_STATUS_OK) && (rx_iid == port_iid) && (rx_tid == tid)) {
+                uint8_t status = uart_sim_parse_mg24_stream_raw(mg24_frame, flen, &rx_iid, &rx_tid)
+                    ? UART_SIM_STATUS_OK
+                    : UART_SIM_STATUS_PARSE_ERROR;
+                if ((status == UART_SIM_STATUS_OK) && (rx_iid == port_iid) && (rx_tid == tid)) {
                     rsp_payload[0] = (uint8_t)(
                         SPINEL_HEADER_FLG_VALID |
                         ((port_iid & 0x03U) << SPINEL_HEADER_IID_SHIFT) |
                         (tid & 0x0FU)
                     );
-                    rsp_payload[1] = SIM05_CMD_PROP_VALUE_IS;
-                    rsp_payload[2] = SIM05_PROP_LAST_STATUS;
-                    rsp_payload[3] = SIM05_STATUS_OK;
+                    rsp_payload[1] = UART_SIM_CMD_PROP_VALUE_IS;
+                    rsp_payload[2] = UART_SIM_PROP_LAST_STATUS;
+                    rsp_payload[3] = UART_SIM_STATUS_OK;
                     mg24_ok = 1;
                 }
             }
@@ -2394,7 +2394,7 @@ static sim05_burst_result_t sim05_run_light_burst(
         int ack_ok = 0;
         if (mg24_ok) {
             size_t rlen = spinel_hdlc_encode(rsp_payload, sizeof(rsp_payload), rsp_wire, sizeof(rsp_wire));
-            size_t elen = sim05_uart_transmit_r2h(
+            size_t elen = uart_sim_uart_transmit_r2h(
                 &link, rsp_wire, rlen, esp32_rx_wire, sizeof(esp32_rx_wire)
             );
             for (size_t i = 0U; i < elen; i++) {
@@ -2422,9 +2422,9 @@ static sim05_burst_result_t sim05_run_light_burst(
                                 if ((fin_len == 4U) &&
                                     ((host_final[0] & SPINEL_HEADER_IID_MASK) == 0U) &&
                                     ((host_final[0] & 0x0FU) == tid) &&
-                                    (host_final[1] == SIM05_CMD_PROP_VALUE_IS) &&
-                                    (host_final[2] == SIM05_PROP_LAST_STATUS) &&
-                                    (host_final[3] == SIM05_STATUS_OK)) {
+                                    (host_final[1] == UART_SIM_CMD_PROP_VALUE_IS) &&
+                                    (host_final[2] == UART_SIM_PROP_LAST_STATUS) &&
+                                    (host_final[3] == UART_SIM_STATUS_OK)) {
                                     ack_ok = 1;
                                 }
                             }
@@ -2438,8 +2438,8 @@ static sim05_burst_result_t sim05_run_light_burst(
             res.completed++;
         } else {
             uint64_t elapsed = link.now_ns - tx_start_ns;
-            if (elapsed < SIM05_RADIO_TX_TIMEOUT_NS) {
-                link.now_ns += (SIM05_RADIO_TX_TIMEOUT_NS - elapsed);
+            if (elapsed < UART_SIM_RADIO_TX_TIMEOUT_NS) {
+                link.now_ns += (UART_SIM_RADIO_TX_TIMEOUT_NS - elapsed);
             }
             res.radio_tx_timeouts++;
         }
@@ -2458,8 +2458,8 @@ static void test_uart_light_burst_2mbps_vs_460k8_fifo_overrun_and_resync(void)
     const uint32_t exchanges = 256U;
 
     /* 1) 2 Mbps + FLOW_CTRL_NONE: deterministic MG24 16B RX FIFO overruns + 5 s TX timeouts */
-    sim05_burst_result_t r_2m = sim05_run_light_burst(
-        SIM05_BYTE_TIME_2MBPS_NS, SIM05_FLOW_CTRL_NONE, exchanges
+    uart_sim_burst_result_t r_2m = uart_sim_run_light_burst(
+        UART_SIM_BYTE_TIME_2MBPS_NS, UART_SIM_FLOW_CTRL_NONE, exchanges
     );
     ASSERT_TRUE(r_2m.mg24_rx_overruns > 0U);
     ASSERT_TRUE(r_2m.mg24_fcs_errors > 0U);
@@ -2467,8 +2467,8 @@ static void test_uart_light_burst_2mbps_vs_460k8_fifo_overrun_and_resync(void)
     ASSERT_TRUE(r_2m.completed < exchanges);
 
     /* 2) 460.8 kbps + FLOW_CTRL_NONE: <= 7 bytes per 150 us RAIL window -> 0 overruns, 256/256 */
-    sim05_burst_result_t r_460k8 = sim05_run_light_burst(
-        SIM05_BYTE_TIME_460K8_NS, SIM05_FLOW_CTRL_NONE, exchanges
+    uart_sim_burst_result_t r_460k8 = uart_sim_run_light_burst(
+        UART_SIM_BYTE_TIME_460K8_NS, UART_SIM_FLOW_CTRL_NONE, exchanges
     );
     ASSERT_EQ_U(r_460k8.mg24_rx_overruns, 0U);
     ASSERT_EQ_U(r_460k8.esp32_rx_overruns, 0U);
@@ -2478,8 +2478,8 @@ static void test_uart_light_burst_2mbps_vs_460k8_fifo_overrun_and_resync(void)
     ASSERT_EQ_U(r_460k8.completed, exchanges);
 
     /* 3) 2 Mbps + RTS/CTS: hardware flow control stalls TX during RAIL windows -> 0 overruns */
-    sim05_burst_result_t r_2m_rts = sim05_run_light_burst(
-        SIM05_BYTE_TIME_2MBPS_NS, SIM05_FLOW_CTRL_RTS_CTS, exchanges
+    uart_sim_burst_result_t r_2m_rts = uart_sim_run_light_burst(
+        UART_SIM_BYTE_TIME_2MBPS_NS, UART_SIM_FLOW_CTRL_RTS_CTS, exchanges
     );
     ASSERT_TRUE(r_2m_rts.rts_stalls > 0U);
     ASSERT_EQ_U(r_2m_rts.mg24_rx_overruns, 0U);
@@ -2513,7 +2513,7 @@ static void test_single_byte_drop_last_status_timeout_and_parse_error(void)
         uint32_t base_seq = ((uint32_t)port_iid + 1U) * 100U;
 
         /* Case 1: Drop 1 byte in H->R PROP_STREAM_RAW -> MG24 FCS error + 5 s timeout */
-        size_t plen = sim05_build_stream_raw(0U, 1U, base_seq + 1U, 40U, payload, sizeof(payload));
+        size_t plen = uart_sim_build_stream_raw(0U, 1U, base_seq + 1U, 40U, payload, sizeof(payload));
         size_t mlen = spinel_mux_host_to_rcp(port_iid, payload, plen, muxed, sizeof(muxed));
         size_t wlen = spinel_hdlc_encode(muxed, mlen, wire, sizeof(wire));
         ASSERT_TRUE(wlen > 10U);
@@ -2536,15 +2536,15 @@ static void test_single_byte_drop_last_status_timeout_and_parse_error(void)
         ASSERT_EQ_U(got_frame, 0U);
         expected_mg24_fcs++;
         ASSERT_EQ_U(dec_mg24.fcs_error_count, expected_mg24_fcs);
-        clock_ns += SIM05_RADIO_TX_TIMEOUT_NS;
+        clock_ns += UART_SIM_RADIO_TX_TIMEOUT_NS;
         radio_tx_timeouts++;
 
         /* Case 2: Drop 1 byte in R->H PROP_LAST_STATUS -> exact +1 bridge UART FCS error + 5 s timeout */
         uint8_t last_status[4] = {
             (uint8_t)(SPINEL_HEADER_FLG_VALID | ((port_iid & 0x03U) << SPINEL_HEADER_IID_SHIFT) | 2U),
-            SIM05_CMD_PROP_VALUE_IS,
-            SIM05_PROP_LAST_STATUS,
-            SIM05_STATUS_OK
+            UART_SIM_CMD_PROP_VALUE_IS,
+            UART_SIM_PROP_LAST_STATUS,
+            UART_SIM_STATUS_OK
         };
         wlen = spinel_hdlc_encode(last_status, sizeof(last_status), wire, sizeof(wire));
         ASSERT_TRUE(wlen >= 8U);
@@ -2563,21 +2563,21 @@ static void test_single_byte_drop_last_status_timeout_and_parse_error(void)
         ASSERT_EQ_U(got_frame, 0U);
         expected_uart_fcs++;
         ASSERT_EQ_U(dec_uart_rx.fcs_error_count, expected_uart_fcs);
-        clock_ns += SIM05_RADIO_TX_TIMEOUT_NS;
+        clock_ns += UART_SIM_RADIO_TX_TIMEOUT_NS;
         radio_tx_timeouts++;
 
         /* Case 3: Drop inter-frame 0x7E between two R->H frames -> exact +1 UART FCS error + 5 s timeout */
         uint8_t rsp_a[4] = {
             (uint8_t)(SPINEL_HEADER_FLG_VALID | ((port_iid & 0x03U) << SPINEL_HEADER_IID_SHIFT) | 3U),
-            SIM05_CMD_PROP_VALUE_IS,
-            SIM05_PROP_LAST_STATUS,
-            SIM05_STATUS_OK
+            UART_SIM_CMD_PROP_VALUE_IS,
+            UART_SIM_PROP_LAST_STATUS,
+            UART_SIM_STATUS_OK
         };
         uint8_t rsp_b[4] = {
             (uint8_t)(SPINEL_HEADER_FLG_VALID | ((port_iid & 0x03U) << SPINEL_HEADER_IID_SHIFT) | 4U),
-            SIM05_CMD_PROP_VALUE_IS,
-            SIM05_PROP_LAST_STATUS,
-            SIM05_STATUS_OK
+            UART_SIM_CMD_PROP_VALUE_IS,
+            UART_SIM_PROP_LAST_STATUS,
+            UART_SIM_STATUS_OK
         };
         uint8_t wire_a[32];
         uint8_t wire_b[32];
@@ -2600,11 +2600,11 @@ static void test_single_byte_drop_last_status_timeout_and_parse_error(void)
         ASSERT_EQ_U(got_frame, 0U);
         expected_uart_fcs++;
         ASSERT_EQ_U(dec_uart_rx.fcs_error_count, expected_uart_fcs);
-        clock_ns += SIM05_RADIO_TX_TIMEOUT_NS;
+        clock_ns += UART_SIM_RADIO_TX_TIMEOUT_NS;
         radio_tx_timeouts++;
 
         /* Case 4: Truncated PROP_STREAM_RAW (1 byte short of declared PSDU length) -> Parse error */
-        plen = sim05_build_stream_raw(0U, 5U, base_seq + 5U, 36U, payload, sizeof(payload));
+        plen = uart_sim_build_stream_raw(0U, 5U, base_seq + 5U, 36U, payload, sizeof(payload));
         mlen = spinel_mux_host_to_rcp(port_iid, payload, plen - 1U, muxed, sizeof(muxed));
         wlen = spinel_hdlc_encode(muxed, mlen, wire, sizeof(wire));
 
@@ -2620,15 +2620,15 @@ static void test_single_byte_drop_last_status_timeout_and_parse_error(void)
         ASSERT_EQ_U(got_frame, 1U);
         uint8_t rx_iid = 0xFFU;
         uint8_t rx_tid = 0U;
-        ASSERT_EQ_U(sim05_parse_mg24_stream_raw(decoded, flen, &rx_iid, &rx_tid), 0U);
+        ASSERT_EQ_U(uart_sim_parse_mg24_stream_raw(decoded, flen, &rx_iid, &rx_tid), 0U);
         parse_errors++;
 
         /* MG24 replies PROP_LAST_STATUS(STATUS_PARSE_ERROR) -> bridge demuxes & strips IID to 0 */
         uint8_t parse_rsp[4] = {
             (uint8_t)(SPINEL_HEADER_FLG_VALID | ((port_iid & 0x03U) << SPINEL_HEADER_IID_SHIFT) | 5U),
-            SIM05_CMD_PROP_VALUE_IS,
-            SIM05_PROP_LAST_STATUS,
-            SIM05_STATUS_PARSE_ERROR
+            UART_SIM_CMD_PROP_VALUE_IS,
+            UART_SIM_PROP_LAST_STATUS,
+            UART_SIM_STATUS_PARSE_ERROR
         };
         wlen = spinel_hdlc_encode(parse_rsp, sizeof(parse_rsp), wire, sizeof(wire));
         got_frame = 0;
@@ -2645,10 +2645,10 @@ static void test_single_byte_drop_last_status_timeout_and_parse_error(void)
         ASSERT_EQ_U(hlen, 4U);
         ASSERT_EQ_U(out_port, port_iid);
         ASSERT_EQ_U(host_out[0] & SPINEL_HEADER_IID_MASK, 0U);
-        ASSERT_EQ_U(host_out[3], SIM05_STATUS_PARSE_ERROR);
+        ASSERT_EQ_U(host_out[3], UART_SIM_STATUS_PARSE_ERROR);
 
         /* Clean next-frame resync verification on this port */
-        plen = sim05_build_stream_raw(0U, 6U, base_seq + 6U, 32U, payload, sizeof(payload));
+        plen = uart_sim_build_stream_raw(0U, 6U, base_seq + 6U, 32U, payload, sizeof(payload));
         mlen = spinel_mux_host_to_rcp(port_iid, payload, plen, muxed, sizeof(muxed));
         wlen = spinel_hdlc_encode(muxed, mlen, wire, sizeof(wire));
         got_frame = 0;
@@ -2660,7 +2660,7 @@ static void test_single_byte_drop_last_status_timeout_and_parse_error(void)
             }
         }
         ASSERT_EQ_U(got_frame, 1U);
-        ASSERT_EQ_U(sim05_parse_mg24_stream_raw(decoded, flen, &rx_iid, &rx_tid), 1U);
+        ASSERT_EQ_U(uart_sim_parse_mg24_stream_raw(decoded, flen, &rx_iid, &rx_tid), 1U);
         ASSERT_EQ_U(rx_iid, port_iid);
         ASSERT_EQ_U(rx_tid, 6U);
     }
@@ -2669,7 +2669,7 @@ static void test_single_byte_drop_last_status_timeout_and_parse_error(void)
     ASSERT_EQ_U(dec_uart_rx.fcs_error_count, 4U);
     ASSERT_EQ_U(radio_tx_timeouts, 6U);
     ASSERT_EQ_U(parse_errors, 2U);
-    ASSERT_TRUE(clock_ns == (uint64_t)radio_tx_timeouts * SIM05_RADIO_TX_TIMEOUT_NS);
+    ASSERT_TRUE(clock_ns == (uint64_t)radio_tx_timeouts * UART_SIM_RADIO_TX_TIMEOUT_NS);
 }
 
 int main(void)

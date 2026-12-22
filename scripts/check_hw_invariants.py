@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""EXP-05 & OSS/ZBT-2 Hardware Regression Gate for open-multipan.
+"""ZBT-2 Hardware Invariants Gate for open-multipan.
 
 Single source of truth invoked by both scripts/run_all_tests.sh and
 .github/workflows/ci.yml. Enforces:
@@ -335,7 +335,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_rail_static_bans()
     check_tx_watchdog_vs_deadline()
     print(
-        "PASS: EXP-05 & OSS/ZBT-2 Hardware Regression Gate "
+        "PASS: ZBT-2 Hardware Invariants Gate "
         "(LF hygiene, SLCP/VCOM/UART physics, udev, RAIL static bans, TX watchdog < deadline)"
     )
     return 0

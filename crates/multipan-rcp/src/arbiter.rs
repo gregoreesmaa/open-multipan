@@ -18,20 +18,33 @@ pub const CHANNEL_LOAD_WINDOW_US: u64 = 250_000;
 /// In-window CCA failure burst threshold that immediately activates [`WIDENED_CSMA_PARAMS`]
 /// and elevated pacing without waiting up to [`CHANNEL_LOAD_WINDOW_US`] (250 ms) for EWMA
 /// window rollover (e.g., during simultaneous Thread + Zigbee cold-boot bursts).
-pub const IN_WINDOW_CCA_BURST_THRESHOLD: u16 = 2;
+pub const IN_WINDOW_CCA_BURST_THRESHOLD: u16 = 4;
+
+/// Light-load IEEE 802.15.4 CSMA-CA parameters for Zigbee (`IID 1`) on initial
+/// unscheduled TX (`csma_retries == 0`) when channel load is clean (`busy_pct < 18%`,
+/// `cca_fail_pct < 5%`, `window_cca_fails < 4`): `min_be = 1` saves ~0.96 ms avg backoff.
+pub const LIGHT_LOAD_ZIGBEE_CSMA_PARAMS: CsmaParams = CsmaParams {
+    max_backoffs: 4,
+    min_be: 1,
+    max_be: 5,
+    cca_enabled: true,
+};
+
+/// Light-load Zigbee CSL guard band (us) when `min_be = 1` (`1 * 320 + 260 = 580`, rounded to `600`).
+pub const LIGHT_LOAD_ZIGBEE_CSL_GUARD_US: u64 = 600;
 
 /// Widened IEEE 802.15.4 CSMA-CA parameters recommended under elevated channel load
 /// (`busy_pct >= 18%` or `cca_fail_pct >= 5%`).
 pub const WIDENED_CSMA_PARAMS: CsmaParams = CsmaParams {
-    max_backoffs: 5,
-    min_be: 4,
-    max_be: 6,
+    max_backoffs: 4,
+    min_be: 3,
+    max_be: 5,
     cca_enabled: true,
 };
 
 /// Default anti-starvation cap: maximum consecutive Thread transmissions while
 /// Zigbee has pending traffic before yielding a slot to Zigbee.
-pub const DEFAULT_MAX_CONSECUTIVE_THREAD_TX: u8 = 2;
+pub const DEFAULT_MAX_CONSECUTIVE_THREAD_TX: u8 = 1;
 
 /// Bounded consecutive distinct CSL deferral escape cap: if a ready frame is locally
 /// deferred across this many distinct consecutive CSL windows without any deferred-eligible
@@ -824,19 +837,42 @@ impl ChannelLoadEstimator {
         }
     }
 
+    /// Returns `true` when channel load or CCA failure rate exceeds clean-channel thresholds
+    /// (`busy_pct >= 18`, `cca_fail_pct >= 5`, or in-window CCA failures `>= 4`).
+    #[inline]
+    pub const fn is_congested(&self) -> bool {
+        self.busy_pct() >= 18
+            || self.cca_fail_pct() >= 5
+            || self.window_cca_fails >= IN_WINDOW_CCA_BURST_THRESHOLD
+    }
+
     /// Returns the recommended IEEE 802.15.4 CSMA-CA parameters:
     /// - [`CsmaParams::DEFAULT_802154`] under light load
-    /// - [`WIDENED_CSMA_PARAMS`] (`min_be=4, max_be=6, max_backoffs=5`) when
-    ///   `busy_pct >= 18`, `cca_fail_pct >= 5`, or in-window CCA failures `>= 2`
+    /// - [`WIDENED_CSMA_PARAMS`] (`min_be=3, max_be=5, max_backoffs=4`) when
+    ///   `busy_pct >= 18`, `cca_fail_pct >= 5`, or in-window CCA failures `>= 4`
     ///   (fast-react burst protection during cold-boot / sudden contention before
     ///   the 250 ms EWMA window rolls over)
     #[inline]
     pub const fn recommended_csma(&self) -> CsmaParams {
-        if self.busy_pct() >= 18
-            || self.cca_fail_pct() >= 5
-            || self.window_cca_fails >= IN_WINDOW_CCA_BURST_THRESHOLD
-        {
+        if self.is_congested() {
             WIDENED_CSMA_PARAMS
+        } else {
+            CsmaParams::DEFAULT_802154
+        }
+    }
+
+    /// Returns per-IID recommended IEEE 802.15.4 CSMA-CA parameters for an unscheduled TX.
+    ///
+    /// On clean channels (`!is_congested()`) and initial attempts (`csma_retries == 0`),
+    /// Zigbee (`Iid::Zigbee`) uses [`LIGHT_LOAD_ZIGBEE_CSMA_PARAMS`] (`min_be = 1`) while
+    /// Thread (`Iid::Thread`) stays at [`CsmaParams::DEFAULT_802154`] (`min_be = 3`).
+    /// Any retry (`csma_retries > 0`) or congested channel widens back to [`WIDENED_CSMA_PARAMS`].
+    #[inline]
+    pub const fn recommended_csma_for(&self, iid: Iid, csma_retries: u8) -> CsmaParams {
+        if csma_retries > 0 || self.is_congested() {
+            WIDENED_CSMA_PARAMS
+        } else if matches!(iid, Iid::Zigbee) {
+            LIGHT_LOAD_ZIGBEE_CSMA_PARAMS
         } else {
             CsmaParams::DEFAULT_802154
         }
@@ -1036,13 +1072,22 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     /// Returns the effective CSMA backoff guard band (us) for a specific [`TxRequest`].
     ///
     /// Returns `0` when CSMA-CA is disabled for `req` or `self.csma_guard_us == 0`.
-    /// For unscheduled CCA retries (`!req.has_tx_time && req.csma_retries > 0`), widens
-    /// `min_be` to at least `WIDENED_CSMA_PARAMS.min_be` so the guard matches the widened
-    /// CSMA-CA backoff used on CCA retries.
+    /// For light-load unscheduled Zigbee initial attempts (`req.iid == Iid::Zigbee &&
+    /// !req.has_tx_time && req.csma_retries == 0 && !is_congested()`), scales the guard
+    /// down to [`LIGHT_LOAD_ZIGBEE_CSL_GUARD_US`] (`600` us, matching `min_be = 1`).
+    /// For Thread, congested channels, or CCA retries (`csma_retries > 0`), uses
+    /// `min_be >= 3` (`2_500` us).
     #[inline]
     pub fn effective_csma_guard_for_req_us(&self, req: &TxRequest) -> u64 {
         if !req.csma_ca_enabled || self.csma_guard_us == 0 {
             return 0;
+        }
+        if matches!(req.iid, Iid::Zigbee)
+            && !req.has_tx_time
+            && req.csma_retries == 0
+            && !self.load_estimator.is_congested()
+        {
+            return self.csma_guard_us.min(LIGHT_LOAD_ZIGBEE_CSL_GUARD_US);
         }
         let min_be = if !req.has_tx_time && req.csma_retries > 0 {
             self.load_estimator
@@ -1110,6 +1155,12 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
     #[inline]
     pub const fn recommended_csma(&self) -> CsmaParams {
         self.load_estimator.recommended_csma()
+    }
+
+    /// Returns per-IID adaptive IEEE 802.15.4 CSMA-CA parameters from [`ChannelLoadEstimator`].
+    #[inline]
+    pub const fn recommended_csma_for(&self, iid: Iid, csma_retries: u8) -> CsmaParams {
+        self.load_estimator.recommended_csma_for(iid, csma_retries)
     }
 
     /// Deterministic `xorshift32` PRNG for IEEE 802.15.4 CSMA-CA backoff slot selection.
@@ -1864,7 +1915,7 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
 
         let lead = self.schedule_lead_us;
 
-        // Fast path: no active CSL windows (one-shot or periodic) and no High-priority frames —
+        // Fast path: no active CSL windows (one-shot or periodic) and no High-priority frames -
         // skip all CSL overlap, airtime, and scheduled-deadline checks.
         if self.csl_window_count == 0
             && self.periodic_csl.is_none()
@@ -1883,23 +1934,26 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
                 .is_some_and(|r| r.is_ready_at_with_lead(now_us, lead));
 
             if zb_ready && self.consecutive_thread_tx >= self.max_consecutive_thread_tx {
-                let req = self.zigbee_normal.pop_front().unwrap();
-                self.consecutive_thread_tx = 0;
-                return ArbiterDecision::Transmit(req);
+                if let Some(req) = self.zigbee_normal.pop_front() {
+                    self.consecutive_thread_tx = 0;
+                    return ArbiterDecision::Transmit(req);
+                }
             }
             if th_norm_ready {
-                let req = self.thread_normal.pop_front().unwrap();
-                if self.zigbee_normal.len() > 0 {
-                    self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
-                } else {
-                    self.consecutive_thread_tx = 0;
+                if let Some(req) = self.thread_normal.pop_front() {
+                    if self.zigbee_normal.len() > 0 {
+                        self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
+                    } else {
+                        self.consecutive_thread_tx = 0;
+                    }
+                    return ArbiterDecision::Transmit(req);
                 }
-                return ArbiterDecision::Transmit(req);
             }
             if zb_ready {
-                let req = self.zigbee_normal.pop_front().unwrap();
-                self.consecutive_thread_tx = 0;
-                return ArbiterDecision::Transmit(req);
+                if let Some(req) = self.zigbee_normal.pop_front() {
+                    self.consecutive_thread_tx = 0;
+                    return ArbiterDecision::Transmit(req);
+                }
             }
 
             let th_wait = self
@@ -1986,73 +2040,77 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         let mut zb_norm_csl_overlap_cached: Option<Option<u64>> = None;
         if yield_to_zigbee {
             if zb_high_ready {
-                let zb_head = self.zigbee_high.peek().unwrap();
-                let zb_guard = if starvation_escape {
-                    if zb_head.csma_ca_enabled {
-                        self.csma_guard_us
+                if let Some(zb_head) = self.zigbee_high.peek() {
+                    let zb_guard = if starvation_escape {
+                        if zb_head.csma_ca_enabled {
+                            self.csma_guard_us
+                        } else {
+                            0
+                        }
                     } else {
-                        0
+                        self.effective_csma_guard_for_req_us(zb_head)
+                    };
+                    let csl_end = if csl_deferral_escape {
+                        None
+                    } else {
+                        self.csl_overlap_end_with_guard(
+                            now_us,
+                            zb_head.len as usize,
+                            zb_head.ack_requested(),
+                            zb_head.is_2015_frame(),
+                            zb_guard,
+                        )
+                    };
+                    if !starvation_escape && !csl_deferral_escape {
+                        zb_high_csl_overlap_cached = Some(csl_end);
                     }
-                } else {
-                    self.effective_csma_guard_for_req_us(zb_head)
-                };
-                let csl_end = if csl_deferral_escape {
-                    None
-                } else {
-                    self.csl_overlap_end_with_guard(
-                        now_us,
-                        zb_head.len as usize,
-                        zb_head.ack_requested(),
-                        zb_head.is_2015_frame(),
-                        zb_guard,
-                    )
-                };
-                if !starvation_escape && !csl_deferral_escape {
-                    zb_high_csl_overlap_cached = Some(csl_end);
-                }
-                if csl_end.is_none()
-                    && Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard)
-                {
-                    let req = self.zigbee_high.pop_front().unwrap();
-                    self.consecutive_thread_tx = 0;
-                    self.consecutive_csl_deferrals = 0;
-                    self.last_csl_defer_until_us = 0;
-                    return ArbiterDecision::Transmit(req);
+                    if csl_end.is_none()
+                        && Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard)
+                    {
+                        if let Some(req) = self.zigbee_high.pop_front() {
+                            self.consecutive_thread_tx = 0;
+                            self.consecutive_csl_deferrals = 0;
+                            self.last_csl_defer_until_us = 0;
+                            return ArbiterDecision::Transmit(req);
+                        }
+                    }
                 }
             }
             if zb_norm_ready {
-                let zb_head = self.zigbee_normal.peek().unwrap();
-                let zb_guard = if starvation_escape {
-                    if zb_head.csma_ca_enabled {
-                        self.csma_guard_us
+                if let Some(zb_head) = self.zigbee_normal.peek() {
+                    let zb_guard = if starvation_escape {
+                        if zb_head.csma_ca_enabled {
+                            self.csma_guard_us
+                        } else {
+                            0
+                        }
                     } else {
-                        0
+                        self.effective_csma_guard_for_req_us(zb_head)
+                    };
+                    let csl_end = if csl_deferral_escape {
+                        None
+                    } else {
+                        self.csl_overlap_end_with_guard(
+                            now_us,
+                            zb_head.len as usize,
+                            zb_head.ack_requested(),
+                            zb_head.is_2015_frame(),
+                            zb_guard,
+                        )
+                    };
+                    if !starvation_escape && !csl_deferral_escape {
+                        zb_norm_csl_overlap_cached = Some(csl_end);
                     }
-                } else {
-                    self.effective_csma_guard_for_req_us(zb_head)
-                };
-                let csl_end = if csl_deferral_escape {
-                    None
-                } else {
-                    self.csl_overlap_end_with_guard(
-                        now_us,
-                        zb_head.len as usize,
-                        zb_head.ack_requested(),
-                        zb_head.is_2015_frame(),
-                        zb_guard,
-                    )
-                };
-                if !starvation_escape && !csl_deferral_escape {
-                    zb_norm_csl_overlap_cached = Some(csl_end);
-                }
-                if csl_end.is_none()
-                    && Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard)
-                {
-                    let req = self.zigbee_normal.pop_front().unwrap();
-                    self.consecutive_thread_tx = 0;
-                    self.consecutive_csl_deferrals = 0;
-                    self.last_csl_defer_until_us = 0;
-                    return ArbiterDecision::Transmit(req);
+                    if csl_end.is_none()
+                        && Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard)
+                    {
+                        if let Some(req) = self.zigbee_normal.pop_front() {
+                            self.consecutive_thread_tx = 0;
+                            self.consecutive_csl_deferrals = 0;
+                            self.last_csl_defer_until_us = 0;
+                            return ArbiterDecision::Transmit(req);
+                        }
+                    }
                 }
             }
         }
@@ -2060,16 +2118,17 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         // 4. Thread high-priority / CSL frames ready now (scan past any backed-off head retry
         //    so a scheduled CSL frame behind it is never HOL-blocked).
         if th_high_ready {
-            let req = self
+            if let Some(req) = self
                 .thread_high
                 .pop_first_matching(|r| r.is_ready_at_with_lead(now_us, lead))
-                .unwrap();
-            if zb_any_pending {
-                self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
-            } else {
-                self.consecutive_thread_tx = 0;
+            {
+                if zb_any_pending {
+                    self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
+                } else {
+                    self.consecutive_thread_tx = 0;
+                }
+                return ArbiterDecision::Transmit(req);
             }
-            return ArbiterDecision::Transmit(req);
         }
 
         // 5. Zigbee high-priority frames ready now (drained before `thread_normal` and
@@ -2077,30 +2136,32 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         //    deadlines).
         let mut zb_deferred_retry_after: Option<u64> = None;
         if zb_high_ready {
-            let zb_head = self.zigbee_high.peek().unwrap();
-            let zb_guard = self.effective_csma_guard_for_req_us(zb_head);
-            let csl_end = if csl_deferral_escape {
-                None
-            } else {
-                match zb_high_csl_overlap_cached {
-                    Some(cached) => cached,
-                    None => self.csl_overlap_end_with_guard(
-                        now_us,
-                        zb_head.len as usize,
-                        zb_head.ack_requested(),
-                        zb_head.is_2015_frame(),
-                        zb_guard,
-                    ),
+            if let Some(zb_head) = self.zigbee_high.peek() {
+                let zb_guard = self.effective_csma_guard_for_req_us(zb_head);
+                let csl_end = if csl_deferral_escape {
+                    None
+                } else {
+                    match zb_high_csl_overlap_cached {
+                        Some(cached) => cached,
+                        None => self.csl_overlap_end_with_guard(
+                            now_us,
+                            zb_head.len as usize,
+                            zb_head.ack_requested(),
+                            zb_head.is_2015_frame(),
+                            zb_guard,
+                        ),
+                    }
+                };
+                if let Some(end_us) = csl_end {
+                    zb_deferred_retry_after = Some(end_us);
+                } else if Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard) {
+                    if let Some(req) = self.zigbee_high.pop_front() {
+                        self.consecutive_thread_tx = 0;
+                        self.consecutive_csl_deferrals = 0;
+                        self.last_csl_defer_until_us = 0;
+                        return ArbiterDecision::Transmit(req);
+                    }
                 }
-            };
-            if let Some(end_us) = csl_end {
-                zb_deferred_retry_after = Some(end_us);
-            } else if Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard) {
-                let req = self.zigbee_high.pop_front().unwrap();
-                self.consecutive_thread_tx = 0;
-                self.consecutive_csl_deferrals = 0;
-                self.last_csl_defer_until_us = 0;
-                return ArbiterDecision::Transmit(req);
             }
         }
 
@@ -2108,64 +2169,69 @@ impl<const QCAP: usize> TxArbiter<QCAP> {
         //    and must fit before any scheduled Thread High deadline).
         let mut th_norm_deferred_retry_after: Option<u64> = None;
         if th_norm_ready {
-            let th_norm_head = self.thread_normal.peek().unwrap();
-            let th_guard = self.effective_csma_guard_for_req_us(th_norm_head);
-            let csl_end = if csl_deferral_escape {
-                None
-            } else {
-                self.csl_overlap_end_with_guard(
-                    now_us,
-                    th_norm_head.len as usize,
-                    th_norm_head.ack_requested(),
-                    th_norm_head.is_2015_frame(),
-                    th_guard,
-                )
-            };
-            if let Some(end_us) = csl_end {
-                th_norm_deferred_retry_after = Some(end_us);
-            } else if Self::fits_before_sched(now_us, th_norm_head, th_high_sched, th_guard) {
-                let req = self.thread_normal.pop_front().unwrap();
-                if zb_any_pending {
-                    self.consecutive_thread_tx = self.consecutive_thread_tx.saturating_add(1);
+            if let Some(th_norm_head) = self.thread_normal.peek() {
+                let th_guard = self.effective_csma_guard_for_req_us(th_norm_head);
+                let csl_end = if csl_deferral_escape {
+                    None
                 } else {
-                    self.consecutive_thread_tx = 0;
+                    self.csl_overlap_end_with_guard(
+                        now_us,
+                        th_norm_head.len as usize,
+                        th_norm_head.ack_requested(),
+                        th_norm_head.is_2015_frame(),
+                        th_guard,
+                    )
+                };
+                if let Some(end_us) = csl_end {
+                    th_norm_deferred_retry_after = Some(end_us);
+                } else if Self::fits_before_sched(now_us, th_norm_head, th_high_sched, th_guard) {
+                    if let Some(req) = self.thread_normal.pop_front() {
+                        if zb_any_pending {
+                            self.consecutive_thread_tx =
+                                self.consecutive_thread_tx.saturating_add(1);
+                        } else {
+                            self.consecutive_thread_tx = 0;
+                        }
+                        self.consecutive_csl_deferrals = 0;
+                        self.last_csl_defer_until_us = 0;
+                        return ArbiterDecision::Transmit(req);
+                    }
                 }
-                self.consecutive_csl_deferrals = 0;
-                self.last_csl_defer_until_us = 0;
-                return ArbiterDecision::Transmit(req);
             }
         }
 
         // 7. Zigbee normal/bulk frames ready now (protected against CSL windows and
         //    scheduled Thread High deadlines).
         if zb_norm_ready {
-            let zb_head = self.zigbee_normal.peek().unwrap();
-            let zb_guard = self.effective_csma_guard_for_req_us(zb_head);
-            let csl_end = if csl_deferral_escape {
-                None
-            } else {
-                match zb_norm_csl_overlap_cached {
-                    Some(cached) => cached,
-                    None => self.csl_overlap_end_with_guard(
-                        now_us,
-                        zb_head.len as usize,
-                        zb_head.ack_requested(),
-                        zb_head.is_2015_frame(),
-                        zb_guard,
-                    ),
+            if let Some(zb_head) = self.zigbee_normal.peek() {
+                let zb_guard = self.effective_csma_guard_for_req_us(zb_head);
+                let csl_end = if csl_deferral_escape {
+                    None
+                } else {
+                    match zb_norm_csl_overlap_cached {
+                        Some(cached) => cached,
+                        None => self.csl_overlap_end_with_guard(
+                            now_us,
+                            zb_head.len as usize,
+                            zb_head.ack_requested(),
+                            zb_head.is_2015_frame(),
+                            zb_guard,
+                        ),
+                    }
+                };
+                if let Some(end_us) = csl_end {
+                    zb_deferred_retry_after = Some(match zb_deferred_retry_after {
+                        Some(prev) if prev < end_us => prev,
+                        _ => end_us,
+                    });
+                } else if Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard) {
+                    if let Some(req) = self.zigbee_normal.pop_front() {
+                        self.consecutive_thread_tx = 0;
+                        self.consecutive_csl_deferrals = 0;
+                        self.last_csl_defer_until_us = 0;
+                        return ArbiterDecision::Transmit(req);
+                    }
                 }
-            };
-            if let Some(end_us) = csl_end {
-                zb_deferred_retry_after = Some(match zb_deferred_retry_after {
-                    Some(prev) if prev < end_us => prev,
-                    _ => end_us,
-                });
-            } else if Self::fits_before_sched(now_us, zb_head, th_high_sched, zb_guard) {
-                let req = self.zigbee_normal.pop_front().unwrap();
-                self.consecutive_thread_tx = 0;
-                self.consecutive_csl_deferrals = 0;
-                self.last_csl_defer_until_us = 0;
-                return ArbiterDecision::Transmit(req);
             }
         }
 
@@ -2486,9 +2552,9 @@ mod tests {
         }
 
         assert_eq!(thread_tx + zigbee_tx, 1_000);
-        // Default anti-starvation cap = 2 -> exact 2:1 ratio (667 Thread, 333 Zigbee).
-        assert_eq!(thread_tx, 667);
-        assert_eq!(zigbee_tx, 333);
+        // Default anti-starvation cap = 1 -> exact 1:1 ratio (500 Thread, 500 Zigbee).
+        assert_eq!(thread_tx, 500);
+        assert_eq!(zigbee_tx, 500);
         assert_eq!(max_run_thread, DEFAULT_MAX_CONSECUTIVE_THREAD_TX as usize);
     }
 
@@ -2956,7 +3022,7 @@ mod tests {
 
     #[test]
     fn consecutive_thread_tx_counts_while_zigbee_is_in_backoff() {
-        assert_eq!(DEFAULT_MAX_CONSECUTIVE_THREAD_TX, 2);
+        assert_eq!(DEFAULT_MAX_CONSECUTIVE_THREAD_TX, 1);
         let mut arb: TxArbiter<8> = TxArbiter::new();
         let frame = [0x41u8; 20];
 
@@ -2975,17 +3041,13 @@ mod tests {
                 .unwrap();
         }
 
-        // Transmit 2 Thread frames while Zigbee is still in backoff (`!zb_ready`, but `zigbee_normal.len() > 0`).
+        // Transmit 1 Thread frame while Zigbee is still in backoff (`!zb_ready`, but `zigbee_normal.len() > 0`).
         match arb.poll_next(10_001) {
             ArbiterDecision::Transmit(r) => assert_eq!((r.iid, r.tid), (Iid::Thread, 1)),
             other => panic!("expected Thread #1, got {other:?}"),
         }
-        match arb.poll_next(10_002) {
-            ArbiterDecision::Transmit(r) => assert_eq!((r.iid, r.tid), (Iid::Thread, 2)),
-            other => panic!("expected Thread #2, got {other:?}"),
-        }
 
-        // Now Zigbee's backoff expires: because `consecutive_thread_tx` reached 2 while Zigbee
+        // Now Zigbee's backoff expires: because `consecutive_thread_tx` reached 1 while Zigbee
         // was queued in backoff, Zigbee MUST immediately win the next slot instead of granting
         // Thread extra consecutive slots.
         match arb.poll_next(zb_ready_at) {
@@ -3025,8 +3087,8 @@ mod tests {
         assert_eq!(tids, [10, 11, 1, 2]);
 
         // Fair anti-starvation against Thread High: with 4 immediate Thread High frames +
-        // 2 Zigbee High frames + 1 Zigbee Normal frame, default cap = 2 yields to Zigbee High
-        // after every 2 Thread High frames.
+        // 2 Zigbee High frames + 1 Zigbee Normal frame, default cap = 1 yields to Zigbee
+        // after every Thread High frame.
         for tid in 1..=4u8 {
             arb.enqueue_raw(Iid::Thread, TxPriority::High, &frame, None, tid)
                 .unwrap();
@@ -3049,12 +3111,12 @@ mod tests {
             seq,
             [
                 (Iid::Thread, 1),
-                (Iid::Thread, 2),
                 (Iid::Zigbee, 20),
-                (Iid::Thread, 3),
-                (Iid::Thread, 4),
+                (Iid::Thread, 2),
                 (Iid::Zigbee, 21),
+                (Iid::Thread, 3),
                 (Iid::Zigbee, 30),
+                (Iid::Thread, 4),
             ]
         );
     }
@@ -3115,9 +3177,9 @@ mod tests {
         assert_eq!(est.busy_pct(), 21);
         assert_eq!(est.recommended_pacing_us(), 10_000);
         assert_eq!(est.recommended_csma(), WIDENED_CSMA_PARAMS);
-        assert_eq!(est.recommended_csma().min_be, 4);
-        assert_eq!(est.recommended_csma().max_be, 6);
-        assert_eq!(est.recommended_csma().max_backoffs, 5);
+        assert_eq!(est.recommended_csma().min_be, 3);
+        assert_eq!(est.recommended_csma().max_be, 5);
+        assert_eq!(est.recommended_csma().max_backoffs, 4);
 
         // Phase 2: Idle recovery across 3 quiet windows -> EWMA decays below 12%, back to unpaced/default.
         est.advance(10_000 + 5 * CHANNEL_LOAD_WINDOW_US);
@@ -3177,17 +3239,17 @@ mod tests {
             ArbiterDecision::Transmit(r) if r.iid == Iid::Zigbee && r.tid == 1
         ));
 
-        // Trigger WIDENED_CSMA_PARAMS (min_be = 4) -> effective guard scales to 5_060 us.
+        // Trigger WIDENED_CSMA_PARAMS (min_be = 3) -> effective guard stays 2_500 us.
         let t_load = 100_000u64;
         arb.record_airtime_us(t_load, 125_000);
         arb.channel_load_mut()
             .advance(t_load + CHANNEL_LOAD_WINDOW_US);
         assert_eq!(arb.recommended_csma(), WIDENED_CSMA_PARAMS);
-        assert_eq!(arb.effective_csma_guard_us(), 5_060);
+        assert_eq!(arb.effective_csma_guard_us(), 2_500);
 
-        // Same 4_000 us gap before CSL window MUST now defer locally under the 5_060 us guard.
+        // A 2_000 us gap before CSL window MUST defer locally under the 2_500 us guard.
         let now_busy = t_load + CHANNEL_LOAD_WINDOW_US + 1_000;
-        let csl_start = now_busy + 4_000;
+        let csl_start = now_busy + 2_000;
         let csl_end = csl_start + 2_000;
         arb.reserve_csl_window(csl_start, csl_end).unwrap();
         arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &zb_frame, None, 2)
@@ -3200,7 +3262,7 @@ mod tests {
             }
         );
 
-        // After idle decay back to DEFAULT_802154 (min_be = 3), guard returns to 2_500 us.
+        // After idle decay back to DEFAULT_802154 (min_be = 3), guard remains 2_500 us.
         arb.channel_load_mut()
             .advance(t_load + 5 * CHANNEL_LOAD_WINDOW_US);
         assert_eq!(arb.recommended_csma(), CsmaParams::DEFAULT_802154);
@@ -3212,18 +3274,21 @@ mod tests {
         let mut arb: TxArbiter<4> = TxArbiter::new();
         arb.set_csma_guard_us(2_240);
 
-        // Cold boot: 1 isolated CCA failure inside window 0 does not prematurely widen unrelated frames.
-        arb.record_cca_result(10_000, false);
+        // Cold boot: 3 CCA failures (< IN_WINDOW_CCA_BURST_THRESHOLD = 4) inside window 0
+        // do not prematurely widen unrelated frames.
+        for i in 0..3u64 {
+            arb.record_cca_result(10_000 + i * 1_000, false);
+        }
         assert_eq!(arb.recommended_csma(), CsmaParams::DEFAULT_802154);
         assert_eq!(arb.recommended_pacing_us(), 0);
         assert_eq!(arb.effective_csma_guard_us(), 2_500);
 
-        // 2nd CCA failure within the same 250 ms window immediately widens CSMA, pacing, and CSL guard
+        // 4th CCA failure within the same 250 ms window immediately widens CSMA and pacing
         // without waiting for window rollover.
         arb.record_cca_result(15_000, false);
         assert_eq!(arb.recommended_csma(), WIDENED_CSMA_PARAMS);
         assert_eq!(arb.recommended_pacing_us(), 10_000);
-        assert_eq!(arb.effective_csma_guard_us(), 5_060);
+        assert_eq!(arb.effective_csma_guard_us(), 2_500);
 
         // Once the burst subsides and idle windows elapse, EWMA decays cleanly back to DEFAULT_802154.
         arb.channel_load_mut()
@@ -3265,23 +3330,23 @@ mod tests {
         arb.set_csma_guard_us(2_240);
         arb.set_max_consecutive_thread_tx(2);
 
-        // Trigger widened CCA (cca_fail_pct = 10% >= 5%) -> effective_csma_guard_us() == 5_060 us.
+        // Trigger widened CCA (cca_fail_pct = 10% >= 5%) -> effective_csma_guard_us() == 2_500 us.
         let t0 = 10_000u64;
         for i in 0..10u64 {
             arb.record_cca_result(t0 + i * 1_000, i >= 2);
         }
         arb.channel_load_mut().advance(t0 + CHANNEL_LOAD_WINDOW_US);
         assert_eq!(arb.channel_load().cca_fail_pct(), 10);
-        assert_eq!(arb.effective_csma_guard_us(), 5_060);
+        assert_eq!(arb.effective_csma_guard_us(), 2_500);
 
         // 100-byte IEEE 802.15.4-2006 Zigbee frame with ACK requested:
         // airtime = 192 + 100*32 + 192 + 352 + 96 = 4_032 us.
-        // With widened guard (5_060 us) it needs 9_092 us; with baseline guard (2_240 us) 6_272 us.
+        // With widened guard (2_500 us) it needs 6_532 us; with baseline guard (2_240 us) 6_272 us.
         let mut zb_frame = [0xAAu8; 100];
         zb_frame[0] = 0x61; // Data frame, ACK requested
         zb_frame[1] = 0x88; // IEEE 802.15.4-2006 (version 1)
         let now = t0 + CHANNEL_LOAD_WINDOW_US + 1_000;
-        let sched_ts = now + 7_500; // > 6_272 us (baseline), < 9_092 us (widened)
+        let sched_ts = now + 6_400; // > 6_272 us (baseline), < 6_532 us (widened)
 
         arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &zb_frame, None, 99)
             .unwrap();
@@ -3452,7 +3517,7 @@ mod tests {
     }
 
     #[test]
-    fn mp04_csl_guard_fallback_and_bounded_deferral_escape_prevent_livelock() {
+    fn csl_guard_fallback_and_bounded_deferral_escape_prevent_livelock() {
         // 1. Guard fallback: period = 6_400 us, window = 2_000 us -> gap = 4_400 us.
         //    20-byte AckReq=0 frame has airtime 832 us; with csma_guard_us = 4_000 us,
         //    airtime + guard = 4_832 us > gap (4_400 us), so csl_overlap_end_with_guard
@@ -3513,7 +3578,7 @@ mod tests {
     }
 
     #[test]
-    fn mp09_poll_next_for_iid_scans_past_home_channel_head_preserving_order() {
+    fn poll_next_for_iid_scans_past_home_channel_head_preserving_order() {
         let mut arb: TxArbiter<4> = TxArbiter::new();
         // Enqueue 2 home-channel (channel=0) Zigbee frames followed by an off-channel (channel=20)
         // frame, then another home-channel frame.
@@ -3698,9 +3763,10 @@ mod tests {
         assert_eq!(airtime, 832);
         arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &frame, None, 7)
             .unwrap();
+        // Initial Zigbee attempt on clean channel uses light-load guard (600 us, min_be = 1).
         assert_eq!(
             arb.effective_csma_guard_for_req_us(arb.peek_zigbee().unwrap()),
-            2_500
+            LIGHT_LOAD_ZIGBEE_CSL_GUARD_US
         );
 
         // Pop the frame and report 1 CCA failure -> csma_retries == 1, unscheduled retry.
@@ -3715,12 +3781,12 @@ mod tests {
         let retry_head = arb.peek_zigbee().unwrap();
         assert_eq!(retry_head.csma_retries, 1);
         assert!(!retry_head.has_tx_time);
-        // Per-request guard widens to WIDENED_CSMA_PARAMS.min_be (4 -> 5_060 us).
-        assert_eq!(arb.effective_csma_guard_for_req_us(retry_head), 5_060);
+        // Per-request guard uses WIDENED_CSMA_PARAMS.min_be (3 -> 2_500 us).
+        assert_eq!(arb.effective_csma_guard_for_req_us(retry_head), 2_500);
 
-        // Place a CSL window `airtime + 4_000` us ahead (> 2_500 baseline guard, < 5_060 retry guard).
+        // Place a CSL window `airtime + 2_000` us ahead (< 2_500 retry guard).
         let now = arb.backoff_until_us();
-        let csl_start = now + airtime + 4_000;
+        let csl_start = now + airtime + 2_000;
         let csl_end = csl_start + 2_000;
         arb.reserve_csl_window(csl_start, csl_end).unwrap();
 
@@ -3732,7 +3798,7 @@ mod tests {
                 assert_eq!(retry_after_us, csl_end);
             }
             other => panic!(
-                "csma_retries=1 Zigbee retry must defer against CSL window airtime+4_000 ahead, got {other:?}"
+                "csma_retries=1 Zigbee retry must defer against CSL window airtime+2_000 ahead, got {other:?}"
             ),
         }
     }
@@ -3742,11 +3808,13 @@ mod tests {
         let mut arb: TxArbiter<4> = TxArbiter::new();
         arb.set_csma_guard_us(2_500);
 
-        // Trigger in-window CCA burst escalation (2 failures -> WIDENED_CSMA_PARAMS, guard = 5_060).
-        arb.record_cca_result(10_000, false);
-        arb.record_cca_result(11_000, false);
+        // Trigger in-window CCA burst escalation (4 failures -> WIDENED_CSMA_PARAMS, pacing = 10_000).
+        for i in 0..IN_WINDOW_CCA_BURST_THRESHOLD {
+            arb.record_cca_result(10_000 + (i as u64) * 1_000, false);
+        }
         assert_eq!(arb.recommended_csma(), WIDENED_CSMA_PARAMS);
-        assert_eq!(arb.effective_csma_guard_us(), 5_060);
+        assert_eq!(arb.recommended_pacing_us(), 10_000);
+        assert_eq!(arb.effective_csma_guard_us(), 2_500);
 
         // Enqueue a frame and jump forward >= 6 * CHANNEL_LOAD_WINDOW_US with NO manual advance().
         arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &[0x41; 20], None, 9)
@@ -3758,6 +3826,95 @@ mod tests {
         }
 
         assert_eq!(arb.recommended_csma(), CsmaParams::DEFAULT_802154);
+        assert_eq!(arb.recommended_pacing_us(), 0);
         assert_eq!(arb.effective_csma_guard_us(), 2_500);
+    }
+
+    #[test]
+    fn default_arbiter_enforces_strict_one_to_one_alternation_and_preserves_csl_preemption() {
+        let mut arb: TxArbiter<16> = TxArbiter::new();
+        let frame = [0x41u8; 20];
+
+        for tid in 1..=6u8 {
+            arb.enqueue_raw(Iid::Thread, TxPriority::Normal, &frame, None, tid)
+                .unwrap();
+            arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &frame, None, 100 + tid)
+                .unwrap();
+        }
+
+        let mut iids = [Iid::Thread; 12];
+        for (idx, slot) in iids.iter_mut().enumerate() {
+            match arb.poll_next(10_000 + (idx as u64) * 5_000) {
+                ArbiterDecision::Transmit(r) => *slot = r.iid,
+                other => panic!("step {idx}: expected Transmit, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            iids,
+            [
+                Iid::Thread,
+                Iid::Zigbee,
+                Iid::Thread,
+                Iid::Zigbee,
+                Iid::Thread,
+                Iid::Zigbee,
+                Iid::Thread,
+                Iid::Zigbee,
+                Iid::Thread,
+                Iid::Zigbee,
+                Iid::Thread,
+                Iid::Zigbee,
+            ]
+        );
+
+        // Verify thread_high scheduled CSL frame still preempts zigbee_normal immediately.
+        arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &frame, None, 200)
+            .unwrap();
+        arb.enqueue_raw(Iid::Thread, TxPriority::High, &frame, Some(100_000), 201)
+            .unwrap();
+        match arb.poll_next(100_000) {
+            ArbiterDecision::Transmit(r) => {
+                assert_eq!(r.iid, Iid::Thread);
+                assert_eq!(r.priority, TxPriority::High);
+                assert_eq!(r.tid, 201);
+            }
+            other => panic!("expected Thread High CSL preemption, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn light_load_zigbee_uses_min_be_1_and_600us_guard_while_thread_and_busy_retry_use_min_be_3() {
+        let mut arb: TxArbiter<16> = TxArbiter::new();
+        arb.set_csma_guard_us(2_500);
+        let frame = [0x41u8; 20];
+
+        // 1. Clean channel, initial attempt: Zigbee gets min_be = 1 & 600 us guard; Thread stays min_be = 3 & 2_500 us.
+        assert_eq!(arb.recommended_csma_for(Iid::Zigbee, 0), LIGHT_LOAD_ZIGBEE_CSMA_PARAMS);
+        assert_eq!(arb.recommended_csma_for(Iid::Zigbee, 0).min_be, 1);
+        assert_eq!(arb.recommended_csma_for(Iid::Thread, 0), CsmaParams::DEFAULT_802154);
+        assert_eq!(arb.recommended_csma_for(Iid::Thread, 0).min_be, 3);
+
+        let zb_init = TxRequest::new(Iid::Zigbee, TxPriority::Normal, &frame, None, 1).unwrap();
+        let th_init = TxRequest::new(Iid::Thread, TxPriority::Normal, &frame, None, 2).unwrap();
+        assert_eq!(arb.effective_csma_guard_for_req_us(&zb_init), LIGHT_LOAD_ZIGBEE_CSL_GUARD_US);
+        assert_eq!(arb.effective_csma_guard_for_req_us(&zb_init), 600);
+        assert_eq!(arb.effective_csma_guard_for_req_us(&th_init), 2_500);
+
+        // 2. Zigbee retry (csma_retries > 0) widens back to min_be = 3 & 2_500 us guard even on clean channel.
+        assert_eq!(arb.recommended_csma_for(Iid::Zigbee, 1), WIDENED_CSMA_PARAMS);
+        assert_eq!(arb.recommended_csma_for(Iid::Zigbee, 1).min_be, 3);
+        let mut zb_retry = zb_init;
+        zb_retry.csma_retries = 1;
+        assert_eq!(arb.effective_csma_guard_for_req_us(&zb_retry), 2_500);
+
+        // 3. Congested channel (4 in-window CCA failures) widens Zigbee initial attempt back to min_be = 3 & 2_500 us.
+        for i in 0..IN_WINDOW_CCA_BURST_THRESHOLD {
+            arb.record_cca_result(10_000 + (i as u64) * 500, false);
+        }
+        assert_eq!(arb.recommended_csma_for(Iid::Zigbee, 0), WIDENED_CSMA_PARAMS);
+        assert_eq!(arb.recommended_csma_for(Iid::Zigbee, 0).min_be, 3);
+        assert_eq!(arb.effective_csma_guard_for_req_us(&zb_init), 2_500);
+        assert_eq!(arb.recommended_csma_for(Iid::Thread, 0), WIDENED_CSMA_PARAMS);
+        assert_eq!(arb.effective_csma_guard_for_req_us(&th_init), 2_500);
     }
 }

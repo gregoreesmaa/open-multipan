@@ -310,7 +310,7 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
      *    a completed host TX is latched before an RX ISR can schedule an ACK TX,
      *    and ISR-scheduled ACK TX completions clear `g_ack_tx_in_flight` without
      *    clobbering host `g_tx_poll_state`). Wrapped in CORE_ENTER_ATOMIC() so
-     *    multi-priority RAIL IRQs cannot race on shared TX/RX flags (MP-03). */
+     *    multi-priority RAIL IRQs cannot race on shared TX/RX flags. */
     if ((events & (RAIL_EVENT_TX_PACKET_SENT
                    | RAIL_EVENT_TX_CHANNEL_BUSY
                    | RAIL_EVENT_TX_ABORTED
@@ -404,7 +404,7 @@ static RAIL_HAL_RAMFUNC void rail_event_handler(RAIL_Handle_t handle, RAIL_Event
 
     /* 3. BCMATCH pre-EOF trigger: disarm level-triggered threshold immediately
      *    to prevent ISR storm, then read live incoming PHR + MHR prefix while
-     *    payload is still on air into a stack-local buffer (MP-03: never share
+     *    payload is still on air into a stack-local buffer (never share
      *    static `g_rx_scratch` with `RX_PACKET_RECEIVED` across nested RAIL IRQs).
      *    Found on real ZBT-2 hardware (2026-12-05): RAIL_PeekRxPacket(NEWEST)
      *    only inspects COMPLETED packets, yielding 0% BCMATCH hit rate during
@@ -561,7 +561,7 @@ after_bcmatch:
                 RAIL_Status_t det_st = RAIL_GetRxPacketDetailsAlt(handle, pkt_handle, &details);
                 if (det_st != RAIL_STATUS_NO_ERROR
                     || details.channel != (uint16_t)g_active_channel) {
-                    /* MP-07: Missing packet details (never pass 0 dBm / 0 LQI or bypass
+                    /* Missing packet details (never pass 0 dBm / 0 LQI or bypass
                      * the stale-channel filter) or stale pre-switch RX packet completed
                      * on a previous channel: abort and drop it. */
                     if (g_callbacks.on_rx_abort != NULL) {
@@ -608,7 +608,7 @@ after_bcmatch:
         if (!processed_any && g_callbacks.on_rx_abort != NULL) {
             g_callbacks.on_rx_abort(g_callbacks.ctx);
         }
-        /* MP-06: After draining completed packets, check whether a subsequent
+        /* After draining completed packets, check whether a subsequent
          * packet is actively being received right now (e.g., back-to-back
          * coalesced `RX_PACKET_RECEIVED | RX_SYNC1_DETECT`). On same-packet
          * coalescing, `RAIL_GetRxIncomingPacketInfo` returns an error so
@@ -1368,7 +1368,7 @@ static RAIL_HAL_RAMFUNC rail_hal_status_t start_scheduled_tx(
             &sched,
             NULL);
         if (rst == RAIL_STATUS_SCHED_ERROR && is_ack_tx) {
-            /* MP-13: Re-sample hardware clock before late-ACK fallback so elapsed
+            /* Re-sample hardware clock before late-ACK fallback so elapsed
              * FIFO/sched latency cannot transmit an ACK past the fallback window. */
             now = rail_hal_now_us_locked();
             if (tx_time_us >= now

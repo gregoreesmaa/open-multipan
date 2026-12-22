@@ -22,5 +22,6 @@ firmware/zbt2-stock-multipan/esp32s3/managed_components/
 firmware/zbt2-stock-multipan/esp32s3/sdkconfig
 firmware/zbt2-stock-multipan/esp32s3/sdkconfig.old
 firmware/zbt2-stock-multipan/efr32mg24/dist/
+firmware/zbt2-stock-multipan/efr32mg24/.silabs-firmware-builder/
 __pycache__/
 *.pyc

@@ -293,7 +293,7 @@ python3 scripts/zbt2_canary_check.py --min-duration-s 7200 target/canary_metrics
 | Enh-Ack Turnaround (802.15.4 Sniffer) | Every Imm-Ack & Enh-Ack starts at `rx_end + 192 us` (`+/- 16 us`) | 100% within spec |
 | ZoH `SIGKILL` Isolation | `>= 10` hard `SIGKILL` restarts of Zigbee host; Thread stays `leader`, SEDs stay `child`, `0` ping loss | `0` Thread drops |
 | Keysequence Rotation | `>= 2` Thread `keysequence` rotations with all SEDs surviving | 100% survival |
-| Pi 5 RP1 xHCI 64 B MPS / ZLP Sweep (`AUDIT-10`) | Sweep `62..66 B` and `126..130 B` HDLC/Spinel frames (exact 64 B / 128 B multiples) under concurrent Thread + Zigbee load with `usbmon`: `0` URB gaps `> 5 ms`, explicit 0-byte Bulk IN ZLPs, `0` dropped frames over 10,000+ frames | Must pass |
+| Pi 5 RP1 xHCI 64 B MPS / ZLP Sweep | Sweep `62..66 B` and `126..130 B` HDLC/Spinel frames (exact 64 B / 128 B multiples) under concurrent Thread + Zigbee load with `usbmon`: `0` URB gaps `> 5 ms`, explicit 0-byte Bulk IN ZLPs, `0` dropped frames over 10,000+ frames | Must pass |
 | Host & Bridge Resource Stability | `zbt2_canary_check.py --min-duration-s 7200` returns `GO` (`0` dropouts, `VmRSS` slope `< 64 KB/hr`, FD delta `<= 2`, `p99 RTT < 150 ms`); `0` UART framing/CRC errors | Bounded |
 | Unexplained Device Dropouts | `0` permanent Thread or Zigbee dropouts requiring power-cycle | Must be `0` |
 
@@ -301,38 +301,38 @@ python3 scripts/zbt2_canary_check.py --min-duration-s 7200 target/canary_metrics
 
 ---
 
-## 6. Audited Production Safety Boundaries (`RUNBOOK_OR_BOUNDARY`)
+## 6. Production Operational & RF Boundaries
 
-The 30-item deep audit ([`DEEP_AUDIT_30_RESOLUTIONS.md`](DEEP_AUDIT_30_RESOLUTIONS.md)) identified **12 physical, RF, and ecosystem boundaries** that cannot be solved in software alone and must be enforced operationally before deploying Open-MultiPAN on a single ZBT-2:
+The architecture and design constraints reference ([`DESIGN_CONSTRAINTS.md`](DESIGN_CONSTRAINTS.md)) documents **12 physical, RF, and ecosystem boundaries** that cannot be solved in software alone and must be enforced operationally before deploying Open-MultiPAN on a single ZBT-2:
 
-1. **Apple HomePod Mini Ch 25 vs. HA/Zigbee Shared Home Channel (`AUDIT-01`):**
+1. **Apple HomePod Mini Ch 25 vs. HA/Zigbee Shared Home Channel:**
    - A single-synthesizer EFR32MG24 cannot run steady-state Thread on Apple's Ch 25 and Zigbee on Ch 15 simultaneously. Whichever PAN activates first sets the dynamic home channel `self.channel` (`11..=26`), `PHY_CHAN_PREFERRED` advertises `[self.channel]` while a sibling IID is active, and off-channel `PhyChan` writes return non-fatal `PropValueIs(PhyChan, &[self.channel])` (preventing OTBR 3.5.0 crashes) while off-channel `PROP_STREAM_RAW` probes (`ot-ctl scan`, Zigbee Touchlink) execute bounded opportunistic micro-hops (`12 ms` listen / `20 ms` ceiling / `150 ms` cooldown, CSL-preemptible) before snapping back to `self.channel`.
    - **Rule:** On single-radio MultiPAN, pin OTBR and Zigbee to the same steady-state home channel (e.g., Ch 15), keep BR-to-BR dataset sync and automatic Matter 1.4 Apple credential adoption disabled, and commission Thread devices strictly to the shared home channel. Whenever Thread must join an Apple HomePod Mini Ch 25 fabric while Zigbee stays on Ch 15, use **separate physical radios** (e.g., ZBT-2 for Thread Ch 25 + dedicated coordinator/bridge for Zigbee Ch 15).
-2. **SRP/mDNS Advertising Proxy Coherency & OTBR TREL (`AUDIT-02`):**
+2. **SRP/mDNS Advertising Proxy Coherency & OTBR TREL:**
    - **Rule:** Keep OTBR TREL **disabled** unless all Border Routers are wired Ethernet on a single unified Thread mesh (never across Wi-Fi or split Ch 15 / Ch 25 meshes). Pair on-chip `StormShaper` (maintained in [`gregoreesmaa/open-znp`](https://github.com/gregoreesmaa/open-znp)) with Z2M reporting/polling interval caps. Monitor `ot-ctl counters mac` (`TxErrCca`, `TxErrNoAck`) and `ot-ctl srp server lease` churn during canary runs; split to a dedicated Thread-only RCP if thresholds trip.
-3. **Wi-Fi (HomePod) vs. Ethernet (OTBR) IPv6 RA/RIO/PREF64 Coexistence (`AUDIT-03`):**
+3. **Wi-Fi (HomePod) vs. Ethernet (OTBR) IPv6 RA/RIO/PREF64 Coexistence:**
    - **Rule:** On the Raspberry Pi 5 / HAOS uplink, verify `sysctl net.ipv6.conf.<uplink>.accept_ra` == `2` and `accept_ra_rt_info_max_plen` == `64`. Verify AP MLD snooping/M2U does not drop ICMPv6 NS/NA multicast across Wi-Fi DTIM sleep, and confirm via `ip -6 route show` / `rdisc6` that OTBR and HomePod RIOs do not advertise conflicting `PREF64` NAT64 prefixes.
-4. **Philips Hue Green Power (ZGP) `< 20 ms` `RxOffset` Boundary (`AUDIT-05`):**
+4. **Philips Hue Green Power (ZGP) `< 20 ms` `RxOffset` Boundary:**
    - Energy-harvested ZGP kinetic switches require `< 20 ms` commissioning/response timing that single-radio TDM and host-round-trip latency cannot guarantee directly at the coordinator.
    - **Rule:** Commission and receive ZGP switches strictly via a nearby mains-powered **Zigbee 3.0 Green Power Proxy Basic (GPPB)** router (verified via ZCL cluster `0x0021` GP Commissioning Notification) or a dedicated Hue Bridge / single-PAN coordinator.
-5. **Same-Channel Half-Duplex Contention with Sonoff/IKEA Routers & Tuya Commissioning (`AUDIT-06`):**
+5. **Same-Channel Half-Duplex Contention with Sonoff/IKEA Routers & Tuya Commissioning:**
    - Local `TxArbiter` prevents coordinator-originated collisions, but cannot eliminate half-duplex deaf windows while the single PHY is transmitting Thread frames – causing Link Status misses on chatty Sonoff/IKEA routers or Tuya magic-spell commissioning timeouts under heavy Thread bursts.
    - **Rule:** For production networks with dense COTS Sonoff/IKEA routers or Tuya devices, split Thread and Zigbee onto separate physical radios and non-overlapping 802.15.4 channels (e.g., Thread Ch 15 + Zigbee Ch 20/25).
-6. **Pi 5 RP1 xHCI 64-Byte MPS & ZLP Framing Gate (`AUDIT-10`):**
+6. **Pi 5 RP1 xHCI 64-Byte MPS & ZLP Framing Gate:**
    - USB Full-Speed Bulk endpoints use a 64-byte Max Packet Size (MPS); exact 64 B / 128 B HDLC/Spinel transfers without a trailing Zero-Length Packet (ZLP) can stall `cdc_acm` URBs on Pi 5 RP1 xHCI.
    - **Rule:** Pass the Stage B `62..66 B` and `126..130 B` `usbmon` ZLP sweep gate on spare ZBT-2 hardware before production cutover.
-7. **2.4 GHz Wi-Fi Channel Plan & Coexistence (`AUDIT-16`):**
+7. **2.4 GHz Wi-Fi Channel Plan & Coexistence:**
    - **Rule:** Enforce **20 MHz-only** 2.4 GHz Wi-Fi channel width on all APs; never overlap Wi-Fi and 802.15.4 channels (keep Wi-Fi off Ch 1/6 when 802.15.4 is Ch 15; keep Wi-Fi off Ch 11 when 802.15.4 is Ch 25). Maintain `>= 1.5 m` physical separation from Wi-Fi APs and HomePods, forbid CS-only CCA workarounds, and triage per-PAN `tx_err_cca` vs `rx_err_fcs` before adjusting ED thresholds.
-8. **Pi 5 USB 3.0 Broadband 2.4 GHz EMI & Antenna Placement (`AUDIT-17`):**
+8. **Pi 5 USB 3.0 Broadband 2.4 GHz EMI & Antenna Placement:**
    - **Rule:** Always connect ZBT-2 via a **shielded 1.5–2 m USB 2.0-only extension cable** (with ferrite choke) plugged into a Pi 5 **USB 2.0 (black)** port, physically separated from USB 3.0 ports and USB 3.0 SSDs. Mount ZBT-2 vertically in free air clear of metallic cases/heatsinks and confirm `<= 3 dB` idle noise-floor rise under sustained USB 3.0 I/O.
-9. **RSSI/LQI Calibration & Noise-Floor Baselining (`AUDIT-18`):**
+9. **RSSI/LQI Calibration & Noise-Floor Baselining:**
    - **Rule:** Verify `RAIL_SetRssiOffset()` on ZBT-2 hardware, capture a Ch 11–26 idle noise-floor scan (`ot-ctl channel monitor` / RAIL ED scan) before locking `PhyChan`, gate canary health on MAC TX-retry/CCA/PER counters rather than raw LQI/RSSI, and maintain dense mains-powered routers/REEDs for failover.
-10. **Single-Radio Operating Envelope & Saturation Gates (`AUDIT-28`):**
+10. **Single-Radio Operating Envelope & Saturation Gates:**
     - **Rule:** Practical single-PHY capacity is governed by **shared 250 kbps airtime, packet rate & broadcast chatter** (~20–25% CSMA-CA saturation knee) and **2.4 GHz Wi-Fi overlap** (e.g., Wi-Fi Ch 1/6 vs. 802.15.4 Ch 15), not a raw `< 35–40` device count wall. Quiet sleepy sensors and bulbs barely add airtime, whereas chatty 1 Hz power-metering plugs or offline-node broadcast retry storms dominate channel load. Live ZBT-2 production telemetry (`2026-12-13`) verifies **76 aggregate devices** (42 Thread + 34 Zigbee on shared Ch 15 at `6 dBm`) running cleanly at **`0.16%` CCA failure**, **`99.92%` Thread unicast MAC ACK**, **`0` Zigbee `APS_NO_ACK` (`0xB7`)**, and **`0` RCP resets** even with `~15 MAC pkt/s` Thread load (~75% broadcast from offline-node retries + 2 chatty power plugs); empirical `virtual-rf-sim` scaling passes 400+ normal devices on a clean 1-hop channel and saturates at ~300 high-chatter devices / ~26% airtime while 25% uncoordinated Wi-Fi degrades even 40 devices (`SourceMatchTable<256>` holds 256 direct sleepy children; `zigbee-host` tables are sized to `MAX_DEVICES = 256`, `MAX_NEIGHBORS = 256`, `MAX_SOURCE_ROUTE_DESTS = 256`). Treat **~150–200 aggregate Thread + Zigbee devices** on a clean channel (`~200` confident ceiling for typical smart-home fleets; with `StormShaper`, steady-state `< 10–15 pkt/s` combined, `< 5%` CCA fail – `0.16%` CCA fail at 76 live devices leaves wide headroom) as the realistic real-world multi-hop envelope, while accounting for single-PHY half-duplex RX deafness during local TX and autonomous router CSMA-CA contention. Migrate to dual orthogonal radios (ZBT-2 for Thread + dedicated PoE SLZB-06 / Sonoff coordinator for Zigbee) whenever sustained CCA failures reach `>= 5%`, high broadcast storms or dense high-rate telemetry persist, any FPB indirect drops occur, or p99 actuation latency exceeds `250 ms`.
-11. **Coupled Failure Blast Radius, Two-Phase Dual-Chip OTA & Spare ZBT-2 (`AUDIT-29`):**
+11. **Coupled Failure Blast Radius, Two-Phase Dual-Chip OTA & Spare ZBT-2:**
     - Per-IID `SoftResetIid`, RAM-stateless RCP, and `StormShaper` isolate software faults, but both protocols still share one EFR32MG24 watchdog/RAIL RX FIFO, one ESP32-S3 USB-CDC link, and simultaneous firmware-update downtime.
     - **Rule:** Keep a **spare ZBT-2** on hand for `< 30 s` hot-swap recovery. Perform firmware upgrades strictly as a **two-phase dual-chip OTA**: (a) stop HA OTBR and Z2M/ZHA add-ons so containers release `/dev/open-multipan-*`; (b) **Phase 1:** flash EFR32MG24 `.gbl` via XMODEM through the known-good ESP32-S3 bridge and verify live Spinel `PROP_PROTOCOL_VERSION`; (c) **Phase 2:** flash ESP32-S3 `zbt2_multipan_bridge.bin`, wait for CDC re-enumeration, and re-verify Spinel before restarting add-ons. Use dedicated dual-radio hardware for critical deployments (thermostats, locks) or whenever sustained CCA fail `>= 5%`, heavy broadcast storms / dense high-rate telemetry, or congested 2.4 GHz Wi-Fi overlap exceed the single-PHY airtime envelope.
-12. **Same-Channel Fate Sharing vs. Orthogonal Dual-Radio / PoE Topology (`AUDIT-30`):**
+12. **Same-Channel Fate Sharing vs. Orthogonal Dual-Radio / PoE Topology:**
     - **Rule:** Run a real 2.4 GHz energy scan (Ch 11–26) at the final ZBT-2 mount point checking Wi-Fi 1/6/11 sidelobes and ETSI/FCC Ch 25/26 TX caps, and verify all Thread and legacy Zigbee (Aqara/IKEA) devices can migrate onto the single shared channel. Abort MultiPAN and deploy spatially decoupled dual radios on orthogonal channels (e.g., ZBT-2 Thread Ch 15 + PoE SLZB-06 Zigbee Ch 25) whenever two clean channels exist, channel lock-in prevents unification, or PoE placement is needed for RF coverage/EMI isolation.
 
 ---

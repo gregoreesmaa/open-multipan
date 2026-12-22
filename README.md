@@ -1,4 +1,4 @@
-# <img src="web/favicon.svg" alt="Open-MultiPAN icon" width="28" height="28"> Open-MultiPAN [![Release](https://img.shields.io/badge/release-v0.1.1-blue)](https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.1)
+# <img src="web/favicon.svg" alt="Open-MultiPAN icon" width="28" height="28"> Open-MultiPAN [![CI](https://github.com/gregoreesmaa/open-multipan/actions/workflows/ci.yml/badge.svg)](https://github.com/gregoreesmaa/open-multipan/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/gregoreesmaa/open-multipan)](https://github.com/gregoreesmaa/open-multipan/releases/latest)
 
 Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Connect ZBT-2** USB stick. Your ZBT-2 simply appears as two USB ports – one for Thread and one for **Zigbee Home Automation (ZHA)** or **Zigbee2MQTT** – with no extra add-ons needed.
 
@@ -23,6 +23,20 @@ Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Conn
 
 > **Quick pick:** Already own a ZBT-2, can share one channel, and don't mind early-stage unofficial firmware? Follow the 3 steps below to try **Open-MultiPAN**. Want official set-and-forget support or separate channels? Adding a second ~$30 stick is usually the safer bet (or a **dual-radio box** if you run HA in a VM or want Ethernet/PoE placement).
 
+## Real-World Performance Benchmark
+
+Measured on a **Home Assistant Connect ZBT-2** (EFR32MG24 + ESP32-S3) on Raspberry Pi 5 over 3 rounds (108 Zigbee transactions per stack on Channel 15: 36x `Router A` 1-hop unicast On/Off + readback, 36x `Router B` 1-hop unicast On/Off + readback, 24x `Dimmer burst` 8-step `MoveToLevel` @ 120 ms spacing, and 12x `Groupcast` 2-member group On/Off + readback):
+
+| Stack / Mode | Startup | Reliability | Router A (W1)<br>mean (`p50` / `p95`) | Router B (W2)<br>mean (`p50` / `p95`) | Dimmer burst (W3)<br>mean (`p50` / `p95`) | Groupcast (W4)<br>mean (`p50` / `p95`) |
+| :--- | ---: | :---: | ---: | ---: | ---: | ---: |
+| **Baseline: Stock EmberZNet 7.5.1.0** *(Zigbee-only)* | 9,521 ms | 108/108 (100.0%) | 53.0 ms (`51.0` / `62.7`) | 52.7 ms (`51.4` / `60.5`) | 51.2 ms (`49.0` / `63.1`) | 60.7 ms (`57.8` / `74.9`) |
+| **Open-MultiPAN (Mode 4)** *(ESP32-S3 + live Thread router, 15 neighbors)* | 608 ms\* | 108/108 (100.0%) | 78.9 ms (`61.2` / `162.6`) | 33.4 ms (`28.2` / `64.0`) | 40.5 ms (`38.9` / `51.2`) | 68.5 ms (`57.5` / `112.0`) |
+| `open-znp` Mode 1 *(MG24 direct RAIL, Zigbee-only)* | 3,622 ms | 108/108 (100.0%) | 40.6 ms (`38.7` / `53.0`) | 39.6 ms (`36.7` / `54.1`) | 35.7 ms (`32.9` / `45.3`) | 56.7 ms (`38.2` / `124.1`) |
+| `open-znp` Mode 2 *(ESP32-S3, Zigbee-only)* | 4,334 ms | 108/108 (100.0%) | 67.2 ms (`61.8` / `105.8`) | 78.7 ms (`74.1` / `110.4`) | 49.1 ms (`45.1` / `92.9`) | 68.0 ms (`63.5` / `103.3`) |
+| `open-znp` Mode 3 *(Host Pi 5 over stock OT RCP, Zigbee-only)* | 832 ms | 108/108 (100.0%) | 48.9 ms (`48.2` / `55.1`) | 27.5 ms (`26.1` / `38.3`) | 41.0 ms (`38.4` / `55.7`) | 61.8 ms (`50.1` / `102.9`) |
+
+\* **Mode 4 methodology note:** Mode 4 waited **20 s after OTBR promoted to `router`** (so initial Thread MLE and Matter IPv6 sync settled) and ran with `--no-restore` using warm NVS/routes directly after Mode 2.
+
 ## How to Try It (3 Steps)
 
 1. **Align channels & back up:** Make sure Thread and Zigbee share one 2.4 GHz channel ([Channel Alignment Guide](docs/CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier)), then [back up your networks](docs/BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes) (3 minutes).
@@ -35,6 +49,14 @@ Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Conn
 - **Reversible in under a minute (one caveat):** Usually done in software without opening the stick; if power fails mid-way through the first-time install, you may need to open the case and press the internal recovery button.
 - **Upgrading without re-pairing:** Use the Web Flasher's **Upgrade** or `python3 scripts/zbt2_flash.py upgrade` to update newer releases while automatically keeping your paired Zigbee devices.
 - **Unofficial & experimental:** Unofficial, community-maintained software provided AS-IS (no commercial support or warranty), not affiliated with Nabu Casa, uncertified by CSA or Thread Group, and voids FCC/CE radio certification (with ZBT-2's `+4.16 dBi` antenna, you are responsible for complying with local 2.4 GHz TX-power limits) – revert to official firmware before asking Nabu Casa for support.
+
+## Build & Test from Source
+
+```bash
+git clone https://github.com/gregoreesmaa/open-multipan.git && cd open-multipan
+cargo test --workspace
+bash scripts/run_all_tests.sh --fast
+```
 
 ## Guides & Docs
 

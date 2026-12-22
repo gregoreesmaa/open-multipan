@@ -45,6 +45,7 @@
 #include "driver/gpio.h"
 #include "driver/uart.h"
 #include "esp_app_desc.h"
+#include "esp_attr.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -93,7 +94,7 @@ static const char *TAG = "ZBT2_MPAN";
 /* Atomic frame ringbuffers per port (hold multiple max-size HDLC frames) */
 #define USB_TX_FRAME_RINGBUF_SIZE   8192
 #define UART_TX_FRAME_RINGBUF_SIZE  8192
-#define UART_TX_THREAD_BYTE_BUDGET  256U
+#define UART_TX_THREAD_BYTE_BUDGET  128U
 #define BOOT_RAW_CHUNK_SIZE         512
 #define RX_SCRATCH_BUF_SIZE         512
 #define USB_RX_BACKPRESSURE_POLL_MS 50U
@@ -786,7 +787,7 @@ typedef struct {
     size_t encoded_cap;
 } cdc_rx_frame_ctx_t;
 
-static void on_cdc_rx_frame(uint8_t *frame, size_t len, void *ctx)
+static IRAM_ATTR void on_cdc_rx_frame(uint8_t *frame, size_t len, void *ctx)
 {
     cdc_rx_frame_ctx_t *c = (cdc_rx_frame_ctx_t *)ctx;
     size_t stamped_len = spinel_mux_host_to_rcp(
@@ -1281,7 +1282,7 @@ typedef struct {
 #endif
 } uart_rx_frame_ctx_t;
 
-static void on_uart_rx_frame(uint8_t *frame, size_t len, void *ctx)
+static IRAM_ATTR void on_uart_rx_frame(uint8_t *frame, size_t len, void *ctx)
 {
     uart_rx_frame_ctx_t *c = (uart_rx_frame_ctx_t *)ctx;
     uint8_t port_iid = 0U;
@@ -1828,8 +1829,8 @@ void app_main(void)
         ESP_INTR_FLAG_IRAM
     ));
     ESP_ERROR_CHECK(uart_param_config(BOARD_UART_PORT, &uart_config));
-    ESP_ERROR_CHECK(uart_set_rx_full_threshold(BOARD_UART_PORT, 32));
-    ESP_ERROR_CHECK(uart_set_rx_timeout(BOARD_UART_PORT, 2));
+    ESP_ERROR_CHECK(uart_set_rx_full_threshold(BOARD_UART_PORT, 16));
+    ESP_ERROR_CHECK(uart_set_rx_timeout(BOARD_UART_PORT, 1));
     ESP_ERROR_CHECK(uart_set_pin(
         BOARD_UART_PORT, BOARD_UART_TXD_PIN, BOARD_UART_RXD_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE
     ));
@@ -1896,8 +1897,12 @@ void app_main(void)
     }
 
     /* Determine MAC address and use it as USB serial number (static so pointers stay valid after app_main returns) */
-    uint8_t mac[8];
-    esp_efuse_mac_get_default(mac);
+    uint8_t mac[8] = {0};
+    esp_err_t mac_err = esp_efuse_mac_get_default(mac);
+    if (mac_err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_efuse_mac_get_default() failed (%s); using zeroed USB serial",
+                 esp_err_to_name(mac_err));
+    }
     static char serial_str[13];
     snprintf(serial_str, sizeof(serial_str), "%02X%02X%02X%02X%02X%02X",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);

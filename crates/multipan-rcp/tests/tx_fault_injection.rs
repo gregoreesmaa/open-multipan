@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! SIM-04: Asynchronous RAIL TX fault-injection and 1:1 Spinel `LastStatus` accounting suite.
+//! Asynchronous RAIL TX fault-injection and 1:1 Spinel `LastStatus` accounting suite.
 //!
 //! Mirrors the real EFR32MG24 ZBT-2 `open_multipan_rcp_tick` loop (2-pass drain +
 //! `LAST_TX_POLL` single-slot latch) with a `FaultInjectingRailHal` (`ASYNC_TX = true`,
@@ -724,7 +724,7 @@ fn fault_2_requeue_front_full_queue_all_paths() {
     rcp.hal_mut().advance_us(2_000);
     let _ = RailTickDriver::tick(&mut rcp, &mut ledger);
 
-    // Drain tid=1 retry and all remaining queued frames — all must be accounted for with zero drops.
+    // Drain tid=1 retry and all remaining queued frames - all must be accounted for with zero drops.
     for _ in 0..64 {
         rcp.hal_mut().advance_us(5_000);
         let _ = RailTickDriver::tick(&mut rcp, &mut ledger);
@@ -753,7 +753,7 @@ fn fault_2_requeue_front_full_queue_all_paths() {
     // Expire ACK timeout for tid=10 -> requeue_front succeeds via reserved slot and retries (no premature drop).
     rcp.hal_mut().advance_us(10_000);
     let _ = RailTickDriver::tick(&mut rcp, &mut ledger);
-    // Drain retries and remaining queued frames — every accepted frame must complete cleanly.
+    // Drain retries and remaining queued frames - every accepted frame must complete cleanly.
     for _ in 0..64 {
         rcp.hal_mut().advance_us(10_000);
         let _ = RailTickDriver::tick(&mut rcp, &mut ledger);

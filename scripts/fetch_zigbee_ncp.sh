@@ -3,6 +3,12 @@
 # Fetch and SHA-256 verify the prebuilt ESP32-S3 Zigbee 3.0 NCP static library
 # and FFI header from the pinned gregoreesmaa/open-znp GitHub Release.
 #
+# Provenance & from-source rebuild:
+#   Built from gregoreesmaa/open-znp at the pinned tag/commit below via
+#   `cargo build --release -p zigbee-ncp --target xtensa-esp32s3-none-elf --features ffi,esp32s3-hw-aes`.
+#   The extracted archive includes `prebuilt/VERSION` containing two lines:
+#   `<tag>\n<40-char-sha>` matching `ZIGBEE_HOST_VERSION` and the pinned commit.
+#
 # Exits 0 on success (or --help), 1 on download/verification failure, 2 on usage error.
 
 set -euo pipefail

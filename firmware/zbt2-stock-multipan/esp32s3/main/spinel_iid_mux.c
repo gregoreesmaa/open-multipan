@@ -404,7 +404,7 @@ SPINEL_IRAM_ATTR size_t spinel_hdlc_encode(
  * Rejects truncated (>len), >3-byte, and non-canonical overlong encodings
  * (matching ieee802154-core). Returns number of bytes consumed (1-3), or 0 on error.
  */
-static size_t spinel_decode_packed_uint21(const uint8_t *buf, size_t len, uint32_t *out_val)
+static SPINEL_IRAM_ATTR size_t spinel_decode_packed_uint21(const uint8_t *buf, size_t len, uint32_t *out_val)
 {
     if ((buf == NULL) || (out_val == NULL) || (len == 0U)) {
         return 0U;
@@ -448,7 +448,7 @@ static size_t spinel_decode_packed_uint21(const uint8_t *buf, size_t len, uint32
     return 3U;
 }
 
-size_t spinel_mux_host_to_rcp(
+SPINEL_IRAM_ATTR size_t spinel_mux_host_to_rcp(
     uint8_t port_iid,
     const uint8_t *in_frame,
     size_t in_len,
@@ -522,7 +522,7 @@ size_t spinel_mux_host_to_rcp(
     return in_len;
 }
 
-size_t spinel_mux_rcp_to_host(
+SPINEL_IRAM_ATTR size_t spinel_mux_rcp_to_host(
     const uint8_t *in_frame,
     size_t in_len,
     uint8_t *out_port_iid,

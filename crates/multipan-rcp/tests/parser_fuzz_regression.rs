@@ -840,6 +840,28 @@ fn fuzz_multipan_rcp_handle_spinel_frame_all_properties() {
         rcp_sec.hal_mut().now_us = rcp_sec.hal().now_us.saturating_add(10_000);
         let _ = rcp_sec.poll_tx_with_spinel(&mut out_spinel);
     }
+
+    // Post-fuzz state-integrity assertions on both fuzzed RCP instances.
+    for instance in [&mut rcp, &mut rcp_sec] {
+        assert!(instance.pan_config(Iid::Thread).is_some());
+        assert!(instance.pan_config(Iid::Zigbee).is_some());
+        let get_ver = SpinelFrame {
+            header: SpinelHeader::new(Iid::Thread, 7),
+            cmd: SpinelCmd::PropValueGet,
+            prop: Some(SpinelProp::ProtocolVersion),
+            payload: &[],
+        };
+        let n = encode_spinel_frame(&get_ver, &mut sp_buf).unwrap();
+        let resp = instance
+            .handle_spinel_frame(&sp_buf[..n])
+            .unwrap()
+            .expect("ProtocolVersion query must still return PropValueIs after fuzzing");
+        let dec = decode_spinel_frame(resp.as_bytes()).unwrap();
+        assert_eq!(dec.cmd, SpinelCmd::PropValueIs);
+        assert_eq!(dec.prop, Some(SpinelProp::ProtocolVersion));
+        assert_eq!(dec.header.iid, Iid::Thread);
+        assert_eq!(dec.header.tid, 7);
+    }
 }
 
 #[test]
@@ -1006,4 +1028,25 @@ fn fuzz_multipan_rcp_rx_header_prefix_and_frame_received_with_rssi() {
 
         t_us = t_us.saturating_add(5_000);
     }
+
+    // Post-fuzz state-integrity assertions.
+    assert!(rcp.pan_config(Iid::Thread).is_some());
+    assert!(rcp.pan_config(Iid::Zigbee).is_some());
+    let mut sp_buf = [0u8; 64];
+    let get_ver = SpinelFrame {
+        header: SpinelHeader::new(Iid::Thread, 9),
+        cmd: SpinelCmd::PropValueGet,
+        prop: Some(SpinelProp::ProtocolVersion),
+        payload: &[],
+    };
+    let n = encode_spinel_frame(&get_ver, &mut sp_buf).unwrap();
+    let resp = rcp
+        .handle_spinel_frame(&sp_buf[..n])
+        .unwrap()
+        .expect("ProtocolVersion query must still return PropValueIs after RX fuzzing");
+    let dec = decode_spinel_frame(resp.as_bytes()).unwrap();
+    assert_eq!(dec.cmd, SpinelCmd::PropValueIs);
+    assert_eq!(dec.prop, Some(SpinelProp::ProtocolVersion));
+    assert_eq!(dec.header.iid, Iid::Thread);
+    assert_eq!(dec.header.tid, 9);
 }

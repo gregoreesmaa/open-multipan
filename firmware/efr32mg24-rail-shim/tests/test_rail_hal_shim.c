@@ -168,7 +168,7 @@ static bool cb_rx_in_progress_inside_cb = true;
 static int cb_rx_abort_calls = 0;
 static int cb_rx_abort_atomic_depth = -1;
 
-/* SIM-02: NVIC priority tracking + opt-in CSMA/PROTIMER preemption simulation.
+/* NVIC priority tracking + opt-in CSMA/PROTIMER preemption simulation.
  * Disabled by default (`mock_csma_sim_enabled = false`) so existing tests run
  * identically without behavioral changes. */
 static uint32_t mock_irq_priority[MOCK_IRQ_COUNT];
@@ -1772,7 +1772,7 @@ static void test_s_ack_abort_tx_and_csma_preemption(void)
     assert(g_host_tx_in_flight == true);
     mock_radio_state = RAIL_RF_STATE_TX;
 
-    /* 2. EXP-01 (a): is_ack_tx preempts paused CSMA host TX (not TX_ACTIVE) via
+    /* 2a. is_ack_tx preempts paused CSMA host TX (not TX_ACTIVE) via
      *    RAIL_StopTx(ACTIVE | PENDING), marks RAIL_HAL_TX_COMPLETE_PREEMPTED,
      *    and swallows the deferred RAIL_EVENT_TX_ABORTED without clearing g_ack_tx_in_flight. */
     int idle_before = mock_idle_calls;
@@ -1800,7 +1800,7 @@ static void test_s_ack_abort_tx_and_csma_preemption(void)
     assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_COMPLETE_PREEMPTED);
     assert(rail_hal_poll_tx_complete() == RAIL_HAL_TX_IN_FLIGHT);
 
-    /* 2a. EXP-01 (b): g_rx_in_progress must be cleared BEFORE on_frame_received runs. */
+    /* 2b. g_rx_in_progress must be cleared BEFORE on_frame_received runs. */
     mock_rx_pkt_buf[0] = 5u;
     mock_rx_pkt_buf[1] = 0x02u;
     mock_rx_pkt_buf[2] = 0x00u;
@@ -1816,7 +1816,7 @@ static void test_s_ack_abort_tx_and_csma_preemption(void)
     assert(cb_rx_in_progress_inside_cb == false);
     assert(g_rx_in_progress == false);
 
-    /* 2b. EXP-01 (c): Late-ACK immediate fallback inside start_scheduled_tx on
+    /* 2c. Late-ACK immediate fallback inside start_scheduled_tx on
      *     RAIL_STATUS_SCHED_ERROR sets g_ack_tx_in_flight = true without touching g_host_tx_in_flight. */
     mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
     mock_start_sched_tx_ret = RAIL_STATUS_SCHED_ERROR;
@@ -1830,7 +1830,7 @@ static void test_s_ack_abort_tx_and_csma_preemption(void)
     assert(g_ack_tx_in_flight == false);
     mock_start_sched_tx_ret = RAIL_STATUS_NO_ERROR;
 
-    /* 2c. EXP-04 (d): RAIL_Calibrate executes when mock_radio_state == RAIL_RF_STATE_RX_ACTIVE
+    /* 2d. RAIL_Calibrate executes when mock_radio_state == RAIL_RF_STATE_RX_ACTIVE
      *     and !g_rx_in_progress! */
     mock_radio_state = RAIL_RF_STATE_RX_ACTIVE;
     assert(g_rx_in_progress == false);
@@ -1946,7 +1946,7 @@ static void test_u_radioaes_mask_warmup_and_single_tx_fifo_write(void)
 
 static void test_v_nvic_flattening_starves_csma_until_65ms_watchdog_fault(void)
 {
-    /* SIM-02: Prove rail_hal_init() never flattens RAIL internal IRQs (FRC_PRI..AGC),
+    /* Prove rail_hal_init() never flattens RAIL internal IRQs (FRC_PRI..AGC),
      * only sets LDMA/EUSART0=4; and fault-injecting flattened RAIL IRQs starves
      * CSMA/PROTIMER during RX bursts until the 65 ms host TX watchdog fires COMPLETE_FAULT. */
     reset_mocks();
@@ -2015,7 +2015,7 @@ static void test_v_nvic_flattening_starves_csma_until_65ms_watchdog_fault(void)
 
 static void test_w_250_back_to_back_tx_rx_bursts_zero_watchdog_zero_flattening(void)
 {
-    /* SIM-02: 250 back-to-back CSMA TX + overlapping RX bursts + scheduled ACKs with
+    /* 250 back-to-back CSMA TX + overlapping RX bursts + scheduled ACKs with
      * intact NVIC hierarchy -> 250/250 OK, 0 watchdog faults, 0 RAIL IRQ flattening. */
     reset_mocks();
     rail_hal_rx_callbacks_t cbs = make_test_callbacks();
@@ -2094,7 +2094,7 @@ static void test_w_250_back_to_back_tx_rx_bursts_zero_watchdog_zero_flattening(v
 
 static void test_x_cca_rssi_rx_deferral_5ms_and_256_cycles(void)
 {
-    /* SIM-08: Verify default RSSI CCA mode, STORE_CRC-only (no FAST_RX2RX) across
+    /* Verify default RSSI CCA mode, STORE_CRC-only (no FAST_RX2RX) across
      * channel hops, exact 5 ms g_rx_in_progress watchdog boundary (5000 vs 5001 us),
      * all 4 RX termination events, exact 65 ms host TX watchdog boundary (< 80 ms
      * ASYNC_TX_PRE_CSMA_DEADLINE_US), and 256 mixed RX/TX cycles with zero stuck flags
@@ -2812,7 +2812,7 @@ static void test_ad_round5_rx_abort_unconsumed_tx_err_and_stale_ignore_clear(voi
     assert(g_ack_tx_in_flight == false);
     assert(mock_atomic_depth == 0);
 
-    /* 3. [Round 3 #2] Pending g_pending_tx_aborts_to_ignore counter is PRESERVED across
+    /* 3. Pending g_pending_tx_aborts_to_ignore counter is PRESERVED across
      *    new host TX launch so a deferred TX_ABORTED from an immediately preceding abort_tx()
      *    cannot falsely fault the newly launched TX, while TX_PACKET_SENT resets it to 0u:
      *    (a) rail_hal_transmit_immediate */
@@ -3814,7 +3814,7 @@ static void test_am_mp03_mp06_mp07_mp08_details_err_coalesced_rx_nested_bcmatch_
     rail_hal_rx_callbacks_t cbs = make_test_callbacks();
     assert(rail_hal_init(&cbs, 15u, 10) == RAIL_HAL_OK);
 
-    /* (a) MP-07: RAIL_GetRxPacketDetailsAlt != RAIL_STATUS_NO_ERROR must reject
+    /* (a) RAIL_GetRxPacketDetailsAlt != RAIL_STATUS_NO_ERROR must reject
      *     the packet (on_rx_abort + RAIL_ReleaseRxPacket), never delivering 0 dBm / 0 LQI. */
     mock_rx_pkt_buf[0] = 5u;
     mock_rx_pkt_buf[1] = 0x02u;
@@ -3836,7 +3836,7 @@ static void test_am_mp03_mp06_mp07_mp08_details_err_coalesced_rx_nested_bcmatch_
     assert(mock_atomic_depth == 0);
     mock_get_rx_packet_details_ret = RAIL_STATUS_NO_ERROR;
 
-    /* (b1) MP-06: Same-packet coalesced RX_SYNC1_DETECT | RX_PACKET_RECEIVED
+    /* (b1) Same-packet coalesced RX_SYNC1_DETECT | RX_PACKET_RECEIVED
      *      (no new incoming packet in FIFO) must NOT wedge g_rx_in_progress = true. */
     mock_peek_len = 0u;
     mock_rx_single_released = false;
@@ -3848,7 +3848,7 @@ static void test_am_mp03_mp06_mp07_mp08_details_err_coalesced_rx_nested_bcmatch_
     assert(cb_rx_frame_start_calls == 1);
     assert(mock_atomic_depth == 0);
 
-    /* (b2) MP-06: Back-to-back coalesced RX_SYNC1_DETECT | RX_PACKET_RECEIVED
+    /* (b2) Back-to-back coalesced RX_SYNC1_DETECT | RX_PACKET_RECEIVED
      *      where Packet 1 completed and Packet 2 is actively receiving must restore
      *      g_rx_in_progress = true and invoke on_rx_frame_start after draining Packet 1. */
     mock_peek_buf[0] = 20u;
@@ -3867,7 +3867,7 @@ static void test_am_mp03_mp06_mp07_mp08_details_err_coalesced_rx_nested_bcmatch_
     assert(cb_rx_frame_start_calls == 2);
     assert(mock_atomic_depth == 0);
 
-    /* (b3) Round 3: Back-to-back RX_PACKET_RECEIVED alone (threshold previously disarmed
+    /* (b3) Back-to-back RX_PACKET_RECEIVED alone (threshold previously disarmed
      *      by Packet 1's ALMOST_FULL) with Packet 2 actively RECEIVING must re-arm BCMATCH
      *      threshold and clear g_bcmatch_fired / g_bcmatch_stage. */
     mock_set_rx_fifo_threshold_last = RAIL_FIFO_THRESHOLD_DISABLED;
@@ -3889,7 +3889,7 @@ static void test_am_mp03_mp06_mp07_mp08_details_err_coalesced_rx_nested_bcmatch_
     assert(g_rx_in_progress == false);
     assert(mock_atomic_depth == 0);
 
-    /* (c) MP-03: Nested RAIL IRQ re-entrancy (BCMATCH preempting wrapped RX EOF)
+    /* (c) Nested RAIL IRQ re-entrancy (BCMATCH preempting wrapped RX EOF)
      *     must not corrupt g_rx_scratch because BCMATCH uses a stack-local buffer. */
     mock_rx_pkt_buf[0] = 10u; /* PHR */
     for (uint8_t i = 1u; i < 11u; i++) {
@@ -3919,7 +3919,7 @@ static void test_am_mp03_mp06_mp07_mp08_details_err_coalesced_rx_nested_bcmatch_
     assert(mock_atomic_depth == 0);
     mock_peek_len = 0u;
 
-    /* (d) MP-08: Calibration retry backoff gates lock-free fast-path cal_due using
+    /* (d) Calibration retry backoff gates lock-free fast-path cal_due using
      *     32-bit g_cal_retry_after_32 + g_cal_retry_backoff_active. */
     g_rx_in_progress = false;
     g_bcmatch_fired = false;
@@ -4347,7 +4347,7 @@ int main(void)
     test_al_r5_sample_energy_dbm_unmasked_irqs_and_early_preemption_bailout();
     test_am_mp03_mp06_mp07_mp08_details_err_coalesced_rx_nested_bcmatch_and_cal_backoff();
     test_an_bcmatch_epoch_guard_suppresses_stale_preempted_callback();
-    /* Round 3: rail_hal_sample_energy_dbm flushes deferred g_pending_rx_channel_sync
+    /* rail_hal_sample_energy_dbm flushes deferred g_pending_rx_channel_sync
      * even when requested channel == g_active_channel. */
     {
         reset_mocks();

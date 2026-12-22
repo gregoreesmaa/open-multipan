@@ -28,7 +28,7 @@ use zeroize::Zeroize;
 
 use crate::arbiter::{
     ArbiterDecision, ArbiterError, CcaFailureOutcome, TxArbiter, TxPriority, TxRequest,
-    DEFAULT_MAX_CSMA_RETRIES, DEFAULT_QUEUE_CAP, WIDENED_CSMA_PARAMS,
+    DEFAULT_MAX_CSMA_RETRIES, DEFAULT_QUEUE_CAP,
 };
 use crate::hal::{CsmaParams, HalError, RadioHal, A_TURNAROUND_TIME_US};
 use crate::link_metrics::{
@@ -1983,9 +1983,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             if is_2015 {
                 DEFAULT_ACK_TIMEOUT_US
             } else {
-                // IEEE 802.15.4-2006 macAckWaitDuration (864 us) + Imm-Ack airtime (352 us) = 1,216 us;
-                // 1,400 us leaves +184 us margin while saving 600 us per NO_ACK.
-                1_400
+                // IEEE 802.15.4-2006 macAckWaitDuration (864 us) + margin = 1,050 us.
+                1_050
             }
         } else {
             self.ack_timeout_us
@@ -2762,7 +2761,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             return RxOutcomeStatus::DroppedPanFilter;
         }
 
-        let (iid, is_unicast) = matches[0].unwrap();
+        let Some((iid, is_unicast)) = matches[0] else {
+            self.clear_pending_ack();
+            self.telemetry.pan_filter_drops += 1;
+            return RxOutcomeStatus::DroppedPanFilter;
+        };
 
         // Found on real ZBT-2 hardware (2026-12-05): Never allow a stray (unmatched)
         // Imm-Ack/Enh-Ack to clobber `active_tx_req` or `arbiter` when `pending_ack_wait`
@@ -3391,7 +3394,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                                 self.abort_micro_hop();
                             }
                             // Found on real ZBT-2 hardware (2026-12-05): NEVER emit
-                            // `SPINEL_STATUS_FAILURE` on TX-done — OpenThread
+                            // `SPINEL_STATUS_FAILURE` on TX-done - OpenThread
                             // `SubMac::HandleTransmitDone()` asserts `false` (SIGABRT)
                             // on `OT_ERROR_FAILED`. Use `SPINEL_STATUS_CCA_FAILURE`.
                             self.record_tx_header_metadata(&req);
@@ -3416,12 +3419,15 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         }
 
         // 3. Enforce active `PendingAckWait` deadline and `max_frame_retries`.
+        let mut pending_ack_now = 0u64;
         if let Some(wait) = self.pending_ack_wait.as_ref() {
-            let now = self.hal.now_us();
-            if now < wait.deadline_us {
+            pending_ack_now = self.hal.now_us();
+            if pending_ack_now < wait.deadline_us {
                 return (TxPollOutcome::Busy, None);
             }
-            let wait = self.pending_ack_wait.take().unwrap();
+        }
+        if let Some(wait) = self.pending_ack_wait.take() {
+            let now = pending_ack_now;
             self.active_tx_req = None;
             self.active_tx_deadline_us = 0;
             self.clear_last_tx_ack_meta();
@@ -3457,7 +3463,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 let mut retry_req = wait.tx_req;
                 retry_req.max_frame_retries = wait.retries_remaining - 1;
                 // Found on real ZBT-2 hardware (2026-12-05): Never silently drop
-                // `retry_req` if the queue is full — emit `SPINEL_STATUS_NO_ACK`
+                // `retry_req` if the queue is full - emit `SPINEL_STATUS_NO_ACK`
                 // so OTBR never stalls into a 2 s `radio tx timeout` -> `RCP recovery`.
                 if self
                     .arbiter
@@ -3510,28 +3516,29 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         // `LastStatus`, stalling `otbr-agent` into a 2 s `radio tx timeout` -> `RCP recovery`.
         if H::ASYNC_TX && self.active_tx_req.is_some() {
             if self.active_tx_deadline_us != 0 && self.hal.now_us() >= self.active_tx_deadline_us {
-                let req = self.active_tx_req.take().unwrap();
-                self.active_tx_deadline_us = 0;
-                self.hal.abort_tx();
-                self.clear_last_tx_ack_meta();
-                self.arbiter.mark_tx_complete();
-                if self.micro_hop.active {
-                    self.abort_micro_hop();
+                if let Some(req) = self.active_tx_req.take() {
+                    self.active_tx_deadline_us = 0;
+                    self.hal.abort_tx();
+                    self.clear_last_tx_ack_meta();
+                    self.arbiter.mark_tx_complete();
+                    if self.micro_hop.active {
+                        self.abort_micro_hop();
+                    }
+                    self.record_tx_header_metadata(&req);
+                    let written = self.write_tx_done_status(
+                        req.iid,
+                        req.tid,
+                        SPINEL_STATUS_CCA_FAILURE,
+                        out_spinel,
+                    );
+                    return (
+                        TxPollOutcome::ChannelAccessFailure {
+                            iid: req.iid,
+                            tid: req.tid,
+                        },
+                        written,
+                    );
                 }
-                self.record_tx_header_metadata(&req);
-                let written = self.write_tx_done_status(
-                    req.iid,
-                    req.tid,
-                    SPINEL_STATUS_CCA_FAILURE,
-                    out_spinel,
-                );
-                return (
-                    TxPollOutcome::ChannelAccessFailure {
-                        iid: req.iid,
-                        tid: req.tid,
-                    },
-                    written,
-                );
             }
             return (TxPollOutcome::Busy, None);
         }
@@ -3745,7 +3752,17 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         .clamp_tx_power_for_channel(self.active_radio_channel(), pan.tx_power_dbm);
                     let pan_cca = pan.cca_threshold_dbm;
                     self.set_hal_tx_power_cached(pan_tx_power);
-                    let _ = self.hal.set_cca_threshold(pan_cca);
+                    if let Err(err) = self.hal.set_cca_threshold(pan_cca) {
+                        if self.micro_hop.active {
+                            self.abort_micro_hop();
+                        }
+                        self.record_tx_header_metadata(&req);
+                        return TxPollOutcome::HalError {
+                            iid: req.iid,
+                            tid: req.tid,
+                            err,
+                        };
+                    }
                 }
                 let csma = if self.micro_hop.active {
                     CsmaParams {
@@ -3756,11 +3773,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     }
                 } else {
                     let base_csma = if req.tx_time_us().is_none() {
-                        if req.csma_retries > 0 {
-                            WIDENED_CSMA_PARAMS
-                        } else {
-                            self.arbiter.recommended_csma()
-                        }
+                        self.arbiter.recommended_csma_for(req.iid, req.csma_retries)
                     } else {
                         CsmaParams::DEFAULT_802154
                     };
@@ -4638,11 +4651,22 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     && !self.hal.is_tx_in_flight()
                     && !self.arbiter.is_busy(self.hal.now_us())
                     && self.energy_scan.sample_in_flight.is_none();
+                if write_hal {
+                    if let Err(err) = self.hal.set_cca_threshold(dbm) {
+                        let status = match err {
+                            HalError::FrameTooLong => SPINEL_STATUS_INVALID_ARGUMENT,
+                            HalError::ChannelBusy | HalError::RadioBusy => {
+                                SPINEL_STATUS_INVALID_STATE
+                            }
+                            HalError::TxDeadlineMissed
+                            | HalError::RadioDisabled
+                            | HalError::HardwareFault => SPINEL_STATUS_FAILURE,
+                        };
+                        return self.reply_status(iid, tid, status);
+                    }
+                }
                 if let Some(pan) = self.pan_config_mut(iid) {
                     pan.cca_threshold_dbm = dbm;
-                }
-                if write_hal {
-                    let _ = self.hal.set_cca_threshold(dbm);
                 }
                 self.reply_prop(iid, tid, SpinelProp::PhyCcaThreshold, &[dbm as u8])
             }
@@ -4679,19 +4703,17 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
                 let state = payload[0];
-                if self.pan_config(iid).is_none() {
+                let Some(pan) = self.pan_config(iid) else {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
-                }
+                };
                 if state == SPINEL_SCAN_STATE_ENERGY {
                     if self.energy_scan.active && self.energy_scan.requester_iid != iid {
                         return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_STATE);
                     }
-                    let (channels, channel_count, sample_duration_us) = {
-                        let pan = self.pan_config(iid).unwrap();
-                        let sample_us = (u32::from(pan.mac_scan_period).saturating_mul(1_000))
-                            .clamp(128, ED_SCAN_SAMPLE_MAX_US);
-                        (pan.mac_scan_mask, pan.mac_scan_mask_len.min(16), sample_us)
-                    };
+                    let sample_duration_us = (u32::from(pan.mac_scan_period).saturating_mul(1_000))
+                        .clamp(128, ED_SCAN_SAMPLE_MAX_US);
+                    let channels = pan.mac_scan_mask;
+                    let channel_count = pan.mac_scan_mask_len.min(16);
                     let in_flight = self.energy_scan.sample_in_flight;
                     self.energy_scan = EnergyScanState {
                         active: true,
@@ -8156,7 +8178,7 @@ mod tests {
     }
 
     #[test]
-    fn exp02_exp04_enh_ack_timeout_abort_tx_stray_ack_and_tx_power_sync() {
+    fn enh_ack_timeout_abort_tx_stray_ack_and_tx_power_sync() {
         struct AsyncAbortHal {
             now_us: u64,
             abort_calls: usize,
@@ -8196,7 +8218,7 @@ mod tests {
         // 1. Verify `effective_ack_timeout_us(true)` is restored to `DEFAULT_ACK_TIMEOUT_US` (4000 us).
         assert_eq!(rcp.effective_ack_timeout_us(true), DEFAULT_ACK_TIMEOUT_US);
         assert_eq!(rcp.effective_ack_timeout_us(true), 4_000);
-        assert_eq!(rcp.effective_ack_timeout_us(false), 1_400);
+        assert_eq!(rcp.effective_ack_timeout_us(false), 1_050);
 
         // 2. Verify `set_tx_power_dbm(10)` syncs cached `tx_power_dbm`.
         rcp.set_tx_power_dbm(10);
@@ -9399,7 +9421,7 @@ mod tests {
         rx_frame[10] = fcs[1];
         let _ = rcp.on_frame_received(&rx_frame, rx_now);
 
-        // Retry of the unscheduled frame must now use widened min_be=4, max_be=6 while keeping
+        // Retry of the unscheduled frame uses WIDENED_CSMA_PARAMS (min_be=3, max_be=5) while keeping
         // max_backoffs=2 and cca_enabled=true.
         let (o2, _) = rcp.poll_tx_with_spinel(&mut out);
         assert!(matches!(o2, TxPollOutcome::Transmitted { .. }));
@@ -9407,8 +9429,8 @@ mod tests {
             rcp.hal().last_csma,
             Some(CsmaParams {
                 max_backoffs: 2,
-                min_be: 4,
-                max_be: 6,
+                min_be: 3,
+                max_be: 5,
                 cca_enabled: true,
             })
         );
@@ -9544,8 +9566,8 @@ mod tests {
             })
         );
 
-        // 2. Software retry STILL inside the first 250 ms window (only +5 ms elapsed) MUST
-        //    immediately widen to min_be=4, max_be=6 (while preserving host max_backoffs=4).
+        // 2. Software retry STILL inside the first 250 ms window (only +5 ms elapsed) uses
+        //    WIDENED_CSMA_PARAMS (min_be=3, max_be=5, preserving host max_backoffs=4).
         rcp.hal_mut().now_us += 5_000;
         rcp.hal_mut().fail_next_cca = true; // 2nd CCA failure in same 250 ms window
         let (o2, _) = rcp.poll_tx_with_spinel(&mut out);
@@ -9557,8 +9579,8 @@ mod tests {
             rcp.hal().last_csma,
             Some(CsmaParams {
                 max_backoffs: 4,
-                min_be: 4,
-                max_be: 6,
+                min_be: 3,
+                max_be: 5,
                 cca_enabled: true,
             })
         );
@@ -9569,7 +9591,7 @@ mod tests {
         assert!(matches!(o3, TxPollOutcome::Transmitted { tid: 1, .. }));
 
         // 3. Brand-new unscheduled frame (`csma_retries == 0`) still inside the SAME 250 ms window
-        //    MUST immediately use widened CSMA (min_be=4, max_be=6) due to the in-window CCA burst.
+        //    uses WIDENED_CSMA_PARAMS (min_be=3, max_be=5).
         rcp.hal_mut().now_us += 5_000;
         enqueue(&mut rcp, 2, &unsched_meta);
         let (o4, _) = rcp.poll_tx_with_spinel(&mut out);
@@ -9578,8 +9600,8 @@ mod tests {
             rcp.hal().last_csma,
             Some(CsmaParams {
                 max_backoffs: 4,
-                min_be: 4,
-                max_be: 6,
+                min_be: 3,
+                max_be: 5,
                 cca_enabled: true,
             })
         );
@@ -13779,7 +13801,7 @@ mod tests {
     }
 
     #[test]
-    fn mp01_poll_tx_with_spinel_split_and_commit_energy_sample() {
+    fn poll_tx_with_spinel_split_and_commit_energy_sample() {
         let mut rcp = MultipanRcp::new(EdScanTestHal::new(100_000));
         rcp.pan_config_mut(Iid::Thread).unwrap().enabled = true;
         rcp.pan_config_mut(Iid::Thread).unwrap().phy_enabled = true;
@@ -13988,7 +14010,7 @@ mod tests {
     }
 
     #[test]
-    fn mp04_spinel_rejects_csl_period_le_sample_window_across_all_csl_props() {
+    fn spinel_rejects_csl_period_le_sample_window_across_all_csl_props() {
         let mut rcp = MultipanRcp::new(MicroHopTestHal::new(50_000, 15));
         let send_set =
             |rcp: &mut MultipanRcp<MicroHopTestHal>, prop: SpinelProp, payload: &[u8]| -> u8 {

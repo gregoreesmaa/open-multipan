@@ -453,7 +453,7 @@ impl Aes128BlockCipher for Efr32CryptoAccAes {
             efr32_cryptoacc_aes128_ecb_encrypt_blocks(self.key.as_ptr(), block.as_mut_ptr(), 1)
         };
         if st != RailHalStatus::Ok {
-            // MP-13: Never leave plaintext unmodified if hardware RADIOAES fails;
+            // Never leave plaintext unmodified if hardware RADIOAES fails;
             // fall back to software AES-128 so encryption/MIC still succeeds.
             let sw = Aes128::new(&self.key);
             sw.encrypt_block(block);
@@ -599,9 +599,13 @@ unsafe extern "C" fn trampoline_rx_abort(ctx: *mut c_void) {
 /// while protecting control/TX-done frames from RX storms.
 const UART_TX_RING_CAP: usize = 8192;
 
-/// Maximum occupancy allowed when pushing unsolicited `StreamRaw` RX frames
+/// Maximum occupancy allowed when pushing unsolicited unicast `StreamRaw` RX frames
 /// (leaves 2048 B strictly reserved for control replies and TX-done `LastStatus`).
 const UART_RX_TX_WATERMARK: usize = 6144;
+
+/// Maximum occupancy allowed when pushing unsolicited MAC broadcast (`dst_addr == 0xFFFF`)
+/// `StreamRaw` RX frames (leaves 5120 B headroom for unicast RX + control/LastStatus).
+const UART_BCAST_RX_WATERMARK: usize = 3072;
 
 /// Worst-case HDLC-Lite encoded length for a `MAX_SPINEL_PACKET_LEN` Spinel frame:
 /// opening flag (1) + escaped payload (`2 * MAX_SPINEL_PACKET_LEN`) + escaped FCS-16 (4)
@@ -722,20 +726,67 @@ impl<const N: usize> ByteRing<N> {
 }
 
 /// Power-of-two capacity of the lock-free ISR -> thread-mode RX Spinel SPSC ring
-/// (16 slots * ~194 B = ~3.1 KB SRAM).
-const RX_SPINEL_RING_CAP: usize = 16;
+/// (32 slots * ~196 B = ~6.3 KB SRAM).
+const RX_SPINEL_RING_CAP: usize = 32;
 const RX_SPINEL_RING_MASK: usize = RX_SPINEL_RING_CAP - 1;
+/// Number of trailing slots in `RX_SPINEL_RING` reserved exclusively for unicast RX
+/// so MAC broadcast storms cannot starve unicast replies.
+const RX_SPINEL_UNICAST_RESERVE: usize = 4;
+
+/// Classifies whether an IEEE 802.15.4 PSDU carries a 16-bit short destination
+/// address of `0xFFFF` (MAC broadcast).
+#[inline]
+fn is_mac_broadcast_psdu(psdu: &[u8]) -> bool {
+    if psdu.len() < 4 {
+        return false;
+    }
+    let fcf = u16::from_le_bytes([psdu[0], psdu[1]]);
+    let dst_mode = (fcf >> 10) & 0x03;
+    if dst_mode != 0b10 {
+        return false;
+    }
+    let frame_ver = (fcf >> 12) & 0x03;
+    let src_mode = (fcf >> 14) & 0x03;
+    let pan_id_comp = (fcf & 0x0040) != 0;
+    let seq_suppressed = frame_ver == 2 && (fcf & 0x0100) != 0;
+
+    let mut off: usize = 2;
+    if !seq_suppressed {
+        off += 1;
+    }
+    // IEEE 802.15.4-2003/2006: Dst PAN ID is always present when dst_mode != 0.
+    // IEEE 802.15.4-2015 Table 7-2: when dst_mode == Short (0b10), Dst PAN ID is
+    // present unless (src_mode == None && pan_id_comp == true).
+    let dst_pan_present = if frame_ver == 2 {
+        !(src_mode == 0 && pan_id_comp)
+    } else {
+        true
+    };
+    if dst_pan_present {
+        off += 2;
+    }
+    if off + 2 > psdu.len() {
+        return false;
+    }
+    u16::from_le_bytes([psdu[off], psdu[off + 1]]) == 0xFFFF
+}
 
 /// Minimum interval (us) between idle/waiting `poll_tx_with_spinel()` passes when
 /// no new TX completion, RX frame, RX abort, or UART command has arrived.
-/// Cuts thread-mode critical-section hammering from ~100k/sec to <=4k/sec while
-/// preserving sub-250 us wakeup accuracy for 320 us backoff slots and 4 ms ACK waits.
-const TX_POLL_THROTTLE_US: u32 = 250;
+/// Cuts thread-mode critical-section hammering while preserving sub-100 us wakeup
+/// accuracy for 320 us backoff slots and 1.05 ms / 4 ms ACK waits.
+const TX_POLL_THROTTLE_US: u32 = 100;
+
+#[derive(Clone, Copy)]
+struct RxSpinelEntry {
+    pkt: SpinelPacket,
+    is_bcast: bool,
+}
 
 /// Lock-free single-producer (RAIL ISR) / single-consumer (thread-mode `open_multipan_rcp_tick`)
 /// ring buffer decoupling raw RX `SpinelPacket` capture from HDLC-Lite FCS-16 + escaping.
 struct RxSpinelRing {
-    slots: [UnsafeCell<MaybeUninit<SpinelPacket>>; RX_SPINEL_RING_CAP],
+    slots: [UnsafeCell<MaybeUninit<RxSpinelEntry>>; RX_SPINEL_RING_CAP],
     head: AtomicUsize,
     tail: AtomicUsize,
 }
@@ -761,25 +812,33 @@ impl RxSpinelRing {
     }
 
     /// Producer-only (RAIL ISR): pushes `pkt` without locking or HDLC encoding.
+    /// Drops MAC broadcast frames once only `RX_SPINEL_UNICAST_RESERVE` slots remain.
     #[inline]
-    fn push(&self, pkt: &SpinelPacket) -> bool {
+    fn push(&self, pkt: &SpinelPacket, is_bcast: bool) -> bool {
         let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
-        if tail.wrapping_sub(head) >= RX_SPINEL_RING_CAP {
+        let used = tail.wrapping_sub(head);
+        if used >= RX_SPINEL_RING_CAP {
+            return false;
+        }
+        if is_bcast && used >= RX_SPINEL_RING_CAP - RX_SPINEL_UNICAST_RESERVE {
             return false;
         }
         // SAFETY: `tail & MASK` is exclusively owned by the producer while
         // `tail.wrapping_sub(head) < RX_SPINEL_RING_CAP`.
         unsafe {
-            (*self.slots[tail & RX_SPINEL_RING_MASK].get()).write(*pkt);
+            (*self.slots[tail & RX_SPINEL_RING_MASK].get()).write(RxSpinelEntry {
+                pkt: *pkt,
+                is_bcast,
+            });
         }
         self.tail.store(tail.wrapping_add(1), Ordering::Release);
         true
     }
 
-    /// Consumer-only (thread mode): pops the oldest queued RX `SpinelPacket`.
+    /// Consumer-only (thread mode): pops the oldest queued RX `RxSpinelEntry`.
     #[inline]
-    fn pop(&self) -> Option<SpinelPacket> {
+    fn pop(&self) -> Option<RxSpinelEntry> {
         let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Acquire);
         if head == tail {
@@ -787,9 +846,9 @@ impl RxSpinelRing {
         }
         // SAFETY: `head & MASK` was initialized by the producer prior to the
         // `Release` store on `tail` synchronized by our `Acquire` load above.
-        let pkt = unsafe { (*self.slots[head & RX_SPINEL_RING_MASK].get()).assume_init_read() };
+        let entry = unsafe { (*self.slots[head & RX_SPINEL_RING_MASK].get()).assume_init_read() };
         self.head.store(head.wrapping_add(1), Ordering::Release);
-        Some(pkt)
+        Some(entry)
     }
 }
 
@@ -866,7 +925,7 @@ impl SwAesKeyCache {
         }
     }
 
-    /// Drops and zeroizes the cached key and expanded round-key schedule for `iid` (W6-05).
+    /// Drops and zeroizes the cached key and expanded round-key schedule for `iid`.
     fn clear_iid(&mut self, iid: Iid) {
         let idx = Self::slot_index(iid);
         self.slots[idx] = None;
@@ -882,13 +941,15 @@ impl SwAesKeyCache {
         if !hit {
             // Drop old entry first so previous key material is zeroized immediately.
             self.slots[idx] = None;
-            self.slots[idx] = Some(CachedSwAes::new(key));
             #[cfg(test)]
             {
                 self.expansions += 1;
             }
+            return &self.slots[idx].insert(CachedSwAes::new(key)).cipher;
         }
-        &self.slots[idx].as_ref().unwrap().cipher
+        &self.slots[idx]
+            .get_or_insert_with(|| CachedSwAes::new(key))
+            .cipher
     }
 }
 
@@ -908,7 +969,7 @@ static TX_POLL_THROTTLED: AtomicBool = AtomicBool::new(false);
 static NEXT_POLL_DUE_US: AtomicU32 = AtomicU32::new(0);
 static RX_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-/// Monotonic drop counters always tracked in firmware (MP-05).
+/// Monotonic drop counters always tracked in firmware.
 static RX_SPINEL_RING_DROPS: AtomicU32 = AtomicU32::new(0);
 static UART_RX_WATERMARK_DROPS: AtomicU32 = AtomicU32::new(0);
 static UART_TX_RING_DROPS: AtomicU32 = AtomicU32::new(0);
@@ -1000,8 +1061,9 @@ fn with_critical_section<R>(f: impl FnOnce() -> R) -> R {
 
 /// Thread-mode RX HDLC-Lite drain: pops up to `RX_SPINEL_RING_CAP` queued RX
 /// `SpinelPacket`s from `RX_SPINEL_RING`, runs `encode_hdlc` outside any
-/// interrupt mask, and appends into `UART_TX_RING` under `UART_RX_TX_WATERMARK`
-/// so the 2048 B control/LastStatus reserve is never encroached.
+/// interrupt mask, and appends into `UART_TX_RING` under `UART_BCAST_RX_WATERMARK`
+/// (broadcast) or `UART_RX_TX_WATERMARK` (unicast) so broadcast bursts never
+/// starve unicast RX or the 2048 B control/LastStatus reserve.
 fn drain_rx_spinel_ring_to_uart_tx() {
     let Some(first) = RX_SPINEL_RING.pop() else {
         return;
@@ -1009,12 +1071,17 @@ fn drain_rx_spinel_ring_to_uart_tx() {
     let mut hdlc_buf = [0u8; MAX_HDLC_ENCODED_FRAME_LEN];
     let mut next = Some(first);
     let mut drained = 0usize;
-    while let Some(pkt) = next {
-        if let Ok(encoded_len) = encode_hdlc(pkt.as_bytes(), &mut hdlc_buf) {
+    while let Some(entry) = next {
+        let watermark = if entry.is_bcast {
+            UART_BCAST_RX_WATERMARK
+        } else {
+            UART_RX_TX_WATERMARK
+        };
+        if let Ok(encoded_len) = encode_hdlc(entry.pkt.as_bytes(), &mut hdlc_buf) {
             with_critical_section(|| {
                 // SAFETY: BASEPRI critical section serializes `UART_TX_RING` access.
                 let tx_ring = unsafe { &mut *UART_TX_RING.get() };
-                if tx_ring.len < UART_RX_TX_WATERMARK
+                if tx_ring.len < watermark
                     && tx_ring.push_raw_slice(&hdlc_buf[..encoded_len])
                 {
                     UART_TX_NON_EMPTY.store(true, Ordering::Release);
@@ -1114,7 +1181,7 @@ pub extern "C" fn open_multipan_rcp_init_with_reset_cause(reset_status: u8) {
                 }
             }
 
-            // Leave `RCP_INITIALIZED` false until `rail_hal_init()` succeeds (W6-06).
+            // Leave `RCP_INITIALIZED` false until `rail_hal_init()` succeeds.
         }
     });
 
@@ -1169,7 +1236,7 @@ pub extern "C" fn open_multipan_rcp_feed_uart_bytes(data: *const u8, len: usize)
         offset += consumed;
 
         if let Some(Ok(spinel_frame)) = result {
-            // W6-05 / R4 / L-03: Zeroize the per-IID software AES key cache on Reset, SoftResetIid,
+            // Zeroize the per-IID software AES key cache on Reset, SoftResetIid,
             // or any RcpMacKey / MacSecurityKey PropValueSet.
             if let Ok(decoded) = decode_spinel_frame(spinel_frame) {
                 let clear_cache = match decoded.cmd {
@@ -1531,7 +1598,7 @@ pub extern "C" fn open_multipan_rcp_tick() {
                 break;
             }
             TickStep::NeedsEnergySample(sample) => {
-                // MP-01: Run blocking hardware ED RSSI sampling OUTSIDE `with_critical_section()`
+                // Run blocking hardware ED RSSI sampling OUTSIDE `with_critical_section()`
                 // with IRQs unmasked so 192 us Enh-Ack ISRs and EUSART0 LDMA never see blackout.
                 // SAFETY: Thread-mode context with IRQs enabled and no live `&mut MultipanRcp` borrow.
                 let rssi_dbm =
@@ -1652,6 +1719,7 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
     }
     // SAFETY: Caller (RAIL shim ISR) guarantees `psdu` is valid for `psdu_len` bytes.
     let bytes = unsafe { slice::from_raw_parts(psdu, psdu_len) };
+    let is_bcast = is_mac_broadcast_psdu(bytes);
     with_critical_section(|| {
         if !RCP_INITIALIZED.load(Ordering::Acquire) {
             return;
@@ -1663,7 +1731,7 @@ pub unsafe extern "C" fn open_multipan_on_frame_received(
         // lock-free SPSC `RX_SPINEL_RING`, eliminating the ~424 B `RxOutcome` stack
         // return and ~800 B memcpy per RX EOF ISR.
         let _ = rcp.on_frame_received_with_sink(bytes, rx_end_us, rssi_dbm, lqi, |pkt| {
-            if !RX_SPINEL_RING.push(pkt) {
+            if !RX_SPINEL_RING.push(pkt, is_bcast) {
                 RX_SPINEL_RING_DROPS.fetch_add(1, Ordering::Relaxed);
             }
         });
@@ -1949,7 +2017,7 @@ mod preemption_watermark_tests {
         assert_eq!(
             CRIT_SECTION_DEPTH.load(Ordering::SeqCst),
             0,
-            "TEST-02 / MP-01: blocking rail_hal_sample_energy_dbm must NEVER run inside with_critical_section()"
+            "blocking rail_hal_sample_energy_dbm must NEVER run inside with_critical_section()"
         );
         SAMPLE_ENERGY_CALLS.fetch_add(1, Ordering::Relaxed);
         LAST_SAMPLE_ENERGY_CHANNEL.store(channel, Ordering::Release);
@@ -2034,7 +2102,7 @@ mod preemption_watermark_tests {
         assert_eq!(
             CRIT_SECTION_DEPTH.load(Ordering::SeqCst),
             0,
-            "TEST-02: rail_hal_service_calibration must run outside with_critical_section()"
+            "rail_hal_service_calibration must run outside with_critical_section()"
         );
         LAST_ALLOW_CAL.store(allow_cal, Ordering::Release);
     }
@@ -2048,7 +2116,7 @@ mod preemption_watermark_tests {
     extern "C" fn rail_hal_poll_tx_complete() -> RailHalTxPoll {
         assert!(
             CRIT_SECTION_DEPTH.load(Ordering::SeqCst) > 0,
-            "R1-F2: rail_hal_poll_tx_complete() -> LAST_TX_POLL.store() must run inside with_critical_section()"
+            "rail_hal_poll_tx_complete() -> LAST_TX_POLL.store() must run inside with_critical_section()"
         );
         let v = MOCK_TX_PENDING.swap(RailHalTxPoll::InFlight as u8, Ordering::AcqRel);
         if v != RailHalTxPoll::InFlight as u8 {
@@ -2068,7 +2136,7 @@ mod preemption_watermark_tests {
         assert_eq!(
             CRIT_SECTION_DEPTH.load(Ordering::SeqCst),
             0,
-            "TEST-02: rail_hal_service_rx_watchdog must run outside with_critical_section()"
+            "rail_hal_service_rx_watchdog must run outside with_critical_section()"
         );
     }
 
@@ -2319,7 +2387,7 @@ mod preemption_watermark_tests {
     }
 
     #[test]
-    fn sim09_preemption_and_watermark_256_secured_tx_frames() {
+    fn preemption_and_watermark_256_secured_tx_frames() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_mock_state();
 
@@ -2667,7 +2735,7 @@ mod preemption_watermark_tests {
     }
 
     #[test]
-    fn perf02_idle_fast_path_and_ack_wait_flags() {
+    fn idle_fast_path_and_ack_wait_flags() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_mock_state();
         setup_thread_pan_for_tx_tests();
@@ -2755,7 +2823,7 @@ mod preemption_watermark_tests {
     }
 
     #[test]
-    fn perf02_ring_full_backpressure_preserves_last_status() {
+    fn ring_full_backpressure_preserves_last_status() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_mock_state();
         setup_thread_pan_for_tx_tests();
@@ -2824,7 +2892,7 @@ mod preemption_watermark_tests {
     }
 
     #[test]
-    fn perf02_byte_ring_push_raw_slice_wraparound() {
+    fn byte_ring_push_raw_slice_wraparound() {
         let mut ring: ByteRing<16> = ByteRing::new();
         assert_eq!(ring.free_space(), 16);
         assert!(ring.push_raw_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
@@ -3175,7 +3243,7 @@ mod preemption_watermark_tests {
     }
 
     #[test]
-    fn round5_is_tx_in_flight_guards_unconsumed_tx_errors() {
+    fn is_tx_in_flight_guards_unconsumed_tx_errors() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_mock_state();
         LAST_TX_POLL.store(RailHalTxPoll::InFlight as u8, Ordering::Release);
@@ -3326,7 +3394,7 @@ mod preemption_watermark_tests {
     }
 
     #[test]
-    fn mp2_rx_hdlc_deferred_from_isr_to_tick_and_poll_throttle() {
+    fn rx_hdlc_deferred_from_isr_to_tick_and_poll_throttle() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_mock_state();
         setup_thread_pan_for_tx_tests();
@@ -3362,7 +3430,7 @@ mod preemption_watermark_tests {
         assert_eq!(cap.rx_stream_frames, 1);
 
         // 2. While waiting on a delayed TX, open_multipan_rcp_tick() arms TX_POLL_THROTTLED
-        //    and skips redundant polls until TX_POLL_THROTTLE_US (250 us) elapses.
+        //    and skips redundant polls until TX_POLL_THROTTLE_US (100 us) elapses.
         let now0 = MOCK_NOW_US.load(Ordering::Acquire);
         let delayed_psdu = build_unsecured_tx_psdu(0x44, false);
         let delayed_meta = StreamRawTxMeta {
@@ -3395,8 +3463,8 @@ mod preemption_watermark_tests {
             "waiting on delayed TX must arm TX_POLL_THROTTLED"
         );
 
-        // Advance only 100 us (< 250 us): remains throttled.
-        MOCK_NOW_US.fetch_add(100, Ordering::AcqRel);
+        // Advance only 50 us (< 100 us): remains throttled.
+        MOCK_NOW_US.fetch_add(50, Ordering::AcqRel);
         open_multipan_rcp_tick();
         assert!(TX_POLL_THROTTLED.load(Ordering::Acquire));
 
@@ -3407,7 +3475,7 @@ mod preemption_watermark_tests {
     }
 
     #[test]
-    fn r2_peek_consume_wraparound_and_free_space_protection() {
+    fn peek_consume_wraparound_and_free_space_protection() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_mock_state();
 
@@ -3520,7 +3588,7 @@ mod preemption_watermark_tests {
     }
 
     #[test]
-    fn r2_cached_sw_aes_key_rotation_and_zeroization() {
+    fn cached_sw_aes_key_rotation_and_zeroization() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_mock_state();
 
@@ -3737,7 +3805,7 @@ mod preemption_watermark_tests {
     }
 
     #[test]
-    fn mp13_cryptoacc_ecb_error_falls_back_to_sw_aes128() {
+    fn cryptoacc_ecb_error_falls_back_to_sw_aes128() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_mock_state();
         let key = TEST_KEY;
@@ -3756,16 +3824,16 @@ mod preemption_watermark_tests {
 
         assert_ne!(
             actual, plaintext,
-            "MP-13: failed HW ECB must never leave plaintext unmodified"
+            "failed HW ECB must never leave plaintext unmodified"
         );
         assert_eq!(
             actual, expected,
-            "MP-13: failed HW ECB must fall back to valid software Aes128 ciphertext"
+            "failed HW ECB must fall back to valid software Aes128 ciphertext"
         );
     }
 
     #[test]
-    fn w6_05_reset_and_soft_reset_iid_clear_only_target_sw_aes_cache_slot() {
+    fn reset_and_soft_reset_iid_clear_only_target_sw_aes_cache_slot() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_mock_state();
         open_multipan_rcp_init();
@@ -3834,7 +3902,7 @@ mod preemption_watermark_tests {
     }
 
     #[test]
-    fn w6_06_rail_hal_init_failure_leaves_rcp_uninitialized() {
+    fn rail_hal_init_failure_leaves_rcp_uninitialized() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_mock_state();
         MOCK_RAIL_INIT_FAIL.store(true, Ordering::Release);
@@ -3842,19 +3910,19 @@ mod preemption_watermark_tests {
         open_multipan_rcp_init();
         assert!(
             !RCP_INITIALIZED.load(Ordering::Acquire),
-            "W6-06: failed rail_hal_init must leave RCP_INITIALIZED == false"
+            "failed rail_hal_init must leave RCP_INITIALIZED == false"
         );
 
         MOCK_RAIL_INIT_FAIL.store(false, Ordering::Release);
         open_multipan_rcp_init();
         assert!(
             RCP_INITIALIZED.load(Ordering::Acquire),
-            "W6-06: successful rail_hal_init must set RCP_INITIALIZED == true"
+            "successful rail_hal_init must set RCP_INITIALIZED == true"
         );
     }
 
     #[test]
-    fn mp05_drop_counters_track_rx_ring_watermark_and_uart_tx_ring_overflows() {
+    fn drop_counters_track_rx_ring_watermark_and_uart_tx_ring_overflows() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_mock_state();
         open_multipan_rcp_init();
@@ -3897,8 +3965,9 @@ mod preemption_watermark_tests {
             feed_hdlc(cmd);
         }
 
-        // 1. Overflow RX_SPINEL_RING (cap 16) by injecting 20 RX frames without ticking.
-        for k in 0..20u8 {
+        // 1. Overflow RX_SPINEL_RING broadcast ceiling (cap 32 - 4 unicast reserve = 28)
+        // by injecting 32 broadcast RX frames without ticking.
+        for k in 0..32u8 {
             let storm = build_rx_storm_frame(k.wrapping_add(1));
             // SAFETY: `storm` is a valid slice.
             unsafe {
@@ -3914,7 +3983,7 @@ mod preemption_watermark_tests {
         }
         assert!(
             rx_spinel_ring_drops() >= 4,
-            "MP-05: RX_SPINEL_RING overflow must increment rx_spinel_ring_drops()"
+            "RX_SPINEL_RING overflow must increment rx_spinel_ring_drops()"
         );
 
         // 2. Fill UART_TX_RING past UART_RX_TX_WATERMARK (6144 B) -> watermark drops increment.
@@ -3928,7 +3997,7 @@ mod preemption_watermark_tests {
         open_multipan_rcp_tick();
         assert!(
             uart_rx_watermark_drops() > 0,
-            "MP-05: watermark rejection must increment uart_rx_watermark_drops()"
+            "watermark rejection must increment uart_rx_watermark_drops()"
         );
 
         // 3. Fill UART_TX_RING completely (8192 B) -> enqueue_spinel_hdlc_thread_mode drops increment.
@@ -3943,12 +4012,12 @@ mod preemption_watermark_tests {
         assert_eq!(
             uart_tx_ring_drops(),
             1,
-            "MP-05: full UART_TX_RING must increment uart_tx_ring_drops()"
+            "full UART_TX_RING must increment uart_tx_ring_drops()"
         );
     }
 
     #[test]
-    fn test02_critical_section_depth_tracks_nesting_and_guards_blocking_hal() {
+    fn critical_section_depth_tracks_nesting_and_guards_blocking_hal() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_mock_state();
         assert_eq!(CRIT_SECTION_DEPTH.load(Ordering::SeqCst), 0);
@@ -3969,7 +4038,7 @@ mod preemption_watermark_tests {
     }
 
     #[test]
-    fn mp01_ed_scan_runs_rail_hal_sample_energy_dbm_outside_critical_section() {
+    fn ed_scan_runs_rail_hal_sample_energy_dbm_outside_critical_section() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_mock_state();
         open_multipan_rcp_init();
@@ -4029,7 +4098,7 @@ mod preemption_watermark_tests {
         }
         assert!(
             SAMPLE_ENERGY_CALLS.load(Ordering::Acquire) >= 2,
-            "MP-01: ED scan must invoke rail_hal_sample_energy_dbm for both scanned channels outside critical section"
+            "ED scan must invoke rail_hal_sample_energy_dbm for both scanned channels outside critical section"
         );
         assert_eq!(CRIT_SECTION_DEPTH.load(Ordering::SeqCst), 0);
 
@@ -4039,7 +4108,7 @@ mod preemption_watermark_tests {
     }
 
     #[test]
-    fn r4_prop_value_set_empty_mac_security_key_clears_sw_aes_cache_for_iid() {
+    fn prop_value_set_empty_mac_security_key_clears_sw_aes_cache_for_iid() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_mock_state();
         open_multipan_rcp_init();
@@ -4056,7 +4125,7 @@ mod preemption_watermark_tests {
             assert!(cache.slots[1].is_some());
         }
 
-        // L-03: Any PropValueSet(MacSecurityKey) on Thread clears Thread's slot immediately
+        // Any PropValueSet(MacSecurityKey) on Thread clears Thread's slot immediately
         // (zeroizing stale key material) while preserving Zigbee's slot.
         let set_key_cmd = encode_spinel_hdlc(
             Iid::Thread,
@@ -4082,7 +4151,7 @@ mod preemption_watermark_tests {
             assert!(cache.slots[0].is_some());
         }
 
-        // L-03: PropValueSet(RcpMacKey) on Thread clears ONLY Thread's slot.
+        // PropValueSet(RcpMacKey) on Thread clears ONLY Thread's slot.
         let set_rcp_key_cmd = encode_spinel_hdlc(
             Iid::Thread,
             2,
@@ -4148,7 +4217,7 @@ mod preemption_watermark_tests {
     }
 
     #[test]
-    fn r4_ed_scan_home_channel_preserves_rx_in_progress_off_channel_clears_it() {
+    fn ed_scan_home_channel_preserves_rx_in_progress_off_channel_clears_it() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_mock_state();
         open_multipan_rcp_init();
@@ -4212,7 +4281,7 @@ mod preemption_watermark_tests {
                 saw_home_channel = true;
                 assert!(
                     RX_IN_PROGRESS.load(Ordering::Acquire),
-                    "R4: home-channel ED sample (off_channel == false) must preserve RX_IN_PROGRESS == true"
+                    "home-channel ED sample (off_channel == false) must preserve RX_IN_PROGRESS == true"
                 );
                 break;
             }
@@ -4231,7 +4300,7 @@ mod preemption_watermark_tests {
                 saw_off_channel = true;
                 assert!(
                     !RX_IN_PROGRESS.load(Ordering::Acquire),
-                    "R4: off-channel ED sample (off_channel == true) must clear RX_IN_PROGRESS to false"
+                    "off-channel ED sample (off_channel == true) must clear RX_IN_PROGRESS to false"
                 );
                 break;
             }
@@ -4240,7 +4309,7 @@ mod preemption_watermark_tests {
     }
 
     #[test]
-    fn r2_f2_idle_tick_skips_critical_section_via_needs_tx_poll() {
+    fn idle_tick_skips_critical_section_via_needs_tx_poll() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_mock_state();
         open_multipan_rcp_init();
@@ -4254,7 +4323,7 @@ mod preemption_watermark_tests {
         assert_eq!(
             CRIT_SECTION_ENTRIES.load(Ordering::SeqCst),
             entries_before,
-            "R2-F2: idle open_multipan_rcp_tick() must not enter with_critical_section()"
+            "idle open_multipan_rcp_tick() must not enter with_critical_section()"
         );
 
         // Once a TX completion is pending in RAIL, `rail_hal_needs_tx_poll()` returns true
@@ -4263,8 +4332,181 @@ mod preemption_watermark_tests {
         open_multipan_rcp_tick();
         assert!(
             CRIT_SECTION_ENTRIES.load(Ordering::SeqCst) > entries_before,
-            "R2-F2: pending TX completion must trigger critical-section poll"
+            "pending TX completion must trigger critical-section poll"
         );
         assert_eq!(HW_TX_POLLED_NON_INFLIGHT.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn unicast_reserve_and_broadcast_watermark_prioritize_unicast_rx() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_mock_state();
+        open_multipan_rcp_init();
+
+        // 1. Verify IEEE 802.15.4 MHR broadcast classifier across 2006/2015 variants.
+        let bcast_2006 = build_rx_storm_frame(1);
+        assert!(is_mac_broadcast_psdu(&bcast_2006));
+
+        let build_unicast_short = |seq: u8| -> Vec<u8> {
+            let fb = FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::Data,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: false,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2006,
+                    src_addr_mode: AddrMode::Short,
+                },
+                seq_num: Some(seq),
+                dst_pan_id: Some(TEST_PAN_ID),
+                dst_addr: Addr::Short(TEST_SHORT_ADDR),
+                src_pan_id: None,
+                src_addr: Addr::Short(PEER_SHORT_ADDR),
+                aux_security: None,
+                header_ies: &[],
+                payload: b"unicast-reply",
+            };
+            let mut raw = [0u8; MAX_PSDU_LEN];
+            let n = build_frame(&fb, &mut raw).unwrap();
+            raw[..n].to_vec()
+        };
+        let unicast_2006 = build_unicast_short(2);
+        assert!(!is_mac_broadcast_psdu(&unicast_2006));
+
+        // IEEE 802.15.4-2015 with seq suppressed (fcf bit 8) and dst PAN present -> dst_addr at offset 4..6.
+        let bcast_2015_noseq = [0x41u8, 0xA9, 0x8F, 0xB1, 0xFF, 0xFF, 0x22, 0x22];
+        assert!(is_mac_broadcast_psdu(&bcast_2015_noseq));
+        // IEEE 802.15.4-2015 with src_mode=None, pan_id_comp=1, seq present -> dst_addr at offset 3..5.
+        let bcast_2015_nopan = [0x41u8, 0x28, 0x01, 0xFF, 0xFF];
+        assert!(is_mac_broadcast_psdu(&bcast_2015_nopan));
+        // Extended destination address -> never classified as broadcast.
+        let unicast_ext = build_incoming_enh_ack_trigger(3, 1);
+        assert!(!is_mac_broadcast_psdu(&unicast_ext));
+
+        // 2. Configure Thread RX so frames push into RX_SPINEL_RING.
+        let setup_cmds = [
+            encode_spinel_hdlc(
+                Iid::Thread,
+                1,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::PhyChan),
+                &[15],
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                2,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Mac154PanId),
+                &TEST_PAN_ID.to_le_bytes(),
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                3,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::Mac154Saddr),
+                &TEST_SHORT_ADDR.to_le_bytes(),
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                4,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::PhyEnabled),
+                &[1],
+            ),
+            encode_spinel_hdlc(
+                Iid::Thread,
+                5,
+                SpinelCmd::PropValueSet,
+                Some(SpinelProp::MacRawStreamEnabled),
+                &[1],
+            ),
+        ];
+        for cmd in &setup_cmds {
+            feed_hdlc(cmd);
+        }
+
+        // Fill 28 slots (RX_SPINEL_RING_CAP - 4) with broadcast frames -> 0 drops.
+        for k in 0..(RX_SPINEL_RING_CAP - RX_SPINEL_UNICAST_RESERVE) as u8 {
+            let storm = build_rx_storm_frame(k.wrapping_add(1));
+            unsafe {
+                open_multipan_on_frame_received(
+                    ptr::null_mut(),
+                    storm.as_ptr(),
+                    storm.len(),
+                    100_000 + (k as u64) * 50,
+                    -60,
+                    200,
+                );
+            }
+        }
+        assert_eq!(rx_spinel_ring_drops(), 0);
+
+        // 29th broadcast frame MUST be dropped to preserve the 4-slot unicast reserve.
+        let extra_bcast = build_rx_storm_frame(99);
+        unsafe {
+            open_multipan_on_frame_received(
+                ptr::null_mut(),
+                extra_bcast.as_ptr(),
+                extra_bcast.len(),
+                105_000,
+                -60,
+                200,
+            );
+        }
+        assert_eq!(rx_spinel_ring_drops(), 1);
+
+        // 4 unicast frames MUST still be admitted into slots 28..32.
+        for k in 0..RX_SPINEL_UNICAST_RESERVE as u8 {
+            let uni = build_unicast_short(200 + k);
+            unsafe {
+                open_multipan_on_frame_received(
+                    ptr::null_mut(),
+                    uni.as_ptr(),
+                    uni.len(),
+                    106_000 + (k as u64) * 50,
+                    -55,
+                    220,
+                );
+            }
+        }
+        assert_eq!(rx_spinel_ring_drops(), 1);
+
+        // 5th unicast frame hits full ring (32/32) -> dropped.
+        let overflow_uni = build_unicast_short(250);
+        unsafe {
+            open_multipan_on_frame_received(
+                ptr::null_mut(),
+                overflow_uni.as_ptr(),
+                overflow_uni.len(),
+                107_000,
+                -55,
+                220,
+            );
+        }
+        assert_eq!(rx_spinel_ring_drops(), 2);
+
+        // 3. Pre-fill UART_TX_RING to UART_BCAST_RX_WATERMARK (3072 B):
+        //    ticking must drop all 28 broadcast frames while admitting all 4 unicast frames!
+        let fill = [0x42u8; UART_BCAST_RX_WATERMARK];
+        with_critical_section(|| {
+            let tx_ring = unsafe { &mut *UART_TX_RING.get() };
+            tx_ring.clear();
+            assert!(tx_ring.push_raw_slice(&fill));
+        });
+        open_multipan_rcp_tick();
+        assert_eq!(
+            uart_rx_watermark_drops(),
+            (RX_SPINEL_RING_CAP - RX_SPINEL_UNICAST_RESERVE) as u32,
+            "all 28 broadcast frames must be dropped at UART_BCAST_RX_WATERMARK"
+        );
+        let final_len = with_critical_section(|| unsafe { (*UART_TX_RING.get()).len });
+        assert!(
+            final_len > UART_BCAST_RX_WATERMARK && final_len < UART_RX_TX_WATERMARK,
+            "4 unicast frames must be admitted between UART_BCAST_RX_WATERMARK and UART_RX_TX_WATERMARK (got {final_len})"
+        );
     }
 }

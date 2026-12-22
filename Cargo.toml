@@ -5,6 +5,9 @@ members = [
     "crates/multipan-rcp",
     "crates/virtual-rf-sim",
 ]
+exclude = [
+    "firmware/efr32mg24-rail-shim",
+]
 
 [workspace.dependencies]
 ieee802154-core = { git = "https://github.com/gregoreesmaa/open-znp.git", rev = "3f36746a00bc6938be987186d8c8af780344b9fe" }
@@ -16,6 +19,7 @@ edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/gregoreesmaa/open-multipan"
+homepage = "https://github.com/gregoreesmaa/open-multipan"
 authors = ["Open-MultiPAN Contributors"]
 keywords = ["ieee802154", "thread", "zigbee", "spinel", "no-std"]
 categories = ["embedded", "no-std", "network-programming"]

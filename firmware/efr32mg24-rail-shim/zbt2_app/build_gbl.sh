@@ -13,7 +13,7 @@ export NINJA_EXE_PATH="/usr/bin/ninja"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHIM_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-SDK_DIR="/opt/silabs/sdks/simplicity_sdk_2026.6.1"
+SDK_DIR="${SDK_DIR:-/opt/silabs/sdks/simplicity_sdk_2026.6.1}"
 BUILD_DIR="${SCRIPT_DIR}/build"
 DIST_DIR="${SCRIPT_DIR}/dist"
 RUST_LIB="${SHIM_DIR}/target/thumbv8m.main-none-eabihf/release/libefr32mg24_rail_shim.a"

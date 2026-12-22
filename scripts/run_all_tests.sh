@@ -152,9 +152,9 @@ tier2_c99_host() {
                 /workspace/firmware/zbt2-stock-multipan/esp32s3/main/bridge_ctrl_fsm.c \
                 /workspace/firmware/zbt2-stock-multipan/esp32s3/main/usb_uart_bridge_main.c \
                 /workspace/firmware/zbt2-stock-multipan/esp32s3/main/zigbee_ncp_task.c \
-                /workspace/firmware/zbt2-stock-multipan/esp32s3/tests/test_esp32s3_audit_regressions.c \
-                -o /tmp/test_esp32s3_audit_regressions
-            /tmp/test_esp32s3_audit_regressions
+                /workspace/firmware/zbt2-stock-multipan/esp32s3/tests/test_esp32s3_regressions.c \
+                -o /tmp/test_esp32s3_regressions
+            /tmp/test_esp32s3_regressions
         '
         return
     fi
@@ -199,9 +199,9 @@ tier2_c99_host() {
         firmware/zbt2-stock-multipan/esp32s3/main/bridge_ctrl_fsm.c \
         firmware/zbt2-stock-multipan/esp32s3/main/usb_uart_bridge_main.c \
         firmware/zbt2-stock-multipan/esp32s3/main/zigbee_ncp_task.c \
-        firmware/zbt2-stock-multipan/esp32s3/tests/test_esp32s3_audit_regressions.c \
-        -o "${tmp_dir}/test_esp32s3_audit_regressions"
-    "${tmp_dir}/test_esp32s3_audit_regressions"
+        firmware/zbt2-stock-multipan/esp32s3/tests/test_esp32s3_regressions.c \
+        -o "${tmp_dir}/test_esp32s3_regressions"
+    "${tmp_dir}/test_esp32s3_regressions"
 }
 
 tier3_tooling() {
@@ -223,6 +223,7 @@ tier3_tooling() {
         bash -n "$f"
     done
     "${py_bin}" scripts/check_hw_invariants.py
+    "${py_bin}" scripts/check_licenses.py
 }
 
 tier4_firmware() {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! SIM-05: Deterministic UART FIFO overrun & single-byte drop regression tests
+//! Deterministic UART FIFO overrun & single-byte drop regression tests
 //! for the ZBT-2 ESP32-S3 <-> EFR32MG24 internal UART link (`DualCdcBridge`).
 //!
 //! Covers:

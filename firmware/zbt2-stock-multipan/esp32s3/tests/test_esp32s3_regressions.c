@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /*
- * Host C99 regression test suite for ESP32-S3 bridge & onboard Zigbee NCP
- * audit fixes (MP-14 through MP-20).
+ * Host C99 regression test suite for ESP32-S3 bridge & onboard Zigbee NCP.
  *
  * Links directly against real production translation units
  * (`usb_uart_bridge_main.c`, `zigbee_ncp_task.c`, `bridge_ctrl_fsm.c`,
@@ -15,9 +14,9 @@
  *      -Itests/mocks -Imain \
  *      main/spinel_iid_mux.c main/cmd_mode_parser.c main/bridge_ctrl_fsm.c \
  *      main/usb_uart_bridge_main.c main/zigbee_ncp_task.c \
- *      tests/test_esp32s3_audit_regressions.c \
- *      -o /tmp/test_esp32s3_audit_regressions
- *   /tmp/test_esp32s3_audit_regressions
+ *      tests/test_esp32s3_regressions.c \
+ *      -o /tmp/test_esp32s3_regressions
+ *   /tmp/test_esp32s3_regressions
  */
 
 #include "mock_esp_idf.h"
@@ -711,10 +710,10 @@ static void fixture_reset(size_t usb_tx_cap, size_t uart_tx_cap)
 }
 
 /* ---------------------------------------------------------------------------
- * MP-16 / MP-17: Magic baudrate 150->300->1200, 's' stats command,
+ * Magic baudrate 150->300->1200, 's' stats command,
  * EXIT_BOOT_TO_MULTIPAN after tud_umount_cb / aborted flash, and s_in_boot parity
  * --------------------------------------------------------------------------- */
-static void test_mp16_mp17_magic_baud_and_stats_command(void)
+static void test_magic_baud_and_stats_command(void)
 {
     fixture_reset(4096U, 4096U);
 
@@ -773,7 +772,7 @@ static void test_mp16_mp17_magic_baud_and_stats_command(void)
     ASSERT_TRUE(!bridge_test_get_fsm()->cmd_mode_enabled);
 }
 
-static void test_mp16_mp17_boot_exit_after_umount_and_s_in_boot_parity(void)
+static void test_boot_exit_after_umount_and_s_in_boot_parity(void)
 {
     fixture_reset(4096U, 4096U);
 
@@ -850,7 +849,7 @@ static void test_mp16_mp17_boot_exit_after_umount_and_s_in_boot_parity(void)
     ASSERT_TRUE(!ncp_test_get_mg24_in_boot());
 }
 
-static void test_r2_mg24_reboot_pending_guard_and_queue_full_rollback(void)
+static void test_mg24_reboot_pending_guard_and_queue_full_rollback(void)
 {
     fixture_reset(4096U, 4096U);
 
@@ -913,7 +912,7 @@ static void test_r2_mg24_reboot_pending_guard_and_queue_full_rollback(void)
     ASSERT_TRUE(!bridge_test_get_in_boot());
 }
 
-static void test_r3_mg24_bootloader_queue_full_rollback(void)
+static void test_mg24_bootloader_queue_full_rollback(void)
 {
     fixture_reset(4096U, 4096U);
 
@@ -946,9 +945,9 @@ static void test_r3_mg24_bootloader_queue_full_rollback(void)
 }
 
 /* ---------------------------------------------------------------------------
- * MP-14: NOSPLIT atomic ZNP frame push/pop contract (zero partial drops)
+ * NOSPLIT atomic ZNP frame push/pop contract (zero partial drops)
  * --------------------------------------------------------------------------- */
-static void test_mp14_nosplit_atomic_znp_frame_push_pop(void)
+static void test_nosplit_atomic_znp_frame_push_pop(void)
 {
     /* Tight 100-byte NOSPLIT ringbuf on CDC 1 */
     fixture_reset(100U, 4096U);
@@ -1059,9 +1058,9 @@ static void test_ncp_usb_tx_znp_frame_boundary_chunking_and_abort(void)
 }
 
 /* ---------------------------------------------------------------------------
- * MP-15: OTA confirmation gate requires BOTH tud_mounted() AND zigbee_ncp_is_ready()
+ * OTA confirmation gate requires BOTH tud_mounted() AND zigbee_ncp_is_ready()
  * --------------------------------------------------------------------------- */
-static void test_mp15_ota_confirm_gate(void)
+static void test_ota_confirm_gate(void)
 {
     fixture_reset(4096U, 4096U);
 
@@ -1099,9 +1098,9 @@ static void test_mp15_ota_confirm_gate(void)
 }
 
 /* ---------------------------------------------------------------------------
- * MP-18: uart_tx IID 1 gating when s_in_boot == true (IID 0 XMODEM allowed)
+ * uart_tx IID 1 gating when s_in_boot == true (IID 0 XMODEM allowed)
  * --------------------------------------------------------------------------- */
-static void test_mp18_uart_tx_iid1_gated_during_boot(void)
+static void test_uart_tx_iid1_gated_during_boot(void)
 {
     fixture_reset(4096U, 4096U);
 
@@ -1164,9 +1163,9 @@ static void test_mp18_uart_tx_iid1_gated_during_boot(void)
 }
 
 /* ---------------------------------------------------------------------------
- * MP-20a: ncp_nv_read returns -2 on ESP_ERR_NVS_INVALID_LENGTH (never truncates)
+ * ncp_nv_read returns -2 on ESP_ERR_NVS_INVALID_LENGTH (never truncates)
  * --------------------------------------------------------------------------- */
-static void test_mp20_ncp_nv_read_invalid_length_returns_minus2(void)
+static void test_ncp_nv_read_invalid_length_returns_minus2(void)
 {
     fixture_reset(4096U, 4096U);
 
@@ -1214,9 +1213,9 @@ static void test_mp20_ncp_nv_read_invalid_length_returns_minus2(void)
 }
 
 /* ---------------------------------------------------------------------------
- * MP-20b: esp32s3_hw_aes128_ccm_star_crypt input validation + round-trip
+ * esp32s3_hw_aes128_ccm_star_crypt input validation + round-trip
  * --------------------------------------------------------------------------- */
-static void test_mp20_hw_aes_ccm_star_validation_and_roundtrip(void)
+static void test_hw_aes_ccm_star_validation_and_roundtrip(void)
 {
     fixture_reset(4096U, 4096U);
 
@@ -1280,9 +1279,9 @@ static void test_mp20_hw_aes_ccm_star_validation_and_roundtrip(void)
 }
 
 /* ---------------------------------------------------------------------------
- * R1-F2: RFC 3610 & IEEE 802.15.4-2006 Annex C AES-128-CCM* Known-Answer Tests
+ * RFC 3610 & IEEE 802.15.4-2006 Annex C AES-128-CCM* Known-Answer Tests
  * --------------------------------------------------------------------------- */
-static void test_r1_hw_aes_ccm_star_rfc3610_and_802154_annex_c_kat(void)
+static void test_hw_aes_ccm_star_rfc3610_and_802154_annex_c_kat(void)
 {
     fixture_reset(4096U, 4096U);
 
@@ -1390,10 +1389,10 @@ static void test_r1_hw_aes_ccm_star_rfc3610_and_802154_annex_c_kat(void)
 }
 
 /* ---------------------------------------------------------------------------
- * R1-F2: Magic baud-knock ignores OS-default open bauds (9600/115200) while
+ * Magic baud-knock ignores OS-default open bauds (9600/115200) while
  * operational baudrate (460800) aborts partial sequence
  * --------------------------------------------------------------------------- */
-static void test_r1_magic_baud_ignores_os_default_open_bauds(void)
+static void test_magic_baud_ignores_os_default_open_bauds(void)
 {
     fixture_reset(4096U, 4096U);
 
@@ -1436,7 +1435,7 @@ static void test_r1_magic_baud_ignores_os_default_open_bauds(void)
     bridge_test_line_coding_cb(0, 1200U, 0U, 0U, 8U);
     ASSERT_TRUE(!bridge_test_get_cmd_mode());
 
-    /* R2-F2: In MG24 bootloader mode (in_boot = true):
+    /* In MG24 bootloader mode (in_boot = true):
      * - magic_stage == 0 + 115200 queues UART coding change on g_ctrl_q normally
      * - 150 -> 115200 -> 300 -> 115200 -> 1200 enters command mode without queueing UART coding */
     fixture_reset(4096U, 4096U);
@@ -1464,9 +1463,9 @@ static void test_r1_magic_baud_ignores_os_default_open_bauds(void)
 }
 
 /* ---------------------------------------------------------------------------
- * R4: atomic_exchange_explicit on _Atomic uint8_t preserves non-boolean byte values
+ * atomic_exchange_explicit on _Atomic uint8_t preserves non-boolean byte values
  * --------------------------------------------------------------------------- */
-static void test_r4_atomic_exchange_uint8_preserves_full_byte_value(void)
+static void test_atomic_exchange_uint8_preserves_full_byte_value(void)
 {
     _Atomic uint8_t mailbox = 0x93U;
     uint64_t old_val = atomic_exchange_explicit(&mailbox, 0x00U, memory_order_acq_rel);
@@ -1485,20 +1484,20 @@ static void test_r4_atomic_exchange_uint8_preserves_full_byte_value(void)
 
 int main(void)
 {
-    RUN_TEST(test_mp16_mp17_magic_baud_and_stats_command);
-    RUN_TEST(test_mp16_mp17_boot_exit_after_umount_and_s_in_boot_parity);
-    RUN_TEST(test_r2_mg24_reboot_pending_guard_and_queue_full_rollback);
-    RUN_TEST(test_r3_mg24_bootloader_queue_full_rollback);
-    RUN_TEST(test_mp14_nosplit_atomic_znp_frame_push_pop);
+    RUN_TEST(test_magic_baud_and_stats_command);
+    RUN_TEST(test_boot_exit_after_umount_and_s_in_boot_parity);
+    RUN_TEST(test_mg24_reboot_pending_guard_and_queue_full_rollback);
+    RUN_TEST(test_mg24_bootloader_queue_full_rollback);
+    RUN_TEST(test_nosplit_atomic_znp_frame_push_pop);
     RUN_TEST(test_ncp_usb_tx_znp_frame_boundary_chunking_and_abort);
-    RUN_TEST(test_mp15_ota_confirm_gate);
-    RUN_TEST(test_mp18_uart_tx_iid1_gated_during_boot);
-    RUN_TEST(test_mp20_ncp_nv_read_invalid_length_returns_minus2);
-    RUN_TEST(test_mp20_hw_aes_ccm_star_validation_and_roundtrip);
-    RUN_TEST(test_r1_hw_aes_ccm_star_rfc3610_and_802154_annex_c_kat);
-    RUN_TEST(test_r1_magic_baud_ignores_os_default_open_bauds);
-    RUN_TEST(test_r4_atomic_exchange_uint8_preserves_full_byte_value);
+    RUN_TEST(test_ota_confirm_gate);
+    RUN_TEST(test_uart_tx_iid1_gated_during_boot);
+    RUN_TEST(test_ncp_nv_read_invalid_length_returns_minus2);
+    RUN_TEST(test_hw_aes_ccm_star_validation_and_roundtrip);
+    RUN_TEST(test_hw_aes_ccm_star_rfc3610_and_802154_annex_c_kat);
+    RUN_TEST(test_magic_baud_ignores_os_default_open_bauds);
+    RUN_TEST(test_atomic_exchange_uint8_preserves_full_byte_value);
 
-    printf("\nESP32-S3 audit regression suite: %d run, %d failed\n", g_tests_run, g_tests_failed);
+    printf("\nESP32-S3 regression suite: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return (g_tests_failed == 0) ? 0 : 1;
 }

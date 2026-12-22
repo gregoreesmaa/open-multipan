@@ -25,7 +25,7 @@ typedef void (*zigbee_ncp_uart_tx_fn)(const uint8_t *hdlc_frame, size_t len);
 /*
  * Initialize NVS ("znp_nv"), allocate RX ringbuffers, derive coordinator IEEE
  * address and persistent TCLK seed, and spawn the `zigbee_ncp` FreeRTOS task
- * (Core 0, priority 4, 16 KB stack).
+ * (Core 1, priority 5, 16 KB stack).
  */
 esp_err_t zigbee_ncp_task_start(
     zigbee_ncp_usb_tx_fn usb_tx_fn,

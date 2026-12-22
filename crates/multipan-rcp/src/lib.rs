@@ -596,7 +596,7 @@ mod tests {
         // Frame-boundary check: radio busy at 29_999 -> Busy (no preemption).
         assert_eq!(arb.poll_next(29_999), ArbiterDecision::Busy);
 
-        // After 30_000, anti-starvation cap = 2: T, T, Z, T, T, Z, T, T.
+        // After 30_000, anti-starvation cap = 1: T, Z, T, Z, T, T, T, T.
         let mut order = Vec::new();
         let mut t = 30_000;
         while let ArbiterDecision::Transmit(req) = arb.poll_next(t) {
@@ -607,11 +607,11 @@ mod tests {
             order,
             vec![
                 Iid::Thread,
+                Iid::Zigbee,
                 Iid::Thread,
                 Iid::Zigbee,
                 Iid::Thread,
                 Iid::Thread,
-                Iid::Zigbee,
                 Iid::Thread,
                 Iid::Thread,
             ]
@@ -1568,7 +1568,7 @@ mod tests {
             }
         );
 
-        // At t = 50_000, Thread High transmits first, followed by Thread Normal and Zigbee.
+        // At t = 50_000, Thread High transmits first, followed by Zigbee (1:1 fairness) and Thread Normal.
         match arb.poll_next(50_000) {
             ArbiterDecision::Transmit(req) => {
                 assert_eq!(req.iid, Iid::Thread);
@@ -1578,21 +1578,21 @@ mod tests {
         }
         match arb.poll_next(52_000) {
             ArbiterDecision::Transmit(req) => {
-                assert_eq!(req.iid, Iid::Thread);
-                assert_eq!(req.tid, 4);
+                assert_eq!(req.iid, Iid::Zigbee);
+                assert_eq!(req.tid, 5);
             }
             other => panic!(
-                "expected Thread Normal Transmit after Thread High, got {:?}",
+                "expected Zigbee Transmit after Thread High under 1:1 fairness, got {:?}",
                 other
             ),
         }
         match arb.poll_next(54_000) {
             ArbiterDecision::Transmit(req) => {
-                assert_eq!(req.iid, Iid::Zigbee);
-                assert_eq!(req.tid, 5);
+                assert_eq!(req.iid, Iid::Thread);
+                assert_eq!(req.tid, 4);
             }
             other => panic!(
-                "expected Zigbee Transmit after Thread Normal, got {:?}",
+                "expected Thread Normal Transmit after Zigbee, got {:?}",
                 other
             ),
         }
@@ -2383,7 +2383,10 @@ mod tests {
         assert_eq!(rcp.hal().atomic_calls.len(), 1);
         assert_eq!(rcp.hal().atomic_calls[0].0, None);
         assert_eq!(rcp.hal().atomic_calls[0].1, frame);
-        assert_eq!(rcp.hal().atomic_calls[0].2, CsmaParams::DEFAULT_802154);
+        assert_eq!(
+            rcp.hal().atomic_calls[0].2,
+            crate::arbiter::LIGHT_LOAD_ZIGBEE_CSMA_PARAMS
+        );
 
         // 2. Default fallback on MockRadioHal: respects `cca_enabled`, delegates to
         //    `transmit_immediate` / `transmit_at`, and returns `ChannelBusy` when CCA fails.
@@ -2510,12 +2513,12 @@ mod tests {
             ArbiterDecision::Transmit(_)
         ));
 
-        // 2. With csma_guard_us = 2_240 us (worst-case initial BE=3 backoff = 7 * 320 us):
-        //    10_000 + 832 + 2_240 = 13_072 > 12_000 -> MUST defer locally past the CSL window!
+        // 2. With csma_guard_us = 2_240 us (light-load Zigbee scales to 600 us for min_be = 1):
+        //    CSL window at 11_200..15_000 -> 10_000 + 832 + 600 = 11_432 > 11_200 -> MUST defer locally!
         let mut arb: TxArbiter = TxArbiter::new();
         arb.set_csma_guard_us(2_240);
         assert_eq!(arb.csma_guard_us(), 2_240);
-        arb.reserve_csl_window(12_000, 15_000).unwrap();
+        arb.reserve_csl_window(11_200, 15_000).unwrap();
         arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &zb_frame, None, 2)
             .unwrap();
         assert_eq!(
@@ -2535,9 +2538,9 @@ mod tests {
         }
 
         // 3. Also protects scheduled Thread High deadline via `fits_before_sched`:
-        //    Thread High scheduled at 22_000; Zigbee at 20_000 has airtime 832 + guard 2_240 = 3_072
-        //    -> 23_072 > 22_000 -> waits for Thread High instead of colliding!
-        arb.enqueue_raw(Iid::Thread, TxPriority::High, &[0x61; 15], Some(22_000), 10)
+        //    Thread High scheduled at 21_200; Zigbee at 20_000 has airtime 832 + light-load guard 600 = 1_432
+        //    -> 21_432 > 21_200 -> waits for Thread High instead of colliding!
+        arb.enqueue_raw(Iid::Thread, TxPriority::High, &[0x61; 15], Some(21_200), 10)
             .unwrap();
         arb.enqueue_raw(Iid::Zigbee, TxPriority::Normal, &zb_frame, None, 11)
             .unwrap();
@@ -2545,15 +2548,15 @@ mod tests {
             arb.poll_next(20_000),
             ArbiterDecision::ScheduledWait {
                 iid: Iid::Thread,
-                tx_time_us: 22_000,
+                tx_time_us: 21_200,
             }
         );
-        // At 22_000 Thread High transmits first, then Zigbee transmits after.
-        match arb.poll_next(22_000) {
+        // At 21_200 Thread High transmits first, then Zigbee transmits after.
+        match arb.poll_next(21_200) {
             ArbiterDecision::Transmit(r) => assert_eq!(r.iid, Iid::Thread),
             other => panic!("expected Thread High Transmit, got {other:?}"),
         }
-        match arb.poll_next(22_000) {
+        match arb.poll_next(21_200) {
             ArbiterDecision::Transmit(r) => assert_eq!(r.iid, Iid::Zigbee),
             other => panic!("expected Zigbee Transmit after Thread High, got {other:?}"),
         }
@@ -9320,22 +9323,22 @@ mod tests {
         assert!(w_wait.is_none());
         assert!(rcp.has_pending_ack_wait());
 
-        // TX_PACKET_SENT fires -> arms 1_400 us Imm-Ack timeout from now_us.
+        // TX_PACKET_SENT fires -> arms 1_050 us Imm-Ack timeout from now_us.
         rcp.hal_mut().tx_complete = Some(Ok(()));
         let (out_sent, w_sent) = rcp.poll_tx_with_spinel(&mut tx_done);
         assert_eq!(out_sent, TxPollOutcome::Busy);
         assert!(w_sent.is_none());
         assert!(rcp.has_pending_ack_wait());
 
-        // 1_200 us later -> still waiting for ACK (1_400 us window for 2006 Imm-Ack).
-        rcp.hal_mut().now_us += 1_200;
+        // 900 us later -> still waiting for ACK (1_050 us window for 2006 Imm-Ack).
+        rcp.hal_mut().now_us += 900;
         assert_eq!(
             rcp.poll_tx_with_spinel(&mut tx_done),
             (TxPollOutcome::Busy, None)
         );
 
-        // 250 us later (total 1_450 us > 1_400 us) -> NO_ACK emitted!
-        rcp.hal_mut().now_us += 250;
+        // 200 us later (total 1_100 us > 1_050 us) -> NO_ACK emitted!
+        rcp.hal_mut().now_us += 200;
         let (_, w_noack) = rcp.poll_tx_with_spinel(&mut tx_done);
         let n2 = w_noack.expect("ACK timeout after TX_PACKET_SENT must emit NO_ACK");
         assert_eq!(
@@ -9577,7 +9580,7 @@ mod tests {
         let mut rcp = MultipanRcp::new(MockRadioHal::new(10_000));
 
         // 1. Unknown/unsupported properties across GET, SET, INSERT, REMOVE MUST return
-        //    SPINEL_STATUS_PROP_NOT_FOUND (13) — never UNIMPLEMENTED (2) or FAILURE (1).
+        //    SPINEL_STATUS_PROP_NOT_FOUND (13) - never UNIMPLEMENTED (2) or FAILURE (1).
         for (cmd, prop, payload) in [
             (SpinelCmd::PropValueGet, SpinelProp::Unknown(42), &[][..]), // PHY_FEM_LNA_GAIN
             (SpinelCmd::PropValueSet, SpinelProp::Unknown(42), &[0u8][..]),

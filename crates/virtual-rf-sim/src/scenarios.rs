@@ -1456,7 +1456,7 @@ pub fn scenario_multihop_router_relay_and_hidden_node() -> ScenarioMetrics {
     assert_eq!(h.medium.borrow().collision_count(), 0);
 
     // Verify `short_to_ieee` preserved `router_short -> router_ieee` without clobbering AND
-    // honored NN10-3 by NOT passively binding `sensor_short` from a multi-hop relayed `nwk.src_ieee`.
+    // did NOT passively bind `sensor_short` from a multi-hop relayed `nwk.src_ieee`.
     // Then establish `sensor_short -> sensor_ieee` via an authenticated 1-hop frame (`mac.src == nwk.src_addr`)
     // and prove cryptographically via compact-aux (`extended_nonce = false`) frames that BOTH
     // `router_short -> router_ieee` and `sensor_short -> sensor_ieee` coexist without clobbering!
@@ -1464,7 +1464,7 @@ pub fn scenario_multihop_router_relay_and_hidden_node() -> ScenarioMetrics {
     assert_eq!(
         h.zigbee_host.short_to_ieee(sensor_short),
         None,
-        "NN10-3: multi-hop relayed nwk.src_ieee must not passively bind short_to_ieee"
+        "multi-hop relayed nwk.src_ieee must not passively bind short_to_ieee"
     );
 
     let compact_nwk_hdr = NwkHeader {
@@ -2502,7 +2502,7 @@ pub fn scenario_dirigera_closed_door_stubborn_desk_lamp() -> ScenarioMetrics {
     }
 }
 
-/// Scenario 10: MegaScale-400 — 200 Zigbee 3.0 Bulbs (10 Room Groups) + 200 Encrypted
+/// Scenario 10: MegaScale-400 - 200 Zigbee 3.0 Bulbs (10 Room Groups) + 200 Encrypted
 /// Matter-over-Thread 1.4 Devices on One Shared Channel 15 Radio.
 ///
 /// Stress-tests the entire MultiPAN stack (`ZigbeeHost` + `SimThreadHost` -> `DualCdcBridge` ->
@@ -3928,7 +3928,7 @@ fn run_matter_burst_internal(params: MatterBurstParams) -> MatterBurstReport {
                             err: multipan_rcp::HalError::RadioBusy,
                             ..
                         } => {
-                            // Deferred due to g_rx_in_progress or CSMA preemption — retry after RX/ACK.
+                            // Deferred due to g_rx_in_progress or CSMA preemption - retry after RX/ACK.
                             rcp_poll_ready_us = now.saturating_add(160);
                             break;
                         }

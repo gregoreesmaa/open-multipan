@@ -62,9 +62,9 @@ fn decode_uint21_multibyte(bytes: &[u8]) -> Option<(u32, usize)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum HostPort {
-    /// OpenThread host stack (`otbr-agent`) — Spinel IID 0 (strict priority).
+    /// OpenThread host stack (`otbr-agent`) - Spinel IID 0 (strict priority).
     Thread = 0,
-    /// Zigbee host stack (`zigbeed` / ZHA) — Spinel IID 1.
+    /// Zigbee host stack (`zigbeed` / ZHA) - Spinel IID 1.
     Zigbee = 1,
 }
 
@@ -609,7 +609,7 @@ impl<const HOST_TX_CAP: usize, const HOST_RX_CAP: usize, const MAX_FRAME: usize>
     /// Validates each decoded Spinel frame (`len >= 2` and header flag bits
     /// `7..6 == 0b10`), inspects its IID, and routes it to the matching host
     /// port's RX ring. If one port's RX ring is full (e.g., stalled Zigbee
-    /// consumer), only that port drops frames — the sibling port is unaffected.
+    /// consumer), only that port drops frames - the sibling port is unaffected.
     ///
     /// Note: `DualCdcBridge` intentionally preserves the Spinel IID bits in the
     /// forwarded header (unlike the C firmware `spinel_iid_mux.c`, which strips
@@ -1162,7 +1162,8 @@ fn feed_host_bytes_impl<const MAX_FRAME: usize>(
                 Err(RingError::Full) | Err(RingError::FrameTooLarge) => {
                     *tx_drops += 1;
                 }
-                Err(_) => {}
+                Err(RingError::Empty | RingError::BufferTooSmall { .. } | RingError::Corrupted) => {
+                }
             }
         }
         Err(HdlcDecodeError::CrcMismatch) => {
@@ -1218,7 +1219,8 @@ fn feed_radio_bytes_impl<const MAX_FRAME: usize>(
                 Err(RingError::Full) | Err(RingError::FrameTooLarge) => {
                     on_rx_result(port, false);
                 }
-                Err(_) => {}
+                Err(RingError::Empty | RingError::BufferTooSmall { .. } | RingError::Corrupted) => {
+                }
             }
         }
         Err(HdlcDecodeError::CrcMismatch) => {
