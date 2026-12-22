@@ -37,7 +37,7 @@ Prebuilt `.gbl` binaries for the Silicon Labs `EFR32MG24A420F1536IM40` radio SoC
 
 ## 3. Prebuilt ESP32-S3 Bridge Binaries (`zbt2_multipan_bridge_ncp*.bin` / `zbt2_multipan_bridge_merged.bin` / `zbt2_multipan_bridge.bin`)
 
-Prebuilt `.bin` binaries for the Espressif `ESP32-S3` dual-CDC USB bridge (including the onboard Zigbee 3.0 NCP images linking `zigbee-host v0.2.5`) are built with **ESP-IDF v5.4.1** and **TinyUSB**:
+Prebuilt `.bin` binaries for the Espressif `ESP32-S3` dual-CDC USB bridge (including the onboard Zigbee 3.0 NCP images linking `open-znp v1.0.0`) are built with **ESP-IDF v5.4.1** and **TinyUSB**:
 
 | Component | Upstream Repository | License |
 | :--- | :--- | :--- |

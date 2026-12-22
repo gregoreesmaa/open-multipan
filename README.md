@@ -14,28 +14,33 @@ Run **Thread (for Matter)** and **Zigbee** together on one **Home Assistant Conn
 
 ## How It Compares
 
-| Option | Hardware | Best part | Trade-off |
+| Option | Hardware | Best part | Honest trade-off |
 | :--- | :--- | :--- | :--- |
-| **Open-MultiPAN** | 1x Connect ZBT-2 | Uses your ZBT-2; stock HA (no extra add-on); independent Thread & Zigbee restarts | Shared radio & channel; single point of failure; early-stage unofficial firmware & custom Zigbee stack (Web Flasher updates) |
-| **Two separate sticks** | 2 USB sticks | Separate radios & channels; independent failure domains; official HA recommendation | Extra stick (~$25–40); 2 USB ports & cables |
-| **Dual-radio box** (SLZB-MR1–MR3) | 1 Ethernet/USB box | Separate radios & channels; Ethernet/PoE placement; no USB passthrough (great for VMs) | New hardware to buy; separate box web UI & firmware |
-| **Silicon Labs add-on** *(HA add-on retired)* | 1 radio chip (ZBT-1, ZBDongle-E, iHost, Yellow) | Works on older single-chip sticks | Official HA add-on retired (active SONOFF/iHost fork is Zigbee2MQTT-only); coupled add-on (restarts drop both networks); shared channel & stability issues |
+| **Open-MultiPAN (`v1.0.0`)** | **1x Connect ZBT-2** | **Uses your existing ZBT-2**; stock HA OTBR + ZHA/Z2M (zero extra add-ons); **independent Thread & Zigbee restarts**; zero-re-pair migration; dual-OTA rollback | Shared radio & 2.4 GHz channel; single point of failure; unofficial community firmware & custom Zigbee stack ([`open-znp`](https://github.com/gregoreesmaa/open-znp)) |
+| **Silicon Labs `cpcd` / MultiPAN add-on** *(HA add-on retired)* | 1 radio chip (ZBT-1, ZBDongle-E, iHost, Yellow) | Runs on older single-chip sticks | **Official HA add-on retired** (active SONOFF/iHost fork is Zigbee2MQTT-only); coupled host daemon (`cpcd` + `zigbeed` restarts drop both networks); shared channel & stability issues |
+| **Two-Dongle Setup** | 2 USB sticks | **Separate radios & channels**; independent failure domains; official HA recommendation | Extra stick (~$25–40); 2 USB ports & extension cables |
+| **Dual-Radio Box** (SLZB-MR1–MR3) | 1 Ethernet/USB box | Separate radios & channels; Ethernet/PoE placement; no USB passthrough (great for VMs) | New hardware to buy; separate box web UI & firmware |
+| **Zigbee-Only (Stock EmberZNet)** | 1x Connect ZBT-2 (stock firmware) | **Official Nabu Casa support**; lowest p95 tail latency (`~61–75 ms`) with zero Thread airtime contention | **No Thread / Matter** on the stick (requires a second stick or separate Thread Border Router) |
 
-> **Quick pick:** Already own a ZBT-2, can share one channel, and don't mind early-stage unofficial firmware? Follow the 3 steps below to try **Open-MultiPAN**. Want official set-and-forget support or separate channels? Adding a second ~$30 stick is usually the safer bet (or a **dual-radio box** if you run HA in a VM or want Ethernet/PoE placement).
+> **Key takeaway:** Already own a ZBT-2, can share one 2.4 GHz channel, and want both Thread and Zigbee without host `cpcd` daemons? **Open-MultiPAN** gives you independent restarts and 100% Zigbee command reliability on one stick. Want official set-and-forget support, separate channels, or isolated failure domains? A **two-dongle setup** (or **dual-radio PoE box** for VMs) is the safer pick.
 
-## Real-World Performance Benchmark
+## Real-World Performance Benchmark (`v1.0.0`)
 
-Measured on a **Home Assistant Connect ZBT-2** (EFR32MG24 + ESP32-S3) on Raspberry Pi 5 over 3 rounds (108 Zigbee transactions per stack on Channel 15: 36x `Router A` 1-hop unicast On/Off + readback, 36x `Router B` 1-hop unicast On/Off + readback, 24x `Dimmer burst` 8-step `MoveToLevel` @ 120 ms spacing, and 12x `Groupcast` 2-member group On/Off + readback):
+Measured on a **Home Assistant Connect ZBT-2** (`EFR32MG24` + `ESP32-S3`) on Raspberry Pi 5 over **3 rounds (108 Zigbee transactions per stack on Channel 15)**: 36x `Router A` 1-hop unicast On/Off + readback, 36x `Router B` 1-hop unicast On/Off + readback, 24x `Dimmer burst` 8-step `MoveToLevel` @ 120 ms spacing, and 12x `Groupcast` 2-member group On/Off + readback.
+
+- **Reliability:** **108/108 (100.0%)** Zigbee delivery even while running a live **17-neighbor Thread router** on the same antenna.
+- **Responsiveness:** **610 ms** warm startup and **`34.5–60.1 ms` median (`p50`)** single-hop unicast latency – matching the snappy feel of stock single-protocol firmware.
+- **Honest trade-off:** Shared-channel Thread airtime raises **p95 tail latency** (`109–151 ms` vs. `61–75 ms` on stock Zigbee-only EmberZNet), which is the expected cost of sharing one 2.4 GHz radio.
 
 | Stack / Mode | Startup | Reliability | Router A (W1)<br>mean (`p50` / `p95`) | Router B (W2)<br>mean (`p50` / `p95`) | Dimmer burst (W3)<br>mean (`p50` / `p95`) | Groupcast (W4)<br>mean (`p50` / `p95`) |
 | :--- | ---: | :---: | ---: | ---: | ---: | ---: |
-| **Baseline: Stock EmberZNet 7.5.1.0** *(Zigbee-only)* | 9,521 ms | 108/108 (100.0%) | 53.0 ms (`51.0` / `62.7`) | 52.7 ms (`51.4` / `60.5`) | 51.2 ms (`49.0` / `63.1`) | 60.7 ms (`57.8` / `74.9`) |
-| **Open-MultiPAN (Mode 4)** *(ESP32-S3 + live Thread router, 17 neighbors)* | 610 ms\* | 108/108 (100.0%) | 77.1 ms (`60.1` / `149.0`) | 46.0 ms (`34.5` / `109.2`) | 78.3 ms (`56.8` / `151.1`) | 92.3 ms (`83.2` / `138.9`) |
+| **Baseline: Stock EmberZNet 7.5.1.0** *(Zigbee-only)* | 9,521 ms | **108/108 (100.0%)** | 53.0 ms (`51.0` / `62.7`) | 52.7 ms (`51.4` / `60.5`) | 51.2 ms (`49.0` / `63.1`) | 60.7 ms (`57.8` / `74.9`) |
+| **Open-MultiPAN `v1.0.0` (Mode 4)** *(ESP32-S3 + live Thread router, 17 neighbors)* | **610 ms\*** | **108/108 (100.0%)** | 77.1 ms (`60.1` / `149.0`) | **46.0 ms** (`34.5` / `109.2`) | 78.3 ms (`56.8` / `151.1`) | 92.3 ms (`83.2` / `138.9`) |
 | `open-znp` Mode 1 *(MG24 direct RAIL, Zigbee-only)* | 3,586 ms | 108/108 (100.0%) | 38.1 ms (`37.0` / `44.9`) | 36.8 ms (`36.0` / `43.6`) | 35.4 ms (`32.5` / `52.1`) | 48.9 ms (`38.2` / `89.6`) |
 | `open-znp` Mode 2 *(ESP32-S3, Zigbee-only)* | 4,303 ms | 108/108 (100.0%) | 75.1 ms (`58.6` / `150.0`) | 130.3 ms (`49.9` / `87.8`) | 63.7 ms (`44.7` / `121.0`) | 76.9 ms (`68.4` / `121.8`) |
 | `open-znp` Mode 3 *(Host Pi 5 over stock OT RCP 2.7.2.0, Zigbee-only)* | 844 ms | 108/108 (100.0%) | 88.8 ms (`69.7` / `158.7`) | 48.2 ms (`47.5` / `56.9`) | 73.9 ms (`58.9` / `145.5`) | 87.3 ms (`61.2` / `159.9`) |
 
-\* **Mode 4 methodology note:** Mode 4 waited **20 s after OTBR promoted to `router`** (so initial Thread MLE and Matter IPv6 sync settled) and ran with `--no-restore` using warm NVS/routes directly after Mode 2.
+> \* **Mode 4 methodology note:** Mode 4 waited **20 s after OTBR promoted to `router`** (so initial Thread MLE and Matter IPv6 sync settled) and ran with `--no-restore` using warm NVS/routes directly after Mode 2.
 
 ## How to Try It (3 Steps)
 
@@ -62,7 +67,7 @@ bash scripts/run_all_tests.sh --fast
 
 - **User guides:** [Quickstart](docs/QUICKSTART_HOME_ASSISTANT.md) · **[Channel Alignment](docs/CHANNEL_ALIGNMENT.md)** · [Backup & Restore](docs/BACKUP_AND_RESTORE.md) · [Revert to Stock](docs/REVERT_TO_STOCK.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Changelog](CHANGELOG.md)
 - **Developer & hardware:** [Architecture](ARCHITECTURE.md) · [Testing](docs/TESTING.md) · [Hardware Reference](docs/ZBT2_HARDWARE_REFERENCE.md) · [Board Guide](docs/ZBT2_MIGRATION_AND_BSP_GUIDE.md) · [Legal & Compliance](docs/LEGAL_AND_COMPLIANCE.md) · [Spec Index](docs/SPEC_INDEX.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
-- **Zigbee stack:** The open-source Rust/C Zigbee 3.0 coordinator stack running on USB port 2 lives in [gregoreesmaa/open-znp](https://github.com/gregoreesmaa/open-znp).
+- **Zigbee stack (`v1.0.0`):** The open-source Rust/C Zigbee 3.0 coordinator stack running on USB port 2 lives in [gregoreesmaa/open-znp](https://github.com/gregoreesmaa/open-znp) (built for ZBT-2 ESP32-S3 with `profile-zbt2-esp32s3`, `aes-hw-esp32s3`, and `crc-small-table` feature flags).
 
 ## License
 

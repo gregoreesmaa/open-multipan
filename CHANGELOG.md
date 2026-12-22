@@ -7,6 +7,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [1.0.0] - 2026-12-22
+
+First stable release of **Open-MultiPAN** for the **Home Assistant Connect ZBT-2**, delivering simultaneous Thread (Matter) and Zigbee 3.0 on a single antenna with production-verified reliability.
+
+### Highlights
+- **Dual-protocol Thread + Zigbee on one Connect ZBT-2:** Stock Home Assistant OTBR on USB port 1 (`if00`) and stock ZHA (`radio_type: znp`) or Zigbee2MQTT (`adapter: zstack` / `zoh`) on USB port 2 (`if02`) with zero extra host add-ons and zero-re-pair migration.
+- **Embedded `open-znp v1.0.0` on ESP32-S3:** Links the clean-room Rust Zigbee 3.0 coordinator stack ([`gregoreesmaa/open-znp`](https://github.com/gregoreesmaa/open-znp)) directly on the ZBT-2 ESP32-S3 with aligned feature flags (`profile-zbt2-esp32s3`, `aes-hw-esp32s3`, `crc-small-table`), hardware AES-128-CCM\*, and persistent NVS at `0x9000`.
+- **IRAM hot paths, Core 0/1 split & arbiter hardening:** Dedicated ESP32-S3 Core 0/1 task separation (USB-OTG vs. UART/NCP) with IRAM-resident hot paths, hardened `TxArbiter` / `MultipanRcp` scheduling, parser fuzz regressions, and bounded micro-hopping.
+- **Verified 3-round live ZBT-2 benchmark (`108/108`, 100.0%):** Achieved **108/108 (100.0%)** Zigbee transaction reliability across single-hop unicast, dimmer bursts, and groupcasts while running concurrently with a **17-neighbor live Thread router** (`610 ms` warm startup, `34.5–60.1 ms` median unicast; 20 s post-OTBR-router settle window).
+- **Safe dual-OTA updates & `< 60 s` revert:** Dual-OTA 8 MB partition table (`otadata` + `ota_0` / `ota_1`) with automatic rollback, fail-closed Web Flasher and CLI SHA-256 verification, and software revert to stock Nabu Casa firmware.
+
+---
+
 ## [0.1.1] - 2026-12-21
 
 ### Highlights
@@ -40,6 +53,7 @@ First production-validated release of **Open-MultiPAN** for the **Nabu Casa Conn
 
 </details>
 
-[Unreleased]: https://github.com/gregoreesmaa/open-multipan/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/gregoreesmaa/open-multipan/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/gregoreesmaa/open-multipan/compare/v0.1.1...v1.0.0
 [0.1.1]: https://github.com/gregoreesmaa/open-multipan/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0

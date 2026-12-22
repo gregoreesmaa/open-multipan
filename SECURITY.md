@@ -9,10 +9,10 @@ Open-MultiPAN is a clean-room `#![no_std]` Rust firmware and protocol stack for 
 - **Zigbee 3.0 commissioning security** – Permit-Join timer enforcement, official BDB §10.1 Install-Code CRC-16 + AES-MMO-128 link-key derivation, full Trust Center Link Key (TCLK) exchange (`Request-Key`/`Transport-Key`/`Verify-Key`/`Confirm-Key`) with constant-time hash verification, and router-mediated `Update-Device` joining (`zigbee-host`)
 - **Per-sender monotonic anti-replay & NV persistence** rejecting stale frame counters and `u32::MAX` counter exhaustion, with non-volatile `incoming_frame_counters` export/restore across coordinator restarts (`ieee802154-core`, `zigbee-host`)
 - **Cross-IID reset and state isolation** across the split dual-core CDC bridge (`UsbCoreHalf`/`RadioCoreHalf`) and RCP (`esp32s3-bridge`, `multipan-rcp`)
-- **`zigbee-host v0.2.5` coordinator & wire hardening** – fail-closed NV snapshot decoding, atomic key-rotation persistence, `0xFE` ZNP/Spinel wire isolation, and strict Trust Center policy enforcement (`zigbee-host`, `zigbee-ncp`)
+- **`open-znp v1.0.0` coordinator & wire hardening** – fail-closed NV snapshot decoding, atomic key-rotation persistence, `0xFE` ZNP/Spinel wire isolation, and strict Trust Center policy enforcement (`zigbee-host`, `zigbee-ncp`)
 - **ESP32-S3 stack & FFI hardening** – runtime stack-canary protection (`CONFIG_COMPILER_STACK_CHECK_MODE_NORM=y`) and compile-time `ZIGBEE_NCP_ESP32S3_HW_AES` signature checking across the C/Rust hardware-AES FFI boundary
 
-> **Hardware & integration status (`v0.1.1` / `zigbee-host v0.2.5` `3f36746`):** EFR32MG24 silicon (`open_multipan_zbt2.gbl`, `170,568 B`, direct-MMIO `RADIOAES` via `sli_aes_crypt_ecb_radio`) and ESP32-S3 (`zbt2_multipan_bridge_ncp.bin` on a dual-OTA-ready 8 MB partition layout, `zigbee-host v0.2.5` / `3f36746`, onboard `zigbee-ncp` for Home Assistant ZHA `radio_type: znp` and Zigbee2MQTT `adapter: zstack`, plus Spinel `adapter: zoh` mode) are live-verified on Connect ZBT-2 hardware alongside stock HA OTBR `3.5.0`, Home Assistant ZHA, and Zigbee2MQTT `2.14.4`. Historical `v0.1.0` (`5a1bfd1`) multi-day ZBT-2 production soak with Home Assistant ZHA + OTBR achieved `99.89%–99.92%` Thread MAC ACK, `0` Spinel/RCP timeouts, `0` FCS errors, and `62 ms` post-restart Zigbee unicast; bench oscilloscope sign-off and optional non-EFR32 `RadioHal` ports (ESP32-H2 / nRF54L15) remain ahead.
+> **Hardware & integration status (`v1.0.0` / `open-znp v1.0.0`):** EFR32MG24 silicon (`open_multipan_zbt2.gbl`, direct-MMIO `RADIOAES` via `sli_aes_crypt_ecb_radio`) and ESP32-S3 (`zbt2_multipan_bridge_ncp.bin` on a dual-OTA-ready 8 MB partition layout, `open-znp v1.0.0` onboard `zigbee-ncp` built with `profile-zbt2-esp32s3`, `aes-hw-esp32s3`, and `crc-small-table` for Home Assistant ZHA `radio_type: znp` and Zigbee2MQTT `adapter: zstack`, plus Spinel `adapter: zoh` mode) are live-verified on Connect ZBT-2 hardware alongside stock HA OTBR `3.5.0`, Home Assistant ZHA, and Zigbee2MQTT `2.14.4` (`108/108` Zigbee benchmark transactions alongside 17 live Thread neighbors). Historical `v0.1.0` (`5a1bfd1`) multi-day ZBT-2 production soak with Home Assistant ZHA + OTBR achieved `99.89%–99.92%` Thread MAC ACK, `0` Spinel/RCP timeouts, `0` FCS errors, and `62 ms` post-restart Zigbee unicast; bench oscilloscope sign-off and optional non-EFR32 `RadioHal` ports (ESP32-H2 / nRF54L15) remain ahead.
 
 ## Cryptographic Side-Channel Note
 
@@ -31,8 +31,8 @@ Open-MultiPAN is a clean-room `#![no_std]` Rust firmware and protocol stack for 
 
 | Version / Branch | Security Support | Notes |
 | :--- | :---: | :--- |
-| `main` / `v0.1.x` | Supported | Active security fixes and firmware releases |
-| `< 0.1.0` | Unsupported | Upgrade to the latest `v0.1.x` release |
+| `main` / `v1.0.x` | Supported | Active security fixes and firmware releases |
+| `< 1.0.0` | Unsupported | Upgrade to the latest `v1.0.x` release |
 
 ## Reporting a Vulnerability
 

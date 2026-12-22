@@ -102,7 +102,7 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
    - Multiplexes both host ports over HDLC-Lite Multi-IID Spinel onto `UART1` (`GPIO14` TX / `GPIO13` RX, **`460,800 bps`** internal PCB baud, 8N1, `FLOW_CTRL_NONE` / `UART_HW_FLOWCTRL_DISABLE`, matching stock ZBT-2 pinout – see [`ZBT2_HARDWARE_REFERENCE.md`](ZBT2_HARDWARE_REFERENCE.md)). The EFR32MG24 EUSART0 has a 16-byte RX FIFO without hardware RTS/CTS, which requires **`<= 460,800 bps`** so the `347 us` FIFO fill time (`16 B × 10 bits / 460,800 bps`) remains safely above `~150 us` RAIL ISR latency and prevents RX FIFO overruns during concurrent 802.15.4 Enh-Ack interrupts. Host USB CDC baud is also **`460800`**.
    - **Dual-Core Low-Latency Pipeline:** Core 0 services `UART1`/Spinel (`UART_TX_BUF_SIZE=512`, `rx_full=32`, `rx_tout=2`, `UART_ISR_IN_IRAM`) while Core 1 services TinyUSB (`CFG_TUD_CDC_TX_EPSIZE=512`), eliminating ~44 ms UART TX bufferbloat.
    - **Stack-Isolated Crash Recovery (`bridge_ctrl_fsm.c`):** Watches CDC control-line `DTR`/`RTS` transitions so a disconnect of the Zigbee host (`IID 1`) injects `SPINEL_CMD_RESET` (`SPINEL_RESET_STACK = 0x02`) for `IID 1` only, leaving Thread (`IID 0`) uninterrupted. On MG24 reset/crash, the bridge proactively injects dual-IID `LAST_STATUS(RESET_*)` for `< 50 ms` recovery (vs. 10–30 s host timeouts).
-   - **Onboard Zigbee 3.0 NCP Mode (`-DZBT2_ZIGBEE_NCP=1` / `sdkconfig.ncp.defaults`):** Links `libzigbee_ncp.a` (`zigbee-ncp` + `zigbee-znp` + `zigbee-host v0.2.4` / `84e9ec4`) onto Core 1 so CDC 1 (`if02`) exposes dual-client TI Z-Stack 3.30 ZNP to both stock **Home Assistant ZHA (`zigpy-znp`, `radio_type: znp`)** and stock **Zigbee2MQTT (`adapter: zstack`)**, with `partitions_ncp.csv` (**8 MB dual-OTA + automatic rollback**: `nvs` `0x9000` / `128 KB`, `otadata` `0x29000` / `8 KB`, `phy_init` `0x2B000` / `4 KB`, `ota_0` `0x30000` / `2 MB`, `ota_1` `0x230000` / `2 MB`) and 30× NOR flash wear reduction.
+   - **Onboard Zigbee 3.0 NCP Mode (`-DZBT2_ZIGBEE_NCP=1` / `sdkconfig.ncp.defaults`):** Links `libzigbee_ncp.a` (`open-znp v1.0.0`: `zigbee-ncp` + `zigbee-znp` + `zigbee-host`, built with `profile-zbt2-esp32s3`, `aes-hw-esp32s3`, and `crc-small-table`) onto Core 1 so CDC 1 (`if02`) exposes dual-client TI Z-Stack 3.30 ZNP to both stock **Home Assistant ZHA (`zigpy-znp`, `radio_type: znp`)** and stock **Zigbee2MQTT (`adapter: zstack`)**, with `partitions_ncp.csv` (**8 MB dual-OTA + automatic rollback**: `nvs` `0x9000` / `128 KB`, `otadata` `0x29000` / `8 KB`, `phy_init` `0x2B000` / `4 KB`, `ota_0` `0x30000` / `2 MB`, `ota_1` `0x230000` / `2 MB`) and 30× NOR flash wear reduction.
 2. **Build (`espressif/idf:v5.4.1`):**
    ```bash
    # Spinel passthrough mode (adapter: zoh):
@@ -130,7 +130,7 @@ The production CI-built ESP32-S3 bridge replaces host-side `cpcd` with an ESP-ID
        0x29000 build-ncp/ota_data_initial.bin \
        0x30000 build-ncp/zbt2_multipan_bridge.bin
      ```
-     *(When flashing `v0.1.0` GitHub Release assets directly, use `0x29000 zbt2_multipan_bridge_ncp_ota_data_initial.bin` and `0x30000 zbt2_multipan_bridge_ncp.bin`.)*
+     *(When flashing GitHub Release assets directly, use `0x29000 zbt2_multipan_bridge_ncp_ota_data_initial.bin` and `0x30000 zbt2_multipan_bridge_ncp.bin`.)*
    - **Full initial onboard `zigbee-ncp` flash (bootloader + 8 MB dual-OTA partition table + `otadata` + `ota_0`):**
      ```bash
      cd firmware/zbt2-stock-multipan/esp32s3
