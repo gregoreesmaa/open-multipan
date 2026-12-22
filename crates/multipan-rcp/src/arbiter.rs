@@ -3889,19 +3889,31 @@ mod tests {
         let frame = [0x41u8; 20];
 
         // 1. Clean channel, initial attempt: Zigbee gets min_be = 1 & 600 us guard; Thread stays min_be = 3 & 2_500 us.
-        assert_eq!(arb.recommended_csma_for(Iid::Zigbee, 0), LIGHT_LOAD_ZIGBEE_CSMA_PARAMS);
+        assert_eq!(
+            arb.recommended_csma_for(Iid::Zigbee, 0),
+            LIGHT_LOAD_ZIGBEE_CSMA_PARAMS
+        );
         assert_eq!(arb.recommended_csma_for(Iid::Zigbee, 0).min_be, 1);
-        assert_eq!(arb.recommended_csma_for(Iid::Thread, 0), CsmaParams::DEFAULT_802154);
+        assert_eq!(
+            arb.recommended_csma_for(Iid::Thread, 0),
+            CsmaParams::DEFAULT_802154
+        );
         assert_eq!(arb.recommended_csma_for(Iid::Thread, 0).min_be, 3);
 
         let zb_init = TxRequest::new(Iid::Zigbee, TxPriority::Normal, &frame, None, 1).unwrap();
         let th_init = TxRequest::new(Iid::Thread, TxPriority::Normal, &frame, None, 2).unwrap();
-        assert_eq!(arb.effective_csma_guard_for_req_us(&zb_init), LIGHT_LOAD_ZIGBEE_CSL_GUARD_US);
+        assert_eq!(
+            arb.effective_csma_guard_for_req_us(&zb_init),
+            LIGHT_LOAD_ZIGBEE_CSL_GUARD_US
+        );
         assert_eq!(arb.effective_csma_guard_for_req_us(&zb_init), 600);
         assert_eq!(arb.effective_csma_guard_for_req_us(&th_init), 2_500);
 
         // 2. Zigbee retry (csma_retries > 0) widens back to min_be = 3 & 2_500 us guard even on clean channel.
-        assert_eq!(arb.recommended_csma_for(Iid::Zigbee, 1), WIDENED_CSMA_PARAMS);
+        assert_eq!(
+            arb.recommended_csma_for(Iid::Zigbee, 1),
+            WIDENED_CSMA_PARAMS
+        );
         assert_eq!(arb.recommended_csma_for(Iid::Zigbee, 1).min_be, 3);
         let mut zb_retry = zb_init;
         zb_retry.csma_retries = 1;
@@ -3911,10 +3923,16 @@ mod tests {
         for i in 0..IN_WINDOW_CCA_BURST_THRESHOLD {
             arb.record_cca_result(10_000 + (i as u64) * 500, false);
         }
-        assert_eq!(arb.recommended_csma_for(Iid::Zigbee, 0), WIDENED_CSMA_PARAMS);
+        assert_eq!(
+            arb.recommended_csma_for(Iid::Zigbee, 0),
+            WIDENED_CSMA_PARAMS
+        );
         assert_eq!(arb.recommended_csma_for(Iid::Zigbee, 0).min_be, 3);
         assert_eq!(arb.effective_csma_guard_for_req_us(&zb_init), 2_500);
-        assert_eq!(arb.recommended_csma_for(Iid::Thread, 0), WIDENED_CSMA_PARAMS);
+        assert_eq!(
+            arb.recommended_csma_for(Iid::Thread, 0),
+            WIDENED_CSMA_PARAMS
+        );
         assert_eq!(arb.effective_csma_guard_for_req_us(&th_init), 2_500);
     }
 }
