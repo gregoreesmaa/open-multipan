@@ -131,12 +131,20 @@ impl SimHarness {
             THREAD_KEY_INDEX,
         );
 
-        let zb_cfg = ZigbeeHostConfig::new(
+        let mut zb_cfg = ZigbeeHostConfig::new(
             ZIGBEE_PAN_ID,
             ZIGBEE_COORD_EXT,
             ZIGBEE_NWK_KEY,
             SHARED_CHANNEL,
         );
+        // The multi-room Apple Home / Matter-Hub burst scenarios stagger 20-200 bulb
+        // commands across 72-86 ms and assert full coalescing within a 100 ms window,
+        // 20 ms unicast pacing, and 1.5 s APS ACK timeout (open-znp v1.0.0 lowered
+        // the production defaults to 25 ms / 6 ms / 750 ms for lower single-room
+        // interactive latency).
+        zb_cfg.shaper.coalesce_window_us = 100_000;
+        zb_cfg.shaper.unicast_pacing_us = 20_000;
+        zb_cfg.shaper.aps_ack_timeout_us = 1_500_000;
         let mut zigbee_host = ZigbeeHost::new(zb_cfg);
 
         // 20 IKEA Zigbee bulbs: short addrs 0x1001..=0x1014, all in Group 0x0001.

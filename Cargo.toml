@@ -10,11 +10,11 @@ exclude = [
 ]
 
 [workspace.dependencies]
-ieee802154-core = { git = "https://github.com/gregoreesmaa/open-znp.git", rev = "3f36746a00bc6938be987186d8c8af780344b9fe" }
-zigbee-host = { git = "https://github.com/gregoreesmaa/open-znp.git", rev = "3f36746a00bc6938be987186d8c8af780344b9fe" }
+ieee802154-core = { git = "https://github.com/gregoreesmaa/open-znp.git", rev = "adfa7ec16a33b513d32950261fec3f2a0801d148" }
+zigbee-host = { git = "https://github.com/gregoreesmaa/open-znp.git", rev = "adfa7ec16a33b513d32950261fec3f2a0801d148" }
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"

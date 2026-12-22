@@ -7,6 +7,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [1.0.1] - 2026-12-22
+
+### Highlights
+- **Upgraded `open-znp` to `v1.0.1` (`adfa7ec`):** Updates `ieee802154-core` and `zigbee-host` (and the embedded ESP32-S3 Zigbee 3.0 NCP) to `aes 0.9` / `cipher 0.5` across both the workspace and `efr32mg24-rail-shim`.
+- **Documentation & benchmarks:** Added official Stock OpenThread RCP `2.7.2.0` Thread benchmark comparison and streamlined the README for ZBT-2 users.
+
+---
+
 ## [1.0.0] - 2026-12-22
 
 First stable release of **Open-MultiPAN** for the **Home Assistant Connect ZBT-2**, delivering simultaneous Thread (Matter) and Zigbee 3.0 on a single antenna with production-verified reliability.
@@ -53,7 +61,8 @@ First production-validated release of **Open-MultiPAN** for the **Nabu Casa Conn
 
 </details>
 
-[Unreleased]: https://github.com/gregoreesmaa/open-multipan/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/gregoreesmaa/open-multipan/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/gregoreesmaa/open-multipan/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/gregoreesmaa/open-multipan/compare/v0.1.1...v1.0.0
 [0.1.1]: https://github.com/gregoreesmaa/open-multipan/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/gregoreesmaa/open-multipan/releases/tag/v0.1.0

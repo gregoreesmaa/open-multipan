@@ -14,11 +14,11 @@
 set -euo pipefail
 
 ZIGBEE_HOST_REPO="https://github.com/gregoreesmaa/open-znp"
-# Pinned commit: 3f36746a00bc6938be987186d8c8af780344b9fe
-ZIGBEE_HOST_VERSION="v0.2.5"
+# Pinned commit: adfa7ec16a33b513d32950261fec3f2a0801d148
+ZIGBEE_HOST_VERSION="v1.0.1"
 ZIGBEE_NCP_ARCHIVE="zigbee-ncp-esp32s3-${ZIGBEE_HOST_VERSION}.tar.gz"
 ZIGBEE_NCP_URL="${ZIGBEE_HOST_REPO}/releases/download/${ZIGBEE_HOST_VERSION}/${ZIGBEE_NCP_ARCHIVE}"
-ZIGBEE_NCP_SHA256="d3aa3aba224c4575b1f2e828eec49e64c26687039445bea04dd9d9e594e86544"
+ZIGBEE_NCP_SHA256="2b3fd4486c44558a103220660fae5b989d9f2dc0027a3de77cc7913fa58206c2"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"

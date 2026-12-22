@@ -2,7 +2,7 @@
 
 [package]
 name = "efr32mg24-rail-shim"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -16,7 +16,7 @@ description = "no_std Silicon Labs EFR32MG24 RAIL + CRYPTOACC staticlib shim for
 crate-type = ["staticlib"]
 
 [dependencies]
-ieee802154-core = { git = "https://github.com/gregoreesmaa/open-znp.git", rev = "3f36746a00bc6938be987186d8c8af780344b9fe", default-features = false }
+ieee802154-core = { git = "https://github.com/gregoreesmaa/open-znp.git", rev = "adfa7ec16a33b513d32950261fec3f2a0801d148", default-features = false }
 multipan-rcp = { path = "../../crates/multipan-rcp", default-features = false }
 
 [profile.release]
