@@ -32,7 +32,19 @@ bash scripts/run_all_tests.sh --all
 
 ## Live Connect ZBT-2 Silicon Proof
 
-For the latest **`v1.0.0`** 3-round live ZBT-2 benchmark (**108/108 / 100.0%** Zigbee reliability alongside **17 live Thread neighbors**, `610 ms` warm startup, `34.5–60.1 ms` median unicast), see [README.md – Real-World Performance Benchmark](../README.md#real-world-performance-benchmark-v100).
+### v1.0.0 5-Stack Benchmark (Channel 15, 3 Rounds)
+
+Measured on a **Home Assistant Connect ZBT-2** (`EFR32MG24` + `ESP32-S3`) on Raspberry Pi 5 over **3 rounds (108 Zigbee transactions per stack on Channel 15)**: 36x `Router A` 1-hop unicast On/Off + readback, 36x `Router B` 1-hop unicast On/Off + readback, 24x `Dimmer burst` 8-step `MoveToLevel` @ 120 ms spacing, and 12x `Groupcast` 2-member group On/Off + readback. For the head-to-head summary, see [README.md – Real-World Performance Benchmark](../README.md#real-world-performance-benchmark-v100).
+
+| Stack / Mode | Startup | Reliability | Router A (W1)<br>mean (`p50` / `p95`) | Router B (W2)<br>mean (`p50` / `p95`) | Dimmer burst (W3)<br>mean (`p50` / `p95`) | Groupcast (W4)<br>mean (`p50` / `p95`) |
+| :--- | ---: | :---: | ---: | ---: | ---: | ---: |
+| **Baseline: Stock EmberZNet 7.5.1.0** *(Zigbee-only)* | 9,521 ms | **108/108 (100.0%)** | 53.0 ms (`51.0` / `62.7`) | 52.7 ms (`51.4` / `60.5`) | 51.2 ms (`49.0` / `63.1`) | 60.7 ms (`57.8` / `74.9`) |
+| **Open-MultiPAN `v1.0.0` (Mode 4)** *(ESP32-S3 + live Thread router, 17 neighbors)* | **610 ms\*** | **108/108 (100.0%)** | 77.1 ms (`60.1` / `149.0`) | **46.0 ms** (`34.5` / `109.2`) | 78.3 ms (`56.8` / `151.1`) | 92.3 ms (`83.2` / `138.9`) |
+| `open-znp` Mode 1 *(MG24 direct RAIL, Zigbee-only)* | 3,586 ms | 108/108 (100.0%) | 38.1 ms (`37.0` / `44.9`) | 36.8 ms (`36.0` / `43.6`) | 35.4 ms (`32.5` / `52.1`) | 48.9 ms (`38.2` / `89.6`) |
+| `open-znp` Mode 2 *(ESP32-S3, Zigbee-only)* | 4,303 ms | 108/108 (100.0%) | 75.1 ms (`58.6` / `150.0`) | 130.3 ms (`49.9` / `87.8`) | 63.7 ms (`44.7` / `121.0`) | 76.9 ms (`68.4` / `121.8`) |
+| `open-znp` Mode 3 *(Host Pi 5 over stock OT RCP 2.7.2.0, Zigbee-only)* | 844 ms | 108/108 (100.0%) | 88.8 ms (`69.7` / `158.7`) | 48.2 ms (`47.5` / `56.9`) | 73.9 ms (`58.9` / `145.5`) | 87.3 ms (`61.2` / `159.9`) |
+
+> \* **Mode 4 methodology note:** Mode 4 waited **20 s after OTBR promoted to `router`** (so initial Thread MLE and Matter IPv6 sync settled) and ran with `--no-restore` using warm NVS/routes directly after Mode 2.
 
 ### Historical Multi-Day Silicon Soak (`v0.1.0` / `5a1bfd1`)
 
