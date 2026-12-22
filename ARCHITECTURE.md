@@ -137,7 +137,7 @@ All embedded crates (`ieee802154-core`, `esp32s3-bridge`, `multipan-rcp`) are st
 - **ESP32-S3 Stack & FFI Hardening**:
   - The ESP32-S3 firmware enables `CONFIG_COMPILER_STACK_CHECK_MODE_NORM=y` for runtime stack-canary protection and performs compile-time `ZIGBEE_NCP_ESP32S3_HW_AES` signature checking across the C/Rust hardware-AES FFI boundary.
 - **Cryptographic & Timing Invariants**:
-  - `Aes128` wraps RustCrypto's `#![no_std]` `aes::Aes128Enc` constant-time backend (bitsliced fixslice software implementation on Cortex-M / generic targets and hardware AES-NI / ARMv8 crypto extensions where available), reusing pre-expanded round keys across frames. Both shipped ZBT-2 binaries already offload AES to hardware behind the cipher boundary: `RADIOAES` on EFR32MG24 and `esp32s3-hw-aes` on ESP32-S3.
+  - `Aes128` wraps RustCrypto's `#![no_std]` `aes::Aes128Enc` constant-time backend (bitsliced fixslice software implementation on Cortex-M / generic targets and hardware AES-NI / ARMv8 crypto extensions where available), reusing pre-expanded round keys across frames. Both shipped ZBT-2 binaries already offload AES to hardware behind the cipher boundary: `RADIOAES` on EFR32MG24 and `aes-hw-esp32s3` on ESP32-S3.
   - Key schedules and sensitive key material are scrubbed via `zeroize` on `Drop` and per-IID soft-reset.
   - CCM* decryption verifies authentication tags in constant time via `subtle::ConstantTimeEq` and never releases unauthenticated plaintext on MIC mismatch.
   - Frame counters are checked monotonically per sender (with NV persistence hooks) to prevent replay attacks and reject counter exhaustion (`u32::MAX`).

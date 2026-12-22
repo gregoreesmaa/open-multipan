@@ -5,7 +5,7 @@
 #
 # Provenance & from-source rebuild:
 #   Built from gregoreesmaa/open-znp at the pinned tag/commit below via
-#   `cargo build --release -p zigbee-ncp --target xtensa-esp32s3-none-elf --features ffi,esp32s3-hw-aes`.
+#   `cargo build --release -p zigbee-ncp --target xtensa-esp32s3-none-elf --features ffi,aes-hw-esp32s3`.
 #   The extracted archive includes `prebuilt/VERSION` containing two lines:
 #   `<tag>\n<40-char-sha>` matching `ZIGBEE_HOST_VERSION` and the pinned commit.
 #

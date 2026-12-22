@@ -269,7 +269,7 @@ tier5_docker_e2e() {
     bash docker/run_all_e2e.sh
 }
 
-run_gate "Tier 1: Rust Workspace, no_std, small-crc & Sim" tier1_rust
+run_gate "Tier 1: Rust Workspace, no_std, crc-small-table & Sim" tier1_rust
 if [[ "${RUN_TIER2_C99}" -eq 1 ]]; then
     run_gate "Tier 2: C99 RAIL + ESP32 + Audit (13) + UART460k + ABI" tier2_c99_host
 fi
