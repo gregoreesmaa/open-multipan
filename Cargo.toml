@@ -14,7 +14,7 @@ ieee802154-core = { git = "https://github.com/gregoreesmaa/open-znp.git", rev = 
 zigbee-host = { git = "https://github.com/gregoreesmaa/open-znp.git", rev = "3f36746a00bc6938be987186d8c8af780344b9fe" }
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"

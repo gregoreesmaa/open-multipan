@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "esp32s3-bridge"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "generic-array"
@@ -90,7 +90,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "multipan-rcp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ieee802154-core",
  "subtle",
@@ -117,7 +117,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "virtual-rf-sim"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "esp32s3-bridge",
  "ieee802154-core",

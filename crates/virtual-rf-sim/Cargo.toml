@@ -14,6 +14,6 @@ description = "Deterministic microsecond-accurate 2.4 GHz IEEE 802.15.4 virtual 
 
 [dependencies]
 ieee802154-core = { workspace = true, features = ["std"] }
-esp32s3-bridge = { version = "0.1.0", path = "../esp32s3-bridge" }
-multipan-rcp = { version = "0.1.0", path = "../multipan-rcp" }
+esp32s3-bridge = { version = "1.0.0", path = "../esp32s3-bridge" }
+multipan-rcp = { version = "1.0.0", path = "../multipan-rcp" }
 zigbee-host.workspace = true

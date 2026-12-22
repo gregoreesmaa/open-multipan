@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "efr32mg24-rail-shim"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ieee802154-core",
  "multipan-rcp",
@@ -94,7 +94,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "multipan-rcp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ieee802154-core",
  "subtle",

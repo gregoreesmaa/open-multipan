@@ -30,10 +30,10 @@ Measured on a **Home Assistant Connect ZBT-2** (EFR32MG24 + ESP32-S3) on Raspber
 | Stack / Mode | Startup | Reliability | Router A (W1)<br>mean (`p50` / `p95`) | Router B (W2)<br>mean (`p50` / `p95`) | Dimmer burst (W3)<br>mean (`p50` / `p95`) | Groupcast (W4)<br>mean (`p50` / `p95`) |
 | :--- | ---: | :---: | ---: | ---: | ---: | ---: |
 | **Baseline: Stock EmberZNet 7.5.1.0** *(Zigbee-only)* | 9,521 ms | 108/108 (100.0%) | 53.0 ms (`51.0` / `62.7`) | 52.7 ms (`51.4` / `60.5`) | 51.2 ms (`49.0` / `63.1`) | 60.7 ms (`57.8` / `74.9`) |
-| **Open-MultiPAN (Mode 4)** *(ESP32-S3 + live Thread router, 15 neighbors)* | 608 ms\* | 108/108 (100.0%) | 78.9 ms (`61.2` / `162.6`) | 33.4 ms (`28.2` / `64.0`) | 40.5 ms (`38.9` / `51.2`) | 68.5 ms (`57.5` / `112.0`) |
-| `open-znp` Mode 1 *(MG24 direct RAIL, Zigbee-only)* | 3,622 ms | 108/108 (100.0%) | 40.6 ms (`38.7` / `53.0`) | 39.6 ms (`36.7` / `54.1`) | 35.7 ms (`32.9` / `45.3`) | 56.7 ms (`38.2` / `124.1`) |
-| `open-znp` Mode 2 *(ESP32-S3, Zigbee-only)* | 4,334 ms | 108/108 (100.0%) | 67.2 ms (`61.8` / `105.8`) | 78.7 ms (`74.1` / `110.4`) | 49.1 ms (`45.1` / `92.9`) | 68.0 ms (`63.5` / `103.3`) |
-| `open-znp` Mode 3 *(Host Pi 5 over stock OT RCP, Zigbee-only)* | 832 ms | 108/108 (100.0%) | 48.9 ms (`48.2` / `55.1`) | 27.5 ms (`26.1` / `38.3`) | 41.0 ms (`38.4` / `55.7`) | 61.8 ms (`50.1` / `102.9`) |
+| **Open-MultiPAN (Mode 4)** *(ESP32-S3 + live Thread router, 17 neighbors)* | 610 ms\* | 108/108 (100.0%) | 77.1 ms (`60.1` / `149.0`) | 46.0 ms (`34.5` / `109.2`) | 78.3 ms (`56.8` / `151.1`) | 92.3 ms (`83.2` / `138.9`) |
+| `open-znp` Mode 1 *(MG24 direct RAIL, Zigbee-only)* | 3,586 ms | 108/108 (100.0%) | 38.1 ms (`37.0` / `44.9`) | 36.8 ms (`36.0` / `43.6`) | 35.4 ms (`32.5` / `52.1`) | 48.9 ms (`38.2` / `89.6`) |
+| `open-znp` Mode 2 *(ESP32-S3, Zigbee-only)* | 4,303 ms | 108/108 (100.0%) | 75.1 ms (`58.6` / `150.0`) | 130.3 ms (`49.9` / `87.8`) | 63.7 ms (`44.7` / `121.0`) | 76.9 ms (`68.4` / `121.8`) |
+| `open-znp` Mode 3 *(Host Pi 5 over stock OT RCP 2.7.2.0, Zigbee-only)* | 844 ms | 108/108 (100.0%) | 88.8 ms (`69.7` / `158.7`) | 48.2 ms (`47.5` / `56.9`) | 73.9 ms (`58.9` / `145.5`) | 87.3 ms (`61.2` / `159.9`) |
 
 \* **Mode 4 methodology note:** Mode 4 waited **20 s after OTBR promoted to `router`** (so initial Thread MLE and Matter IPv6 sync settled) and ran with `--no-restore` using warm NVS/routes directly after Mode 2.
 
