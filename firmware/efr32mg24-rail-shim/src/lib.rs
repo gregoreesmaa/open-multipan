@@ -1081,9 +1081,7 @@ fn drain_rx_spinel_ring_to_uart_tx() {
             with_critical_section(|| {
                 // SAFETY: BASEPRI critical section serializes `UART_TX_RING` access.
                 let tx_ring = unsafe { &mut *UART_TX_RING.get() };
-                if tx_ring.len < watermark
-                    && tx_ring.push_raw_slice(&hdlc_buf[..encoded_len])
-                {
+                if tx_ring.len < watermark && tx_ring.push_raw_slice(&hdlc_buf[..encoded_len]) {
                     UART_TX_NON_EMPTY.store(true, Ordering::Release);
                 } else {
                     UART_RX_WATERMARK_DROPS.fetch_add(1, Ordering::Relaxed);
