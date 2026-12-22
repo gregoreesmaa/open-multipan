@@ -46,6 +46,15 @@ Measured on a **Home Assistant Connect ZBT-2** (`EFR32MG24` + `ESP32-S3`) on Ras
 
 > \* **Mode 4 methodology note:** Mode 4 waited **20 s after OTBR promoted to `router`** (so initial Thread MLE and Matter IPv6 sync settled) and ran with `--no-restore` using warm NVS/routes directly after Mode 2.
 
+### v1.0.0 Thread / Matter Mesh Benchmark (Channel 15, 3 Rounds)
+
+Measured on the same **Home Assistant Connect ZBT-2** + Raspberry Pi 5 over **3 rounds x 80 ICMPv6 `ot-ctl ping` packets (32 B payload)** across **3 always-on Thread FTD routers** on Channel 15 (16 neighbors, **20 s post-`router` settle window**): 180 standard pings (@ 0.2 s) + 60 rapid burst pings (@ 0.05 s) = **240 pings per stack**. This measures Thread mesh ICMPv6 round-trip latency (`ot-ctl ping`), not full Matter app-layer command latency. For the compact summary, see [README.md - Real-World Performance Benchmark](../README.md#real-world-performance-benchmark-v100).
+
+| Firmware | Delivery | Standard (180 @ 0.2 s)<br>mean (`p50` / `p95` / max) | Rapid Burst (60 @ 0.05 s)<br>mean (`p50` / `p95` / max) | Router A<br>mean (`p50` / `p95`) | Router B<br>mean (`p50` / `p95`) | Router C<br>mean (`p50` / `p95`) |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: |
+| **Official Stock OpenThread RCP `2.7.2.0`** *(Thread/Matter-only baseline)* | **240/240 (100.0%)** | 27.7 ms (`22.0` / `60.0` / `150.0`) | 31.2 ms (`23.5` / `58.4` / `103.0`) | 25.8 ms (`21.0` / `47.0`) | 25.8 ms (`20.0` / `54.3`) | 31.7 ms (`23.0` / `82.3`) |
+| **Open-MultiPAN `v1.0.0`** *(Thread + live 35-device Zigbee on 1 antenna)* | **240/240 (100.0%)** | **24.0 ms** (`21.0` / `41.0` / `87.0`) | **23.3 ms** (`21.0` / `35.3` / `64.0`) | **23.3 ms** (`22.0` / `35.1`) | **21.1 ms** (`18.5` / `30.1`) | **27.8 ms** (`21.0` / `51.4`) |
+
 ### Historical Multi-Day Silicon Soak (`v0.1.0` / `5a1bfd1`)
 
 Measured on real Connect ZBT-2 silicon (`open_multipan_zbt2.gbl` `170,568 B` + ESP32-S3 `zbt2_multipan_bridge_ncp.bin` `766,512 B` on a dual-OTA-ready 8 MB partition layout, `zigbee-host v0.2.4` / `84e9ec4`, **`460,800 bps` `FLOW_CTRL_NONE`**) running stock HA **OTBR 3.5.0** (`if00`) + **Matter Server 9.3.0** + **Home Assistant ZHA (`radio_type: znp`)** and **Zigbee2MQTT 2.14.4** (`if02`, onboard `zigbee-ncp` `adapter: zstack` and `adapter: zoh` verified) concurrently on dynamic home Channel 15:
