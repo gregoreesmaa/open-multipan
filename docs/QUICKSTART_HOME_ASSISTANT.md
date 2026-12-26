@@ -4,7 +4,7 @@ This guide walks you through installing **Open-MultiPAN** on a **Home Assistant 
 
 ## Before You Start
 
-- **One shared wireless channel (`11..=26`):** Open-MultiPAN is **channel-agnostic** — pick **any** IEEE 802.15.4 channel `11..=26` that matches your Wi-Fi and existing hubs (e.g., Ch 12, **15, 20, or 25**; **avoid 26** due to lower regional TX power / older Zigbee device support). Both Thread and Zigbee just need to share that chosen channel. Do not change your Thread channel if an **Apple HomePod** or **Google Nest** shares your Thread network.
+- **One shared wireless channel (`11..=26`):** Open-MultiPAN is **channel-agnostic** — pick **any** IEEE 802.15.4 channel `11..=26` that matches your Wi-Fi and existing hubs (e.g., Ch 12, **15, 20, or 25**; **avoid 26** because firmware clamps TX power to **`0 dBm`** via `RAIL_HAL_CH26_MAX_TX_POWER_DBM = 0` and older Zigbee devices may not support it). Both Thread and Zigbee just need to share that chosen channel. Do not change your Thread channel if an **Apple HomePod** or **Google Nest** shares your Thread network.
 - **Use a USB 2.0 extension cable:** Plug your ZBT-2 into a **black USB 2.0 port** using a **1–2 m USB 2.0 extension cable** to avoid USB 3.0 wireless interference.
 - **Unofficial & experimental (voids FCC/CE certification):** Not affiliated with Nabu Casa – switch back to stock firmware before asking Nabu Casa for support. Normally reversible to stock in `< 60 s` over USB (unless power is lost mid-install) via the [Revert to Stock Guide](REVERT_TO_STOCK.md).
 
@@ -26,25 +26,8 @@ To move a Home Assistant-owned Thread network, go to **Settings → Devices & se
 > [!WARNING]
 > **Do not change the Thread channel** if an **Apple HomePod** or **Google Nest** shares your Thread network – they may override the change or split the mesh. Move Zigbee to their channel instead (see [Guide B of the Channel Alignment Guide](CHANNEL_ALIGNMENT.md#guide-b--moving-zigbee-to-a-new-channel), then return to [Step 2](#step-2--back-up-your-networks-2-minutes); only use two separate sticks if you strictly require separate channels simultaneously).
 
-<details>
-<summary>Alternative: Move Thread via command line (<code>ot-ctl</code>)</summary>
-
-From Home Assistant SSH (with Protection Mode disabled) or the OpenThread Border Router (OTBR) Web UI (example moving to Channel `15`):
-
-```bash
-docker exec app_core_openthread_border_router ot-ctl dataset init active
-docker exec app_core_openthread_border_router ot-ctl dataset channel 15
-docker exec app_core_openthread_border_router ot-ctl dataset activetimestamp <NEW_TS>
-docker exec app_core_openthread_border_router ot-ctl dataset pendingtimestamp <NEW_TS>
-docker exec app_core_openthread_border_router ot-ctl dataset delay 60000
-docker exec app_core_openthread_border_router ot-ctl dataset commit pending
-```
-
-Use a `<NEW_TS>` integer strictly higher than the current `Active Timestamp` shown by `ot-ctl dataset active` (for example, `current + 1` or the current Unix epoch). *(On older Home Assistant OS installs, replace `app_core_openthread_border_router` with `addon_core_openthread_border_router`.)*
-
-Wait ~60–90 seconds, then confirm `docker exec app_core_openthread_border_router ot-ctl channel` reports `15` and `docker exec app_core_openthread_border_router ot-ctl neighbor table` shows your routers back online.
-
-</details>
+> [!TIP]
+> **Prefer the command line (`ot-ctl`)?** See the single-source-of-truth CLI commands and `zbt2_channel.py` walkthrough in [Guide A of the Channel Alignment Guide](CHANNEL_ALIGNMENT.md#guide-a--moving-thread-matter-to-a-new-channel).
 
 ## Step 2 – Back Up Your Networks (2 Minutes)
 
@@ -52,8 +35,8 @@ Wait ~60–90 seconds, then confirm `docker exec app_core_openthread_border_rout
 > See [Step 1 of the Backup & Restore Guide](BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes) for click-by-click instructions, including creating a Full Home Assistant Backup and an offline Emergency Kit, then return to [Step 3](#step-3--install-firmware-on-your-zbt-2).
 
 - **Thread:** Copy `/config/.storage/thread.datasets` from Home Assistant and note your active Thread channel.
-- **Zigbee (ZHA):** Go to **Settings → Devices & services → Zigbee Home Automation → Configure → Backup and restore → Download backup**, and also copy `/config/zigbee.db`.
-- **Zigbee (Zigbee2MQTT):** Use **Settings → Tools → Request Z2M backup → Download Z2M backup** (1-click archive), or copy `coordinator_backup.json` and `database.db` from `/addon_configs/45df7312_zigbee2mqtt/` (Home Assistant OS, Zigbee2MQTT 2.x) or `/config/zigbee2mqtt/` (legacy installs). *(Starting fresh? Skip this.)*
+- **Zigbee (ZHA):** Go to **Settings → Devices & services → Zigbee Home Automation → Configure → Backup and restore → Download backup** (verify the filename does **not** start with `Incomplete ZHA backup`), and also copy `/config/zigbee.db`.
+- **Zigbee (Zigbee2MQTT):** **Stop Zigbee2MQTT cleanly first** so it flushes fresh frame counters to disk, then copy `coordinator_backup.json` and `database.db` from `/addon_configs/45df7312_zigbee2mqtt/` (Home Assistant OS, Zigbee2MQTT 2.x) or `/config/zigbee2mqtt/` (legacy installs) — or trigger **Settings → Tools → Request Z2M backup → Download Z2M backup** before stopping. *(Starting fresh? Skip this.)*
 
 <details>
 <summary>Optional: Export raw Thread dataset hex (<code>ot-ctl</code>)</summary>
@@ -176,12 +159,12 @@ Run **either** ZHA **or** Zigbee2MQTT – never both at the same time.
 
 ### Path A: Home Assistant ZHA (Recommended)
 
-1. Add this block to `/config/configuration.yaml` (matching your Thread channel) and restart Home Assistant:
+1. *(Optional YAML override)* Most ZHA UI users do **not** need to pin `channel:`/`channels:` in `/config/configuration.yaml` — ZHA manages channels from the UI. Only add this block if you explicitly want to pin the channel or tune `max_concurrent_requests` / `skip_bootloader` (and remember to update those numbers if you change channels later, per [Guide B](CHANNEL_ALIGNMENT.md#option-1--home-assistant-zha)):
    ```yaml
    zha:
      zigpy_config:
        network:
-         channel: 15       # Example: replace with any channel 11-26 matching Thread
+         channel: 15       # Optional override: replace with 11-26 matching Thread
          channels: [15]
        max_concurrent_requests: 8
        znp_config:
@@ -211,6 +194,7 @@ Keep the **Add-on UI `serial:` box** separate from `configuration.yaml`'s `advan
     transmit_power: 6   # EU/ETSI: 6 dBm; FCC/US: up to 8 dBm
   ```
 - **Migrating from existing Zigbee2MQTT:** Copy your backed-up `coordinator_backup.json` and `database.db` into Zigbee2MQTT's data directory and start the add-on – your devices restore automatically with no re-pairing. See [Restoring Zigbee in Zigbee2MQTT](BACKUP_AND_RESTORE.md#restoring-zigbee-in-zigbee2mqtt), then return to [Step 6](#step-6--2-minute-check).
+- **Channel-change trap:** Never edit `advanced.channel` on the same boot as restoring `coordinator_backup.json` (causes a mismatch wipe) — see [Guide B](CHANNEL_ALIGNMENT.md#option-2--zigbee2mqtt-2x).
 
 <details>
 <summary>Advanced / Legacy: Zigbee2MQTT Spinel Passthrough (<code>adapter: zoh</code>)</summary>

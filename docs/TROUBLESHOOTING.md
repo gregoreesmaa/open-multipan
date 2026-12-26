@@ -26,7 +26,7 @@ USB 3.0 ports and cables leak radio noise across the exact 2.4 GHz band used by 
 2. Connect it through a **1–2 m shielded USB 2.0 extension cable** so the stick sits away from the Pi, SSDs/NVMe HATs, and Wi-Fi routers.
 
 > [!NOTE]
-> **Legacy Aqara/Xiaomi battery sensors:** Some older Aqara end devices hard-pin their parent to coordinator `0x0000` (or refuse to re-route after a coordinator migration) and may need a quick in-place re-pair (press the pairing button while Permit Join is active; entity IDs stay intact).
+> **Legacy Aqara/Xiaomi battery sensors:** Some older Aqara end devices (`MCCGQ11LM`/`WSDCGQ11LM`/`RTCGQ11LM`) hard-pin their parent to coordinator `0x0000` (or lack standard NWK Rejoin) and may fail to re-route after a coordinator migration or channel move. Do an in-place re-pair (press the pairing button while Permit Join is active *without deleting* the device) via a nearby always-on mains router; entity IDs stay intact. See [What Happens to Your Devices](CHANNEL_ALIGNMENT.md#what-happens-to-your-devices) for sticky sensor recovery steps.
 
 <details>
 <summary>How to check your local 2.4 GHz noise floor</summary>
@@ -47,9 +47,9 @@ Quiet channels typically read `-80 dBm` to `-95 dBm`. Readings above `-65 dBm` p
 
 **No – keep both Thread and Zigbee on the same channel** (for example, Channel 15 or Channel 25, away from your 2.4 GHz Wi-Fi channels 1, 6, and 11). The ZBT-2 has one radio chip, so running two different steady-state channels continuously is not supported.
 
-If you already have an Apple HomePod or Google Nest Thread network on another channel, move Zigbee to match your Thread channel (only use two separate sticks if you strictly require separate channels simultaneously).
+If you already have an Apple HomePod, Apple TV, or Google Nest Thread network on another channel, do **not** try to override it with a Pending Operational Dataset — move Zigbee (and Home Assistant's Thread credentials) to match their channel instead (only use two separate sticks if you strictly require separate channels simultaneously).
 
-See [Which One Should I Move?](CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier) in the Channel Alignment Guide for step-by-step instructions on moving Thread or Zigbee to a matching channel.
+For the full live migration guide — including why channel changes are not just a variable flip, [coordinated dual-mesh timing](CHANNEL_ALIGNMENT.md#coordinated-dual-mesh-timing-moving-thread-and-zigbee-together) (**Thread first → Zigbee at `T = delay - 10 s`**), waking **sticky Aqara/IKEA/Tuya battery sensors**, and **Zigbee2MQTT `advanced.channel:` traps** — see [CHANNEL_ALIGNMENT.md](CHANNEL_ALIGNMENT.md) (start with [Which One Should I Move?](CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier)).
 
 <details>
 <summary>What about off-channel scans?</summary>
@@ -118,6 +118,9 @@ advanced:
   adapter_delay: 25
 ```
 
+> [!CAUTION]
+> **Z2M `advanced.channel:` traps:** Never change `advanced.channel` on the same boot as restoring `coordinator_backup.json`, always back up `database.db`/`configuration.yaml`/`coordinator_backup.json` while preserving `network_key`, and do not leave a stale `advanced.channel:` pinned across restarts. See [Option 2 – Zigbee2MQTT 2.x](CHANNEL_ALIGNMENT.md#option-2--zigbee2mqtt-2x).
+
 </details>
 
 ---
@@ -171,10 +174,13 @@ Before opening an issue (using [zbt2_runtime_bug.yml](../.github/ISSUE_TEMPLATE/
 python3 scripts/zbt2_canary_check.py --live-otbr --ssh user@homeassistant.local
 ```
 
-**2. Live ZBT-2 bridge counters ([scripts/zbt2_enter_bootloader.py](../scripts/zbt2_enter_bootloader.py) – stop OTBR briefly first):**
+**2. Live ZBT-2 bridge counters, radio telemetry & channel status (stop OTBR briefly first — closing `-if00` after `>= 250 ms` drops DTR and triggers Thread `RESET_STACK`):**
 ```bash
 python3 scripts/zbt2_enter_bootloader.py --port /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if00 --mode stats --json
+python3 scripts/zbt2_enter_bootloader.py --port /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if00 --mode telem
+python3 scripts/zbt2_channel.py status --port /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if00
 ```
+See [CLI Helper & Bridge Diagnostics](CHANNEL_ALIGNMENT.md#cli-helper--bridge-diagnostics) for field descriptions and the emergency `force` override.
 
 **3. Container & Zigbee debug logs:**
 ```bash

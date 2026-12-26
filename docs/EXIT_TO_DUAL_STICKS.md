@@ -32,7 +32,7 @@ Pick two non-overlapping IEEE 802.15.4 channels matched to your 20 MHz 2.4 GHz W
      ```
 3. **Zigbee backup:**
    - **ZHA:** **Settings → Devices & services → Zigbee Home Automation → Configure → Backup and restore → Download backup** → save `ZHA backup <timestamp>.json` (verify the filename does **not** start with `Incomplete ZHA backup`).
-   - **Zigbee2MQTT:** **Stop Zigbee2MQTT cleanly first** so it flushes fresh frame counters to disk, then copy `coordinator_backup.json`, `database.db`, and `configuration.yaml` (or trigger **Settings → Tools → Request Z2M backup → Download Z2M backup** before stopping).
+   - **Zigbee2MQTT:** **Stop Zigbee2MQTT cleanly first** so it flushes fresh frame counters to disk, then copy `coordinator_backup.json`, `database.db`, and `configuration.yaml` from `/addon_configs/45df7312_zigbee2mqtt/` (Home Assistant OS, Zigbee2MQTT 2.x) or `/config/zigbee2mqtt/` (legacy installs) — or trigger **Settings → Tools → Request Z2M backup → Download Z2M backup** before stopping.
 4. **Optional CLI check:** Validate your ZHA (`ZHA backup <timestamp>.json`) or Zigbee2MQTT (`coordinator_backup.json`) backup JSON:
    ```bash
    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); req=("coordinator_ieee","pan_id","extended_pan_id","channel","network_key"); miss=[k for k in req if k not in d]; assert not miss, f"Missing: {miss}"; assert isinstance(d["network_key"], dict) and "tx_counter" in d["network_key"], "Missing network_key.tx_counter"; print("OK:", d["channel"], d["pan_id"], d["coordinator_ieee"])' <backup.json>
@@ -109,9 +109,10 @@ Then update the **OpenThread Border Router** add-on serial device path from `/de
 
 Now that Zigbee and Thread occupy separate physical radios, move one of them onto an orthogonal channel (for example, keep **Thread on Ch 25** and move **Zigbee to Ch 15**, or keep **Zigbee on Ch 15** and move **Thread to Ch 25**):
 
-- Follow [CHANNEL_ALIGNMENT.md](CHANNEL_ALIGNMENT.md) Guide A (Thread) or Guide B (Zigbee).
+- Space the two sticks **`0.5–1 m` apart from each other** (and away from USB 3.0 drives / Wi-Fi APs) on shielded USB 2.0 extension cables so their 2.4 GHz receivers do not desensitize each other.
+- Follow [CHANNEL_ALIGNMENT.md](CHANNEL_ALIGNMENT.md) Guide A (Thread) or Guide B (Zigbee). If an **Apple HomePod / Apple TV or Google Nest** shares your Thread mesh, do not change their Thread channel — move Zigbee onto an orthogonal channel instead (see [Which One Should I Move?](CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier)).
 - With Zigbee2MQTT, always perform the `advanced.channel` change on a **second restart** *after* Step 4's restore succeeds.
-- Wake any sleepy battery Zigbee sensors (especially older Aqara/Xiaomi sensors or IKEA buttons) with a short button press if they haven't checked in after a few hours.
+- Wake any sleepy battery Zigbee sensors (especially older Aqara/Xiaomi sensors, IKEA buttons, or Tuya devices) with a short button press, brief battery pull, or in-place re-pair (without deleting the entity) if they haven't checked in after a few hours.
 
 ---
 

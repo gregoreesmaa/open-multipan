@@ -571,11 +571,15 @@ def build_migration_guide(channel: int) -> str:
         f"ZBT-2 Multi-PAN Zero-Downtime Channel Migration Guide -> Channel {channel} ({freq_mhz} MHz)",
         "=" * 78,
         "",
+        "Works for ANY IEEE 802.15.4 channel 11..=26 (e.g., Ch 12, 15, 20, 25).",
+        "Live migration moves physical devices over-the-air (Thread Pending Operational",
+        "Dataset + Zigbee Mgmt_NWK_Update_req) — not just a config variable change.",
+        "",
         "How two-party consensus protects your mesh:",
         "  When both Thread (IID 0) and Zigbee (IID 1) are active, the MG24 keeps the",
         "  radio on the current shared home channel until BOTH stacks request the same",
-        "  new channel. Moving them one at a time avoids an uncoordinated split-channel",
-        "  outage; bounded micro-hopping keeps links alive during the handoff.",
+        "  new channel. Moving them with coordinated timing avoids an uncoordinated",
+        "  split-channel outage; bounded micro-hopping keeps links alive during handoff.",
         "",
     ]
 
@@ -586,8 +590,13 @@ def build_migration_guide(channel: int) -> str:
                 "  - Channel 25 sits above the main lobe of 2.4 GHz Wi-Fi channel 11, making",
                 "    it a strong low-interference choice for dense urban 2.4 GHz environments.",
                 "  - Apple HomePod Mini Thread networks commonly operate on Channel 25.",
-                "    Aligning ZBT-2 (Thread + Zigbee) on Ch 25 reduces inter-mesh contention",
-                "    with the Apple Thread fabric without requiring a Ch 26 TX power cap.",
+                "    Unify onto Apple's Thread fabric rather than running two separate Thread",
+                "    fabrics on Ch 25 (adopt Apple's credentials via the iOS HA Companion App:",
+                "    Settings -> Companion App -> Debugging -> Thread -> Send Credentials to",
+                "    Home Assistant -> Settings -> Devices & Services -> Thread -> Make",
+                "    Preferred Network). WARNING: existing HA-commissioned Thread devices do",
+                "    NOT migrate automatically — they must be factory-reset and re-commissioned",
+                "    onto the unified Apple fabric.",
                 "",
             ]
         )
@@ -613,52 +622,111 @@ def build_migration_guide(channel: int) -> str:
                 "",
             ]
         )
+    else:
+        lines.extend(
+            [
+                f"INFO — Channel {channel} (any channel 11..=26 supported):",
+                f"  - Open-MultiPAN is channel-agnostic across 11..=26; Ch {channel} ({freq_mhz} MHz)",
+                "    works as long as both Thread and Zigbee share it. Verify live energy with",
+                "    'ot-ctl scan energy' before migrating.",
+                "",
+            ]
+        )
 
     lines.extend(
         [
             "Step-by-step migration:",
-            "  1. Inspect current home-channel status (stop OTBR briefly if it holds if00):",
+            "  0. Back up first: take a full Home Assistant backup plus Zigbee backup",
+            "     (ZHA download or Z2M coordinator_backup.json + database.db) and Thread",
+            "     dataset (thread.datasets / 'ot-ctl dataset active -x') before moving.",
+            "",
+            "  1. Inspect current home-channel status (stop OTBR briefly first — closing",
+            "     -if00 after >= 250 ms drops DTR and triggers Thread RESET_STACK; restart",
+            "     OTBR before Step 2):",
             "       python3 scripts/zbt2_channel.py status --port <IF00_PORT>",
             "",
             "  2. Check 2.4 GHz noise floor before committing:",
-            "       ot-ctl scan energy",
+            "       docker exec app_core_openthread_border_router ot-ctl scan energy",
             f"     Confirm Channel {channel} has low background RSSI compared to neighbors.",
             "",
-            f"  3. Migrate Thread (IID 0) to Channel {channel} first:",
-            "     Use a Pending Operational Dataset with a short delay timer so all Thread",
-            "     routers/end devices move together (set <NEW_TS> higher than the current",
-            "     Active Timestamp from 'ot-ctl dataset active'):",
-            "       ot-ctl dataset init active",
-            f"       ot-ctl dataset channel {channel}",
-            "       ot-ctl dataset activetimestamp <NEW_TS>",
-            "       ot-ctl dataset pendingtimestamp <NEW_TS>",
-            "       ot-ctl dataset delay 30000",
-            "       ot-ctl dataset commit pending",
+            "  WARNING — External Apple / Google Thread Border Routers:",
+            "     If an Apple HomePod / Apple TV or Google Nest Hub shares your Thread mesh,",
+            "     do NOT commit a Pending Dataset below to change their channel — they may",
+            "     override it or split your mesh. Adopt their channel in HA Thread settings",
+            "     (WARNING: existing HA-commissioned Thread devices must be factory-reset",
+            "     and re-commissioned onto the Apple/Google fabric!) and jump straight to",
+            "     Step 5 to move Zigbee onto that channel instead.",
             "",
-            "  4. Confirm the two-party consensus hold:",
-            "       python3 scripts/zbt2_channel.py status --port <IF00_PORT>",
-            f"     Expected: req_thread={channel}, req_zigbee=<old_ch>, sibling_active=True.",
+            f"  3. Migrate Thread (IID 0) to Channel {channel} first (HA-owned Thread only):",
+            "     First check the current Active Timestamp (and any prior pending timestamp):",
+            "       docker exec app_core_openthread_border_router ot-ctl dataset active",
+            "     Use a Pending Operational Dataset with a 5-minute delay (300000 ms; use",
+            "     60000 ms = 1 min only for small, quiet meshes with no sleepy devices) so",
+            "     all Thread routers and end devices move together (set <NEW_TS> strictly",
+            "     higher than the current Active Timestamp and any prior pendingtimestamp):",
+            "       docker exec app_core_openthread_border_router ot-ctl dataset init active",
+            f"       docker exec app_core_openthread_border_router ot-ctl dataset channel {channel}",
+            "       docker exec app_core_openthread_border_router ot-ctl dataset activetimestamp <NEW_TS>",
+            "       docker exec app_core_openthread_border_router ot-ctl dataset pendingtimestamp <NEW_TS>",
+            "       docker exec app_core_openthread_border_router ot-ctl dataset delay 300000",
+            "       docker exec app_core_openthread_border_router ot-ctl dataset commit pending",
+            "",
+            "     Coordinated timing (T = delay - 10 s):",
+            "       Trigger Step 5 at T = delay - 10 s (e.g., T = 4:50 for delay 300000,",
+            "       or T = 0:50 for delay 60000; for Zigbee2MQTT start earlier at T = 4:30",
+            "       to 4:35 because Z2M startup takes 15-30 s). Zigbee's Mgmt_NWK_Update_req",
+            "       takes ~9 s, so both converge within ~1 s without stranding routers.",
+            "",
+            "  4. Monitor the countdown safely (DO NOT stop OTBR or run zbt2_channel.py",
+            "     status mid-countdown — closing -if00 after >= 250 ms drops DTR and",
+            "     triggers Thread RESET_STACK, aborting the pending dataset!):",
+            "       docker exec app_core_openthread_border_router ot-ctl dataset pending",
+            f"     Expected: Pending Dataset shows Channel {channel} counting down to 0.",
             "     The MG24 intentionally stays on <old_ch> until Zigbee agrees.",
             "",
-            f"  5. Migrate Zigbee (IID 1) to Channel {channel}:",
-            "     - Home Assistant ZHA: Settings -> Devices & Services -> ZHA ->",
-            f"       Configure -> Change channel -> {channel}.",
-            "     - Zigbee broadcasts NWK update notices so routers/end devices follow",
-            "       (battery-powered sleepy devices may take longer to check in).",
+            f"  5. Migrate Zigbee (IID 1) to Channel {channel} at T = delay - 10 s:",
+            "     Zigbee broadcasts Mgmt_NWK_Update_req (9 s broadcast delay) so routers",
+            "     and end devices follow over-the-air:",
+            "     - Home Assistant ZHA: Settings -> Devices & Services -> Zigbee Home",
+            f"       Automation -> Configure -> Network information -> pencil icon next to",
+            f"       Channel -> {channel} (pick the exact number, NOT Smart; if YAML",
+            "       channel:/channels: is pinned, update it and do a full HA restart).",
+            "     - Zigbee2MQTT 2.x: Settings -> Settings -> Advanced -> Zigbee channel",
+            f"       -> {channel} -> Save, then restart Zigbee2MQTT (note: Z2M startup",
+            "       often takes 15-30 s; data path is /addon_configs/45df7312_zigbee2mqtt/).",
+            "       TRAP WARNING: Back up database.db and coordinator_backup.json first,",
+            "       and NEVER edit advanced.channel on the same boot as a restore (Z2M sees",
+            "       a channel mismatch and wipes database.db).",
+            "     - Sticky battery-sensor recovery (Aqara/Xiaomi, IKEA RODRET/buttons,",
+            "       Tuya): Sleepy sensors can miss the 9 s broadcast and often stay",
+            "       online/green in HA for hours before flipping unavailable. Short-press",
+            "       the wake/pair button (do NOT long-press!), briefly pull and reinsert",
+            "       the battery, or re-pair in place (Permit join + pairing mode, e.g.",
+            "       RODRET 4x press / Aqara ~5 s hold) WITHOUT deleting the entity (note:",
+            "       re-pairing IKEA buttons can clear direct Zigbee bindings).",
             "",
-            "  6. Verify consensus completed cleanly:",
+            "  6. Verify consensus completed cleanly (stop OTBR briefly first — closing",
+            "     -if00 after >= 250 ms drops DTR and triggers Thread RESET_STACK; restart",
+            "     OTBR afterward):",
             "       python3 scripts/zbt2_channel.py status --port <IF00_PORT>",
-            f"     Expected: active_ch={channel}, req_thread={channel}, req_zigbee={channel},",
-            "     pending_switch=False.",
+            f"     Expected post-stop: active_ch={channel}, req_zigbee={channel},",
+            "     pending_switch=False (and req_thread=0 / flags=0x02 if stopping OTBR",
+            "     dropped DTR; flags=0x03 only if OTBR closed without a DTR drop).",
             "",
-            "  7. Verify mesh health:",
+            "  7. Verify mesh health (keep OTBR stopped while opening -if00 — closing",
+            "     -if00 after >= 250 ms drops DTR and triggers Thread RESET_STACK; restart",
+            "     OTBR afterward):",
             "       python3 scripts/zbt2_enter_bootloader.py --port <IF00_PORT> --mode telem",
             "     Check fcs_drops, cca_fail, tx_aborted, and acks_dropped remain flat.",
             "",
-            "Emergency override (bypass two-party consensus — use with caution):",
-            "  Only if one stack is offline or wedged and blocking the switch, stop host",
-            "  daemons holding CDC 0 (if00) and run:",
+            "Emergency override (bypass two-party consensus — use with extreme caution):",
+            "  WARNING: 'force' sends NO over-the-air announcement (Mgmt_NWK_Update_req or",
+            "  Thread Pending Dataset) and IMMEDIATELY disconnects all devices still on the",
+            "  old channel unless both meshes already moved! Only if one stack is offline",
+            "  or wedged, stop host daemons holding CDC 0 (if00) and run:",
             f"    python3 scripts/zbt2_channel.py force --port <IF00_PORT> {channel}",
+            "",
+            "Full reference: docs/CHANNEL_ALIGNMENT.md",
         ]
     )
     return "\n".join(lines)
@@ -969,12 +1037,30 @@ def run_self_test() -> int:
     assert res_err["status"] == "spinel_error" and res_err["status_code"] == 13
     assert "PROP_NOT_FOUND" in res_err["error"]
 
-    # 8. Migration guides for Ch 25 (HomePod Mini) and Ch 26 (FCC 0 dBm cap)
+    # 8. Migration guides for Ch 20, Ch 25 (HomePod Mini), and Ch 26 (FCC 0 dBm cap)
+    g20 = build_migration_guide(20)
+    assert "2450 MHz" in g20 and "ot-ctl dataset channel 20" in g20
+    assert "11..=26" in g20 and "Mgmt_NWK_Update_req" in g20
+    assert "T = delay - 10 s" in g20 and "ot-ctl dataset delay 300000" in g20
+    assert "60000 ms" in g20 and "docs/CHANNEL_ALIGNMENT.md" in g20
+
     g25 = build_migration_guide(25)
     assert "HomePod Mini" in g25 and "two-party consensus" in g25
-    assert "2475 MHz" in g25 and "ot-ctl dataset channel 25" in g25
+    assert "2475 MHz" in g25 and "docker exec app_core_openthread_border_router ot-ctl dataset channel 25" in g25
     assert "ot-ctl dataset activetimestamp <NEW_TS>" in g25
     assert "ot-ctl dataset pendingtimestamp <NEW_TS>" in g25
+    assert "ot-ctl dataset pending" in g25 and "DO NOT stop OTBR or run zbt2_channel.py" in g25
+    assert "NO over-the-air announcement" in g25
+    assert "Apple HomePod" in g25 and "Google Nest" in g25
+    assert "factory-reset and re-commissioned" in g25
+    assert "Zigbee2MQTT" in g25 and "advanced.channel" in g25 and "15-30 s" in g25
+    assert "Aqara/Xiaomi" in g25 and "RODRET" in g25 and "Tuya" in g25
+    assert "stay\n       online/green in HA for hours" in g25
+    assert "req_thread=0 / flags=0x02" in g25
+    assert g25.count("RESET_STACK") >= 4
+
+    g12 = build_migration_guide(12)
+    assert "2410 MHz" in g12 and "channel-agnostic across 11..=26" in g12
 
     g26 = build_migration_guide(26)
     assert "0 dBm" in g26 and "FCC" in g26 and "RAIL_HAL_CH26_MAX_TX_POWER_DBM" in g26
@@ -1128,6 +1214,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"WARNING: Forcing home channel to Ch {args.channel} on {args.port} bypasses "
                 "two-party consensus\n"
                 "and moves BOTH Thread (IID 0) and Zigbee (IID 1) on the next idle boundary.\n"
+                "It sends NO over-the-air announcement (Mgmt_NWK_Update_req or Thread Pending\n"
+                "Dataset) and will IMMEDIATELY disconnect all devices still on the old channel\n"
+                "unless both meshes already moved!\n"
                 "Ensure OTBR/other host daemons are stopped before proceeding."
             )
             if args.channel == 26:
