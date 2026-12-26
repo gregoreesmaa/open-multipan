@@ -803,7 +803,7 @@ fn submac_handle_transmit_done_assert_safety_matrix() {
     rcp.hal_mut().force_tx_err = None;
 
     // -------------------------------------------------------------------------
-    // Scenario 5: Radio disabled (PROP_PHY_ENABLED = 0) — SLEEP_TO_TX still allows TX
+    // Scenario 5: Radio disabled (PROP_PHY_ENABLED = 0) – SLEEP_TO_TX still allows TX
     // -------------------------------------------------------------------------
     let _ = send_expect_reply(
         &mut rcp,

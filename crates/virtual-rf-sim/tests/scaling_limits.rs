@@ -826,7 +826,7 @@ fn test_clean_channel_scaling_ceiling_and_saturation_knee() {
 fn test_congested_wifi_degrades_reliability_even_at_low_device_count() {
     // Under 25% uncoordinated 2.4 GHz Wi-Fi co-channel interference, even a small 40-160 device
     // network experiences Wi-Fi collisions that drop unacknowledged Groupcasts or Thread frames
-    // long before 802.15.4 airtime is full — proving channel planning matters more than a flat
+    // long before 802.15.4 airtime is full – proving channel planning matters more than a flat
     // 35-40 device cap.
     let mut any_failed = false;
     let mut total_collisions = 0u64;

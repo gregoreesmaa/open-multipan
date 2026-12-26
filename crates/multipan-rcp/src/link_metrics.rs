@@ -6,7 +6,7 @@
 //!
 //! # Spinel Property Note
 //! In upstream OpenThread (`src/lib/spinel/spinel.h`), `SPINEL_PROP_RCP_ENH_ACK_PROBING` is
-//! `SPINEL_PROP_RCP__BEGIN + 3 = 0x0803` (`2051`) — NOT `0x1305` (which is
+//! `SPINEL_PROP_RCP__BEGIN + 3 = 0x0803` (`2051`) – NOT `0x1305` (which is
 //! `SPINEL_PROP_MAC_SRC_MATCH_EXTENDED_ADDRESSES`).
 //!
 //! Its `PROP_VALUE_SET` payload uses Spinel datatype `SEC` (11 bytes):

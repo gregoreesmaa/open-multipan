@@ -828,7 +828,7 @@ async def test_b_real_universal_silabs_flasher_zbt2(hw: Zbt2SimulatedHardware) -
     hw.reset_all()
 
     flasher = Zbt2Flasher(device="zbt2sim://cdc0")
-    # Speed up the fixed post-launch sleep slightly only? NO — keep real upstream defaults!
+    # Speed up the fixed post-launch sleep slightly only? NO – keep real upstream defaults!
     probe = await flasher.trigger_bootloader_reset(run_firmware=False)
     assert probe is not None, "Zbt2Flasher.trigger_bootloader_reset returned None"
     assert hw.fsm.in_boot, "Expected C FSM in_boot == True after Zbt2Flasher entry"

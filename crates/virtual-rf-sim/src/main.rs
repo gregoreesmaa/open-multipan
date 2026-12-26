@@ -85,7 +85,7 @@ fn main() -> ExitCode {
     ];
 
     println!("========================================================================================================================");
-    println!("  Open-MultiPAN Virtual RF Simulator — Coexistence & Chaos Stress-Test Results (Ch 15, 250 kbps, 192 us ACK)");
+    println!("  Open-MultiPAN Virtual RF Simulator – Coexistence & Chaos Stress-Test Results (Ch 15, 250 kbps, 192 us ACK)");
     println!("========================================================================================================================");
     println!(
         "{:<34} | {:<4} | {:>6} | {:>5} | {:>7} | {:>6} | {:>4} | {:>5} | Details",

@@ -47,9 +47,9 @@ Quiet channels typically read `-80 dBm` to `-95 dBm`. Readings above `-65 dBm` p
 
 **No – keep both Thread and Zigbee on the same channel** (for example, Channel 15 or Channel 25, away from your 2.4 GHz Wi-Fi channels 1, 6, and 11). The ZBT-2 has one radio chip, so running two different steady-state channels continuously is not supported.
 
-If you already have an Apple HomePod, Apple TV, or Google Nest Thread network on another channel, do **not** try to override it with a Pending Operational Dataset — move Zigbee (and Home Assistant's Thread credentials) to match their channel instead (only use two separate sticks if you strictly require separate channels simultaneously).
+If you already have an Apple HomePod, Apple TV, or Google Nest Thread network on another channel, do **not** try to override it with a Pending Operational Dataset – move Zigbee (and Home Assistant's Thread credentials) to match their channel instead (only use two separate sticks if you strictly require separate channels simultaneously).
 
-For the full live migration guide — including why channel changes are not just a variable flip, [coordinated dual-mesh timing](CHANNEL_ALIGNMENT.md#coordinated-dual-mesh-timing-moving-thread-and-zigbee-together) (**Thread first → Zigbee at `T = delay - 10 s`**), waking **sticky Aqara/IKEA/Tuya battery sensors**, and **Zigbee2MQTT `advanced.channel:` traps** — see [CHANNEL_ALIGNMENT.md](CHANNEL_ALIGNMENT.md) (start with [Which One Should I Move?](CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier)).
+For the full live migration guide – including why channel changes are not just a variable flip, [coordinated dual-mesh timing](CHANNEL_ALIGNMENT.md#coordinated-dual-mesh-timing-moving-thread-and-zigbee-together) (**Thread first → Zigbee at `T = delay - 10 s`**), waking **sticky Aqara/IKEA/Tuya battery sensors**, and **Zigbee2MQTT `advanced.channel:` traps** – see [CHANNEL_ALIGNMENT.md](CHANNEL_ALIGNMENT.md) (start with [Which One Should I Move?](CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier)).
 
 <details>
 <summary>What about off-channel scans?</summary>
@@ -174,7 +174,7 @@ Before opening an issue (using [zbt2_runtime_bug.yml](../.github/ISSUE_TEMPLATE/
 python3 scripts/zbt2_canary_check.py --live-otbr --ssh user@homeassistant.local
 ```
 
-**2. Live ZBT-2 bridge counters, radio telemetry & channel status (stop OTBR briefly first — closing `-if00` after `>= 250 ms` drops DTR and triggers Thread `RESET_STACK`):**
+**2. Live ZBT-2 bridge counters, radio telemetry & channel status (stop OTBR briefly first – closing `-if00` after `>= 250 ms` drops DTR and triggers Thread `RESET_STACK`):**
 ```bash
 python3 scripts/zbt2_enter_bootloader.py --port /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if00 --mode stats --json
 python3 scripts/zbt2_enter_bootloader.py --port /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if00 --mode telem

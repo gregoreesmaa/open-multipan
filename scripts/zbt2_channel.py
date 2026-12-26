@@ -573,7 +573,7 @@ def build_migration_guide(channel: int) -> str:
         "",
         "Works for ANY IEEE 802.15.4 channel 11..=26 (e.g., Ch 12, 15, 20, 25).",
         "Live migration moves physical devices over-the-air (Thread Pending Operational",
-        "Dataset + Zigbee Mgmt_NWK_Update_req) — not just a config variable change.",
+        "Dataset + Zigbee Mgmt_NWK_Update_req) – not just a config variable change.",
         "",
         "How two-party consensus protects your mesh:",
         "  When both Thread (IID 0) and Zigbee (IID 1) are active, the MG24 keeps the",
@@ -586,7 +586,7 @@ def build_migration_guide(channel: int) -> str:
     if channel == 25:
         lines.extend(
             [
-                "NOTE — Channel 25 (Apple HomePod Mini / Thread alignment):",
+                "NOTE – Channel 25 (Apple HomePod Mini / Thread alignment):",
                 "  - Channel 25 sits above the main lobe of 2.4 GHz Wi-Fi channel 11, making",
                 "    it a strong low-interference choice for dense urban 2.4 GHz environments.",
                 "  - Apple HomePod Mini Thread networks commonly operate on Channel 25.",
@@ -595,7 +595,7 @@ def build_migration_guide(channel: int) -> str:
                 "    Settings -> Companion App -> Debugging -> Thread -> Send Credentials to",
                 "    Home Assistant -> Settings -> Devices & Services -> Thread -> Make",
                 "    Preferred Network). WARNING: existing HA-commissioned Thread devices do",
-                "    NOT migrate automatically — they must be factory-reset and re-commissioned",
+                "    NOT migrate automatically – they must be factory-reset and re-commissioned",
                 "    onto the unified Apple fabric.",
                 "",
             ]
@@ -603,7 +603,7 @@ def build_migration_guide(channel: int) -> str:
     elif channel == 26:
         lines.extend(
             [
-                "WARNING — Channel 26 FCC TX Power Cap (0 dBm):",
+                "WARNING – Channel 26 FCC TX Power Cap (0 dBm):",
                 "  - EFR32MG24 firmware clamps TX power on Channel 26 to 0 dBm",
                 "    (RAIL_HAL_CH26_MAX_TX_POWER_DBM = 0) to comply with FCC band-edge limits",
                 "    near 2480 MHz.",
@@ -615,7 +615,7 @@ def build_migration_guide(channel: int) -> str:
     elif channel in (11, 15, 20):
         lines.extend(
             [
-                f"INFO — Channel {channel} Wi-Fi coexistence:",
+                f"INFO – Channel {channel} Wi-Fi coexistence:",
                 f"  - Channel {channel} is a classic 802.15.4 sweet spot between non-overlapping",
                 "    20 MHz 2.4 GHz Wi-Fi channels (1, 6, 11). Still verify live energy with",
                 "    'ot-ctl scan energy' before migrating.",
@@ -625,7 +625,7 @@ def build_migration_guide(channel: int) -> str:
     else:
         lines.extend(
             [
-                f"INFO — Channel {channel} (any channel 11..=26 supported):",
+                f"INFO – Channel {channel} (any channel 11..=26 supported):",
                 f"  - Open-MultiPAN is channel-agnostic across 11..=26; Ch {channel} ({freq_mhz} MHz)",
                 "    works as long as both Thread and Zigbee share it. Verify live energy with",
                 "    'ot-ctl scan energy' before migrating.",
@@ -640,7 +640,7 @@ def build_migration_guide(channel: int) -> str:
             "     (ZHA download or Z2M coordinator_backup.json + database.db) and Thread",
             "     dataset (thread.datasets / 'ot-ctl dataset active -x') before moving.",
             "",
-            "  1. Inspect current home-channel status (stop OTBR briefly first — closing",
+            "  1. Inspect current home-channel status (stop OTBR briefly first – closing",
             "     -if00 after >= 250 ms drops DTR and triggers Thread RESET_STACK; restart",
             "     OTBR before Step 2):",
             "       python3 scripts/zbt2_channel.py status --port <IF00_PORT>",
@@ -649,9 +649,9 @@ def build_migration_guide(channel: int) -> str:
             "       docker exec app_core_openthread_border_router ot-ctl scan energy",
             f"     Confirm Channel {channel} has low background RSSI compared to neighbors.",
             "",
-            "  WARNING — External Apple / Google Thread Border Routers:",
+            "  WARNING – External Apple / Google Thread Border Routers:",
             "     If an Apple HomePod / Apple TV or Google Nest Hub shares your Thread mesh,",
-            "     do NOT commit a Pending Dataset below to change their channel — they may",
+            "     do NOT commit a Pending Dataset below to change their channel – they may",
             "     override it or split your mesh. Adopt their channel in HA Thread settings",
             "     (WARNING: existing HA-commissioned Thread devices must be factory-reset",
             "     and re-commissioned onto the Apple/Google fabric!) and jump straight to",
@@ -678,7 +678,7 @@ def build_migration_guide(channel: int) -> str:
             "       takes ~9 s, so both converge within ~1 s without stranding routers.",
             "",
             "  4. Monitor the countdown safely (DO NOT stop OTBR or run zbt2_channel.py",
-            "     status mid-countdown — closing -if00 after >= 250 ms drops DTR and",
+            "     status mid-countdown – closing -if00 after >= 250 ms drops DTR and",
             "     triggers Thread RESET_STACK, aborting the pending dataset!):",
             "       docker exec app_core_openthread_border_router ot-ctl dataset pending",
             f"     Expected: Pending Dataset shows Channel {channel} counting down to 0.",
@@ -705,7 +705,7 @@ def build_migration_guide(channel: int) -> str:
             "       RODRET 4x press / Aqara ~5 s hold) WITHOUT deleting the entity (note:",
             "       re-pairing IKEA buttons can clear direct Zigbee bindings).",
             "",
-            "  6. Verify consensus completed cleanly (stop OTBR briefly first — closing",
+            "  6. Verify consensus completed cleanly (stop OTBR briefly first – closing",
             "     -if00 after >= 250 ms drops DTR and triggers Thread RESET_STACK; restart",
             "     OTBR afterward):",
             "       python3 scripts/zbt2_channel.py status --port <IF00_PORT>",
@@ -713,13 +713,13 @@ def build_migration_guide(channel: int) -> str:
             "     pending_switch=False (and req_thread=0 / flags=0x02 if stopping OTBR",
             "     dropped DTR; flags=0x03 only if OTBR closed without a DTR drop).",
             "",
-            "  7. Verify mesh health (keep OTBR stopped while opening -if00 — closing",
+            "  7. Verify mesh health (keep OTBR stopped while opening -if00 – closing",
             "     -if00 after >= 250 ms drops DTR and triggers Thread RESET_STACK; restart",
             "     OTBR afterward):",
             "       python3 scripts/zbt2_enter_bootloader.py --port <IF00_PORT> --mode telem",
             "     Check fcs_drops, cca_fail, tx_aborted, and acks_dropped remain flat.",
             "",
-            "Emergency override (bypass two-party consensus — use with extreme caution):",
+            "Emergency override (bypass two-party consensus – use with extreme caution):",
             "  WARNING: 'force' sends NO over-the-air announcement (Mgmt_NWK_Update_req or",
             "  Thread Pending Dataset) and IMMEDIATELY disconnects all devices still on the",
             "  old channel unless both meshes already moved! Only if one stack is offline",

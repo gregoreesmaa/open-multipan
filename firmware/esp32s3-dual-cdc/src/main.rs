@@ -3,11 +3,11 @@
 //!
 //! Wraps [`esp32s3_bridge::DualCdcBridge`] split cleanly across both Xtensa LX7
 //! cores with zero mutexes and zero heap allocation:
-//! - **Core 0 (PRO_CPU — `embassy-usb`)**: owns [`UsbCoreHalf`], serving two
+//! - **Core 0 (PRO_CPU – `embassy-usb`)**: owns [`UsbCoreHalf`], serving two
 //!   independent USB Full-Speed CDC-ACM interfaces:
 //!   - CDC 0 (`HostPort::Thread`, Spinel IID 0) for `otbr-agent`
 //!   - CDC 1 (`HostPort::Zigbee`, Spinel IID 1) for `zigbee-herdsman` / ZHA
-//! - **Core 1 (APP_CPU — UART GDMA)**: owns [`RadioCoreHalf`], driving the
+//! - **Core 1 (APP_CPU – UART GDMA)**: owns [`RadioCoreHalf`], driving the
 //!   high-speed internal HDLC-Lite UART link to the EFR32MG24 RCP.
 //!
 //! Key USB CDC-ACM invariants enforced in this scaffold:

@@ -77,7 +77,7 @@ struct ProducerMeta {
 ///
 /// `SpscRing` is `Send` and deliberately `!Sync`. For concurrent lock-free SPSC
 /// use across two threads or ISR/main contexts, call [`SpscRing::split`] to obtain
-/// a unique `(`[`SpscProducer`]`, `[`SpscConsumer`]`)` pair — each handle is `Send`
+/// a unique `(`[`SpscProducer`]`, `[`SpscConsumer`]`)` pair – each handle is `Send`
 /// and `!Sync`, enforcing the single-producer / single-consumer invariant at compile time.
 pub struct SpscRing<const N: usize> {
     /// Consumer read cursor in `0..(2 * N)` on its own 64-byte cache line.
@@ -1416,7 +1416,7 @@ mod tests {
     fn assert_flush_out_of_range_noop<const N: usize>() {
         let bad_targets = [2 * N, 2 * N + 1, 2 * N + 3, usize::MAX];
 
-        // 1. Direct SpscRing::flush_consumer_to — unwrapped cursors (head < tail).
+        // 1. Direct SpscRing::flush_consumer_to – unwrapped cursors (head < tail).
         let ring: SpscRing<N> = SpscRing::new();
         ring.push_slice(&[0x11, 0x22, 0x33, 0x44]).unwrap();
         for &target in &bad_targets {
@@ -1429,7 +1429,7 @@ mod tests {
         assert_eq!(out, [0x11, 0x22, 0x33, 0x44]);
         assert!(ring.is_empty());
 
-        // 2. Direct SpscRing::flush_consumer_to — wrapped cursors (head > tail in 0..2*N).
+        // 2. Direct SpscRing::flush_consumer_to – wrapped cursors (head > tail in 0..2*N).
         // Advance both cursors close to 2*N, then push across 2*N wrap boundary.
         let step = N - 2;
         let mut scratch = [0u8; 16];
@@ -1464,7 +1464,7 @@ mod tests {
             "expected to exercise wrapped cursor state (head > tail)"
         );
 
-        // 3. Split SpscConsumer::flush_to — unwrapped and wrapped cursors + empty ring.
+        // 3. Split SpscConsumer::flush_to – unwrapped and wrapped cursors + empty ring.
         let mut split_ring: SpscRing<N> = SpscRing::new();
         let (mut prod, mut cons) = split_ring.split();
 

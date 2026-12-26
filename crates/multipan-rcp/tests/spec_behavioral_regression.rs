@@ -387,7 +387,7 @@ fn stress_enh_ack_and_host_tx_nonce_uniqueness_and_monotonic_counter() {
         assert!(plan.is_some(), "round {round}: BCMATCH should plan Enh-Ack");
 
         // On every 4th round, interleave a host PROP_STREAM_RAW secured TX *between*
-        // BCMATCH and RX EOF — this is the hardest real-world concurrency hazard!
+        // BCMATCH and RX EOF – this is the hardest real-world concurrency hazard!
         let interleaved_host_tx = round % 4 == 1;
         if interleaved_host_tx {
             let mut pt_with_mic = b"interleaved-tx".to_vec();
@@ -1178,7 +1178,7 @@ fn csl_phase_reference_zero_u32_max_and_wraparound_with_micro_hop_protection() {
                 &raw_payload[..n],
             ))
             .unwrap();
-        // Either rejected immediately at enqueue (DROPPED) or deferred locally on poll_tx —
+        // Either rejected immediately at enqueue (DROPPED) or deferred locally on poll_tx –
         // in BOTH cases, the radio MUST NOT hop off home channel 15 into the imminent CSL window!
         if zb_resp.is_none() {
             let poll = rcp.poll_tx();
@@ -1198,7 +1198,7 @@ fn csl_phase_reference_zero_u32_max_and_wraparound_with_micro_hop_protection() {
             "{name}: micro-hop must NOT be active during imminent CSL window"
         );
 
-        // 3. Advance to 100 ms AFTER the CSL sample point (400 ms before the next one —
+        // 3. Advance to 100 ms AFTER the CSL sample point (400 ms before the next one –
         //    plenty of room for a bounded 20 ms micro-hop). Off-channel TX MUST now succeed!
         let safe_now = next_csl_sample_us + 100_000;
         rcp.hal_mut().now_us = safe_now;
@@ -2164,7 +2164,7 @@ fn mac_src_match_short_and_ext_bulk_set_alignment_and_overcapacity() {
         4
     ));
 
-    // 2. Bulk SET ext entries [ext1, ext2, ext3] — must NOT disturb short entries.
+    // 2. Bulk SET ext entries [ext1, ext2, ext3] – must NOT disturb short entries.
     let ext1 = 0x1122_3344_5566_0001u64;
     let ext2 = 0x1122_3344_5566_0002u64;
     let ext3 = 0x1122_3344_5566_0003u64;
@@ -2187,7 +2187,7 @@ fn mac_src_match_short_and_ext_bulk_set_alignment_and_overcapacity() {
     assert!(probe_ext_fp(&mut rcp, coord_ext, ext3, 1, 7));
     assert!(probe_short_fp(&mut rcp, thread_pan, coord_short, 0x1001, 8));
 
-    // 3. Bulk REPLACE short entries with [0x2001, 0x2002] — old shorts gone, ext preserved.
+    // 3. Bulk REPLACE short entries with [0x2001, 0x2002] – old shorts gone, ext preserved.
     let mut short_v2 = Vec::new();
     for s in [0x2001u16, 0x2002] {
         short_v2.extend_from_slice(&s.to_le_bytes());
@@ -2232,7 +2232,7 @@ fn mac_src_match_short_and_ext_bulk_set_alignment_and_overcapacity() {
     ));
     assert!(probe_ext_fp(&mut rcp, coord_ext, ext1, 1, 13));
 
-    // 4. Bulk REPLACE ext entries with [ext4, ext5] — old exts gone, shorts preserved.
+    // 4. Bulk REPLACE ext entries with [ext4, ext5] – old exts gone, shorts preserved.
     let ext4 = 0x1122_3344_5566_0004u64;
     let ext5 = 0x1122_3344_5566_0005u64;
     let mut ext_v2 = Vec::new();

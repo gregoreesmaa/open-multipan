@@ -1,6 +1,6 @@
 # Aligning Thread and Zigbee Channels
 
-Open-MultiPAN is **completely channel-agnostic across all IEEE 802.15.4 channels (`11..=26`)**. You can pick **any** channel that fits your Wi-Fi and existing hubs (e.g., Ch 12, 15, 20, 25) — the only requirement is that Thread (Matter) and Zigbee share that same channel on your Connect ZBT-2's single 2.4 GHz radio. The good news is that moving one of them usually takes just a few minutes in the Home Assistant UI, with no need to re-pair your smart home from scratch.
+Open-MultiPAN is **completely channel-agnostic across all IEEE 802.15.4 channels (`11..=26`)**. You can pick **any** channel that fits your Wi-Fi and existing hubs (e.g., Ch 12, 15, 20, 25) – the only requirement is that Thread (Matter) and Zigbee share that same channel on your Connect ZBT-2's single 2.4 GHz radio. The good news is that moving one of them usually takes just a few minutes in the Home Assistant UI, with no need to re-pair your smart home from scratch.
 
 > [!NOTE]
 > **Already on the same channel?** Check before moving anything:
@@ -12,7 +12,7 @@ Open-MultiPAN is **completely channel-agnostic across all IEEE 802.15.4 channels
 > If both networks already match (and aren't on Channel `26`), continue to [Step 1 of the Backup & Restore Guide](BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes).
 
 > [!TIP]
-> **Zero-Downtime Two-Party Coordinated Channel Consensus:** On current Open-MultiPAN firmware, **you do not need to disable or stop the sibling integration** when moving both Thread and Zigbee to a new channel (`11..=26`). The radio tracks each protocol's requested channel independently (`PhyChan` per IID) and holds the current home channel safely until **both** Thread and Zigbee request the same target channel (`both_agree`) — then switches seamlessly when the radio is idle (deferred via `pending_channel_switch`). See [Coordinated Dual-Mesh Timing](#coordinated-dual-mesh-timing-moving-thread-and-zigbee-together) for exact timing. If you only want to move one side unilaterally while older pre-consensus firmware is installed, stop the sibling first as noted in Guides A and B.
+> **Zero-Downtime Two-Party Coordinated Channel Consensus:** On current Open-MultiPAN firmware, **you do not need to disable or stop the sibling integration** when moving both Thread and Zigbee to a new channel (`11..=26`). The radio tracks each protocol's requested channel independently (`PhyChan` per IID) and holds the current home channel safely until **both** Thread and Zigbee request the same target channel (`both_agree`) – then switches seamlessly when the radio is idle (deferred via `pending_channel_switch`). See [Coordinated Dual-Mesh Timing](#coordinated-dual-mesh-timing-moving-thread-and-zigbee-together) for exact timing. If you only want to move one side unilaterally while older pre-consensus firmware is installed, stop the sibling first as noted in Guides A and B.
 
 ---
 
@@ -29,8 +29,8 @@ Moving a live smart-home mesh to a new IEEE 802.15.4 channel is **not** as simpl
 
 ### What Happens to Your Devices
 
-- **Mains-powered routers (Zigbee & Thread):** Always-on bulbs, smart plugs, wired switches, and thermostats receive the announcement on the old channel and **follow automatically** — typically instantaneously at `T = 0` for Thread and within 1–2 minutes for Zigbee.
-- **Battery-powered sleepy devices (Zigbee SEDs):** Because `open-znp` sets `MAX_END_DEVICE_CHILDREN = 0` (steering `end_device_capacity = false` in coordinator beacons on routed meshes), Zigbee SEDs are parented to **mains-powered routers — not coordinator `0x0000`**. They often sleep right through the 9-second `Mgmt_NWK_Update_req` broadcast, lose their parent once the routers hop to the new channel, and must scan and rejoin on the new channel. **Note:** Sleepy battery sensors often stay **online/green in Home Assistant for hours** after missing a channel switch before flipping unavailable (until their check-in timeout expires).
+- **Mains-powered routers (Zigbee & Thread):** Always-on bulbs, smart plugs, wired switches, and thermostats receive the announcement on the old channel and **follow automatically** – typically instantaneously at `T = 0` for Thread and within 1–2 minutes for Zigbee.
+- **Battery-powered sleepy devices (Zigbee SEDs):** Because `open-znp` sets `MAX_END_DEVICE_CHILDREN = 0` (steering `end_device_capacity = false` in coordinator beacons on routed meshes), Zigbee SEDs are parented to **mains-powered routers – not coordinator `0x0000`**. They often sleep right through the 9-second `Mgmt_NWK_Update_req` broadcast, lose their parent once the routers hop to the new channel, and must scan and rejoin on the new channel. **Note:** Sleepy battery sensors often stay **online/green in Home Assistant for hours** after missing a channel switch before flipping unavailable (until their check-in timeout expires).
   - **Sticky sensors (Aqara/Xiaomi, IKEA RODRET/buttons, Tuya):** Many of these devices fail to automatically scan across channels after losing their parent. Use the recovery ladder below in order:
     1. **Short-press the wake/pair button** *(do **NOT** long-press, which can trigger a factory reset or pairing mode)* to force an immediate check-in/re-poll.
     2. **Briefly pull and reinsert the battery** to trigger a fresh parent scan.
@@ -66,7 +66,7 @@ Open-MultiPAN supports **every** IEEE 802.15.4 channel from **`11` through `26`*
 | **26** | Above Wi-Fi Ch 11 | **Avoid** – firmware clamps TX power to **`0 dBm`** (`RAIL_HAL_CH26_MAX_TX_POWER_DBM = 0` in `firmware/efr32mg24-rail-shim/src/rail_hal_shim.c`) for FCC band-edge limits; shorter range and unsupported by some older Zigbee devices |
 
 > [!NOTE]
-> **Channel 26 TX power clamp (`0 dBm`):** If you do migrate to Channel 26, `zigbee-ncp` avoids prematurely throttling the sibling Thread stack while waiting for consensus — it retries only `PhyChan(26)` until the MG24 switches atomically inside `apply_home_channel_switch(26)`. Even so, prefer **Channel 15, 20, or 25** unless you specifically must use Channel 26.
+> **Channel 26 TX power clamp (`0 dBm`):** If you do migrate to Channel 26, `zigbee-ncp` avoids prematurely throttling the sibling Thread stack while waiting for consensus – it retries only `PhyChan(26)` until the MG24 switches atomically inside `apply_home_channel_switch(26)`. Even so, prefer **Channel 15, 20, or 25** unless you specifically must use Channel 26.
 
 > [!TIP]
 > **Lock your router's 2.4 GHz Wi-Fi channel width to 20 MHz (not 40 MHz).** A 40 MHz Wi-Fi channel spans almost half the 2.4 GHz band and leaves very little room for Thread and Zigbee to breathe.
@@ -77,7 +77,7 @@ Open-MultiPAN supports **every** IEEE 802.15.4 channel from **`11` through `26`*
 
 When moving **both** Thread and Zigbee on the same ZBT-2 from `OLD_CH` to **any** `NEW_CH` (`11..=26`), start **Thread FIRST** and trigger **Zigbee at `T = delay - 10 s`**:
 
-- For a **5-minute (`300000` ms) Thread delay** (HA UI default / recommended for sleepy meshes): trigger Zigbee at **`T = 4:50`** *(for **Zigbee2MQTT**, start the restart earlier — around **`T = 4:30`–`4:35`** — because Z2M startup often takes **15–30 s**, or pause Zigbee briefly first)*.
+- For a **5-minute (`300000` ms) Thread delay** (HA UI default / recommended for sleepy meshes): trigger Zigbee at **`T = 4:50`** *(for **Zigbee2MQTT**, start the restart earlier – around **`T = 4:30`–`4:35`** – because Z2M startup often takes **15–30 s**, or pause Zigbee briefly first)*.
 - For a **1-minute (`60000` ms) Thread delay** (small, quiet meshes with no sleepy devices): trigger Zigbee at **`T = 0:50`**.
 
 > [!TIP]
@@ -87,7 +87,7 @@ When moving **both** Thread and Zigbee on the same ZBT-2 from `OLD_CH` to **any*
 | :--- | :--- | :--- | :--- |
 | **`T = 0:00`** | **`T = 0:00`** | Commit Thread **Pending Operational Dataset** for `NEW_CH`. Thread Leader disseminates the dataset to FTDs and polling SEDs/SSEDs on `OLD_CH`. | `OLD_CH` |
 | **`T = 4:50`** (`delay - 10 s`) | **`T = 0:50`** (`delay - 10 s`) | Trigger Zigbee channel change to `NEW_CH` (ZHA or Z2M). Zigbee broadcasts `Mgmt_NWK_Update_req` (`scanDuration = 0xFE`, `nwkUpdateId + 1`, radius 30) on `OLD_CH` and starts the **`9 s`** `NWK_CHANNEL_SWITCH_DELAY_US` wait. | `OLD_CH` |
-| **`T = 4:59`** (`delay - 1 s`) | **`T = 0:59`** (`delay - 1 s`) | Zigbee's `9 s` wait expires; `zigbee-ncp` emits `PhyChan(NEW_CH)` (and retries every **`2 s`** for up to **`60 s`** — 30 attempts). MG24 records `req_zigbee = NEW_CH` and holds `OLD_CH` until Thread agrees. | `OLD_CH` (holding) |
+| **`T = 4:59`** (`delay - 1 s`) | **`T = 0:59`** (`delay - 1 s`) | Zigbee's `9 s` wait expires; `zigbee-ncp` emits `PhyChan(NEW_CH)` (and retries every **`2 s`** for up to **`60 s`** – 30 attempts). MG24 records `req_zigbee = NEW_CH` and holds `OLD_CH` until Thread agrees. | `OLD_CH` (holding) |
 | **`T = 5:00`** (`delay`, countdown `T = 0`) | **`T = 1:00`** (`delay`, countdown `T = 0`) | Thread's countdown expires and OTBR emits `PhyChan(NEW_CH)`. MG24 sees **`both_agree`** (`req_thread == req_zigbee == NEW_CH`) and switches atomically to `NEW_CH` (typically within **~1 s** once idle, via `pending_channel_switch`). | **`NEW_CH`** (atomic) |
 
 ```text
@@ -102,12 +102,12 @@ If you trigger Zigbee's channel change first and then wait for a 5-minute (`3000
 
 1. **Zigbee routers hop to `NEW_CH` at `T + 9 s`**, while the MG24 must keep the ZBT-2 radio parked on `OLD_CH` waiting for Thread.
 2. **Your entire Zigbee mesh is cut off from coordinator `0x0000` for ~4 minutes 50 seconds** during the wait.
-3. **`zigbee-ncp`'s `PhyChan` retry window is capped at `60 s`** (30 attempts × `2 s`). On a 5-minute countdown, `zigbee-ncp` stops active retries long before Thread finishes its timer — **MG24 still retains `req_zigbee = NEW_CH`** (so it will switch once Thread agrees), but your Zigbee mesh remains split-brain off the old channel during the entire wait until Thread catches up.
+3. **`zigbee-ncp`'s `PhyChan` retry window is capped at `60 s`** (30 attempts × `2 s`). On a 5-minute countdown, `zigbee-ncp` stops active retries long before Thread finishes its timer – **MG24 still retains `req_zigbee = NEW_CH`** (so it will switch once Thread agrees), but your Zigbee mesh remains split-brain off the old channel during the entire wait until Thread catches up.
 
 Starting **Thread first** and firing **Zigbee at `T = delay - 10 s`** keeps both meshes fully reachable on `OLD_CH` right up to the final second, then lands both `PhyChan(NEW_CH)` requests within ~1 second of each other so MG24 flips atomically with minimal disruption.
 
 > [!NOTE]
-> **Using an external Apple HomePod / Apple TV / Google Nest Hub?** You do **not** run a Pending Operational Dataset against those hubs — see the warning in [Guide A](#guide-a--moving-thread-matter-to-a-new-channel). Adopt their dataset (so `req_thread` equals their channel) and move Zigbee to match it.
+> **Using an external Apple HomePod / Apple TV / Google Nest Hub?** You do **not** run a Pending Operational Dataset against those hubs – see the warning in [Guide A](#guide-a--moving-thread-matter-to-a-new-channel). Adopt their dataset (so `req_thread` equals their channel) and move Zigbee to match it.
 
 ---
 
@@ -120,11 +120,11 @@ Starting **Thread first** and firing **Zigbee at `T = delay - 10 s`** keeps both
 >
 > **How to adopt an Apple Thread dataset in Home Assistant:** Open the **iOS Home Assistant Companion App → Settings → Companion App → Debugging → Thread → Send Credentials to Home Assistant**, then in HA go to **Settings → Devices & services → Thread** and click **Make Preferred Network** on the Apple network.
 >
-> **CRITICAL WARNING — Existing HA Thread devices do NOT auto-migrate:** Adopting an external Apple or Google Thread network (different PAN ID / Extended PAN ID / network key) does **not** migrate existing Home Assistant-commissioned Thread devices. Those devices remain stranded on your old HA Thread fabric until you **factory-reset and re-commission** them onto the unified Apple/Google fabric.
+> **CRITICAL WARNING – Existing HA Thread devices do NOT auto-migrate:** Adopting an external Apple or Google Thread network (different PAN ID / Extended PAN ID / network key) does **not** migrate existing Home Assistant-commissioned Thread devices. Those devices remain stranded on your old HA Thread fabric until you **factory-reset and re-commission** them onto the unified Apple/Google fabric.
 
 ### Move Thread in the Home Assistant UI
 
-*On current Open-MultiPAN firmware with two-party channel consensus, you can leave ZHA or Zigbee2MQTT running and move both protocols to the target channel — the MG24 switches seamlessly once both request the same channel. (On older pre-consensus firmware, disable ZHA or stop Zigbee2MQTT first so the stick unlocks the channel, then re-enable it afterward.)*
+*On current Open-MultiPAN firmware with two-party channel consensus, you can leave ZHA or Zigbee2MQTT running and move both protocols to the target channel – the MG24 switches seamlessly once both request the same channel. (On older pre-consensus firmware, disable ZHA or stop Zigbee2MQTT first so the stick unlocks the channel, then re-enable it afterward.)*
 
 1. In Home Assistant, go to **Settings → Devices & services → Thread → Configure**.
 2. Find your **OpenThread Border Router** under your preferred network and click the **`⋮`** menu next to it.
@@ -190,20 +190,20 @@ docker exec app_core_openthread_border_router ot-ctl neighbor table
 
 *On current Open-MultiPAN firmware with two-party channel consensus, you can leave **OpenThread Border Router** running while moving both sides to the same target channel. On older pre-consensus firmware, stop **OpenThread Border Router** first and restart it after Zigbee2MQTT finishes moving.*
 
-1. Open **Zigbee2MQTT → Settings → Settings → Advanced → Zigbee channel** (or edit `advanced.channel` in Zigbee2MQTT's `configuration.yaml` — on HA OS Zigbee2MQTT 2.x, the data path is **`/addon_configs/45df7312_zigbee2mqtt/`** vs legacy **`/config/zigbee2mqtt/`**).
+1. Open **Zigbee2MQTT → Settings → Settings → Advanced → Zigbee channel** (or edit `advanced.channel` in Zigbee2MQTT's `configuration.yaml` – on HA OS Zigbee2MQTT 2.x, the data path is **`/addon_configs/45df7312_zigbee2mqtt/`** vs legacy **`/config/zigbee2mqtt/`**).
 2. Enter the exact channel number matching your Thread network and click **Submit / Save**.
 3. **Restart Zigbee2MQTT.** Startup often takes **15–30 s** before Z2M broadcasts the live channel change to your mesh (so during a coordinated 5-minute Thread move, trigger Z2M around **`T = 4:30`–`4:35`** instead of `T = 4:50`, or pause Zigbee briefly).
 
 > [!CAUTION]
 > **Three Zigbee2MQTT traps to avoid:**
 > 1. **Never change `advanced.channel` on the same boot as restoring your backup (`coordinator_backup.json`) onto a fresh stick.** Zigbee2MQTT will detect a channel mismatch and wipe your device database (`database.db`). Either change the channel *before* migrating to the new stick, or restore on the old channel first and change `advanced.channel` on a second restart.
-> 2. **Always back up `database.db`, `configuration.yaml`, and `coordinator_backup.json` first — and preserve `network_key`.** Do **not** delete `coordinator_backup.json` on Zigbee2MQTT 2.x (that is outdated Zigbee2MQTT 1.x advice and forces you to re-pair every device).
+> 2. **Always back up `database.db`, `configuration.yaml`, and `coordinator_backup.json` first – and preserve `network_key`.** Do **not** delete `coordinator_backup.json` on Zigbee2MQTT 2.x (that is outdated Zigbee2MQTT 1.x advice and forces you to re-pair every device).
 > 3. **Do not leave a stale `advanced.channel:` pinned across restarts.** After any channel move (via Z2M UI, backup restore, or another coordinator), verify `advanced.channel` in `configuration.yaml` matches your active target channel so a future restart does not silently mismatch or trigger an unintended channel move.
 
 ### What to Expect After Moving Zigbee (Waking Up Battery Sensors)
 
 - **Plugged-in routers** (bulbs, smart plugs, wired switches, wired thermostats) typically follow the `Mgmt_NWK_Update_req` broadcast within **1–2 minutes**.
-- **Battery-powered sleepy sensors** (especially **sticky Aqara/Xiaomi sensors, IKEA RODRET/buttons, and Tuya sensors**) often sleep right through the **9-second** (`NWK_CHANNEL_SWITCH_DELAY_US = 9 s`) coordinator wait and may fail to scan onto the new channel automatically (because `MAX_END_DEVICE_CHILDREN = 0`, they are parented to routers rather than `0x0000`). **They can also stay online/green in Home Assistant for hours** before flipping unavailable — check their last-seen timestamps rather than assuming all sensors survived immediately.
+- **Battery-powered sleepy sensors** (especially **sticky Aqara/Xiaomi sensors, IKEA RODRET/buttons, and Tuya sensors**) often sleep right through the **9-second** (`NWK_CHANNEL_SWITCH_DELAY_US = 9 s`) coordinator wait and may fail to scan onto the new channel automatically (because `MAX_END_DEVICE_CHILDREN = 0`, they are parented to routers rather than `0x0000`). **They can also stay online/green in Home Assistant for hours** before flipping unavailable – check their last-seen timestamps rather than assuming all sensors survived immediately.
   - **Step 1:** **Short-press the pairing/wake button** *(do **NOT** long-press!)* to wake the sensor and trigger an immediate poll/rejoin.
   - **Step 2:** **Pull and reinsert the battery** briefly to force a fresh channel/parent scan.
   - **Step 3:** **In-place re-pair:** Put ZHA or Zigbee2MQTT into **Permit join**, put the device into pairing mode (e.g., IKEA RODRET **4× press** or Aqara/Tuya **~5 s hold**), and re-join it ***without deleting it***. This reconnects it on the new channel (and moves any legacy Aqara sensor off `0x0000` onto a mains router) while keeping all Home Assistant entity IDs, dashboards, and automations intact. *(Note: re-pairing IKEA buttons can clear direct Zigbee bindings.)*
@@ -212,7 +212,7 @@ docker exec app_core_openthread_border_router ot-ctl neighbor table
 
 ## Example Walkthrough: Aligning Both Protocols (e.g., Apple HomePod Mini on Channel 25)
 
-The steps below work for **any** target channel `11..=26` — just replace `25` with the channel you want to use. **Channel 25** is shown below as *one common example* (Apple HomePod Mini / Apple TV border routers often operate there, and Apple/Google Thread channels should not be overridden with a Pending Dataset). With two-party channel consensus, you can align your ZBT-2 from **Channel 15 → Channel 25** (or any other pair of channels in `11..=26`) without disabling either integration:
+The steps below work for **any** target channel `11..=26` – just replace `25` with the channel you want to use. **Channel 25** is shown below as *one common example* (Apple HomePod Mini / Apple TV border routers often operate there, and Apple/Google Thread channels should not be overridden with a Pending Dataset). With two-party channel consensus, you can align your ZBT-2 from **Channel 15 → Channel 25** (or any other pair of channels in `11..=26`) without disabling either integration:
 
 1. **Check Wi-Fi overlap first.** Channel 25 sits above 20 MHz Wi-Fi Ch 11. Move nearby 2.4 GHz APs to **Ch 1 or Ch 6 (20 MHz width)** if possible so Ch 25 stays quiet.
 2. **Inspect current state** (stop OTBR briefly first; closing `-if00` after `>= 250 ms` drops DTR and triggers Thread `RESET_STACK`, which clears `req_thread` to `0` / `flags=0x02`):
