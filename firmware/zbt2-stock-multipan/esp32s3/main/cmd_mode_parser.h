@@ -6,6 +6,8 @@
  * after the 150 -> 300 -> 1200 magic baudrate sequence:
  *   'i'      -> version info (stays in command mode)
  *   's'      -> bridge health stats (stays in command mode)
+ *   't'      -> MG24 telemetry query (stays in command mode)
+ *   'c'      -> MG24 home-channel query (stays in command mode)
  *   'be'     -> ESP32-S3 ROM USB Download Bootloader (exits command mode)
  *   'bz'     -> MG24 XMODEM Gecko Bootloader (exits command mode)
  *   're'     -> ESP32-S3 reboot (exits command mode)
@@ -28,6 +30,8 @@ typedef enum {
     CMD_MODE_EVENT_NONE = 0,
     CMD_MODE_EVENT_INFO,
     CMD_MODE_EVENT_STATS,
+    CMD_MODE_EVENT_MG24_TELEM,
+    CMD_MODE_EVENT_CHAN_QUERY,
     CMD_MODE_EVENT_ESP_BOOTLOADER,
     CMD_MODE_EVENT_MG24_BOOTLOADER,
     CMD_MODE_EVENT_ESP_REBOOT,

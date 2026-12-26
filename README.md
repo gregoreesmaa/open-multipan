@@ -10,7 +10,7 @@ Run **Thread (Matter)** and **Zigbee (ZHA or Zigbee2MQTT 2.x)** together on **on
 
 | Option | Hardware | Protocols | Why pick it | Trade-off |
 | :--- | :--- | :--- | :--- | :--- |
-| **Open-MultiPAN (`v1.0.0`)** | **1x ZBT-2** | **Thread + Zigbee** | Uses your ZBT-2; zero extra add-ons; independent restarts; zero-re-pair migration | Shared channel; single stick; unofficial firmware |
+| **Open-MultiPAN (`v1.0.1`)** | **1x ZBT-2** | **Thread + Zigbee** | Uses your ZBT-2; zero extra add-ons; independent restarts; zero-re-pair migration | Shared channel; single stick; unofficial firmware |
 | **Two-Dongle Setup** | 2x USB sticks | Thread + Zigbee | Separate channels & radios; official HA recommendation | Extra stick (~$25-40) & 2 USB ports |
 | **Dual-Radio Box** (SLZB-MR1-MR3) | 1x PoE/USB box | Thread + Zigbee | Separate channels; PoE placement; no USB passthrough (great for VMs) | New hardware to buy; extra web UI |
 | **Retired HA MultiPAN add-on** | 1x ZBT-1/Sonoff/Yellow | Thread + Zigbee | Works on older single-chip sticks | **Retired by HA** (fork is Z2M-only); restarts drop both networks |
@@ -18,22 +18,22 @@ Run **Thread (Matter)** and **Zigbee (ZHA or Zigbee2MQTT 2.x)** together on **on
 
 > **Bottom line:** Already own a ZBT-2 and want both Thread and Zigbee on one stick? Use **Open-MultiPAN**. Want official support or separate channels? Use **two dongles** (or a **PoE box** for VMs).
 
-## Real-World Benchmarks (`v1.0.0`)
+## Real-World Benchmarks (`v1.0.1`)
 
-Measured on a **Connect ZBT-2** + Pi 5 (Channel 15, after a 20 s post-`router` settle window):
+Measured on a **Connect ZBT-2** + Pi 5 (Channel 15, after a 20 s post-`router` settle window; `v1.0.0` baseline unchanged in `v1.0.1`):
 
 | Test | Firmware | Delivery | Typical (`p50`) | Busy-moment (`p95`) |
 | :--- | :--- | :---: | ---: | ---: |
 | **Zigbee** *(108 light/dimmer/group cmds)* | Stock EmberZNet 7.5.1.0 *(Zigbee-only)* | 100% | `49-58 ms` | `61-75 ms` |
-| **Zigbee** *(+ live 17-neighbor Thread)* | **Open-MultiPAN `v1.0.0`** | **100%** | **`35-83 ms`** | `109-151 ms` |
+| **Zigbee** *(+ live 17-neighbor Thread)* | **Open-MultiPAN `v1.0.1`** | **100%** | **`35-83 ms`** | `109-151 ms` |
 | **Thread** *(240 `ot-ctl ping` ICMPv6 pkts)* | Official Stock OT RCP 2.7.2.0 *(Thread-only)* | 100% | `22-24 ms` | `58-60 ms` |
-| **Thread** *(+ live 35-device Zigbee)* | **Open-MultiPAN `v1.0.0`** | **100%** | **`21 ms`** | **`35-41 ms`** |
+| **Thread** *(+ live 35-device Zigbee)* | **Open-MultiPAN `v1.0.1`** | **100%** | **`21 ms`** | **`35-41 ms`** |
 
 *Note: Zigbee startup used `--no-restore` warm routes (`0.6 s` vs `9.5 s` cold stock); Thread numbers measure `ot-ctl ping` mesh RTT (not full Matter app-layer latency). Full tables in [docs/TESTING.md](docs/TESTING.md#v100-5-stack-benchmark-channel-15-3-rounds) and [`open-znp`](https://github.com/gregoreesmaa/open-znp).*
 
 ## Install in 3 Steps
 
-1. **Align channels & back up (don't skip!):** Put Thread and Zigbee on the **same 2.4 GHz channel** ([Channel Guide](docs/CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier) - if Apple/Google shares Thread, move Zigbee) and take a 2-minute [Backup](docs/BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes) so existing devices migrate with zero re-pairing.
+1. **Align channels & back up (don't skip!):** Put Thread and Zigbee on the **same 2.4 GHz channel** ([Channel Guide](docs/CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier) / [`scripts/zbt2_channel.py`](scripts/zbt2_channel.py) - if Apple/Google shares Thread, move Zigbee) and take a 2-minute [Backup](docs/BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes) so existing devices migrate with zero re-pairing.
 2. **Flash in Chrome / Edge:** Stop the Thread add-on & Zigbee2MQTT (disable ZHA), then run the **[Web Flasher](https://gregoreesmaa.github.io/open-multipan/)** (or `python3 scripts/zbt2_flash.py install`).
 3. **Plug in & verify:** Use a **USB 2.0 port + extension cable**; point Thread to **`-if00`** and ZHA (`ZNP`, `460800`) or Zigbee2MQTT (`zstack`) to **`-if02`** (*ignore HA's ZHA popup on `-if00`*). Run the [2-minute check](docs/QUICKSTART_HOME_ASSISTANT.md#step-6--2-minute-check) or [Revert to Stock](docs/REVERT_TO_STOCK.md) anytime.
 
@@ -45,6 +45,6 @@ Measured on a **Connect ZBT-2** + Pi 5 (Channel 15, after a 20 s post-`router` s
 
 ## Docs & License
 
-- **Guides:** [Quickstart](docs/QUICKSTART_HOME_ASSISTANT.md) | [Channels](docs/CHANNEL_ALIGNMENT.md) | [Backup](docs/BACKUP_AND_RESTORE.md) | [Revert](docs/REVERT_TO_STOCK.md) | [Troubleshooting](docs/TROUBLESHOOTING.md) | [Changelog](CHANGELOG.md)
+- **Guides:** [Quickstart](docs/QUICKSTART_HOME_ASSISTANT.md) | [Channels](docs/CHANNEL_ALIGNMENT.md) | [Channel Helper](scripts/zbt2_channel.py) | [Backup](docs/BACKUP_AND_RESTORE.md) | [Revert](docs/REVERT_TO_STOCK.md) | [Exit to Dual Sticks](docs/EXIT_TO_DUAL_STICKS.md) | [Troubleshooting](docs/TROUBLESHOOTING.md) | [Changelog](CHANGELOG.md)
 - **Technical:** [Architecture](ARCHITECTURE.md) | [Benchmarks & Testing](docs/TESTING.md) | [Hardware](docs/ZBT2_HARDWARE_REFERENCE.md) | [Board Guide](docs/ZBT2_MIGRATION_AND_BSP_GUIDE.md) | [Legal](docs/LEGAL_AND_COMPLIANCE.md) | [Contributing](CONTRIBUTING.md) | [Security](SECURITY.md) | [open-znp](https://github.com/gregoreesmaa/open-znp)
 - **License:** Dual-licensed **MIT** ([LICENSE-MIT](LICENSE-MIT)) / **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)); third-party & Silicon Labs radio notices in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [NOTICE](NOTICE).

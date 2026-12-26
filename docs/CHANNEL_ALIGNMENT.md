@@ -7,8 +7,12 @@ Open-MultiPAN shares your Connect ZBT-2's single 2.4 GHz radio between Thread (M
 > - **Thread:** **Settings → Devices & services → Thread → Configure** → click **ⓘ** next to your preferred network and note the **Channel**.
 > - **ZHA:** **Settings → Devices & services → Zigbee Home Automation → Configure → Network information** → note the **Channel**.
 > - **Zigbee2MQTT:** **Zigbee2MQTT → Settings → Settings → Advanced → Zigbee channel**.
+> - **CLI helper (already on Open-MultiPAN):** `python3 scripts/zbt2_channel.py status --port <IF00_PORT>` prints the active channel plus each protocol's requested channel (see [CLI Helper & Bridge Diagnostics](#cli-helper--bridge-diagnostics); stop OTBR briefly first because closing `-if00` after `>= 250 ms` drops DTR and triggers Thread `RESET_STACK`).
 >
 > If both networks already match (and aren't on Channel `26`), continue to [Step 1 of the Backup & Restore Guide](BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes).
+
+> [!TIP]
+> **Zero-Downtime Two-Party Coordinated Channel Consensus:** On current Open-MultiPAN firmware, **you do not need to disable or stop the sibling integration** when moving both Thread and Zigbee to a new channel (`11..=26`). The radio tracks each protocol's requested channel independently (`PhyChan` per IID) and holds the current home channel safely until **both** Thread and Zigbee request the same target channel — then switches seamlessly when the radio is idle (deferred via `pending_channel_switch`). If you only want to move one side unilaterally while older firmware is installed, stop the sibling first as noted in Guides A and B.
 
 ---
 
@@ -51,7 +55,7 @@ Thread and Zigbee both share the 2.4 GHz band with Wi-Fi, so if you have a choic
 
 ### Move Thread in the Home Assistant UI
 
-*Already running Open-MultiPAN? Disable ZHA or stop Zigbee2MQTT first so the stick unlocks the channel when the 5-minute countdown finishes, then re-enable it afterward.*
+*On current Open-MultiPAN firmware with two-party channel consensus, you can leave ZHA or Zigbee2MQTT running and move both protocols to the target channel — the MG24 switches seamlessly once both request the same channel. (On older pre-consensus firmware, disable ZHA or stop Zigbee2MQTT first so the stick unlocks the channel, then re-enable it afterward.)*
 
 1. In Home Assistant, go to **Settings → Devices & services → Thread → Configure**.
 2. Find your **OpenThread Border Router** under your preferred network and click the **`⋮`** menu next to it.
@@ -100,15 +104,15 @@ docker exec app_core_openthread_border_router ot-ctl neighbor table
 
 ### Option 1 – Home Assistant ZHA
 
-1. **Already running Open-MultiPAN?** Stop the **OpenThread Border Router** add-on first so the radio unlocks the channel for ZHA *(skip if you haven't flashed Open-MultiPAN yet)*.
+1. **Already running Open-MultiPAN?** On current firmware with two-party channel consensus, you can leave **OpenThread Border Router** running if it has already requested the same target channel (MG24 switches seamlessly once both agree). On older pre-consensus firmware, stop the **OpenThread Border Router** add-on first so the radio unlocks the channel for ZHA.
 2. In Home Assistant, go to **Settings → Devices & services → Zigbee Home Automation → Configure → Network information → click the pencil icon next to Channel (Change channel)** *(older HA: **Network Settings**)*.
 3. Pick the **exact channel number** that matches your Thread network. **Do not pick Smart** – ZHA's Smart option picks its own channel by scanning for a quiet channel, which may not match Thread.
 4. If you previously pinned `channel:` or `channels:` under `zha.zigpy_config.network` in `/config/configuration.yaml`, update those numbers to match the new channel as well *(most users can skip this)*.
-5. Once ZHA finishes switching, restart the **OpenThread Border Router** add-on if you stopped it in Step 1.
+5. Once both sides agree on the new channel, confirm with `python3 scripts/zbt2_channel.py status --port <IF00_PORT>` (stopping **OpenThread Border Router** briefly first if running, since closing `-if00` after `>= 250 ms` drops DTR and triggers Thread `RESET_STACK`; restart OTBR afterward).
 
 ### Option 2 – Zigbee2MQTT 2.x
 
-*Already running Open-MultiPAN? Stop the **OpenThread Border Router** add-on first, then start it again after Zigbee2MQTT finishes moving channels.*
+*On current Open-MultiPAN firmware with two-party channel consensus, you can leave **OpenThread Border Router** running while moving both sides to the same target channel. On older pre-consensus firmware, stop **OpenThread Border Router** first and restart it after Zigbee2MQTT finishes moving.*
 
 1. Open **Zigbee2MQTT → Settings → Settings → Advanced → Zigbee channel** (or edit `advanced.channel` in Zigbee2MQTT's `configuration.yaml`).
 2. Enter the exact channel number matching your Thread network and click **Submit / Save**.
@@ -128,7 +132,78 @@ docker exec app_core_openthread_border_router ot-ctl neighbor table
 
 ---
 
+## Walkthrough: Aligning Both Protocols to Apple HomePod Mini (Channel 25)
+
+Apple HomePod Mini / Apple TV border routers commonly pin Thread to **Channel 25**. With two-party channel consensus, you can align your ZBT-2 from **Channel 15 → Channel 25** without disabling either integration:
+
+1. **Check Wi-Fi overlap first.** Channel 25 sits above 20 MHz Wi-Fi Ch 11. Move nearby 2.4 GHz APs to **Ch 1 or Ch 6 (20 MHz width)** if possible so Ch 25 stays quiet.
+2. **Inspect current state** (stop OTBR briefly first; closing `-if00` after `>= 250 ms` drops DTR and triggers Thread `RESET_STACK`):
+   ```bash
+   python3 scripts/zbt2_channel.py status --port <IF00_PORT>
+   ```
+   Example before moving:
+   ```text
+   ZBT-2 Home Channel Status (<IF00_PORT>):
+     active_ch     : 15 (2425 MHz)
+     req_thread    : 15  [active=True]
+     req_zigbee    : 15  [active=True]
+     sibling_active: True
+     pending_switch: False  (flags=0x03)
+     consensus     : aligned on Ch 15
+   ```
+3. **Request Channel 25 on Thread** (adopt the Apple Ch 25 dataset in Home Assistant Thread settings, or confirm OTBR already reports Ch 25).
+   - Open-MultiPAN records `req_thread=25` while keeping `active_ch=15` so Zigbee stays completely uninterrupted until Zigbee agrees.
+4. **Move Zigbee to Channel 25** using [Guide B](#guide-b--moving-zigbee-to-a-new-channel) (ZHA: pick `25`, **not** Smart; Zigbee2MQTT: set `advanced.channel: 25` and restart).
+   - As soon as Zigbee requests `25` (`req_zigbee=25`), both IIDs agree (`req_thread=25`, `req_zigbee=25`). MG24 waits for radio idle and switches `active_ch` cleanly to **`25`** with zero downtime.
+5. **Verify the switch & health** (stop OTBR briefly if running `status` on `-if00`, then restart it):
+   ```bash
+   python3 scripts/zbt2_channel.py status --port <IF00_PORT>
+   ```
+   Example after moving:
+   ```text
+   ZBT-2 Home Channel Status (<IF00_PORT>):
+     active_ch     : 25 (2475 MHz)
+     req_thread    : 25  [active=True]
+     req_zigbee    : 25  [active=True]
+     sibling_active: True
+     pending_switch: False  (flags=0x03)
+     consensus     : aligned on Ch 25
+   ```
+   Check that `ot-ctl neighbor table` stays populated, and wake any sleepy battery Zigbee sensors that missed the broadcast (see [What to Expect After Moving Zigbee](#what-to-expect-after-moving-zigbee-waking-up-battery-sensors)).
+6. *(Optional)* **Prefer separate channels instead?** If Wi-Fi Ch 11 congestion is unavoidable or legacy Zigbee devices refuse Ch 25, split onto two dedicated sticks with zero re-pairing using [EXIT_TO_DUAL_STICKS.md](EXIT_TO_DUAL_STICKS.md).
+
+---
+
+## CLI Helper & Bridge Diagnostics
+
+Use [`scripts/zbt2_channel.py`](../scripts/zbt2_channel.py) for guided migrations and status checks:
+
+> [!WARNING]
+> **Opening `-if00` requires stopping OTBR briefly:** Both `status` and `force` open CDC 0 (`-if00`). Closing `-if00` after `>= 250 ms` drops DTR and triggers a Thread `RESET_STACK`, so stop the **OpenThread Border Router** add-on before running them and start it again afterward.
+
+```bash
+# Inspect active home channel, per-IID requested channels, and telemetry
+python3 scripts/zbt2_channel.py status --port <IF00_PORT>
+
+# Print an interactive step-by-step alignment plan (e.g., moving to Apple Ch 25)
+python3 scripts/zbt2_channel.py guide 25
+
+# Emergency override: force coordinated home channel via vendor prop 0x3F01 (11..=26)
+# Use only when one host stack is offline/wedged and you know both networks belong on <CH>
+python3 scripts/zbt2_channel.py force --port <IF00_PORT> 25
+```
+
+Under the hood, the ESP32-S3 bridge command mode (`150 → 300 → 1200` baud on `-if00`) exposes two non-intrusive diagnostic queries alongside `'s'` (bridge stats including `uart_rx_ovf` and `uart_frame_err`):
+
+| Command | Spinel Property | Output |
+| :--- | :--- | :--- |
+| **`c`** | `0x3F01` (`HOME_CHANNEL`) | `active_ch=<n> req_thread=<n> req_zigbee=<n> flags=<bits>` (`bit 0 = Thread active`, `bit 1 = Zigbee active`, `bit 2 = pending switch`) |
+| **`t`** | `0x3F02` (`TELEMETRY_V2`, `116 B`, falls back to `0x3F00` v1 `96 B`) | `mg24_ver`, `rx_frames`, `tx_frames`, `fcs_drops`, `cca_fail`, `tx_aborted`, `acks_dropped`, `eusart_rxof`, `rx_fifo_ovf`, `active_ch`, `req_ch=<th,zb>` |
+
+---
+
 ## Next Steps
 
 - Ready to save your network keys before flashing? Continue to [Step 1 of the Backup & Restore Guide](BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes).
 - Channels already matched and backups saved? Jump straight to [Step 3 of the Quickstart Guide (Install Firmware)](QUICKSTART_HOME_ASSISTANT.md#step-3--install-firmware-on-your-zbt-2).
+- Want to move back onto two separate sticks on orthogonal channels (e.g., Zigbee Ch 15 + Thread Ch 25)? Follow [EXIT_TO_DUAL_STICKS.md](EXIT_TO_DUAL_STICKS.md).

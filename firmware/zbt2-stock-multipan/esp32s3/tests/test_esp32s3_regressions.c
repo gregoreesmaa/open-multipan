@@ -79,6 +79,8 @@ extern void bridge_test_set_pending_host_reset(uint8_t port_iid, uint16_t packed
 extern void bridge_test_set_pending_soft_reset_hdr(uint8_t port_iid, uint8_t hdr);
 extern uint32_t bridge_test_get_usb_tx_drops(uint8_t port_iid);
 extern void bridge_test_set_health_counters(uint32_t usb0, uint32_t usb1, uint32_t uart_tx, uint32_t uart_rx_ovf);
+extern void bridge_test_set_uart_frame_err(uint32_t uart_frame_err);
+extern void bridge_test_on_uart_rx_frame(uint8_t *frame, size_t len);
 extern void bridge_test_set_shutting_down(bool shutting_down);
 extern int bridge_test_ctrl_action_code_mg24_bootloader(void);
 extern int bridge_test_ctrl_action_code_mg24_reboot(void);
@@ -338,6 +340,7 @@ static uint32_t g_mock_aes_release_calls = 0U;
 static uint32_t g_mock_aes_setkey_calls = 0U;
 static uint32_t g_mock_aes_transform_calls = 0U;
 static uint8_t g_mock_aes_key[16];
+static void (*g_mock_vtask_delay_hook)(void) = NULL;
 
 static void mock_reset_all_globals(void)
 {
@@ -361,6 +364,7 @@ static void mock_reset_all_globals(void)
     g_mock_aes_setkey_calls = 0U;
     g_mock_aes_transform_calls = 0U;
     memset(g_mock_aes_key, 0, sizeof(g_mock_aes_key));
+    g_mock_vtask_delay_hook = NULL;
 }
 
 const char *esp_err_to_name(esp_err_t code)
@@ -422,7 +426,13 @@ BaseType_t xTaskCreatePinnedToCore(
     if (created != NULL) { *created = (TaskHandle_t)&g_dummy_usb_rx_task; }
     return pdPASS;
 }
-void vTaskDelay(TickType_t ticks) { (void)ticks; }
+void vTaskDelay(TickType_t ticks)
+{
+    (void)ticks;
+    if (g_mock_vtask_delay_hook != NULL) {
+        g_mock_vtask_delay_hook();
+    }
+}
 
 esp_err_t gpio_set_level(int gpio_num, uint32_t level) { (void)gpio_num; (void)level; return ESP_OK; }
 esp_err_t gpio_config(const gpio_config_t *cfg) { (void)cfg; return ESP_OK; }
@@ -742,6 +752,7 @@ static void test_magic_baud_and_stats_command(void)
 
     /* Populate health counters and invoke 's' stats command */
     bridge_test_set_health_counters(1U, 2U, 3U, 4U);
+    bridge_test_set_uart_frame_err(5U);
     ncp_test_set_nvs_health(42U, 1337U);
     const uint8_t cmd_s[] = {'s'};
     bridge_test_handle_cmd_mode_rx(cmd_s, sizeof(cmd_s));
@@ -754,7 +765,7 @@ static void test_magic_baud_and_stats_command(void)
     uint8_t *stats = (uint8_t *)xRingbufferReceive(&g_usb_tx_rb[0], &stats_len, 0);
     ASSERT_TRUE(stats != NULL);
     const char *expected =
-        "usb_tx_drops=1,2 uart_tx_drops=3 uart_rx_ovf=4 "
+        "usb_tx_drops=1,2 uart_tx_drops=3 uart_rx_ovf=4 uart_frame_err=5 "
         "nvs_writes=42 nvs_max_write_us=1337 min_free_heap=65536 reset_reason=1"
 #ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
         " variant=ncp\r\n";
@@ -1482,9 +1493,298 @@ static void test_atomic_exchange_uint8_preserves_full_byte_value(void)
     ASSERT_EQ_U(atomic_load_explicit(&mailbox, memory_order_acquire), 0x00U);
 }
 
+/* ---------------------------------------------------------------------------
+ * MG24 V2/V1 telemetry ('t') and home-channel ('c') command-mode probes
+ * --------------------------------------------------------------------------- */
+static void put_u16_le(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+static void put_u32_le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static void put_u64_le(uint8_t *p, uint64_t v)
+{
+    put_u32_le(p, (uint32_t)(v & 0xFFFFFFFFULL));
+    put_u32_le(p + 4U, (uint32_t)(v >> 32));
+}
+
+static void enter_cmd_mode_helper(void)
+{
+    bridge_test_line_coding_cb(0, 150U, 0U, 0U, 8U);
+    bridge_test_line_coding_cb(0, 300U, 0U, 0U, 8U);
+    bridge_test_line_coding_cb(0, 1200U, 0U, 0U, 8U);
+    /* Drain "cmd> " prompt */
+    size_t sz = 0U;
+    uint8_t *p = (uint8_t *)xRingbufferReceive(&g_usb_tx_rb[0], &sz, 0);
+    if (p != NULL) {
+        vRingbufferReturnItem(&g_usb_tx_rb[0], p);
+    }
+}
+
+static bool pop_and_decode_uart_probe(uint8_t *out_tid, uint8_t *out_b0, uint8_t *out_b1)
+{
+    size_t hdlc_len = 0U;
+    uint8_t *hdlc = (uint8_t *)xRingbufferReceive(&g_uart_tx_rb[0], &hdlc_len, 0);
+    if (hdlc == NULL) {
+        return false;
+    }
+    spinel_hdlc_decoder_t dec;
+    spinel_hdlc_decoder_init(&dec);
+    uint8_t frame[64];
+    size_t frame_len = 0U;
+    bool got = false;
+    for (size_t i = 0U; i < hdlc_len; i++) {
+        if (spinel_hdlc_decoder_feed(&dec, hdlc[i], frame, sizeof(frame), &frame_len) == SPINEL_HDLC_RESULT_FRAME_OK) {
+            got = true;
+        }
+    }
+    vRingbufferReturnItem(&g_uart_tx_rb[0], hdlc);
+    if (!got || (frame_len != 4U) || ((frame[0] & 0xF0U) != 0x80U) || (frame[1] != 0x02U)) {
+        return false;
+    }
+    *out_tid = (uint8_t)(frame[0] & 0x0FU);
+    *out_b0 = frame[2];
+    *out_b1 = frame[3];
+    return true;
+}
+
+static uint32_t g_probe_hook_stage = 0U;
+static uint8_t g_probe_seen_props[4][2];
+static uint8_t g_probe_seen_tids[4];
+
+static void mock_reply_telem_v2_hook(void)
+{
+    uint8_t tid = 0U, b0 = 0U, b1 = 0U;
+    if (!pop_and_decode_uart_probe(&tid, &b0, &b1)) {
+        return;
+    }
+    g_probe_seen_tids[0] = tid;
+    g_probe_seen_props[0][0] = b0;
+    g_probe_seen_props[0][1] = b1;
+    g_probe_hook_stage = 1U;
+
+    uint8_t resp[4U + 116U];
+    memset(resp, 0, sizeof(resp));
+    resp[0] = (uint8_t)(0x80U | tid);
+    resp[1] = 0x06U; /* PROP_VALUE_IS */
+    resp[2] = 0x82U; /* 0x3F02 */
+    resp[3] = 0x7EU;
+    uint8_t *pl = resp + 4U;
+    pl[0] = 2U; /* ver=2 */
+    pl[1] = 0U;
+    put_u16_le(pl + 2U, 116U);
+    put_u64_le(pl + 4U, 1001ULL);  /* rx_frames */
+    put_u64_le(pl + 12U, 2002ULL); /* tx_frames */
+    put_u64_le(pl + 36U, 3ULL);    /* acks_dropped */
+    put_u64_le(pl + 60U, 44ULL);   /* fcs_drops */
+    put_u64_le(pl + 76U, 55ULL);   /* cca_fail */
+    put_u64_le(pl + 84U, 6ULL);    /* tx_aborted */
+    put_u32_le(pl + 104U, 7U);     /* rx_fifo_overflow */
+    put_u32_le(pl + 108U, 8U);     /* eusart_rxof */
+    pl[112] = 15U;                 /* active_ch */
+    pl[113] = 15U;                 /* req_thread */
+    pl[114] = 20U;                 /* req_zigbee */
+    pl[115] = 1U;                  /* ch_flags */
+    bridge_test_on_uart_rx_frame(resp, sizeof(resp));
+}
+
+static void test_mg24_telem_v2_command(void)
+{
+    fixture_reset(4096U, 4096U);
+    enter_cmd_mode_helper();
+    g_probe_hook_stage = 0U;
+    memset(g_probe_seen_props, 0, sizeof(g_probe_seen_props));
+    g_mock_vtask_delay_hook = mock_reply_telem_v2_hook;
+
+    const uint8_t cmd_t[] = {'t'};
+    bridge_test_handle_cmd_mode_rx(cmd_t, sizeof(cmd_t));
+    ASSERT_TRUE(bridge_test_get_cmd_mode());
+    ASSERT_EQ_U(g_probe_hook_stage, 1U);
+    ASSERT_EQ_U(g_probe_seen_props[0][0], 0x82U);
+    ASSERT_EQ_U(g_probe_seen_props[0][1], 0x7EU);
+
+    size_t out_len = 0U;
+    uint8_t *out = (uint8_t *)xRingbufferReceive(&g_usb_tx_rb[0], &out_len, 0);
+    ASSERT_TRUE(out != NULL);
+    const char *expected =
+        "mg24_ver=2 rx_frames=1001 tx_frames=2002 fcs_drops=44 cca_fail=55 "
+        "tx_aborted=6 acks_dropped=3 eusart_rxof=8 rx_fifo_ovf=7 active_ch=15 req_ch=15,20\r\n";
+    ASSERT_EQ_U(out_len, strlen(expected));
+    ASSERT_TRUE(memcmp(out, expected, out_len) == 0);
+    vRingbufferReturnItem(&g_usb_tx_rb[0], out);
+}
+
+static void mock_reply_telem_v1_fallback_hook(void)
+{
+    uint8_t tid = 0U, b0 = 0U, b1 = 0U;
+    if (!pop_and_decode_uart_probe(&tid, &b0, &b1)) {
+        return;
+    }
+    if (g_probe_hook_stage == 0U) {
+        g_probe_seen_tids[0] = tid;
+        g_probe_seen_props[0][0] = b0;
+        g_probe_seen_props[0][1] = b1;
+        g_probe_hook_stage = 1U;
+
+        /* First send stale LAST_STATUS(OK) with same TID -> MUST be ignored */
+        uint8_t ok_status[] = {(uint8_t)(0x80U | tid), 0x06U, 0x00U, 0x00U};
+        bridge_test_on_uart_rx_frame(ok_status, sizeof(ok_status));
+        /* Now send LAST_STATUS(PROP_NOT_FOUND = 12) -> triggers V1 fallback */
+        uint8_t not_found[] = {(uint8_t)(0x80U | tid), 0x06U, 0x00U, 12U};
+        bridge_test_on_uart_rx_frame(not_found, sizeof(not_found));
+        return;
+    }
+
+    g_probe_seen_tids[1] = tid;
+    g_probe_seen_props[1][0] = b0;
+    g_probe_seen_props[1][1] = b1;
+    g_probe_hook_stage = 2U;
+
+    uint8_t resp[4U + 96U];
+    memset(resp, 0, sizeof(resp));
+    resp[0] = (uint8_t)(0x80U | tid);
+    resp[1] = 0x06U;
+    resp[2] = 0x80U; /* 0x3F00 */
+    resp[3] = 0x7EU;
+    uint8_t *pl = resp + 4U;
+    pl[0] = 1U; /* ver=1 */
+    put_u16_le(pl + 2U, 96U);
+    put_u64_le(pl + 4U, 500ULL);  /* rx_frames */
+    put_u64_le(pl + 12U, 600ULL); /* tx_frames */
+    put_u64_le(pl + 36U, 9ULL);   /* acks_dropped */
+    put_u64_le(pl + 60U, 11ULL);  /* fcs_drops */
+    put_u32_le(pl + 88U, 12U);    /* rx_fifo_overflow */
+    put_u32_le(pl + 92U, 13U);    /* eusart_rxof */
+    bridge_test_on_uart_rx_frame(resp, sizeof(resp));
+}
+
+static void test_mg24_telem_v1_fallback_command(void)
+{
+    fixture_reset(4096U, 4096U);
+    enter_cmd_mode_helper();
+    g_probe_hook_stage = 0U;
+    memset(g_probe_seen_props, 0, sizeof(g_probe_seen_props));
+    memset(g_probe_seen_tids, 0, sizeof(g_probe_seen_tids));
+    g_mock_vtask_delay_hook = mock_reply_telem_v1_fallback_hook;
+
+    const uint8_t cmd_t[] = {'T'};
+    bridge_test_handle_cmd_mode_rx(cmd_t, sizeof(cmd_t));
+    ASSERT_TRUE(bridge_test_get_cmd_mode());
+    ASSERT_EQ_U(g_probe_hook_stage, 2U);
+    ASSERT_EQ_U(g_probe_seen_props[0][0], 0x82U);
+    ASSERT_EQ_U(g_probe_seen_props[0][1], 0x7EU);
+    ASSERT_EQ_U(g_probe_seen_props[1][0], 0x80U);
+    ASSERT_EQ_U(g_probe_seen_props[1][1], 0x7EU);
+    ASSERT_TRUE(g_probe_seen_tids[0] != g_probe_seen_tids[1]);
+
+    size_t out_len = 0U;
+    uint8_t *out = (uint8_t *)xRingbufferReceive(&g_usb_tx_rb[0], &out_len, 0);
+    ASSERT_TRUE(out != NULL);
+    const char *expected =
+        "mg24_ver=1 rx_frames=500 tx_frames=600 fcs_drops=11 cca_fail=0 "
+        "tx_aborted=0 acks_dropped=9 eusart_rxof=13 rx_fifo_ovf=12 active_ch=0 req_ch=0,0\r\n";
+    ASSERT_EQ_U(out_len, strlen(expected));
+    ASSERT_TRUE(memcmp(out, expected, out_len) == 0);
+    vRingbufferReturnItem(&g_usb_tx_rb[0], out);
+}
+
+static void mock_reply_chan_query_with_noise_hook(void)
+{
+    uint8_t tid = 0U, b0 = 0U, b1 = 0U;
+    if (!pop_and_decode_uart_probe(&tid, &b0, &b1)) {
+        return;
+    }
+    g_probe_seen_props[0][0] = b0;
+    g_probe_seen_props[0][1] = b1;
+    g_probe_hook_stage = 1U;
+
+    /* Noise 1: wrong TID */
+    uint8_t bad_tid[] = {(uint8_t)(0x80U | ((tid ^ 1U) & 0x0FU)), 0x06U, 0x81U, 0x7EU, 99U, 99U, 99U, 99U};
+    bridge_test_on_uart_rx_frame(bad_tid, sizeof(bad_tid));
+    /* Noise 2: wrong property */
+    uint8_t bad_prop[] = {(uint8_t)(0x80U | tid), 0x06U, 0x80U, 0x7EU, 88U, 88U, 88U, 88U};
+    bridge_test_on_uart_rx_frame(bad_prop, sizeof(bad_prop));
+    /* Noise 3: IID 1 (Zigbee) */
+    uint8_t bad_iid[] = {(uint8_t)(0x90U | tid), 0x06U, 0x81U, 0x7EU, 77U, 77U, 77U, 77U};
+    bridge_test_on_uart_rx_frame(bad_iid, sizeof(bad_iid));
+    /* Valid IID 0 reply for 0x3F01 */
+    uint8_t good[] = {(uint8_t)(0x80U | tid), 0x06U, 0x81U, 0x7EU, 15U, 15U, 20U, 3U};
+    bridge_test_on_uart_rx_frame(good, sizeof(good));
+}
+
+static void test_chan_query_command_and_timeouts(void)
+{
+    /* 1) Valid 'c' response after ignoring wrong-TID, wrong-prop, and IID-1 noise */
+    fixture_reset(4096U, 4096U);
+    enter_cmd_mode_helper();
+    g_probe_hook_stage = 0U;
+    g_mock_vtask_delay_hook = mock_reply_chan_query_with_noise_hook;
+
+    const uint8_t cmd_c[] = {'c'};
+    bridge_test_handle_cmd_mode_rx(cmd_c, sizeof(cmd_c));
+    ASSERT_TRUE(bridge_test_get_cmd_mode());
+    ASSERT_EQ_U(g_probe_hook_stage, 1U);
+    ASSERT_EQ_U(g_probe_seen_props[0][0], 0x81U);
+    ASSERT_EQ_U(g_probe_seen_props[0][1], 0x7EU);
+
+    size_t out_len = 0U;
+    uint8_t *out = (uint8_t *)xRingbufferReceive(&g_usb_tx_rb[0], &out_len, 0);
+    ASSERT_TRUE(out != NULL);
+    const char *expected_ch = "active_ch=15 req_thread=15 req_zigbee=20 flags=3\r\n";
+    ASSERT_EQ_U(out_len, strlen(expected_ch));
+    ASSERT_TRUE(memcmp(out, expected_ch, out_len) == 0);
+    vRingbufferReturnItem(&g_usb_tx_rb[0], out);
+
+    /* 2) Timeout paths (no MG24 reply) */
+    g_mock_vtask_delay_hook = NULL;
+    const uint8_t cmd_t[] = {'t'};
+    bridge_test_handle_cmd_mode_rx(cmd_t, sizeof(cmd_t));
+    ASSERT_TRUE(bridge_test_get_cmd_mode());
+    out = (uint8_t *)xRingbufferReceive(&g_usb_tx_rb[0], &out_len, 0);
+    ASSERT_TRUE(out != NULL);
+    ASSERT_EQ_U(out_len, strlen("mg24_telem=timeout\r\n"));
+    ASSERT_TRUE(memcmp(out, "mg24_telem=timeout\r\n", out_len) == 0);
+    vRingbufferReturnItem(&g_usb_tx_rb[0], out);
+
+    bridge_test_handle_cmd_mode_rx(cmd_c, sizeof(cmd_c));
+    ASSERT_TRUE(bridge_test_get_cmd_mode());
+    out = (uint8_t *)xRingbufferReceive(&g_usb_tx_rb[0], &out_len, 0);
+    ASSERT_TRUE(out != NULL);
+    ASSERT_EQ_U(out_len, strlen("chan_query=timeout\r\n"));
+    ASSERT_TRUE(memcmp(out, "chan_query=timeout\r\n", out_len) == 0);
+    vRingbufferReturnItem(&g_usb_tx_rb[0], out);
+
+    /* 3) In-boot guard: zero Spinel frames sent to UART1 while MG24 is in Gecko Bootloader */
+    fixture_reset(4096U, 4096U);
+    bridge_test_set_in_boot(true);
+    enter_cmd_mode_helper();
+    bridge_test_handle_cmd_mode_rx(cmd_t, sizeof(cmd_t));
+    bridge_test_handle_cmd_mode_rx(cmd_c, sizeof(cmd_c));
+    ASSERT_EQ_U(g_uart_tx_rb[0].count, 0U);
+    out = (uint8_t *)xRingbufferReceive(&g_usb_tx_rb[0], &out_len, 0);
+    ASSERT_TRUE(out != NULL);
+    ASSERT_TRUE(memcmp(out, "mg24_telem=timeout\r\n", out_len) == 0);
+    vRingbufferReturnItem(&g_usb_tx_rb[0], out);
+    out = (uint8_t *)xRingbufferReceive(&g_usb_tx_rb[0], &out_len, 0);
+    ASSERT_TRUE(out != NULL);
+    ASSERT_TRUE(memcmp(out, "chan_query=timeout\r\n", out_len) == 0);
+    vRingbufferReturnItem(&g_usb_tx_rb[0], out);
+}
+
 int main(void)
 {
     RUN_TEST(test_magic_baud_and_stats_command);
+    RUN_TEST(test_mg24_telem_v2_command);
+    RUN_TEST(test_mg24_telem_v1_fallback_command);
+    RUN_TEST(test_chan_query_command_and_timeouts);
     RUN_TEST(test_boot_exit_after_umount_and_s_in_boot_parity);
     RUN_TEST(test_mg24_reboot_pending_guard_and_queue_full_rollback);
     RUN_TEST(test_mg24_bootloader_queue_full_rollback);

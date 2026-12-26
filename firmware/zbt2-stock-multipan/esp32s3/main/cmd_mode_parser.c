@@ -61,6 +61,14 @@ cmd_mode_event_t cmd_mode_parser_feed(cmd_mode_parser_t *parser, uint8_t ch)
         case (uint8_t)'s':
             return CMD_MODE_EVENT_STATS;
 
+        case (uint8_t)'T':
+        case (uint8_t)'t':
+            return CMD_MODE_EVENT_MG24_TELEM;
+
+        case (uint8_t)'C':
+        case (uint8_t)'c':
+            return CMD_MODE_EVENT_CHAN_QUERY;
+
         case (uint8_t)'B':
         case (uint8_t)'b':
         case (uint8_t)'R':
@@ -81,5 +89,7 @@ bool cmd_mode_event_exits(cmd_mode_event_t ev)
 {
     return (ev != CMD_MODE_EVENT_NONE) &&
            (ev != CMD_MODE_EVENT_INFO) &&
-           (ev != CMD_MODE_EVENT_STATS);
+           (ev != CMD_MODE_EVENT_STATS) &&
+           (ev != CMD_MODE_EVENT_MG24_TELEM) &&
+           (ev != CMD_MODE_EVENT_CHAN_QUERY);
 }

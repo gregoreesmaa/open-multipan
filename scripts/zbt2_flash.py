@@ -8,7 +8,7 @@ detected automatically with actionable install instructions if missing.
 
 Subcommands:
   status   Auto-detect ZBT-2 (stock, Open-MultiPAN, or 303a:0009 download mode),
-           probe command-mode telemetry (150->300->1200 + i/s/x), and print exact
+           probe command-mode telemetry (150->300->1200 + i/s/t/c/x), and print exact
            Home Assistant OS ``/dev/serial/by-id/...-if00`` & ``-if02`` paths.
   install  Two-phase first-time install (MG24 .gbl first, then ESP32-S3 0x0 merged .bin).
            Verifies SHA-256 against ``SHA256SUMS.txt`` fail-closed before touching serial.
@@ -529,7 +529,7 @@ def _read_available(ser: SerialLike, max_bytes: int = 1024, rounds: int = 3) -> 
 
 
 def parse_bridge_telemetry(raw_text: str) -> Dict[str, Any]:
-    """Parse ``i`` (info) and ``s`` (stats) command-mode output."""
+    """Parse ``i`` (info), ``s`` (stats), ``t`` (MG24 telem), and ``c`` (home channel) output."""
     parsed: Dict[str, Any] = {}
     ver_match = _VERSION_RE.search(raw_text)
     if ver_match:
@@ -543,12 +543,34 @@ def parse_bridge_telemetry(raw_text: str) -> Dict[str, Any]:
                 parsed["usb_tx_drops_if02"] = int(parts[1])
             except ValueError:
                 parsed[key] = val
+        elif key == "req_ch" and "," in val:
+            parts = val.split(",", 1)
+            try:
+                parsed["req_ch_thread"] = int(parts[0])
+                parsed["req_ch_zigbee"] = int(parts[1])
+            except ValueError:
+                parsed[key] = val
         else:
             try:
                 parsed[key] = int(val)
             except ValueError:
                 parsed[key] = val
     return parsed
+
+
+def _looks_like_omp_telemetry(telem: Dict[str, Any]) -> bool:
+    ver = str(telem.get("version", ""))
+    return "open-multipan" in ver.lower() or any(
+        k in telem
+        for k in (
+            "uart_tx_drops",
+            "uart_frame_err",
+            "nvs_writes",
+            "min_free_heap",
+            "usb_tx_drops_if00",
+            "variant",
+        )
+    )
 
 
 def probe_bridge_status(
@@ -558,7 +580,7 @@ def probe_bridge_status(
     step_delay_s: float = DEFAULT_STEP_DELAY_S,
     read_timeout_s: float = DEFAULT_READ_TIMEOUT_S,
 ) -> Dict[str, Any]:
-    """Run 150->300->1200 + ``i`` + ``s`` + ``x`` on if00 and return parsed telemetry."""
+    """Run 150->300->1200 + ``i`` + ``s`` (+ ``t`` + ``c`` on Open-MultiPAN) + ``x`` on if00."""
     ser = enter_command_mode(
         port,
         step_delay_s=step_delay_s,
@@ -577,11 +599,30 @@ def probe_bridge_status(
         env.sleep(step_delay_s)
         stats_raw = _read_available(ser).decode("utf-8", errors="replace")
 
+        sections = [info_raw, stats_raw]
+        base_telem = parse_bridge_telemetry((info_raw + "\n" + stats_raw).strip())
+
+        if _looks_like_omp_telemetry(base_telem):
+            # Older Open-MultiPAN firmware ignores 't'/'c' and returns empty bytes; stay compatible.
+            ser.write(b"t")
+            ser.flush()
+            env.sleep(step_delay_s)
+            telem_raw = _read_available(ser).decode("utf-8", errors="replace")
+            if telem_raw:
+                sections.append(telem_raw)
+
+            ser.write(b"c")
+            ser.flush()
+            env.sleep(step_delay_s)
+            chan_raw = _read_available(ser).decode("utf-8", errors="replace")
+            if chan_raw:
+                sections.append(chan_raw)
+
         ser.write(b"x")
         ser.flush()
         env.sleep(step_delay_s)
 
-        combined = (info_raw + "\n" + stats_raw).strip()
+        combined = "\n".join(s for s in sections if s).strip()
         return {
             "raw": combined,
             "telemetry": parse_bridge_telemetry(combined),
@@ -1196,11 +1237,47 @@ def cmd_status(args: argparse.Namespace, env: ToolEnv) -> int:
         print(f"  Download port : {dev.download_port} (303a:0009)")
 
     if args.dry_run:
-        print("  [dry-run] Skipped 150->300->1200 + i/s/x serial telemetry probe.")
+        print("  [dry-run] Skipped 150->300->1200 + i/s/t/c/x serial telemetry probe.")
     elif probe and probe.get("telemetry"):
+        telem = probe["telemetry"]
         print("  Bridge Telemetry:")
-        for k, v in probe["telemetry"].items():
+        for k, v in telem.items():
             print(f"    {k}: {v}")
+        if "mg24_ver" in telem:
+            ver_num = telem["mg24_ver"]
+            fcs = telem.get("fcs_drops", "n/a")
+            cca = telem.get("cca_fail", "n/a") if ver_num == 2 else "n/a (V1)"
+            aborted = telem.get("tx_aborted", "n/a") if ver_num == 2 else "n/a (V1)"
+            eusart = telem.get("eusart_rxof", "n/a")
+            fifo = telem.get("rx_fifo_ovf", "n/a")
+            print(
+                f"  MG24 Summary  : V{ver_num} fcs_drops={fcs} cca_fail={cca} "
+                f"tx_aborted={aborted} eusart_rxof={eusart} rx_fifo_ovf={fifo}"
+            )
+        elif telem.get("mg24_telem") == "timeout":
+            print("  MG24 Summary  : timeout")
+
+        active_ch = telem.get("active_ch")
+        req_t = telem.get("req_thread", telem.get("req_ch_thread"))
+        req_z = telem.get("req_zigbee", telem.get("req_ch_zigbee"))
+        if telem.get("chan_query") == "timeout":
+            print("  Home Channel  : timeout")
+        elif active_ch is not None or req_t is not None or req_z is not None:
+            if (
+                isinstance(req_t, int)
+                and isinstance(req_z, int)
+                and req_t > 0
+                and req_z > 0
+            ):
+                consensus = "aligned" if req_t == req_z else "mismatch"
+            elif isinstance(active_ch, int) and active_ch > 0:
+                consensus = "single-stack"
+            else:
+                consensus = "unknown"
+            print(
+                f"  Home Channel  : active={active_ch} req_thread={req_t} "
+                f"req_zigbee={req_z} ({consensus})"
+            )
     elif probe and probe.get("error"):
         print(f"  Bridge Probe  : unavailable ({probe['error']})")
 
@@ -1292,7 +1369,15 @@ def cmd_install(args: argparse.Namespace, env: ToolEnv) -> int:
             telem = probe.get("telemetry", {})
             ver = str(telem.get("version", ""))
             has_omp_stats = any(
-                k in telem for k in ("uart_tx_drops", "nvs_writes", "min_free_heap", "usb_tx_drops_if00", "variant")
+                k in telem
+                for k in (
+                    "uart_tx_drops",
+                    "uart_frame_err",
+                    "nvs_writes",
+                    "min_free_heap",
+                    "usb_tx_drops_if00",
+                    "variant",
+                )
             )
             if "open-multipan" in ver.lower() or has_omp_stats:
                 is_open_multipan = True
@@ -1488,7 +1573,15 @@ def cmd_upgrade(args: argparse.Namespace, env: ToolEnv) -> int:
         ver = str(telem.get("version", ""))
         variant_val = str(telem.get("variant", "")).lower()
         has_omp_stats = any(
-            k in telem for k in ("uart_tx_drops", "nvs_writes", "min_free_heap", "usb_tx_drops_if00", "variant")
+            k in telem
+            for k in (
+                "uart_tx_drops",
+                "uart_frame_err",
+                "nvs_writes",
+                "min_free_heap",
+                "usb_tx_drops_if00",
+                "variant",
+            )
         )
         if variant_val == "passthrough":
             raise Zbt2Error(
@@ -1706,6 +1799,9 @@ class _MockZbt2Serial:
         *,
         version: str = "0.1.0-open-multipan",
         variant: Optional[str] = "ncp",
+        uart_frame_err: int = 0,
+        telem_mode: str = "v2",  # "v2" | "v1" | "timeout" | "unsupported"
+        chan_mode: str = "ok",  # "ok" | "mismatch" | "timeout" | "unsupported"
         on_command: Optional[Callable[[bytes], None]] = None,
     ) -> None:
         self.port = port
@@ -1719,6 +1815,9 @@ class _MockZbt2Serial:
         self._rx_queue: List[bytes] = []
         self._version = version
         self._variant = variant
+        self._uart_frame_err = uart_frame_err
+        self._telem_mode = telem_mode
+        self._chan_mode = chan_mode
         self._on_command = on_command
 
     @property
@@ -1751,9 +1850,45 @@ class _MockZbt2Serial:
                     self._rx_queue.append(
                         (
                             "usb_tx_drops=0,0 uart_tx_drops=0 uart_rx_ovf=0 "
-                            f"nvs_writes=12 min_free_heap=150000 reset_reason=1{variant_kv}\r\n"
+                            f"uart_frame_err={self._uart_frame_err} "
+                            "nvs_writes=12 nvs_max_write_us=420 "
+                            f"min_free_heap=150000 reset_reason=1{variant_kv}\r\n"
                         ).encode("utf-8")
                     )
+            elif data == b"t":
+                if "open-multipan" in self._version.lower():
+                    if self._telem_mode == "v2":
+                        self._rx_queue.append(
+                            (
+                                "mg24_ver=2 rx_frames=1200 tx_frames=800 fcs_drops=3 "
+                                "cca_fail=4 tx_aborted=1 acks_dropped=0 "
+                                "eusart_rxof=0 rx_fifo_ovf=0 active_ch=15 req_ch=15,15\r\n"
+                            ).encode("utf-8")
+                        )
+                    elif self._telem_mode == "v1":
+                        self._rx_queue.append(
+                            (
+                                "mg24_ver=1 rx_frames=500 tx_frames=300 fcs_drops=2 "
+                                "cca_fail=0 tx_aborted=0 acks_dropped=0 "
+                                "eusart_rxof=1 rx_fifo_ovf=0 active_ch=0 req_ch=0,0\r\n"
+                            ).encode("utf-8")
+                        )
+                    elif self._telem_mode == "timeout":
+                        self._rx_queue.append(b"mg24_telem=timeout\r\n")
+                    # "unsupported" returns no bytes (older firmware behavior)
+            elif data == b"c":
+                if "open-multipan" in self._version.lower():
+                    if self._chan_mode == "ok":
+                        self._rx_queue.append(
+                            b"active_ch=15 req_thread=15 req_zigbee=15 flags=3\r\n"
+                        )
+                    elif self._chan_mode == "mismatch":
+                        self._rx_queue.append(
+                            b"active_ch=15 req_thread=15 req_zigbee=20 flags=1\r\n"
+                        )
+                    elif self._chan_mode == "timeout":
+                        self._rx_queue.append(b"chan_query=timeout\r\n")
+                    # "unsupported" returns no bytes (older firmware behavior)
             elif data in (b"bz", b"be", b"x"):
                 self.cmd_mode_active = False
             if self._on_command:
@@ -1919,6 +2054,9 @@ def run_self_test() -> int:
             version: str = "0.1.0-open-multipan",
             ports_fn: Optional[PortLister] = None,
             variant: Optional[str] = "ncp",
+            uart_frame_err: int = 0,
+            telem_mode: str = "v2",
+            chan_mode: str = "ok",
         ) -> ToolEnv:
             clock = {"t": 0.0}
 
@@ -1930,7 +2068,15 @@ def run_self_test() -> int:
                         in_download_mode["active"] = True
 
                 return _MockZbt2Serial(
-                    port, baud, timeout, version=version, variant=variant, on_command=_on_cmd
+                    port,
+                    baud,
+                    timeout,
+                    version=version,
+                    variant=variant,
+                    uart_frame_err=uart_frame_err,
+                    telem_mode=telem_mode,
+                    chan_mode=chan_mode,
+                    on_command=_on_cmd,
                 )
 
             def _runner(argv: Sequence[str], capture: bool) -> Tuple[int, str]:
@@ -2274,11 +2420,78 @@ def run_self_test() -> int:
             assert "Multiple Connect ZBT-2 devices" in str(exc)
         checks_passed += 1
 
+        # 11. 's'/'t'/'c' telemetry parsing, V2/V1/timeout/legacy fallback, channel consensus
+        raw_sample = (
+            "USB2UART bridge\r\nversion 0.2.5-open-multipan\r\n"
+            "usb_tx_drops=1,2 uart_tx_drops=3 uart_rx_ovf=4 uart_frame_err=5 "
+            "nvs_writes=10 nvs_max_write_us=700 min_free_heap=140000 reset_reason=1 variant=ncp\r\n"
+            "mg24_ver=2 rx_frames=1000 tx_frames=500 fcs_drops=7 cca_fail=11 tx_aborted=2 "
+            "acks_dropped=3 eusart_rxof=4 rx_fifo_ovf=5 active_ch=15 req_ch=15,20\r\n"
+            "active_ch=15 req_thread=15 req_zigbee=20 flags=1\r\n"
+        )
+        parsed = parse_bridge_telemetry(raw_sample)
+        assert parsed["usb_tx_drops_if00"] == 1 and parsed["usb_tx_drops_if02"] == 2
+        assert parsed["uart_frame_err"] == 5 and parsed["nvs_max_write_us"] == 700
+        assert parsed["mg24_ver"] == 2 and parsed["fcs_drops"] == 7
+        assert parsed["cca_fail"] == 11 and parsed["tx_aborted"] == 2
+        assert parsed["eusart_rxof"] == 4 and parsed["rx_fifo_ovf"] == 5
+        assert parsed["req_ch_thread"] == 15 and parsed["req_ch_zigbee"] == 20
+        assert parsed["req_thread"] == 15 and parsed["req_zigbee"] == 20 and parsed["flags"] == 1
+
+        # 11a. status --json & human output with V2 telemetry + uart_frame_err
+        in_download_mode["active"] = False
+        env_v2 = make_env(uart_frame_err=2, telem_mode="v2", chan_mode="ok")
+        v2_json_buf = io.StringIO()
+        with contextlib.redirect_stdout(v2_json_buf):
+            assert cmd_status(parser.parse_args(["status", "--json"]), env_v2) == 0
+        v2_t = json.loads(v2_json_buf.getvalue())["telemetry"]
+        assert v2_t["uart_frame_err"] == 2 and v2_t["mg24_ver"] == 2
+        assert v2_t["fcs_drops"] == 3 and v2_t["cca_fail"] == 4 and v2_t["tx_aborted"] == 1
+        assert v2_t["active_ch"] == 15 and v2_t["req_thread"] == 15 and v2_t["req_zigbee"] == 15
+
+        v2_human_buf = io.StringIO()
+        with contextlib.redirect_stdout(v2_human_buf):
+            assert cmd_status(parser.parse_args(["status"]), env_v2) == 0
+        v2_human = v2_human_buf.getvalue()
+        assert "MG24 Summary  : V2 fcs_drops=3 cca_fail=4 tx_aborted=1" in v2_human
+        assert "Home Channel  : active=15 req_thread=15 req_zigbee=15 (aligned)" in v2_human
+
+        # 11b. V1 telemetry labels cca_fail/tx_aborted as n/a (V1)
+        env_v1 = make_env(telem_mode="v1", chan_mode="mismatch")
+        v1_human_buf = io.StringIO()
+        with contextlib.redirect_stdout(v1_human_buf):
+            assert cmd_status(parser.parse_args(["status"]), env_v1) == 0
+        v1_human = v1_human_buf.getvalue()
+        assert "MG24 Summary  : V1 fcs_drops=2 cca_fail=n/a (V1) tx_aborted=n/a (V1)" in v1_human
+        assert "Home Channel  : active=15 req_thread=15 req_zigbee=20 (mismatch)" in v1_human
+
+        # 11c. 't'/'c' timeout responses handled gracefully
+        env_to = make_env(telem_mode="timeout", chan_mode="timeout")
+        to_human_buf = io.StringIO()
+        with contextlib.redirect_stdout(to_human_buf):
+            assert cmd_status(parser.parse_args(["status"]), env_to) == 0
+        to_human = to_human_buf.getvalue()
+        assert "MG24 Summary  : timeout" in to_human
+        assert "Home Channel  : timeout" in to_human
+
+        # 11d. Older firmware that ignores 't'/'c' (empty reply) still succeeds cleanly
+        env_old = make_env(telem_mode="unsupported", chan_mode="unsupported")
+        old_json_buf = io.StringIO()
+        with contextlib.redirect_stdout(old_json_buf):
+            assert cmd_status(parser.parse_args(["status", "--json"]), env_old) == 0
+        old_json = json.loads(old_json_buf.getvalue())
+        assert old_json["mode"] == "open-multipan"
+        assert old_json["telemetry"]["version"] == "0.1.0-open-multipan"
+        assert "mg24_ver" not in old_json["telemetry"]
+        assert "active_ch" not in old_json["telemetry"]
+        checks_passed += 1
+
     print(
-        f"SELF-TEST PASS: {checks_passed}/10 suites verified "
+        f"SELF-TEST PASS: {checks_passed}/11 suites verified "
         "(by-id formatting, esptool v4/v5, if00/if02 selection, multi-dongle refusal, "
         "fail-closed SHA-256, NVS-wipe interlock, NVS-safe 0x29000+0x30000 upgrade, status/revert, "
-        "tag/redirect/size-cap hardening, unknown-probe & dry-run guards)."
+        "tag/redirect/size-cap hardening, unknown-probe & dry-run guards, "
+        "s/t/c MG24 telemetry & legacy fallback)."
     )
     return 0
 

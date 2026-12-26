@@ -63,9 +63,11 @@ pub use rcp::{
 };
 pub use src_match::{MatchAddr, MatchKey, SourceMatchTable, SrcMatchError, MAX_SRC_MATCH_PER_IID};
 pub use telemetry::{
-    decode_telemetry_v1, encode_telemetry_v1, RailDiagCounters,
-    SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY, TELEMETRY_FORMAT_V1, TELEMETRY_V1_HEADER_LEN,
-    TELEMETRY_V1_LEN,
+    decode_telemetry_v1, decode_telemetry_v2, encode_telemetry_v1, encode_telemetry_v2,
+    RailDiagCounters, SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL,
+    SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY, SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY_V2,
+    TELEMETRY_FORMAT_V1, TELEMETRY_FORMAT_V2, TELEMETRY_V1_HEADER_LEN, TELEMETRY_V1_LEN,
+    TELEMETRY_V2_LEN,
 };
 
 #[cfg(test)]

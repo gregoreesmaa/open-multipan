@@ -37,7 +37,9 @@ use crate::link_metrics::{
 };
 use crate::src_match::{MatchAddr, SourceMatchTable, MAX_SRC_MATCH_PER_IID};
 use crate::telemetry::{
-    encode_telemetry_v1, SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY, TELEMETRY_V1_LEN,
+    encode_telemetry_v1, encode_telemetry_v2, SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL,
+    SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY, SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY_V2,
+    TELEMETRY_V1_LEN, TELEMETRY_V2_LEN,
 };
 
 /// Maximum encoded Spinel packet length emitted by [`MultipanRcp`].
@@ -917,6 +919,8 @@ pub struct RcpTelemetry {
     pub soft_resets: u64,
     pub fcs_drops: u64,
     pub pan_filter_drops: u64,
+    pub cca_fail_count: u64,
+    pub tx_aborted_count: u64,
 }
 
 /// Snapshot of the MAC header prefix bytes and PAN/CSL config captured during `BCMATCH`
@@ -1154,6 +1158,8 @@ pub enum SpinelDispatchOutcome {
 pub struct MultipanRcp<H: RadioHal, C: KeyedAes128Cipher = Aes128> {
     hal: H,
     channel: u8,
+    requested_channel: [Option<u8>; 2],
+    pending_channel_switch: Option<u8>,
     micro_hop: MicroHopState,
     energy_scan: EnergyScanState,
     last_micro_hop_end_us: u64,
@@ -1201,6 +1207,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         Self {
             hal,
             channel: 15,
+            requested_channel: [None; 2],
+            pending_channel_switch: None,
             micro_hop: MicroHopState::IDLE,
             energy_scan: EnergyScanState::IDLE,
             last_micro_hop_end_us: 0,
@@ -1242,6 +1250,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 soft_resets: 0,
                 fcs_drops: 0,
                 pan_filter_drops: 0,
+                cca_fail_count: 0,
+                tx_aborted_count: 0,
             },
         }
     }
@@ -1260,6 +1270,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         unsafe {
             core::ptr::addr_of_mut!((*dst).hal).write(hal);
             core::ptr::addr_of_mut!((*dst).channel).write(15);
+            core::ptr::addr_of_mut!((*dst).requested_channel).write([None; 2]);
+            core::ptr::addr_of_mut!((*dst).pending_channel_switch).write(None);
             core::ptr::addr_of_mut!((*dst).micro_hop).write(MicroHopState::IDLE);
             core::ptr::addr_of_mut!((*dst).energy_scan).write(EnergyScanState::IDLE);
             core::ptr::addr_of_mut!((*dst).last_micro_hop_end_us).write(0);
@@ -1335,6 +1347,88 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     #[inline]
     pub const fn channel(&self) -> u8 {
         self.channel
+    }
+
+    /// Returns the per-IID requested home channels (`[Thread, Zigbee]`).
+    #[inline]
+    pub const fn requested_channels(&self) -> [Option<u8>; 2] {
+        self.requested_channel
+    }
+
+    /// Returns any deferred coordinated home-channel switch awaiting radio idle.
+    #[inline]
+    pub const fn pending_channel_switch(&self) -> Option<u8> {
+        self.pending_channel_switch
+    }
+
+    /// Encodes the 4-byte vendor home-channel state tuple
+    /// `[active_ch, req_iid0, req_iid1, flags]`.
+    #[inline]
+    pub const fn channel_state_bytes(&self) -> [u8; 4] {
+        let req0 = match self.requested_channel[0] {
+            Some(c) => c,
+            None => 0,
+        };
+        let req1 = match self.requested_channel[1] {
+            Some(c) => c,
+            None => 0,
+        };
+        let iid0_active = self.pans[0].enabled && self.pans[0].phy_enabled;
+        let iid1_active = self.pans[1].enabled && self.pans[1].phy_enabled;
+        let pending = self.pending_channel_switch.is_some();
+        let flags = (iid0_active as u8) | ((iid1_active as u8) << 1) | ((pending as u8) << 2);
+        [self.channel, req0, req1, flags]
+    }
+
+    #[inline]
+    fn radio_busy_for_channel_switch(&self, now: u64) -> bool {
+        self.hal.is_tx_in_flight()
+            || self.pending_ack_wait.is_some()
+            || self.arbiter.is_busy(now)
+            || self.pending_ack_valid
+            || now < self.rx_in_progress_until_us
+            || (H::ASYNC_TX && self.active_tx_req.is_some())
+            || self.arbiter.total_pending() > 0
+            || self.energy_scan.sample_in_flight.is_some()
+    }
+
+    #[inline]
+    fn apply_home_channel_switch(&mut self, ch: u8, now_us: u64) {
+        if self.micro_hop.active {
+            self.last_micro_hop_end_us = now_us;
+            self.has_completed_micro_hop = true;
+        }
+        self.micro_hop.active = false;
+        self.micro_hop.snap_back_requested = false;
+        self.channel = ch;
+        self.pending_channel_switch = None;
+        self.hal.set_channel(ch);
+        let pwr_iid = if self.pans[0].enabled && self.pans[0].phy_enabled {
+            Iid::Thread
+        } else if self.pans[1].enabled && self.pans[1].phy_enabled {
+            Iid::Zigbee
+        } else {
+            Iid::Thread
+        };
+        let tx_pwr = self.effective_tx_power_dbm(pwr_iid);
+        self.set_hal_tx_power_cached(tx_pwr);
+        self.clear_pending_ack();
+        self.rx_in_progress_until_us = 0;
+        self.arbiter.channel_load_mut().reset();
+    }
+
+    /// Applies any deferred coordinated home-channel switch (`pending_channel_switch`)
+    /// once the radio is idle. Returns `true` if the home channel was switched.
+    #[inline]
+    pub fn maybe_apply_pending_channel_switch(&mut self, now_us: u64) -> bool {
+        let Some(ch) = self.pending_channel_switch else {
+            return false;
+        };
+        if self.radio_busy_for_channel_switch(now_us) {
+            return false;
+        }
+        self.apply_home_channel_switch(ch, now_us);
+        true
     }
 
     /// Returns the current opportunistic micro-hop state snapshot.
@@ -1615,15 +1709,17 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 self.pending_ack_wait.is_none()
             }
         {
-            self.hal.set_channel(self.channel);
             self.clear_pending_ack();
             self.rx_in_progress_until_us = 0;
             self.micro_hop.active = false;
             self.micro_hop.snap_back_requested = false;
-            let tx_pwr = self.effective_tx_power_dbm(Iid::Thread);
-            self.set_hal_tx_power_cached(tx_pwr);
             self.last_micro_hop_end_us = now_us;
             self.has_completed_micro_hop = true;
+            if !self.maybe_apply_pending_channel_switch(now_us) {
+                self.hal.set_channel(self.channel);
+                let tx_pwr = self.effective_tx_power_dbm(Iid::Thread);
+                self.set_hal_tx_power_cached(tx_pwr);
+            }
             return true;
         }
         false
@@ -1758,11 +1854,16 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
     ) -> Option<usize> {
         self.energy_scan.sample_in_flight = None;
         if sample.off_channel {
-            self.hal.set_channel(self.channel);
-            self.clear_pending_ack();
-            self.rx_in_progress_until_us = 0;
-            self.last_micro_hop_end_us = self.hal.now_us();
+            let now = self.hal.now_us();
+            if !self.maybe_apply_pending_channel_switch(now) {
+                self.hal.set_channel(self.channel);
+                self.clear_pending_ack();
+                self.rx_in_progress_until_us = 0;
+            }
+            self.last_micro_hop_end_us = now;
             self.has_completed_micro_hop = true;
+        } else {
+            let _ = self.maybe_apply_pending_channel_switch(self.hal.now_us());
         }
         let idx = self.energy_scan.next_index as usize;
         let count = (self.energy_scan.channel_count as usize).min(16);
@@ -2276,6 +2377,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     key.zeroize();
                 }
                 self.pans[0] = PanConfig::default();
+                self.requested_channel[0] = None;
                 self.cached_aes[0] = None;
                 self.link_metrics.clear();
             }
@@ -2290,21 +2392,25 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     key.zeroize();
                 }
                 self.pans[1] = PanConfig::default();
+                self.requested_channel[1] = None;
                 self.cached_aes[1] = None;
             }
             _ => {}
         }
+        self.pending_channel_switch = None;
         if self.pending_ack_valid && self.pending_ack.iid == iid {
             self.clear_pending_ack();
         }
         if self.pending_ack_wait.as_ref().is_some_and(|w| w.iid == iid) {
             self.hal.abort_tx();
+            self.telemetry.tx_aborted_count += 1;
             self.pending_ack_wait = None;
             self.active_tx_deadline_us = 0;
             self.clear_last_tx_ack_meta();
         }
         if self.active_tx_req.as_ref().is_some_and(|r| r.iid == iid) {
             self.hal.abort_tx();
+            self.telemetry.tx_aborted_count += 1;
             self.active_tx_req = None;
             self.active_tx_deadline_us = 0;
             self.clear_last_tx_ack_meta();
@@ -3161,10 +3267,13 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             return (TxPollOutcome::Busy, None);
         }
 
-        // 0. Snap back from any expired opportunistic micro-hop if idle.
+        // 0. Snap back from any expired opportunistic micro-hop if idle, then apply any
+        //    deferred coordinated home-channel switch.
+        let step0_now = self.hal.now_us();
         if self.micro_hop.active {
-            self.maybe_finish_micro_hop(self.hal.now_us());
+            self.maybe_finish_micro_hop(step0_now);
         }
+        let _ = self.maybe_apply_pending_channel_switch(step0_now);
 
         // 1. Drain any completed TX-done packet produced by an incoming matched ACK.
         if let Some(pkt) = self.pending_tx_done {
@@ -3248,6 +3357,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                                 if self.micro_hop.active {
                                     self.maybe_finish_micro_hop(now);
                                 }
+                                let _ = self.maybe_apply_pending_channel_switch(now);
                                 return (
                                     TxPollOutcome::Transmitted {
                                         iid: req.iid,
@@ -3272,6 +3382,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     if let Some(req) = failed_req {
                         let now = self.hal.now_us();
                         if matches!(err, HalError::ChannelBusy) {
+                            self.telemetry.cca_fail_count += 1;
                             if !self.micro_hop.active {
                                 self.arbiter.record_cca_result(now, false);
                             }
@@ -3288,6 +3399,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                                 if self.micro_hop.active {
                                     self.abort_micro_hop();
                                 }
+                                let _ = self.maybe_apply_pending_channel_switch(now);
                                 self.record_tx_header_metadata(&req);
                                 let written = self.write_tx_done_status(
                                     req.iid,
@@ -3314,6 +3426,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                                     );
                                 }
                                 CcaFailureOutcome::RetriesExhausted { iid, tid } => {
+                                    let _ = self.maybe_apply_pending_channel_switch(now);
                                     self.record_tx_header_metadata(&req);
                                     let written = self.write_tx_done_status(
                                         iid,
@@ -3342,6 +3455,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                                     || self.arbiter.has_scheduled_thread_tx_before(tx_guard_end)
                                 {
                                     self.abort_micro_hop();
+                                    self.telemetry.tx_aborted_count += 1;
+                                    let _ = self.maybe_apply_pending_channel_switch(now);
                                     self.record_tx_header_metadata(&req);
                                     let written = self.write_tx_done_status(
                                         req.iid,
@@ -3366,6 +3481,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                                 if self.micro_hop.active {
                                     self.abort_micro_hop();
                                 }
+                                self.telemetry.tx_aborted_count += 1;
+                                let _ = self.maybe_apply_pending_channel_switch(now);
                                 self.record_tx_header_metadata(&req);
                                 let written = self.write_tx_done_status(
                                     req.iid,
@@ -3393,6 +3510,8 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                             if self.micro_hop.active {
                                 self.abort_micro_hop();
                             }
+                            self.telemetry.tx_aborted_count += 1;
+                            let _ = self.maybe_apply_pending_channel_switch(now);
                             // Found on real ZBT-2 hardware (2026-12-05): NEVER emit
                             // `SPINEL_STATUS_FAILURE` on TX-done - OpenThread
                             // `SubMac::HandleTransmitDone()` asserts `false` (SIGABRT)
@@ -3438,9 +3557,11 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
             // hardware TX before reporting `SPINEL_STATUS_CCA_FAILURE`.
             if !wait.tx_sent {
                 self.hal.abort_tx();
+                self.telemetry.tx_aborted_count += 1;
                 if self.micro_hop.active {
                     self.abort_micro_hop();
                 }
+                let _ = self.maybe_apply_pending_channel_switch(now);
                 self.last_tx_header_updated = wait.header_updated;
                 self.last_tx_key_id = wait.tx_key_id;
                 self.last_tx_frame_counter = wait.tx_frame_counter;
@@ -3517,13 +3638,16 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         if H::ASYNC_TX && self.active_tx_req.is_some() {
             if self.active_tx_deadline_us != 0 && self.hal.now_us() >= self.active_tx_deadline_us {
                 if let Some(req) = self.active_tx_req.take() {
+                    let abort_now = self.hal.now_us();
                     self.active_tx_deadline_us = 0;
                     self.hal.abort_tx();
+                    self.telemetry.tx_aborted_count += 1;
                     self.clear_last_tx_ack_meta();
                     self.arbiter.mark_tx_complete();
                     if self.micro_hop.active {
                         self.abort_micro_hop();
                     }
+                    let _ = self.maybe_apply_pending_channel_switch(abort_now);
                     self.record_tx_header_metadata(&req);
                     let written = self.write_tx_done_status(
                         req.iid,
@@ -3593,6 +3717,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         // even when `out_spinel` is too small to encode the Spinel status frame.
         self.active_tx_req = None;
         self.active_tx_deadline_us = 0;
+        let _ = self.maybe_apply_pending_channel_switch(self.hal.now_us());
         if out_spinel.len() < 6 {
             return (outcome, None);
         }
@@ -3681,6 +3806,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
         if self.micro_hop.active {
             self.maybe_finish_micro_hop(now);
         }
+        let _ = self.maybe_apply_pending_channel_switch(now);
         if self.micro_hop.active
             && (self.micro_hop.snap_back_requested || now >= self.micro_hop.deadline_us)
         {
@@ -3715,6 +3841,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 if !self.micro_hop.active && req.channel != 0 && req.channel != self.channel {
                     // Stale off-channel frame left in arbiter after micro-hop abort/snap-back:
                     // never transmit it on the home channel.
+                    self.telemetry.tx_aborted_count += 1;
                     self.record_tx_header_metadata(&req);
                     return TxPollOutcome::ChannelAccessFailure {
                         iid: req.iid,
@@ -3736,6 +3863,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         || self.arbiter.has_scheduled_thread_tx_before(tx_guard_end)
                     {
                         self.abort_micro_hop();
+                        self.telemetry.tx_aborted_count += 1;
                         self.record_tx_header_metadata(&req);
                         return TxPollOutcome::ChannelAccessFailure {
                             iid: req.iid,
@@ -3886,6 +4014,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         }
                     }
                     Err(HalError::ChannelBusy) => {
+                        self.telemetry.cca_fail_count += 1;
                         if !self.micro_hop.active {
                             self.arbiter.record_cca_result(now, false);
                         }
@@ -3937,6 +4066,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                                     || self.arbiter.has_scheduled_thread_tx_before(tx_guard_end)
                                 {
                                     self.abort_micro_hop();
+                                    self.telemetry.tx_aborted_count += 1;
                                     self.record_tx_header_metadata(&req);
                                     return TxPollOutcome::ChannelAccessFailure { iid, tid };
                                 }
@@ -3948,6 +4078,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                                 if self.micro_hop.active {
                                     self.abort_micro_hop();
                                 }
+                                self.telemetry.tx_aborted_count += 1;
                                 self.record_tx_header_metadata(&req);
                                 return TxPollOutcome::ChannelAccessFailure { iid, tid };
                             }
@@ -3955,6 +4086,7 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                             if self.micro_hop.active {
                                 self.abort_micro_hop();
                             }
+                            self.telemetry.tx_aborted_count += 1;
                             self.record_tx_header_metadata(&req);
                         }
                         TxPollOutcome::HalError { iid, tid, err }
@@ -4502,6 +4634,27 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     &buf[..n],
                 )
             }
+            SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL) => {
+                let payload = self.channel_state_bytes();
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL),
+                    &payload,
+                )
+            }
+            SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY_V2) => {
+                let diag = self.hal.diag_counters();
+                let ch_state = self.channel_state_bytes();
+                let mut buf = [0u8; TELEMETRY_V2_LEN];
+                let n = encode_telemetry_v2(&self.telemetry, &diag, ch_state, &mut buf);
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY_V2),
+                    &buf[..n],
+                )
+            }
             _ => self.reply_status(iid, tid, SPINEL_STATUS_PROP_NOT_FOUND),
         }
     }
@@ -4530,12 +4683,14 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 if !enabled && self.micro_hop.active && self.micro_hop.requester_iid == iid {
                     if self.pending_ack_wait.as_ref().is_some_and(|w| w.iid == iid) {
                         self.hal.abort_tx();
+                        self.telemetry.tx_aborted_count += 1;
                         self.pending_ack_wait = None;
                         self.active_tx_deadline_us = 0;
                         self.clear_last_tx_ack_meta();
                     }
                     if self.active_tx_req.as_ref().is_some_and(|r| r.iid == iid) {
                         self.hal.abort_tx();
+                        self.telemetry.tx_aborted_count += 1;
                         self.active_tx_req = None;
                         self.active_tx_deadline_us = 0;
                         self.clear_last_tx_ack_meta();
@@ -4574,6 +4729,14 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                 if !(11..=26).contains(&ch) {
                     return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
                 }
+                let iid_idx = match iid {
+                    Iid::Thread => 0,
+                    Iid::Zigbee => 1,
+                    _ => return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT),
+                };
+                self.requested_channel[iid_idx] = Some(ch);
+                let both_agree =
+                    self.requested_channel[0] == Some(ch) && self.requested_channel[1] == Some(ch);
                 if self.channel != ch {
                     let now = self.hal.now_us();
                     if self.micro_hop.active {
@@ -4585,28 +4748,33 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                         _ => false,
                     } || (self.micro_hop.active
                         && self.micro_hop.requester_iid != iid);
-                    let radio_busy = self.hal.is_tx_in_flight()
-                        || self.pending_ack_wait.is_some()
-                        || self.arbiter.is_busy(now)
-                        || self.pending_ack_valid
-                        || now < self.rx_in_progress_until_us
-                        || (H::ASYNC_TX && self.active_tx_req.is_some())
-                        || self.arbiter.total_pending() > 0
-                        || self.energy_scan.sample_in_flight.is_some();
-                    if !sibling_active && !radio_busy {
-                        self.micro_hop.active = false;
-                        self.micro_hop.snap_back_requested = false;
-                        self.channel = ch;
-                        self.hal.set_channel(ch);
-                        self.clear_pending_ack();
-                        self.rx_in_progress_until_us = 0;
-                        self.arbiter.channel_load_mut().reset();
+                    let radio_busy = self.radio_busy_for_channel_switch(now);
+                    if !sibling_active || both_agree {
+                        if !radio_busy {
+                            self.apply_home_channel_switch(ch, now);
+                        } else {
+                            self.pending_channel_switch = Some(ch);
+                        }
+                    } else if self.pending_channel_switch.is_some_and(|p| p != ch) {
+                        self.pending_channel_switch = None;
                     }
-                } else if self.micro_hop.active && self.micro_hop.requester_iid == iid {
-                    let now = self.hal.now_us();
-                    self.micro_hop.snap_back_requested = true;
-                    self.micro_hop.deadline_us = now;
-                    self.maybe_finish_micro_hop(now);
+                } else {
+                    if self.pending_channel_switch.is_some_and(|p| p != ch) {
+                        let sibling_active = match iid {
+                            Iid::Thread => self.pans[1].enabled && self.pans[1].phy_enabled,
+                            Iid::Zigbee => self.pans[0].enabled && self.pans[0].phy_enabled,
+                            _ => false,
+                        };
+                        if !sibling_active || !both_agree {
+                            self.pending_channel_switch = None;
+                        }
+                    }
+                    if self.micro_hop.active && self.micro_hop.requester_iid == iid {
+                        let now = self.hal.now_us();
+                        self.micro_hop.snap_back_requested = true;
+                        self.micro_hop.deadline_us = now;
+                        self.maybe_finish_micro_hop(now);
+                    }
                 }
                 self.reply_prop(iid, tid, SpinelProp::PhyChan, &[self.channel])
             }
@@ -5503,6 +5671,26 @@ impl<H: RadioHal, C: KeyedAes128Cipher> MultipanRcp<H, C> {
                     ) => self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT),
                     Err(_) => self.reply_status(iid, tid, SPINEL_STATUS_NOMEM),
                 }
+            }
+            SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL) => {
+                if payload.len() != 1 || !(11..=26).contains(&payload[0]) {
+                    return self.reply_status(iid, tid, SPINEL_STATUS_INVALID_ARGUMENT);
+                }
+                let ch = payload[0];
+                self.requested_channel = [Some(ch), Some(ch)];
+                let now = self.hal.now_us();
+                if !self.radio_busy_for_channel_switch(now) {
+                    self.apply_home_channel_switch(ch, now);
+                } else {
+                    self.pending_channel_switch = Some(ch);
+                }
+                let status_payload = self.channel_state_bytes();
+                self.reply_prop(
+                    iid,
+                    tid,
+                    SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL),
+                    &status_payload,
+                )
             }
             SpinelProp::Unknown(SPINEL_PROP_PHY_CHAN_MAX_POWER) => {
                 if self.pan_config(iid).is_none() {
@@ -14465,5 +14653,559 @@ mod tests {
             rcp.pending_ack_valid,
             "link_metrics_mut() must not invalidate pending Zigbee ACK plan"
         );
+    }
+
+    fn send_spinel<H: RadioHal>(
+        rcp: &mut MultipanRcp<H>,
+        iid: Iid,
+        tid: u8,
+        cmd: SpinelCmd,
+        prop: SpinelProp,
+        payload: &[u8],
+    ) -> SpinelPacket {
+        let mut raw = [0u8; MAX_SPINEL_PACKET_LEN];
+        let n = encode_spinel_frame(
+            &SpinelFrame {
+                header: SpinelHeader::new(iid, tid),
+                cmd,
+                prop: Some(prop),
+                payload,
+            },
+            &mut raw,
+        )
+        .unwrap();
+        rcp.handle_spinel_frame(&raw[..n]).unwrap().unwrap()
+    }
+
+    #[test]
+    fn two_party_channel_consensus_thread_first_and_zigbee_first() {
+        // Case 1: Thread-first 15 -> 25
+        let mut rcp = MultipanRcp::new(EdScanTestHal::new(100_000));
+        rcp.pan_config_mut(Iid::Thread).unwrap().enabled = true;
+        rcp.pan_config_mut(Iid::Thread).unwrap().phy_enabled = true;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().enabled = true;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().phy_enabled = true;
+
+        let r1 = send_spinel(
+            &mut rcp,
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[25],
+        );
+        let d1 = decode_spinel_frame(r1.as_bytes()).unwrap();
+        assert_eq!(d1.prop, Some(SpinelProp::PhyChan));
+        assert_eq!(d1.payload, &[15]);
+        assert_eq!(rcp.channel(), 15);
+        assert_eq!(rcp.hal().channel, 15);
+        assert_eq!(rcp.requested_channels(), [Some(25), None]);
+        assert_eq!(rcp.pending_channel_switch(), None);
+
+        // Zigbee disagrees (sets 20) -> still stays on 15, non-fatal reply.
+        let r_dis = send_spinel(
+            &mut rcp,
+            Iid::Zigbee,
+            2,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[20],
+        );
+        let d_dis = decode_spinel_frame(r_dis.as_bytes()).unwrap();
+        assert_eq!(d_dis.prop, Some(SpinelProp::PhyChan));
+        assert_eq!(d_dis.payload, &[15]);
+        assert_eq!(rcp.channel(), 15);
+        assert_eq!(rcp.requested_channels(), [Some(25), Some(20)]);
+
+        // Zigbee agrees on 25 -> immediate switch to 25!
+        let r2 = send_spinel(
+            &mut rcp,
+            Iid::Zigbee,
+            3,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[25],
+        );
+        let d2 = decode_spinel_frame(r2.as_bytes()).unwrap();
+        assert_eq!(d2.prop, Some(SpinelProp::PhyChan));
+        assert_eq!(d2.payload, &[25]);
+        assert_eq!(rcp.channel(), 25);
+        assert_eq!(rcp.hal().channel, 25);
+        assert_eq!(rcp.requested_channels(), [Some(25), Some(25)]);
+        assert_eq!(rcp.pending_channel_switch(), None);
+
+        // soft_reset_iid resets only that IID's requested_channel.
+        rcp.soft_reset_iid(Iid::Zigbee);
+        assert_eq!(rcp.requested_channels(), [Some(25), None]);
+
+        // Case 2: Zigbee-first 15 -> 25
+        let mut rcp2 = MultipanRcp::new(EdScanTestHal::new(100_000));
+        rcp2.pan_config_mut(Iid::Thread).unwrap().enabled = true;
+        rcp2.pan_config_mut(Iid::Thread).unwrap().phy_enabled = true;
+        rcp2.pan_config_mut(Iid::Zigbee).unwrap().enabled = true;
+        rcp2.pan_config_mut(Iid::Zigbee).unwrap().phy_enabled = true;
+
+        let z1 = send_spinel(
+            &mut rcp2,
+            Iid::Zigbee,
+            1,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[25],
+        );
+        assert_eq!(decode_spinel_frame(z1.as_bytes()).unwrap().payload, &[15]);
+        assert_eq!(rcp2.channel(), 15);
+        assert_eq!(rcp2.requested_channels(), [None, Some(25)]);
+
+        let t1 = send_spinel(
+            &mut rcp2,
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[25],
+        );
+        assert_eq!(decode_spinel_frame(t1.as_bytes()).unwrap().payload, &[25]);
+        assert_eq!(rcp2.channel(), 25);
+        assert_eq!(rcp2.hal().channel, 25);
+        assert_eq!(rcp2.requested_channels(), [Some(25), Some(25)]);
+    }
+
+    #[test]
+    fn deferred_pending_channel_switch_applies_on_radio_idle() {
+        let mut rcp = MultipanRcp::new(EdScanTestHal::new(100_000));
+        rcp.pan_config_mut(Iid::Thread).unwrap().enabled = true;
+        rcp.pan_config_mut(Iid::Thread).unwrap().phy_enabled = true;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().enabled = true;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().phy_enabled = true;
+
+        // Mark radio busy via arbiter TX window until 105_000 us.
+        rcp.arbiter.mark_tx_started(Iid::Thread, 105_000);
+
+        let r1 = send_spinel(
+            &mut rcp,
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[25],
+        );
+        assert_eq!(decode_spinel_frame(r1.as_bytes()).unwrap().payload, &[15]);
+        assert_eq!(rcp.pending_channel_switch(), None);
+
+        // Zigbee agrees while radio is busy -> defers to pending_channel_switch.
+        let r2 = send_spinel(
+            &mut rcp,
+            Iid::Zigbee,
+            2,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[25],
+        );
+        assert_eq!(decode_spinel_frame(r2.as_bytes()).unwrap().payload, &[15]);
+        assert_eq!(rcp.channel(), 15);
+        assert_eq!(rcp.hal().channel, 15);
+        assert_eq!(rcp.pending_channel_switch(), Some(25));
+
+        // Still busy at 104_999 -> does NOT apply.
+        rcp.hal_mut().now_us = 104_999;
+        let mut out = [0u8; MAX_SPINEL_PACKET_LEN];
+        let _ = rcp.poll_tx_with_spinel(&mut out);
+        assert_eq!(rcp.channel(), 15);
+        assert_eq!(rcp.pending_channel_switch(), Some(25));
+
+        // Idle at 105_000 -> automatically applies on next poll!
+        rcp.hal_mut().now_us = 105_000;
+        let _ = rcp.poll_tx_with_spinel(&mut out);
+        assert_eq!(rcp.channel(), 25);
+        assert_eq!(rcp.hal().channel, 25);
+        assert_eq!(rcp.pending_channel_switch(), None);
+
+        // Verify reverting before idle clears stale pending_channel_switch.
+        rcp.arbiter.mark_tx_started(Iid::Thread, 110_000);
+        let _ = send_spinel(
+            &mut rcp,
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[20],
+        );
+        let _ = send_spinel(
+            &mut rcp,
+            Iid::Zigbee,
+            4,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[20],
+        );
+        assert_eq!(rcp.pending_channel_switch(), Some(20));
+        let _ = send_spinel(
+            &mut rcp,
+            Iid::Thread,
+            5,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[25],
+        );
+        assert_eq!(rcp.pending_channel_switch(), None);
+    }
+
+    #[test]
+    fn vendor_home_channel_0x3f01_get_and_forced_set() {
+        let mut rcp = MultipanRcp::new(EdScanTestHal::new(100_000));
+        rcp.pan_config_mut(Iid::Thread).unwrap().enabled = true;
+        rcp.pan_config_mut(Iid::Thread).unwrap().phy_enabled = true;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().enabled = false;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().phy_enabled = true;
+
+        // Initial GET: ch=15, req=[0,0], flags=0b001 (only Thread active).
+        let g1 = send_spinel(
+            &mut rcp,
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueGet,
+            SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL),
+            &[],
+        );
+        let dg1 = decode_spinel_frame(g1.as_bytes()).unwrap();
+        assert_eq!(
+            dg1.prop,
+            Some(SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL))
+        );
+        assert_eq!(dg1.payload, &[15, 0, 0, 0b001]);
+
+        // Invalid channels rejected.
+        for bad in [0u8, 10, 27, 255] {
+            let err = send_spinel(
+                &mut rcp,
+                Iid::Thread,
+                2,
+                SpinelCmd::PropValueSet,
+                SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL),
+                &[bad],
+            );
+            let derr = decode_spinel_frame(err.as_bytes()).unwrap();
+            assert_eq!(derr.prop, Some(SpinelProp::LastStatus));
+            assert_eq!(derr.payload, &[SPINEL_STATUS_INVALID_ARGUMENT]);
+        }
+
+        // Forced SET while idle cancels any active micro-hop and switches immediately.
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().enabled = true;
+        rcp.micro_hop = MicroHopState {
+            active: true,
+            requester_iid: Iid::Zigbee,
+            target_channel: 20,
+            start_us: 100_000,
+            deadline_us: 112_000,
+            snap_back_requested: false,
+        };
+        let s1 = send_spinel(
+            &mut rcp,
+            Iid::Thread,
+            3,
+            SpinelCmd::PropValueSet,
+            SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL),
+            &[25],
+        );
+        let ds1 = decode_spinel_frame(s1.as_bytes()).unwrap();
+        assert_eq!(ds1.payload, &[25, 25, 25, 0b011]);
+        assert!(!rcp.micro_hop_state().active);
+        assert_eq!(rcp.channel(), 25);
+        assert_eq!(rcp.hal().channel, 25);
+
+        // Forced SET while busy sets pending_channel_switch flag bit 2.
+        rcp.arbiter.mark_tx_started(Iid::Zigbee, 105_000);
+        let s2 = send_spinel(
+            &mut rcp,
+            Iid::Thread,
+            4,
+            SpinelCmd::PropValueSet,
+            SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL),
+            &[11],
+        );
+        let ds2 = decode_spinel_frame(s2.as_bytes()).unwrap();
+        assert_eq!(ds2.payload, &[25, 11, 11, 0b111]);
+        assert_eq!(rcp.channel(), 25);
+        assert_eq!(rcp.pending_channel_switch(), Some(11));
+
+        // After idle boundary, pending switch applies cleanly.
+        rcp.hal_mut().now_us = 105_000;
+        assert!(rcp.maybe_apply_pending_channel_switch(105_000));
+        let g2 = send_spinel(
+            &mut rcp,
+            Iid::Thread,
+            5,
+            SpinelCmd::PropValueGet,
+            SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL),
+            &[],
+        );
+        assert_eq!(
+            decode_spinel_frame(g2.as_bytes()).unwrap().payload,
+            &[11, 11, 11, 0b011]
+        );
+    }
+
+    #[test]
+    fn vendor_multipan_telemetry_v2_roundtrip_and_counters() {
+        use crate::telemetry::{decode_telemetry_v1, decode_telemetry_v2, RailDiagCounters};
+
+        struct FaultHal {
+            inner: EdScanTestHal,
+            tx_err: Option<HalError>,
+            diag: RailDiagCounters,
+        }
+
+        impl RadioHal for FaultHal {
+            fn now_us(&self) -> u64 {
+                self.inner.now_us()
+            }
+            fn set_channel(&mut self, channel: u8) {
+                self.inner.set_channel(channel);
+            }
+            fn set_tx_power(&mut self, dbm: i8) {
+                self.inner.set_tx_power(dbm);
+            }
+            fn cca_clear(&mut self) -> bool {
+                self.inner.cca_clear()
+            }
+            fn transmit_immediate(&mut self, frame: &[u8]) -> Result<(), HalError> {
+                if let Some(err) = self.tx_err {
+                    return Err(err);
+                }
+                self.inner.transmit_immediate(frame)
+            }
+            fn transmit_at(&mut self, tx_time_us: u64, frame: &[u8]) -> Result<(), HalError> {
+                if let Some(err) = self.tx_err {
+                    return Err(err);
+                }
+                self.inner.transmit_at(tx_time_us, frame)
+            }
+            fn diag_counters(&self) -> RailDiagCounters {
+                self.diag
+            }
+        }
+
+        let expected_diag = RailDiagCounters {
+            enh_ack_preempt_count: 7,
+            enh_ack_late_fallback_count: 2,
+            rx_watchdog_reset_count: 1,
+            rx_fifo_overflow_count: 3,
+            eusart_rxof_count: 4,
+        };
+        let mut rcp = MultipanRcp::new(FaultHal {
+            inner: EdScanTestHal::new(100_000),
+            tx_err: Some(HalError::ChannelBusy),
+            diag: expected_diag,
+        });
+        rcp.pan_config_mut(Iid::Thread).unwrap().enabled = true;
+        rcp.pan_config_mut(Iid::Thread).unwrap().phy_enabled = true;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().enabled = true;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().phy_enabled = true;
+
+        // 1. Trigger a bad FCS drop.
+        let mut bad_frame = [0x41u8, 0x88, 0x01, 0x34, 0x12, 0x00, 0x00, 0xDE, 0xAD];
+        bad_frame[bad_frame.len() - 1] ^= 0xFF;
+        assert_eq!(
+            rcp.on_frame_received(&bad_frame, 100_500),
+            RxOutcome::DroppedFcs
+        );
+        assert_eq!(rcp.telemetry().fcs_drops, 1);
+
+        // 2. Trigger a real CCA failure via poll_tx().
+        let req1 =
+            TxRequest::new(Iid::Thread, TxPriority::Normal, &[0x01, 0x02, 0x03, 0x04], None, 1)
+                .unwrap();
+        rcp.arbiter.enqueue(req1).unwrap();
+        assert!(matches!(
+            rcp.poll_tx(),
+            TxPollOutcome::CcaRetryQueued { .. } | TxPollOutcome::ChannelAccessFailure { .. }
+        ));
+        assert_eq!(rcp.telemetry().cca_fail_count, 1);
+
+        // 3. Trigger a terminal TX abort via HardwareFault.
+        rcp.arbiter.clear_iid(Iid::Thread);
+        rcp.hal_mut().tx_err = Some(HalError::HardwareFault);
+        let req2 =
+            TxRequest::new(Iid::Thread, TxPriority::Normal, &[0x01, 0x02, 0x03, 0x04], None, 2)
+                .unwrap();
+        rcp.arbiter.enqueue(req2).unwrap();
+        assert!(matches!(
+            rcp.poll_tx(),
+            TxPollOutcome::HalError {
+                err: HalError::HardwareFault,
+                ..
+            }
+        ));
+        assert_eq!(rcp.telemetry().tx_aborted_count, 1);
+
+        // 4. Record partial channel consensus request (Thread requests 25, Zigbee unset).
+        let _ = send_spinel(
+            &mut rcp,
+            Iid::Thread,
+            10,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[25],
+        );
+
+        // 5. Query V2 telemetry (0x3F02) and verify all fields including channel state.
+        let v2_resp = send_spinel(
+            &mut rcp,
+            Iid::Thread,
+            11,
+            SpinelCmd::PropValueGet,
+            SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY_V2),
+            &[],
+        );
+        let dec_v2 = decode_spinel_frame(v2_resp.as_bytes()).unwrap();
+        assert_eq!(
+            dec_v2.prop,
+            Some(SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY_V2))
+        );
+        assert_eq!(dec_v2.payload.len(), TELEMETRY_V2_LEN);
+        let (rcp_t, rail_t, ch_state) = decode_telemetry_v2(dec_v2.payload).unwrap();
+        assert_eq!(rcp_t.fcs_drops, 1);
+        assert_eq!(rcp_t.cca_fail_count, 1);
+        assert_eq!(rcp_t.tx_aborted_count, 1);
+        assert_eq!(rail_t, expected_diag);
+        assert_eq!(ch_state, [15, 25, 0, 0b011]);
+
+        // 6. Verify V1 telemetry (0x3F00) remains 100% backward-compatible (96 bytes).
+        let v1_resp = send_spinel(
+            &mut rcp,
+            Iid::Thread,
+            12,
+            SpinelCmd::PropValueGet,
+            SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY),
+            &[],
+        );
+        let dec_v1 = decode_spinel_frame(v1_resp.as_bytes()).unwrap();
+        assert_eq!(dec_v1.payload.len(), TELEMETRY_V1_LEN);
+        let (v1_rcp, v1_rail) = decode_telemetry_v1(dec_v1.payload).unwrap();
+        assert_eq!(v1_rcp.fcs_drops, 1);
+        assert_eq!(v1_rail, expected_diag);
+    }
+
+    #[test]
+    fn soft_reset_clears_pending_channel_switch_and_ch26_switch_clamps_tx_power() {
+        struct SpyPowerHal {
+            inner: EdScanTestHal,
+            tx_power_dbm: i8,
+        }
+        impl RadioHal for SpyPowerHal {
+            fn now_us(&self) -> u64 {
+                self.inner.now_us()
+            }
+            fn set_channel(&mut self, channel: u8) {
+                self.inner.set_channel(channel);
+            }
+            fn set_tx_power(&mut self, dbm: i8) {
+                self.tx_power_dbm = dbm;
+            }
+            fn cca_clear(&mut self) -> bool {
+                self.inner.cca_clear()
+            }
+            fn transmit_immediate(&mut self, frame: &[u8]) -> Result<(), HalError> {
+                self.inner.transmit_immediate(frame)
+            }
+            fn transmit_at(&mut self, tx_time_us: u64, frame: &[u8]) -> Result<(), HalError> {
+                self.inner.transmit_at(tx_time_us, frame)
+            }
+        }
+
+        let mut rcp = MultipanRcp::new(SpyPowerHal {
+            inner: EdScanTestHal::new(200_000),
+            tx_power_dbm: 0,
+        });
+        rcp.pan_config_mut(Iid::Thread).unwrap().enabled = true;
+        rcp.pan_config_mut(Iid::Thread).unwrap().phy_enabled = true;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().enabled = true;
+        rcp.pan_config_mut(Iid::Zigbee).unwrap().phy_enabled = true;
+
+        // 1. Set +6 dBm (within default region cap) on Ch 15, stage a pending consensus
+        //    switch to Ch 25 while busy, and verify soft_reset_iid clears pending_channel_switch.
+        let _ = send_spinel(
+            &mut rcp,
+            Iid::Thread,
+            1,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyTxPower,
+            &[6u8],
+        );
+        assert_eq!(rcp.hal().tx_power_dbm, 6);
+
+        rcp.arbiter.mark_tx_started(Iid::Thread, 205_000);
+        let _ = send_spinel(
+            &mut rcp,
+            Iid::Thread,
+            2,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[25],
+        );
+        let _ = send_spinel(
+            &mut rcp,
+            Iid::Zigbee,
+            3,
+            SpinelCmd::PropValueSet,
+            SpinelProp::PhyChan,
+            &[25],
+        );
+        assert_eq!(rcp.pending_channel_switch(), Some(25));
+
+        rcp.soft_reset_iid(Iid::Zigbee);
+        assert_eq!(rcp.pending_channel_switch(), None);
+
+        // 2. Active micro-hop canceled by apply_home_channel_switch(26) records cooldown
+        //    bookkeeping AND clamps HAL TX power to FCC Ch 26 limit (0 dBm).
+        rcp.arbiter.clear_iid(Iid::Thread);
+        rcp.hal_mut().inner.now_us = 250_000;
+        rcp.pan_config_mut(Iid::Thread).unwrap().enabled = true;
+        rcp.pan_config_mut(Iid::Thread).unwrap().phy_enabled = true;
+        rcp.pan_config_mut(Iid::Thread).unwrap().tx_power_dbm = 10;
+        rcp.last_hal_tx_power_dbm = Some(10);
+        rcp.hal_mut().tx_power_dbm = 10;
+        rcp.has_completed_micro_hop = false;
+        rcp.last_micro_hop_end_us = 0;
+        rcp.micro_hop = MicroHopState {
+            active: true,
+            requester_iid: Iid::Zigbee,
+            target_channel: 20,
+            start_us: 245_000,
+            deadline_us: 260_000,
+            snap_back_requested: false,
+        };
+        let _ = send_spinel(
+            &mut rcp,
+            Iid::Thread,
+            4,
+            SpinelCmd::PropValueSet,
+            SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL),
+            &[26],
+        );
+        assert_eq!(rcp.channel(), 26);
+        assert_eq!(rcp.hal().inner.channel, 26);
+        assert_eq!(rcp.hal().tx_power_dbm, 0);
+        assert!(!rcp.micro_hop_state().active);
+        assert!(rcp.has_completed_micro_hop);
+        assert_eq!(rcp.last_micro_hop_end_us, 250_000);
+
+        // 3. maybe_finish_micro_hop() skips redundant set_channel(old_ch) when a
+        //    pending_channel_switch is ready to apply immediately.
+        rcp.hal_mut().inner.channel_log.clear();
+        rcp.hal_mut().inner.now_us = 300_000;
+        rcp.micro_hop = MicroHopState {
+            active: true,
+            requester_iid: Iid::Zigbee,
+            target_channel: 20,
+            start_us: 290_000,
+            deadline_us: 300_000,
+            snap_back_requested: false,
+        };
+        rcp.pending_channel_switch = Some(25);
+        assert!(rcp.maybe_finish_micro_hop(300_000));
+        assert_eq!(rcp.channel(), 25);
+        assert_eq!(rcp.hal().inner.channel_log, vec![25]);
     }
 }

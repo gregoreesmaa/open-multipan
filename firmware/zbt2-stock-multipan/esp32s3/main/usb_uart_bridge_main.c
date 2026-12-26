@@ -20,6 +20,7 @@
  *   - MG24_BTL   = GPIO10 (output with pull-up, init 1)
  *   - Unbrickable 150 -> 300 -> 1200 magic baudrate command mode on CDC 0
  *     ('i' = version info, 's' = bridge health stats,
+ *      't' = MG24 telemetry query, 'c' = MG24 home-channel query,
  *      'be' = ESP32-S3 ROM USB Download Bootloader,
  *      'bz' = MG24 XMODEM Gecko Bootloader @ 115200, 're'/'rz' = reboot, 'x' = exit)
  *
@@ -168,6 +169,78 @@ static _Atomic bool s_usb_tx_flush_req[SPINEL_MUX_NUM_PORTS] = {false, false};
 static _Atomic uint32_t s_health_usb_tx_drops[SPINEL_MUX_NUM_PORTS] = {0U, 0U};
 static _Atomic uint32_t s_health_uart_tx_drops = 0U;
 static _Atomic uint32_t s_health_uart_rx_ovf = 0U;
+static _Atomic uint32_t s_health_uart_frame_err = 0U;
+
+/* Vendor Spinel diagnostic probe constants (zero heap allocation) */
+#define SPINEL_HEADER_TID_MASK                    ((uint8_t)0x0FU)
+#define SPINEL_CMD_PROP_VALUE_GET                 ((uint8_t)0x02U)
+#define SPINEL_CMD_PROP_VALUE_IS                  ((uint8_t)0x06U)
+#define SPINEL_PROP_LAST_STATUS                   ((uint32_t)0x00U)
+#define SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY     ((uint32_t)0x3F00U)
+#define SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL  ((uint32_t)0x3F01U)
+#define SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY_V2  ((uint32_t)0x3F02U)
+
+#define MG24_TELEM_V1_LEN                         ((size_t)96U)
+#define MG24_TELEM_V2_LEN                         ((size_t)116U)
+#define MG24_HOME_CHAN_LEN                        ((size_t)4U)
+#define MG24_PROBE_BUF_CAP                        ((size_t)128U)
+#define MG24_PROBE_TIMEOUT_US                     (250LL * 1000LL)
+#define MG24_PROBE_POLL_MS                        (2U)
+#define MG24_PROBE_MAX_POLLS                      (250U)
+
+typedef enum {
+    MG24_PROBE_STATE_IDLE = 0,
+    MG24_PROBE_STATE_WAITING = 1,
+    MG24_PROBE_STATE_READY_VALUE = 2,
+    MG24_PROBE_STATE_READY_UNSUPPORTED = 3,
+} mg24_probe_state_t;
+
+typedef enum {
+    MG24_PROBE_RES_TIMEOUT = 0,
+    MG24_PROBE_RES_VALUE = 1,
+    MG24_PROBE_RES_UNSUPPORTED = 2,
+} mg24_probe_result_t;
+
+typedef struct {
+    _Atomic uint8_t state;
+    uint8_t tid;
+    uint8_t next_tid;
+    uint32_t prop;
+    size_t rx_len;
+    uint8_t rx_buf[MG24_PROBE_BUF_CAP];
+} mg24_probe_ctx_t;
+
+typedef struct {
+    uint8_t version;
+    uint64_t rx_frames;
+    uint64_t tx_frames;
+    uint64_t fcs_drops;
+    uint64_t cca_fail_count;
+    uint64_t tx_aborted_count;
+    uint64_t acks_dropped;
+    uint32_t rx_fifo_overflow;
+    uint32_t eusart_rxof;
+    uint8_t active_ch;
+    uint8_t req_thread;
+    uint8_t req_zigbee;
+    uint8_t ch_flags;
+} mg24_telem_summary_t;
+
+typedef struct {
+    uint8_t active_ch;
+    uint8_t req_thread;
+    uint8_t req_zigbee;
+    uint8_t flags;
+} mg24_home_channel_t;
+
+static mg24_probe_ctx_t s_mg24_probe = {
+    .state = MG24_PROBE_STATE_IDLE,
+    .tid = 0x0FU,
+    .next_tid = 0x0FU,
+    .prop = 0U,
+    .rx_len = 0U,
+};
+static portMUX_TYPE s_probe_mux = portMUX_INITIALIZER_UNLOCKED;
 
 #ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
 extern void zigbee_ncp_get_nvs_health(uint32_t *nvs_writes, uint32_t *nvs_max_write_us);
@@ -642,6 +715,285 @@ void tud_cdc_tx_complete_cb(const uint8_t itf)
     }
 }
 
+static uint32_t read_u32_le(const uint8_t *p)
+{
+    return ((uint32_t)p[0]) |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static uint64_t read_u64_le(const uint8_t *p)
+{
+    return ((uint64_t)read_u32_le(p)) |
+           ((uint64_t)read_u32_le(p + 4U) << 32);
+}
+
+static uint16_t read_u16_le(const uint8_t *p)
+{
+    return (uint16_t)(((uint16_t)p[0]) | ((uint16_t)p[1] << 8));
+}
+
+static size_t spinel_encode_uint21(uint32_t val, uint8_t *out, size_t out_cap)
+{
+    if ((out == NULL) || (val > 0x1FFFFFU)) {
+        return 0U;
+    }
+    if (val < 0x80U) {
+        if (out_cap < 1U) {
+            return 0U;
+        }
+        out[0] = (uint8_t)val;
+        return 1U;
+    }
+    if (val < 0x4000U) {
+        if (out_cap < 2U) {
+            return 0U;
+        }
+        out[0] = (uint8_t)((val & 0x7FU) | 0x80U);
+        out[1] = (uint8_t)((val >> 7) & 0x7FU);
+        return 2U;
+    }
+    if (out_cap < 3U) {
+        return 0U;
+    }
+    out[0] = (uint8_t)((val & 0x7FU) | 0x80U);
+    out[1] = (uint8_t)(((val >> 7) & 0x7FU) | 0x80U);
+    out[2] = (uint8_t)((val >> 14) & 0x7FU);
+    return 3U;
+}
+
+static size_t spinel_decode_uint21(const uint8_t *buf, size_t len, uint32_t *out_val)
+{
+    if ((buf == NULL) || (out_val == NULL) || (len == 0U)) {
+        return 0U;
+    }
+    uint8_t b0 = buf[0];
+    uint32_t val = (uint32_t)(b0 & 0x7FU);
+    if ((b0 & 0x80U) == 0U) {
+        *out_val = val;
+        return 1U;
+    }
+    if (len < 2U) {
+        return 0U;
+    }
+    uint8_t b1 = buf[1];
+    val |= ((uint32_t)(b1 & 0x7FU)) << 7;
+    if ((b1 & 0x80U) == 0U) {
+        if (b1 == 0U) {
+            return 0U;
+        }
+        *out_val = val;
+        return 2U;
+    }
+    if (len < 3U) {
+        return 0U;
+    }
+    uint8_t b2 = buf[2];
+    if (((b2 & 0x80U) != 0U) || (b2 == 0U)) {
+        return 0U;
+    }
+    val |= ((uint32_t)(b2 & 0x7FU)) << 14;
+    *out_val = val;
+    return 3U;
+}
+
+static size_t mg24_probe_encode_get(uint8_t tid, uint32_t prop, uint8_t *out_hdlc, size_t out_cap)
+{
+    uint8_t payload[5];
+    payload[0] = (uint8_t)(SPINEL_HEADER_FLG_VALID | (tid & SPINEL_HEADER_TID_MASK));
+    payload[1] = SPINEL_CMD_PROP_VALUE_GET;
+    size_t prop_len = spinel_encode_uint21(prop, payload + 2U, sizeof(payload) - 2U);
+    if (prop_len == 0U) {
+        return 0U;
+    }
+    return spinel_hdlc_encode(payload, 2U + prop_len, out_hdlc, out_cap);
+}
+
+static bool mg24_decode_telem_v1(const uint8_t *buf, size_t len, mg24_telem_summary_t *out)
+{
+    if ((buf == NULL) || (out == NULL) || (len < MG24_TELEM_V1_LEN)) {
+        return false;
+    }
+    if (buf[0] != 1U) {
+        return false;
+    }
+    uint16_t declared_len = read_u16_le(buf + 2U);
+    if ((declared_len < MG24_TELEM_V1_LEN) || (len < (size_t)declared_len)) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->version = 1U;
+    out->rx_frames = read_u64_le(buf + 4U);
+    out->tx_frames = read_u64_le(buf + 12U);
+    out->acks_dropped = read_u64_le(buf + 36U);
+    out->fcs_drops = read_u64_le(buf + 60U);
+    out->rx_fifo_overflow = read_u32_le(buf + 88U);
+    out->eusart_rxof = read_u32_le(buf + 92U);
+    return true;
+}
+
+static bool mg24_decode_telem_v2(const uint8_t *buf, size_t len, mg24_telem_summary_t *out)
+{
+    if ((buf == NULL) || (out == NULL) || (len < MG24_TELEM_V2_LEN)) {
+        return false;
+    }
+    if (buf[0] != 2U) {
+        return false;
+    }
+    uint16_t declared_len = read_u16_le(buf + 2U);
+    if ((declared_len < MG24_TELEM_V2_LEN) || (len < (size_t)declared_len)) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->version = 2U;
+    out->rx_frames = read_u64_le(buf + 4U);
+    out->tx_frames = read_u64_le(buf + 12U);
+    out->acks_dropped = read_u64_le(buf + 36U);
+    out->fcs_drops = read_u64_le(buf + 60U);
+    out->cca_fail_count = read_u64_le(buf + 76U);
+    out->tx_aborted_count = read_u64_le(buf + 84U);
+    out->rx_fifo_overflow = read_u32_le(buf + 104U);
+    out->eusart_rxof = read_u32_le(buf + 108U);
+    out->active_ch = buf[112];
+    out->req_thread = buf[113];
+    out->req_zigbee = buf[114];
+    out->ch_flags = buf[115];
+    return true;
+}
+
+static bool mg24_decode_home_channel(const uint8_t *buf, size_t len, mg24_home_channel_t *out)
+{
+    if ((buf == NULL) || (out == NULL) || (len < MG24_HOME_CHAN_LEN)) {
+        return false;
+    }
+    out->active_ch = buf[0];
+    out->req_thread = buf[1];
+    out->req_zigbee = buf[2];
+    out->flags = buf[3];
+    return true;
+}
+
+static void mg24_probe_try_intercept(const uint8_t *frame, size_t len)
+{
+    if (atomic_load_explicit(&s_mg24_probe.state, memory_order_acquire) != MG24_PROBE_STATE_WAITING) {
+        return;
+    }
+    if ((frame == NULL) || (len < 3U) ||
+        ((frame[0] & SPINEL_HEADER_FLG_MASK) != SPINEL_HEADER_FLG_VALID) ||
+        (frame[1] != SPINEL_CMD_PROP_VALUE_IS)) {
+        return;
+    }
+
+    uint8_t tid = (uint8_t)(frame[0] & SPINEL_HEADER_TID_MASK);
+    uint32_t prop = 0U;
+    size_t prop_len = spinel_decode_uint21(frame + 2U, len - 2U, &prop);
+    if (prop_len == 0U) {
+        return;
+    }
+    const uint8_t *val_ptr = frame + 2U + prop_len;
+    size_t val_len = len - 2U - prop_len;
+
+    portENTER_CRITICAL(&s_probe_mux);
+    if ((atomic_load_explicit(&s_mg24_probe.state, memory_order_relaxed) == MG24_PROBE_STATE_WAITING) &&
+        (tid == s_mg24_probe.tid)) {
+        if (prop == s_mg24_probe.prop) {
+            if (val_len <= sizeof(s_mg24_probe.rx_buf)) {
+                if (val_len > 0U) {
+                    memcpy(s_mg24_probe.rx_buf, val_ptr, val_len);
+                }
+                s_mg24_probe.rx_len = val_len;
+                atomic_store_explicit(&s_mg24_probe.state, MG24_PROBE_STATE_READY_VALUE, memory_order_release);
+            } else {
+                atomic_store_explicit(&s_mg24_probe.state, MG24_PROBE_STATE_READY_UNSUPPORTED, memory_order_release);
+            }
+        } else if (prop == SPINEL_PROP_LAST_STATUS) {
+            uint32_t status = 0U;
+            size_t st_len = spinel_decode_uint21(val_ptr, val_len, &status);
+            if ((st_len > 0U) && (status != 0U)) {
+                atomic_store_explicit(&s_mg24_probe.state, MG24_PROBE_STATE_READY_UNSUPPORTED, memory_order_release);
+            }
+        }
+    }
+    portEXIT_CRITICAL(&s_probe_mux);
+}
+
+static mg24_probe_result_t mg24_spinel_probe(uint32_t prop, uint8_t *out_buf, size_t out_cap, size_t *out_len)
+{
+    if ((out_buf == NULL) || (out_len == NULL)) {
+        return MG24_PROBE_RES_TIMEOUT;
+    }
+    *out_len = 0U;
+
+    if (atomic_load_explicit(&s_in_boot, memory_order_acquire) ||
+        atomic_load_explicit(&s_shutting_down, memory_order_acquire)) {
+        return MG24_PROBE_RES_TIMEOUT;
+    }
+
+    uint8_t tid = 0x0FU;
+    portENTER_CRITICAL(&s_probe_mux);
+    tid = s_mg24_probe.next_tid;
+    if ((tid == 0U) || (tid > 0x0FU)) {
+        tid = 0x0FU;
+    }
+    s_mg24_probe.next_tid = (tid <= 1U) ? 0x0FU : (uint8_t)(tid - 1U);
+    s_mg24_probe.tid = tid;
+    s_mg24_probe.prop = prop;
+    s_mg24_probe.rx_len = 0U;
+    atomic_store_explicit(&s_mg24_probe.state, MG24_PROBE_STATE_WAITING, memory_order_release);
+    portEXIT_CRITICAL(&s_probe_mux);
+
+    uint8_t hdlc[16];
+    size_t enc_len = mg24_probe_encode_get(tid, prop, hdlc, sizeof(hdlc));
+    if ((enc_len == 0U) || !uart_tx_ringbuf_push(SPINEL_MUX_IID_THREAD, hdlc, enc_len)) {
+        portENTER_CRITICAL(&s_probe_mux);
+        atomic_store_explicit(&s_mg24_probe.state, MG24_PROBE_STATE_IDLE, memory_order_release);
+        portEXIT_CRITICAL(&s_probe_mux);
+        return MG24_PROBE_RES_TIMEOUT;
+    }
+    if (s_uart_tx_handle != NULL) {
+        xTaskNotifyGive(s_uart_tx_handle);
+    }
+
+    int64_t start_us = esp_timer_get_time();
+    uint32_t polls = 0U;
+    while (!atomic_load_explicit(&s_shutting_down, memory_order_acquire) &&
+           !atomic_load_explicit(&s_in_boot, memory_order_acquire) &&
+           atomic_load_explicit(&s_cmd_mode_enabled, memory_order_acquire)) {
+        uint8_t st = atomic_load_explicit(&s_mg24_probe.state, memory_order_acquire);
+        if (st != MG24_PROBE_STATE_WAITING) {
+            break;
+        }
+        if (((esp_timer_get_time() - start_us) >= MG24_PROBE_TIMEOUT_US) ||
+            (polls >= MG24_PROBE_MAX_POLLS)) {
+            break;
+        }
+        (void)esp_task_wdt_reset();
+        vTaskDelay(pdMS_TO_TICKS(MG24_PROBE_POLL_MS));
+        polls++;
+    }
+
+    mg24_probe_result_t res = MG24_PROBE_RES_TIMEOUT;
+    portENTER_CRITICAL(&s_probe_mux);
+    uint8_t final_st = atomic_load_explicit(&s_mg24_probe.state, memory_order_relaxed);
+    if (final_st == MG24_PROBE_STATE_READY_VALUE) {
+        if (s_mg24_probe.rx_len <= out_cap) {
+            if (s_mg24_probe.rx_len > 0U) {
+                memcpy(out_buf, s_mg24_probe.rx_buf, s_mg24_probe.rx_len);
+            }
+            *out_len = s_mg24_probe.rx_len;
+            res = MG24_PROBE_RES_VALUE;
+        } else {
+            res = MG24_PROBE_RES_TIMEOUT;
+        }
+    } else if (final_st == MG24_PROBE_STATE_READY_UNSUPPORTED) {
+        res = MG24_PROBE_RES_UNSUPPORTED;
+    }
+    atomic_store_explicit(&s_mg24_probe.state, MG24_PROBE_STATE_IDLE, memory_order_release);
+    portEXIT_CRITICAL(&s_probe_mux);
+    return res;
+}
+
 static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
 {
     for (size_t i = 0U; i < rx_size; i++) {
@@ -665,6 +1017,7 @@ static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
                 uint32_t usb_drops1 = atomic_load_explicit(&s_health_usb_tx_drops[1], memory_order_relaxed);
                 uint32_t uart_tx_drops = atomic_load_explicit(&s_health_uart_tx_drops, memory_order_relaxed);
                 uint32_t uart_rx_ovf = atomic_load_explicit(&s_health_uart_rx_ovf, memory_order_relaxed);
+                uint32_t uart_frame_err = atomic_load_explicit(&s_health_uart_frame_err, memory_order_relaxed);
                 uint32_t nvs_writes = 0U;
                 uint32_t nvs_max_write_us = 0U;
 #ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
@@ -672,12 +1025,13 @@ static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
 #endif
                 uint32_t min_free_heap = esp_get_minimum_free_heap_size();
                 int reset_reason = (int)esp_reset_reason();
-                char stats_buf[256];
+                char stats_buf[288];
                 int len = snprintf(
                     stats_buf, sizeof(stats_buf),
                     "usb_tx_drops=%" PRIu32 ",%" PRIu32
                     " uart_tx_drops=%" PRIu32
                     " uart_rx_ovf=%" PRIu32
+                    " uart_frame_err=%" PRIu32
                     " nvs_writes=%" PRIu32
                     " nvs_max_write_us=%" PRIu32
                     " min_free_heap=%" PRIu32
@@ -687,7 +1041,7 @@ static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
 #else
                     " variant=passthrough\r\n",
 #endif
-                    usb_drops0, usb_drops1, uart_tx_drops, uart_rx_ovf,
+                    usb_drops0, usb_drops1, uart_tx_drops, uart_rx_ovf, uart_frame_err,
                     nvs_writes, nvs_max_write_us, min_free_heap, reset_reason
                 );
                 if (len > 0) {
@@ -695,6 +1049,99 @@ static void handle_cmd_mode_rx(const uint8_t *rx_buf, size_t rx_size)
                     usb_tx_enqueue(TINYUSB_CDC_ACM_0, (const uint8_t *)stats_buf, out_len);
                 }
                 /* Do not exit command mode on 's' */
+                continue;
+            }
+            case CMD_MODE_EVENT_MG24_TELEM: {
+                uint8_t payload[MG24_PROBE_BUF_CAP];
+                size_t payload_len = 0U;
+                mg24_telem_summary_t t;
+                bool ok = false;
+
+                mg24_probe_result_t res = mg24_spinel_probe(
+                    SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY_V2, payload, sizeof(payload), &payload_len
+                );
+                if (res == MG24_PROBE_RES_VALUE) {
+                    ok = mg24_decode_telem_v2(payload, payload_len, &t);
+                } else if (res == MG24_PROBE_RES_UNSUPPORTED) {
+                    res = mg24_spinel_probe(
+                        SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY, payload, sizeof(payload), &payload_len
+                    );
+                    if (res == MG24_PROBE_RES_VALUE) {
+                        ok = mg24_decode_telem_v1(payload, payload_len, &t);
+                    }
+                }
+
+                if (ok) {
+                    char out_buf[320];
+                    int len = snprintf(
+                        out_buf, sizeof(out_buf),
+                        "mg24_ver=%u"
+                        " rx_frames=%" PRIu64
+                        " tx_frames=%" PRIu64
+                        " fcs_drops=%" PRIu64
+                        " cca_fail=%" PRIu64
+                        " tx_aborted=%" PRIu64
+                        " acks_dropped=%" PRIu64
+                        " eusart_rxof=%" PRIu32
+                        " rx_fifo_ovf=%" PRIu32
+                        " active_ch=%u"
+                        " req_ch=%u,%u\r\n",
+                        (unsigned)t.version,
+                        t.rx_frames,
+                        t.tx_frames,
+                        t.fcs_drops,
+                        t.cca_fail_count,
+                        t.tx_aborted_count,
+                        t.acks_dropped,
+                        t.eusart_rxof,
+                        t.rx_fifo_overflow,
+                        (unsigned)t.active_ch,
+                        (unsigned)t.req_thread,
+                        (unsigned)t.req_zigbee
+                    );
+                    if (len > 0) {
+                        size_t out_len = ((size_t)len < sizeof(out_buf)) ? (size_t)len : (sizeof(out_buf) - 1U);
+                        usb_tx_enqueue(TINYUSB_CDC_ACM_0, (const uint8_t *)out_buf, out_len);
+                    }
+                } else {
+                    const char *msg = "mg24_telem=timeout\r\n";
+                    usb_tx_enqueue(TINYUSB_CDC_ACM_0, (const uint8_t *)msg, strlen(msg));
+                }
+                /* Do not exit command mode on 't' */
+                continue;
+            }
+            case CMD_MODE_EVENT_CHAN_QUERY: {
+                uint8_t payload[MG24_PROBE_BUF_CAP];
+                size_t payload_len = 0U;
+                mg24_home_channel_t ch;
+                bool ok = false;
+
+                mg24_probe_result_t res = mg24_spinel_probe(
+                    SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL, payload, sizeof(payload), &payload_len
+                );
+                if (res == MG24_PROBE_RES_VALUE) {
+                    ok = mg24_decode_home_channel(payload, payload_len, &ch);
+                }
+
+                if (ok) {
+                    char out_buf[96];
+                    int len = snprintf(
+                        out_buf, sizeof(out_buf),
+                        "active_ch=%u req_thread=%u req_zigbee=%u flags=%u\r\n",
+                        (unsigned)ch.active_ch,
+                        (unsigned)ch.req_thread,
+                        (unsigned)ch.req_zigbee,
+                        (unsigned)ch.flags
+                    );
+                    if (len > 0) {
+                        size_t out_len = ((size_t)len < sizeof(out_buf)) ? (size_t)len : (sizeof(out_buf) - 1U);
+                        usb_tx_enqueue(TINYUSB_CDC_ACM_0, (const uint8_t *)out_buf, out_len);
+                    }
+                } else {
+                    const char *msg = "chan_query=timeout\r\n";
+                    usb_tx_enqueue(TINYUSB_CDC_ACM_0, (const uint8_t *)msg, strlen(msg));
+                }
+                /* Do not exit command mode on 'c' */
                 continue;
             }
             case CMD_MODE_EVENT_ESP_BOOTLOADER:
@@ -1304,6 +1751,7 @@ static IRAM_ATTR void on_uart_rx_frame(uint8_t *frame, size_t len, void *ctx)
         /* Keep CDC 0 output clean while host is in command mode */
         if ((port_iid == TINYUSB_CDC_ACM_0) &&
             atomic_load_explicit(&s_cmd_mode_enabled, memory_order_acquire)) {
+            mg24_probe_try_intercept(frame, stripped_len);
             return;
         }
         size_t enc_len = spinel_hdlc_encode(
@@ -1408,6 +1856,7 @@ static void uart_rx_task(void *arg)
             }
 
             case UART_FRAME_ERR: {
+                atomic_fetch_add_explicit(&s_health_uart_frame_err, 1U, memory_order_relaxed);
                 uint32_t suppressed = 0U;
                 if (log_rate_limit_allow(&s_rl_uart_frame_err, &suppressed)) {
                     ESP_LOGW(TAG, "UART RX frame error (suppressed %" PRIu32 ")", suppressed);
@@ -1603,7 +2052,8 @@ static void bridge_health_maybe_log(void)
     uint32_t usb_drops1 = atomic_load_explicit(&s_health_usb_tx_drops[1], memory_order_relaxed);
     uint32_t uart_tx_drops = atomic_load_explicit(&s_health_uart_tx_drops, memory_order_relaxed);
     uint32_t uart_rx_ovf = atomic_load_explicit(&s_health_uart_rx_ovf, memory_order_relaxed);
-    uint32_t err_sum = usb_drops0 + usb_drops1 + uart_tx_drops + uart_rx_ovf;
+    uint32_t uart_frame_err = atomic_load_explicit(&s_health_uart_frame_err, memory_order_relaxed);
+    uint32_t err_sum = usb_drops0 + usb_drops1 + uart_tx_drops + uart_rx_ovf + uart_frame_err;
 
     bool periodic_due = (now_us - s_last_health_log_us) >= BRIDGE_HEALTH_LOG_INTERVAL_US;
     bool new_errors = (err_sum != 0U) && (err_sum != s_last_logged_err_sum);
@@ -1620,8 +2070,9 @@ static void bridge_health_maybe_log(void)
     ESP_LOGI(TAG,
              "Bridge health: usb_tx_drops=[%" PRIu32 ",%" PRIu32 "] "
              "uart_tx_drops=%" PRIu32 " uart_rx_ovf=%" PRIu32 " "
+             "uart_frame_err=%" PRIu32 " "
              "nvs_writes=%" PRIu32 " nvs_max_write_us=%" PRIu32,
-             usb_drops0, usb_drops1, uart_tx_drops, uart_rx_ovf,
+             usb_drops0, usb_drops1, uart_tx_drops, uart_rx_ovf, uart_frame_err,
              nvs_writes, nvs_max_write_us);
 
     s_last_health_log_us = now_us;
@@ -2016,6 +2467,8 @@ void bridge_test_set_pending_host_reset(uint8_t port_iid, uint16_t packed);
 void bridge_test_set_pending_soft_reset_hdr(uint8_t port_iid, uint8_t hdr);
 uint32_t bridge_test_get_usb_tx_drops(uint8_t port_iid);
 void bridge_test_set_health_counters(uint32_t usb0, uint32_t usb1, uint32_t uart_tx, uint32_t uart_rx_ovf);
+void bridge_test_set_uart_frame_err(uint32_t uart_frame_err);
+void bridge_test_on_uart_rx_frame(uint8_t *frame, size_t len);
 void bridge_test_set_shutting_down(bool shutting_down);
 int bridge_test_ctrl_action_code_mg24_bootloader(void);
 int bridge_test_ctrl_action_code_mg24_reboot(void);
@@ -2060,6 +2513,12 @@ void bridge_test_reset_state(
     }
     atomic_store_explicit(&s_health_uart_tx_drops, 0U, memory_order_relaxed);
     atomic_store_explicit(&s_health_uart_rx_ovf, 0U, memory_order_relaxed);
+    atomic_store_explicit(&s_health_uart_frame_err, 0U, memory_order_relaxed);
+    s_mg24_probe.tid = 0x0FU;
+    s_mg24_probe.next_tid = 0x0FU;
+    s_mg24_probe.prop = 0U;
+    s_mg24_probe.rx_len = 0U;
+    atomic_store_explicit(&s_mg24_probe.state, MG24_PROBE_STATE_IDLE, memory_order_release);
 
     s_usb_tx_ringbuf[0] = usb_tx_rb0;
     s_usb_tx_ringbuf[1] = usb_tx_rb1;
@@ -2196,6 +2655,25 @@ void bridge_test_set_health_counters(uint32_t usb0, uint32_t usb1, uint32_t uart
     atomic_store_explicit(&s_health_usb_tx_drops[1], usb1, memory_order_relaxed);
     atomic_store_explicit(&s_health_uart_tx_drops, uart_tx, memory_order_relaxed);
     atomic_store_explicit(&s_health_uart_rx_ovf, uart_rx_ovf, memory_order_relaxed);
+}
+
+void bridge_test_set_uart_frame_err(uint32_t uart_frame_err)
+{
+    atomic_store_explicit(&s_health_uart_frame_err, uart_frame_err, memory_order_relaxed);
+}
+
+void bridge_test_on_uart_rx_frame(uint8_t *frame, size_t len)
+{
+    static uint8_t enc_buf[SPINEL_HDLC_MAX_ENCODED];
+    uart_rx_frame_ctx_t ctx = {
+        .encoded_frame = enc_buf,
+        .encoded_cap = sizeof(enc_buf),
+        .notify_mask = 0U,
+#ifdef CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP
+        .notify_ncp = false,
+#endif
+    };
+    on_uart_rx_frame(frame, len, &ctx);
 }
 
 void bridge_test_set_shutting_down(bool shutting_down)

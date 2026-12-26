@@ -10,9 +10,13 @@ Modes:
                 (ready for XMODEM-CRC ``.gbl`` upload at 115200 baud).
   - ``esp32`` : Send ``be`` to reboot ESP32-S3 into USB-OTG ROM Download Mode
                 (``303a:0009``; flash with ``esptool --after watchdog-reset``).
-  - ``stats`` : Query firmware info (``i``) and live bridge telemetry (``s``),
+  - ``stats``   : Query firmware info (``i``) and live bridge telemetry (``s``),
                 print human-readable text or ``--json``, and send ``x`` to
                 cleanly exit command mode back to MultiPAN operation.
+  - ``telem``   : Query live MG24 radio telemetry (``t``), print human-readable
+                text or ``--json``, and send ``x`` to exit command mode.
+  - ``channel`` : Query live MG24 home-channel consensus state (``c``), print
+                human-readable text or ``--json``, and send ``x`` to exit.
 
 Run ``python3 scripts/zbt2_enter_bootloader.py --self-test`` to verify the
 protocol sequence and parser without hardware or ``pyserial`` installed.
@@ -144,6 +148,42 @@ def parse_bridge_telemetry(raw_text: str) -> Dict[str, Any]:
     return parsed
 
 
+def parse_mg24_telemetry(raw_text: str) -> Dict[str, Any]:
+    """Parse ``t`` (MG24 Spinel telemetry) output from ESP32-S3 command mode."""
+    parsed: Dict[str, Any] = {}
+    for key, val in _STATS_KV_RE.findall(raw_text):
+        if key == "req_ch" and "," in val:
+            parts = val.split(",", 1)
+            try:
+                parsed["req_thread"] = int(parts[0])
+                parsed["req_zigbee"] = int(parts[1])
+            except ValueError:
+                parsed[key] = val
+        else:
+            try:
+                parsed[key] = int(val)
+            except ValueError:
+                parsed[key] = val
+    return parsed
+
+
+def parse_home_channel(raw_text: str) -> Dict[str, Any]:
+    """Parse ``c`` (MG24 home-channel state) output from ESP32-S3 command mode."""
+    parsed: Dict[str, Any] = {}
+    for key, val in _STATS_KV_RE.findall(raw_text):
+        try:
+            parsed[key] = int(val)
+        except ValueError:
+            parsed[key] = val
+
+    flags = parsed.get("flags")
+    if isinstance(flags, int):
+        parsed["iid0_active"] = bool(flags & 0x01)
+        parsed["iid1_active"] = bool(flags & 0x02)
+        parsed["pending_switch"] = bool(flags & 0x04)
+    return parsed
+
+
 def run_command_mode(
     port: str,
     mode: str,
@@ -153,7 +193,7 @@ def run_command_mode(
     serial_factory: SerialFactory = _default_serial_factory,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Dict[str, Any]:
-    """Run one ZBT-2 command-mode operation (``mg24``, ``esp32``, or ``stats``)."""
+    """Run one ZBT-2 command-mode operation (``mg24``, ``esp32``, ``stats``, ``telem``, or ``channel``)."""
     ser = enter_command_mode(
         port,
         step_delay_s=step_delay_s,
@@ -230,6 +270,66 @@ def run_command_mode(
                 "telemetry": telemetry,
             }
 
+        if mode == "telem":
+            ser.write(b"t")
+            ser.flush()
+            sleep_fn(step_delay_s)
+            telem_raw = _read_available(ser).decode("utf-8", errors="replace").strip()
+
+            # Cleanly exit command mode so CDC 0 returns to normal MultiPAN operation
+            ser.write(b"x")
+            ser.flush()
+            sleep_fn(step_delay_s)
+
+            telemetry = parse_mg24_telemetry(telem_raw)
+            if telemetry.get("mg24_telem") == "timeout":
+                status = "timeout"
+            elif "mg24_ver" in telemetry:
+                status = "ok"
+            elif telemetry:
+                status = "invalid_response"
+            else:
+                status = "empty_response"
+            return {
+                "mode": "telem",
+                "port": port,
+                "command": "t,x",
+                "status": status,
+                "raw": telem_raw,
+                "telemetry": telemetry,
+            }
+
+        if mode == "channel":
+            ser.write(b"c")
+            ser.flush()
+            sleep_fn(step_delay_s)
+            chan_raw = _read_available(ser).decode("utf-8", errors="replace").strip()
+
+            # Cleanly exit command mode so CDC 0 returns to normal MultiPAN operation
+            ser.write(b"x")
+            ser.flush()
+            sleep_fn(step_delay_s)
+
+            channel = parse_home_channel(chan_raw)
+            if channel.get("chan_query") == "timeout":
+                status = "timeout"
+            elif all(
+                k in channel for k in ("active_ch", "req_thread", "req_zigbee", "flags")
+            ):
+                status = "ok"
+            elif channel:
+                status = "invalid_response"
+            else:
+                status = "empty_response"
+            return {
+                "mode": "channel",
+                "port": port,
+                "command": "c,x",
+                "status": status,
+                "raw": chan_raw,
+                "channel": channel,
+            }
+
         raise ValueError(f"Unsupported mode: {mode!r}")
     finally:
         try:
@@ -246,7 +346,13 @@ def run_command_mode(
 class _MockZbt2Serial:
     """Simulates the ZBT-2 ESP32-S3 CDC 0 command-mode FSM for --self-test."""
 
-    def __init__(self, port: str, baudrate: int, timeout: float) -> None:
+    def __init__(
+        self,
+        port: str,
+        baudrate: int,
+        timeout: float,
+        responses: Optional[Dict[bytes, bytes]] = None,
+    ) -> None:
         self.port = port
         self._baudrate = baudrate
         self.timeout: Optional[float] = timeout
@@ -256,6 +362,23 @@ class _MockZbt2Serial:
         self.cmd_mode_active: bool = False
         self._magic_idx: int = 1 if baudrate == MAGIC_BAUDS[0] else 0
         self._rx_queue: List[bytes] = []
+        self._responses: Dict[bytes, bytes] = (
+            dict(responses)
+            if responses is not None
+            else {
+                b"i": b"USB2UART bridge\r\nversion 0.1.0-open-multipan\r\n",
+                b"s": (
+                    b"usb_tx_drops=0,0 uart_tx_drops=0 uart_rx_ovf=0 uart_frame_err=3 "
+                    b"nvs_writes=42 nvs_max_write_us=1850 min_free_heap=148224 reset_reason=1 variant=ncp\r\n"
+                ),
+                b"t": (
+                    b"mg24_ver=2 rx_frames=12345 tx_frames=6789 fcs_drops=2 cca_fail=11 "
+                    b"tx_aborted=1 acks_dropped=0 eusart_rxof=0 rx_fifo_ovf=0 "
+                    b"active_ch=15 req_ch=15,25\r\n"
+                ),
+                b"c": b"active_ch=15 req_thread=15 req_zigbee=25 flags=3\r\n",
+            }
+        )
 
     @property
     def baudrate(self) -> int:
@@ -281,13 +404,10 @@ class _MockZbt2Serial:
         if not self.cmd_mode_active:
             return len(data)
 
-        if data == b"i":
-            self._rx_queue.append(b"USB2UART bridge\r\nversion 0.1.0-open-multipan\r\n")
-        elif data == b"s":
-            self._rx_queue.append(
-                b"usb_tx_drops=0,0 uart_tx_drops=0 uart_rx_ovf=0 "
-                b"nvs_writes=42 nvs_max_write_us=1850 min_free_heap=148224 reset_reason=1 variant=ncp\r\n"
-            )
+        if data in self._responses:
+            payload = self._responses[data]
+            if payload:
+                self._rx_queue.append(payload)
         elif data in (b"bz", b"be", b"x"):
             self.cmd_mode_active = False
         return len(data)
@@ -370,11 +490,141 @@ def run_self_test() -> int:
     assert telem["version"] == "0.1.0-open-multipan", f"Bad version: {telem}"
     assert telem["usb_tx_drops_if00"] == 0 and telem["usb_tx_drops_if02"] == 0
     assert telem["uart_tx_drops"] == 0 and telem["uart_rx_ovf"] == 0
+    assert telem["uart_frame_err"] == 3, f"Bad uart_frame_err: {telem}"
     assert telem["nvs_writes"] == 42 and telem["nvs_max_write_us"] == 1850
     assert telem["min_free_heap"] == 148224 and telem["reset_reason"] == 1
     assert telem["variant"] == "ncp", f"Bad variant: {telem}"
 
-    print("SELF-TEST PASS: 3/3 modes verified (mg24=bz, esp32=be, stats=i/s/x + parser).")
+    # 4. Test telem mode (t -> x) and v2 MG24 telemetry parsing
+    res_telem = run_command_mode(
+        "MOCK_IF00",
+        "telem",
+        step_delay_s=0.0,
+        serial_factory=mock_factory,
+        sleep_fn=_sleep_noop,
+    )
+    m_telem = created_mocks[-1]
+    assert m_telem.baud_history == [150, 300, 1200], f"Unexpected bauds: {m_telem.baud_history}"
+    assert m_telem.writes == [b"t", b"x"], f"Unexpected writes: {m_telem.writes}"
+    assert m_telem.closed and not m_telem.cmd_mode_active
+    assert res_telem["status"] == "ok", f"Bad telem status: {res_telem}"
+    mt = res_telem["telemetry"]
+    assert mt["mg24_ver"] == 2 and mt["rx_frames"] == 12345 and mt["tx_frames"] == 6789
+    assert mt["fcs_drops"] == 2 and mt["cca_fail"] == 11 and mt["tx_aborted"] == 1
+    assert mt["acks_dropped"] == 0 and mt["eusart_rxof"] == 0 and mt["rx_fifo_ovf"] == 0
+    assert mt["active_ch"] == 15 and mt["req_thread"] == 15 and mt["req_zigbee"] == 25
+
+    # 5. Test channel mode (c -> x) and flag decoding
+    res_chan = run_command_mode(
+        "MOCK_IF00",
+        "channel",
+        step_delay_s=0.0,
+        serial_factory=mock_factory,
+        sleep_fn=_sleep_noop,
+    )
+    m_chan = created_mocks[-1]
+    assert m_chan.baud_history == [150, 300, 1200], f"Unexpected bauds: {m_chan.baud_history}"
+    assert m_chan.writes == [b"c", b"x"], f"Unexpected writes: {m_chan.writes}"
+    assert m_chan.closed and not m_chan.cmd_mode_active
+    assert res_chan["status"] == "ok", f"Bad channel status: {res_chan}"
+    ch = res_chan["channel"]
+    assert ch["active_ch"] == 15 and ch["req_thread"] == 15 and ch["req_zigbee"] == 25
+    assert ch["flags"] == 3 and ch["iid0_active"] is True and ch["iid1_active"] is True
+    assert ch["pending_switch"] is False
+
+    # 6. Test timeout and empty/legacy firmware responses for telem and channel
+    def timeout_factory(port: str, baudrate: int, timeout: float) -> SerialLike:
+        return _MockZbt2Serial(
+            port,
+            baudrate,
+            timeout,
+            responses={b"t": b"mg24_telem=timeout\r\n", b"c": b"chan_query=timeout\r\n"},
+        )
+
+    def legacy_factory(port: str, baudrate: int, timeout: float) -> SerialLike:
+        return _MockZbt2Serial(port, baudrate, timeout, responses={b"t": b"", b"c": b""})
+
+    t_to = run_command_mode(
+        "MOCK_IF00", "telem", step_delay_s=0.0, serial_factory=timeout_factory, sleep_fn=_sleep_noop
+    )
+    assert t_to["status"] == "timeout" and t_to["telemetry"]["mg24_telem"] == "timeout"
+
+    c_to = run_command_mode(
+        "MOCK_IF00", "channel", step_delay_s=0.0, serial_factory=timeout_factory, sleep_fn=_sleep_noop
+    )
+    assert c_to["status"] == "timeout" and c_to["channel"]["chan_query"] == "timeout"
+
+    t_leg = run_command_mode(
+        "MOCK_IF00", "telem", step_delay_s=0.0, serial_factory=legacy_factory, sleep_fn=_sleep_noop
+    )
+    assert t_leg["status"] == "empty_response" and t_leg["telemetry"] == {}
+
+    c_leg = run_command_mode(
+        "MOCK_IF00", "channel", step_delay_s=0.0, serial_factory=legacy_factory, sleep_fn=_sleep_noop
+    )
+    assert c_leg["status"] == "empty_response" and c_leg["channel"] == {}
+
+    # 6b. Test partial/missing required keys return invalid_response (status != "ok")
+    def partial_factory(port: str, baudrate: int, timeout: float) -> SerialLike:
+        return _MockZbt2Serial(
+            port,
+            baudrate,
+            timeout,
+            responses={
+                b"t": b"rx_frames=12 tx_frames=34\r\n",
+                b"c": b"active_ch=15 req_thread=15\r\n",
+            },
+        )
+
+    t_part = run_command_mode(
+        "MOCK_IF00", "telem", step_delay_s=0.0, serial_factory=partial_factory, sleep_fn=_sleep_noop
+    )
+    assert t_part["status"] == "invalid_response", f"Expected invalid_response, got {t_part}"
+
+    c_part = run_command_mode(
+        "MOCK_IF00", "channel", step_delay_s=0.0, serial_factory=partial_factory, sleep_fn=_sleep_noop
+    )
+    assert c_part["status"] == "invalid_response", f"Expected invalid_response, got {c_part}"
+
+    # 6c. Test --json CLI returns exit code 1 when status != "ok"
+    import io
+    from contextlib import redirect_stdout
+    from unittest.mock import patch
+
+    with patch(f"{__name__}.run_command_mode", return_value=t_part), redirect_stdout(io.StringIO()):
+        rc_telem_bad = main(["--port", "MOCK_IF00", "--mode", "telem", "--json"])
+    assert rc_telem_bad == 1, f"Expected exit 1 for non-ok JSON telem, got {rc_telem_bad}"
+
+    with patch(f"{__name__}.run_command_mode", return_value=c_part), redirect_stdout(io.StringIO()):
+        rc_chan_bad = main(["--port", "MOCK_IF00", "--mode", "channel", "--json"])
+    assert rc_chan_bad == 1, f"Expected exit 1 for non-ok JSON channel, got {rc_chan_bad}"
+
+    with patch(f"{__name__}.run_command_mode", return_value=res_chan), redirect_stdout(io.StringIO()):
+        rc_chan_ok = main(["--port", "MOCK_IF00", "--mode", "channel", "--json"])
+    assert rc_chan_ok == 0, f"Expected exit 0 for ok JSON channel, got {rc_chan_ok}"
+
+    # 7. Test formatting helpers and pending_switch bit (flags=7)
+    ch_pending = parse_home_channel("active_ch=15 req_thread=25 req_zigbee=25 flags=7\r\n")
+    assert ch_pending["iid0_active"] and ch_pending["iid1_active"] and ch_pending["pending_switch"]
+    stats_text = format_human_result(res_stats)
+    assert "uart_frame_err: 3" in stats_text
+    telem_text = format_human_result(res_telem)
+    assert "MG24 Radio Telemetry (MOCK_IF00):" in telem_text and "cca_fail: 11" in telem_text
+    chan_text = format_human_result(res_chan)
+    assert "MG24 Home Channel State (MOCK_IF00):" in chan_text and "pending_switch: False" in chan_text
+    assert json.loads(json.dumps(res_telem))["telemetry"]["req_zigbee"] == 25
+    assert json.loads(json.dumps(res_chan))["channel"]["active_ch"] == 15
+
+    # 8. Test legacy 's' output without uart_frame_err parses cleanly
+    legacy_stats = parse_bridge_telemetry(
+        "version 0.1.0\r\nusb_tx_drops=1,2 uart_tx_drops=0 uart_rx_ovf=0 variant=ncp\r\n"
+    )
+    assert legacy_stats["usb_tx_drops_if00"] == 1 and "uart_frame_err" not in legacy_stats
+
+    print(
+        "SELF-TEST PASS: 5/5 modes verified "
+        "(mg24=bz, esp32=be, stats=i/s/x, telem=t/x, channel=c/x + timeout/legacy + formatting)."
+    )
     return 0
 
 
@@ -399,13 +649,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=("mg24", "esp32", "stats"),
-        help="Action: mg24 (Gecko Bootloader 'bz'), esp32 (ROM Download 'be'), or stats ('i'+'s'+'x').",
+        choices=("mg24", "esp32", "stats", "telem", "channel"),
+        help=(
+            "Action: mg24 (Gecko Bootloader 'bz'), esp32 (ROM Download 'be'), "
+            "stats ('i'+'s'+'x'), telem ('t'+'x'), or channel ('c'+'x')."
+        ),
     )
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Output structured JSON (especially useful with --mode stats).",
+        help="Output structured JSON (useful with stats, telem, and channel).",
     )
     parser.add_argument(
         "--step-delay",
@@ -425,6 +678,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Run built-in mock-serial verification without hardware.",
     )
     return parser
+
+
+def format_human_result(result: Dict[str, Any]) -> str:
+    """Format a command-mode result dict as human-readable text."""
+    mode = result["mode"]
+    port = result["port"]
+    if mode == "stats":
+        lines = [f"ZBT-2 Bridge Telemetry ({port}):"]
+        for k, v in result.get("telemetry", {}).items():
+            lines.append(f"  {k}: {v}")
+        return "\n".join(lines)
+    if mode == "telem":
+        lines = [f"MG24 Radio Telemetry ({port}):"]
+        for k, v in result.get("telemetry", {}).items():
+            lines.append(f"  {k}: {v}")
+        return "\n".join(lines)
+    if mode == "channel":
+        lines = [f"MG24 Home Channel State ({port}):"]
+        for k, v in result.get("channel", {}).items():
+            lines.append(f"  {k}: {v}")
+        return "\n".join(lines)
+    return f"OK [{mode}] sent '{result['command']}' on {port}\n{result['next_step']}"
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -465,20 +740,36 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
-    elif args.mode == "stats":
-        telem = result.get("telemetry", {})
-        if telem:
-            print(f"ZBT-2 Bridge Telemetry ({args.port}):")
-            for k, v in telem.items():
-                print(f"  {k}: {v}")
+        if args.mode in ("stats", "telem", "channel") and result.get("status") != "ok":
+            return 1
+        return 0
+    elif args.mode in ("stats", "telem", "channel"):
+        status = result.get("status")
+        if status == "ok":
+            print(format_human_result(result))
+        elif status == "timeout":
+            print(
+                f"WARNING: MG24 query timed out on {args.port} ({args.mode}).",
+                file=sys.stderr,
+            )
+            if result.get("raw"):
+                print(result["raw"])
+            return 1
         else:
-            print(f"WARNING: No telemetry response received on {args.port}.", file=sys.stderr)
+            hint = (
+                " (older ESP32-S3 firmware may not support this command)."
+                if args.mode in ("telem", "channel")
+                else "."
+            )
+            print(
+                f"WARNING: No {args.mode} response received on {args.port}{hint}",
+                file=sys.stderr,
+            )
             if result.get("raw"):
                 print(result["raw"])
             return 1
     else:
-        print(f"OK [{args.mode}] sent '{result['command']}' on {args.port}")
-        print(result["next_step"])
+        print(format_human_result(result))
 
     return 0
 

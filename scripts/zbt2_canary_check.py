@@ -54,6 +54,16 @@ DEFAULT_MAX_SPINEL_TIMEOUTS = 0
 DEFAULT_MIN_MAC_ACK_RATE_PCT = 99.0
 DEFAULT_OTBR_CONTAINER = "app_core_openthread_border_router"
 DEFAULT_CMD_TIMEOUT_S = 20.0
+# Bridge / MG24 split-to-dual-radios guardrail thresholds
+DEFAULT_WARN_FCS_DROP_PCT = 1.0
+DEFAULT_WARN_CCA_FAIL_PCT = 2.0
+DEFAULT_SPLIT_CCA_FAIL_PCT = 5.0
+DEFAULT_WARN_TX_ABORT_PCT = 1.0
+DEFAULT_WARN_P99_LATENCY_MS = 150.0
+DEFAULT_SPLIT_P99_LATENCY_MS = 250.0
+DEFAULT_SPLIT_UART_OVF_COUNT = 10
+
+_BRIDGE_KV_RE = re.compile(r"([a-zA-Z0-9_]+)=([a-zA-Z0-9,_-]+)")
 
 HEALTHY_THREAD_STATES = frozenset({"leader", "router", "child"})
 HEALTHY_OTBR_THREAD_STATES = frozenset({"leader", "router"})
@@ -191,6 +201,13 @@ class Thresholds:
     max_otbr_restarts: int = DEFAULT_MAX_OTBR_RESTARTS
     max_spinel_timeouts: int = DEFAULT_MAX_SPINEL_TIMEOUTS
     min_mac_ack_rate_pct: float = DEFAULT_MIN_MAC_ACK_RATE_PCT
+    warn_fcs_drop_pct: float = DEFAULT_WARN_FCS_DROP_PCT
+    warn_cca_fail_pct: float = DEFAULT_WARN_CCA_FAIL_PCT
+    split_cca_fail_pct: float = DEFAULT_SPLIT_CCA_FAIL_PCT
+    warn_tx_abort_pct: float = DEFAULT_WARN_TX_ABORT_PCT
+    warn_p99_latency_ms: float = DEFAULT_WARN_P99_LATENCY_MS
+    split_p99_latency_ms: float = DEFAULT_SPLIT_P99_LATENCY_MS
+    split_uart_ovf_count: int = DEFAULT_SPLIT_UART_OVF_COUNT
 
 
 @dataclasses.dataclass(frozen=True)
@@ -271,6 +288,57 @@ class OtbrCheckResult:
     mac_ack_rate_pct: Optional[float]
     mac_ack_pass: bool
     go: bool
+    reasons: List[str]
+
+
+@dataclasses.dataclass(frozen=True)
+class BridgeTelemetry:
+    source: str
+    mg24_ver: Optional[int] = None
+    rx_frames: Optional[int] = None
+    tx_frames: Optional[int] = None
+    fcs_drops: Optional[int] = None
+    cca_fail: Optional[int] = None
+    tx_aborted: Optional[int] = None
+    acks_dropped: Optional[int] = None
+    eusart_rxof: Optional[int] = None
+    rx_fifo_ovf: Optional[int] = None
+    uart_tx_drops: Optional[int] = None
+    uart_rx_ovf: Optional[int] = None
+    uart_frame_err: Optional[int] = None
+    usb_tx_drops_if00: Optional[int] = None
+    usb_tx_drops_if02: Optional[int] = None
+    nvs_writes: Optional[int] = None
+    nvs_max_write_us: Optional[int] = None
+    min_free_heap: Optional[int] = None
+    reset_reason: Optional[int] = None
+    variant: Optional[str] = None
+    active_ch: Optional[int] = None
+    req_thread: Optional[int] = None
+    req_zigbee: Optional[int] = None
+    flags: Optional[int] = None
+    p99_rtt_ms: Optional[float] = None
+    mg24_telem_timeout: bool = False
+    chan_query_timeout: bool = False
+    sample_count: int = 1
+    parse_errors: List[str] = dataclasses.field(default_factory=list)
+    notes: List[str] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(frozen=True)
+class BridgeGuardrailResult:
+    telemetry: BridgeTelemetry
+    fcs_drop_rate_pct: Optional[float]
+    cca_fail_rate_pct: Optional[float]
+    tx_abort_rate_pct: Optional[float]
+    uart_overflow_total: int
+    usb_tx_drops_total: int
+    channel_mismatch: bool
+    blind_spot_detected: bool
+    split_verdict: str  # "OK" | "WARN" | "SPLIT_RECOMMENDED"
+    go: bool
+    warnings: List[str]
+    split_triggers: List[str]
     reasons: List[str]
 
 
@@ -1333,6 +1401,516 @@ def format_otbr_markdown_report(
     return "\n".join(lines)
 
 
+_BRIDGE_COUNTER_KEYS = (
+    "rx_frames",
+    "tx_frames",
+    "fcs_drops",
+    "cca_fail",
+    "tx_aborted",
+    "acks_dropped",
+    "eusart_rxof",
+    "rx_fifo_ovf",
+    "uart_tx_drops",
+    "uart_rx_ovf",
+    "uart_frame_err",
+    "usb_tx_drops_if00",
+    "usb_tx_drops_if02",
+    "nvs_writes",
+)
+
+
+def _normalize_bridge_dict(raw: Dict[str, object], parse_errors: List[str]) -> Dict[str, object]:
+    """Flatten a single JSON telemetry dict (handles zbt2_flash status --json nesting)."""
+    nested = raw.get("telemetry")
+    if isinstance(nested, dict):
+        merged: Dict[str, object] = dict(nested)
+        for key in ("variant", "p99_rtt_ms", "rtt_p99_ms"):
+            if key not in merged and key in raw:
+                merged[key] = raw[key]
+        src = merged
+    else:
+        src = dict(raw)
+
+    out: Dict[str, object] = {}
+    for k, v in src.items():
+        if v is None:
+            continue
+        if k == "usb_tx_drops" and isinstance(v, str) and "," in v:
+            parts = v.split(",", 1)
+            try:
+                out["usb_tx_drops_if00"] = int(parts[0].strip())
+                out["usb_tx_drops_if02"] = int(parts[1].strip())
+            except ValueError:
+                parse_errors.append(f"malformed usb_tx_drops value: {v!r}")
+        elif k == "req_ch" and isinstance(v, str) and "," in v:
+            parts = v.split(",", 1)
+            try:
+                out.setdefault("req_thread", int(parts[0].strip()))
+                out.setdefault("req_zigbee", int(parts[1].strip()))
+            except ValueError:
+                parse_errors.append(f"malformed req_ch value: {v!r}")
+        elif k == "req_ch_thread":
+            out.setdefault("req_thread", v)
+        elif k == "req_ch_zigbee":
+            out.setdefault("req_zigbee", v)
+        elif k == "rtt_p99_ms":
+            out.setdefault("p99_rtt_ms", v)
+        else:
+            out[k] = v
+    return out
+
+
+def _coerce_nonneg_int(
+    data: Dict[str, object], key: str, parse_errors: List[str]
+) -> Optional[int]:
+    if key not in data or data[key] is None:
+        return None
+    raw = data[key]
+    if isinstance(raw, bool):
+        parse_errors.append(f"invalid integer for `{key}`: {raw!r}")
+        return None
+    try:
+        val = int(raw) if isinstance(raw, (int, str)) else int(float(raw))  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        parse_errors.append(f"malformed integer for `{key}`: {raw!r}")
+        return None
+    if val < 0:
+        parse_errors.append(f"negative value for `{key}`: {val}")
+        return None
+    return val
+
+
+def _coerce_nonneg_float(
+    data: Dict[str, object], key: str, parse_errors: List[str]
+) -> Optional[float]:
+    if key not in data or data[key] is None:
+        return None
+    raw = data[key]
+    if isinstance(raw, bool):
+        parse_errors.append(f"invalid float for `{key}`: {raw!r}")
+        return None
+    try:
+        val = float(raw)  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        parse_errors.append(f"malformed float for `{key}`: {raw!r}")
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        parse_errors.append(f"invalid non-negative float for `{key}`: {raw!r}")
+        return None
+    return val
+
+
+def _build_bridge_telemetry_from_dicts(
+    dicts: Sequence[Dict[str, object]], source: str
+) -> BridgeTelemetry:
+    parse_errors: List[str] = []
+    notes: List[str] = []
+    if not dicts:
+        return BridgeTelemetry(source=source, sample_count=0, parse_errors=["empty bridge telemetry input"])
+
+    normed = [_normalize_bridge_dict(d, parse_errors) for d in dicts]
+    sample_count = len(normed)
+    last = normed[-1]
+
+    counters: Dict[str, Optional[int]] = {}
+    if sample_count == 1:
+        for key in _BRIDGE_COUNTER_KEYS:
+            counters[key] = _coerce_nonneg_int(last, key, parse_errors)
+    else:
+        first = normed[0]
+        for key in _BRIDGE_COUNTER_KEYS:
+            v_start = _coerce_nonneg_int(first, key, parse_errors)
+            v_end = _coerce_nonneg_int(last, key, parse_errors)
+            if v_end is None:
+                counters[key] = None
+            elif v_start is None:
+                counters[key] = v_end
+            elif v_end >= v_start:
+                counters[key] = v_end - v_start
+            else:
+                counters[key] = v_end
+                notes.append(
+                    f"counter `{key}` reset between samples ({v_start} -> {v_end}); using latest value"
+                )
+
+    p99_candidates: List[float] = []
+    for item in normed:
+        p99_val = _coerce_nonneg_float(item, "p99_rtt_ms", parse_errors)
+        if p99_val is not None:
+            p99_candidates.append(p99_val)
+
+    nvs_max_candidates: List[int] = []
+    min_heap_candidates: List[int] = []
+    for item in normed:
+        nm = _coerce_nonneg_int(item, "nvs_max_write_us", parse_errors)
+        if nm is not None:
+            nvs_max_candidates.append(nm)
+        mh = _coerce_nonneg_int(item, "min_free_heap", parse_errors)
+        if mh is not None:
+            min_heap_candidates.append(mh)
+
+    variant_raw = last.get("variant")
+    variant = str(variant_raw).strip() if variant_raw is not None else None
+    mg24_telem_timeout = str(last.get("mg24_telem", "")).strip().lower() == "timeout"
+    chan_query_timeout = str(last.get("chan_query", "")).strip().lower() == "timeout"
+
+    return BridgeTelemetry(
+        source=source,
+        mg24_ver=_coerce_nonneg_int(last, "mg24_ver", parse_errors),
+        rx_frames=counters.get("rx_frames"),
+        tx_frames=counters.get("tx_frames"),
+        fcs_drops=counters.get("fcs_drops"),
+        cca_fail=counters.get("cca_fail"),
+        tx_aborted=counters.get("tx_aborted"),
+        acks_dropped=counters.get("acks_dropped"),
+        eusart_rxof=counters.get("eusart_rxof"),
+        rx_fifo_ovf=counters.get("rx_fifo_ovf"),
+        uart_tx_drops=counters.get("uart_tx_drops"),
+        uart_rx_ovf=counters.get("uart_rx_ovf"),
+        uart_frame_err=counters.get("uart_frame_err"),
+        usb_tx_drops_if00=counters.get("usb_tx_drops_if00"),
+        usb_tx_drops_if02=counters.get("usb_tx_drops_if02"),
+        nvs_writes=counters.get("nvs_writes"),
+        nvs_max_write_us=max(nvs_max_candidates) if nvs_max_candidates else None,
+        min_free_heap=min(min_heap_candidates) if min_heap_candidates else None,
+        reset_reason=_coerce_nonneg_int(last, "reset_reason", parse_errors),
+        variant=variant,
+        active_ch=_coerce_nonneg_int(last, "active_ch", parse_errors),
+        req_thread=_coerce_nonneg_int(last, "req_thread", parse_errors),
+        req_zigbee=_coerce_nonneg_int(last, "req_zigbee", parse_errors),
+        flags=_coerce_nonneg_int(last, "flags", parse_errors),
+        p99_rtt_ms=max(p99_candidates) if p99_candidates else None,
+        mg24_telem_timeout=mg24_telem_timeout,
+        chan_query_timeout=chan_query_timeout,
+        sample_count=sample_count,
+        parse_errors=parse_errors,
+        notes=notes,
+    )
+
+
+def parse_bridge_telem_input(text: str, source: str = "<stdin>") -> BridgeTelemetry:
+    """Parse bridge/MG24 telemetry from JSON (flat, zbt2_flash status, or list) or key=value lines."""
+    stripped = text.strip()
+    if not stripped:
+        return BridgeTelemetry(source=source, sample_count=0, parse_errors=["bridge telemetry input is empty"])
+
+    if stripped[0] in "{[":
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            return BridgeTelemetry(
+                source=source,
+                sample_count=0,
+                parse_errors=[f"failed to parse bridge telemetry JSON: {exc}"],
+            )
+        if isinstance(payload, dict):
+            return _build_bridge_telemetry_from_dicts([payload], source=source)
+        if isinstance(payload, list):
+            if not payload or not all(isinstance(item, dict) for item in payload):
+                return BridgeTelemetry(
+                    source=source,
+                    sample_count=0,
+                    parse_errors=["bridge telemetry JSON array must contain non-empty snapshot objects"],
+                )
+            return _build_bridge_telemetry_from_dicts(payload, source=source)
+        return BridgeTelemetry(
+            source=source,
+            sample_count=0,
+            parse_errors=["bridge telemetry JSON must be an object or array of objects"],
+        )
+
+    # Raw 's' / 't' / 'c' key=value lines
+    parsed_kv: Dict[str, object] = {}
+    for key, val in _BRIDGE_KV_RE.findall(stripped):
+        parsed_kv[key] = val
+    if not parsed_kv:
+        return BridgeTelemetry(
+            source=source,
+            sample_count=0,
+            parse_errors=["no JSON object or key=value telemetry tokens found"],
+        )
+    return _build_bridge_telemetry_from_dicts([parsed_kv], source=source)
+
+
+def evaluate_bridge_telemetry(
+    telemetry: BridgeTelemetry,
+    thresholds: Thresholds = Thresholds(),
+    *,
+    p99_rtt_ms: Optional[float] = None,
+    ot_rx_err_fcs: Optional[int] = None,
+) -> BridgeGuardrailResult:
+    """Evaluate bridge/MG24 telemetry and emit an OK / WARN / SPLIT_RECOMMENDED verdict."""
+    warnings: List[str] = []
+    split_triggers: List[str] = []
+    reasons: List[str] = list(telemetry.parse_errors)
+
+    effective_p99 = p99_rtt_ms if p99_rtt_ms is not None else telemetry.p99_rtt_ms
+    if effective_p99 is not None and (not math.isfinite(effective_p99) or effective_p99 < 0.0):
+        reasons.append(f"invalid p99 latency override: {effective_p99!r}")
+        effective_p99 = None
+
+    # 1. True MG24 FCS drop rate (closes ot-ctl RxErrFcs: 0 blind spot)
+    fcs_drop_rate_pct: Optional[float] = None
+    if (
+        telemetry.fcs_drops is not None
+        and telemetry.rx_frames is not None
+        and telemetry.rx_frames > 0
+    ):
+        fcs_drop_rate_pct = (100.0 * telemetry.fcs_drops) / telemetry.rx_frames
+        if fcs_drop_rate_pct >= thresholds.warn_fcs_drop_pct:
+            warnings.append(
+                f"MG24 FCS drop rate {fcs_drop_rate_pct:.2f}% "
+                f"({telemetry.fcs_drops}/{telemetry.rx_frames}) >= {thresholds.warn_fcs_drop_pct:.1f}%"
+            )
+
+    blind_spot_detected = (
+        ot_rx_err_fcs is not None
+        and ot_rx_err_fcs == 0
+        and telemetry.fcs_drops is not None
+        and telemetry.fcs_drops > 0
+    )
+    notes = list(telemetry.notes)
+    if blind_spot_detected:
+        notes.append(
+            f"ot-ctl RxErrFcs blind spot closed: OTBR reported 0 FCS errors while MG24 counted {telemetry.fcs_drops} "
+            f"({fcs_drop_rate_pct:.2f}%)" if fcs_drop_rate_pct is not None else
+            f"ot-ctl RxErrFcs blind spot closed: OTBR reported 0 FCS errors while MG24 counted {telemetry.fcs_drops}"
+        )
+
+    # 2. True MG24 CCA fail rate & TX abort rate (only valid on MG24 telemetry V2+)
+    cca_fail_rate_pct: Optional[float] = None
+    tx_abort_rate_pct: Optional[float] = None
+    v1_only = telemetry.mg24_ver == 1
+    if not v1_only:
+        if (
+            telemetry.cca_fail is not None
+            and telemetry.tx_frames is not None
+            and telemetry.tx_frames > 0
+        ):
+            cca_fail_rate_pct = (100.0 * telemetry.cca_fail) / telemetry.tx_frames
+            if cca_fail_rate_pct >= thresholds.split_cca_fail_pct:
+                split_triggers.append(
+                    f"Sustained MG24 CCA fail rate {cca_fail_rate_pct:.2f}% "
+                    f"({telemetry.cca_fail}/{telemetry.tx_frames}) >= {thresholds.split_cca_fail_pct:.1f}%"
+                )
+            elif cca_fail_rate_pct >= thresholds.warn_cca_fail_pct:
+                warnings.append(
+                    f"Elevated MG24 CCA fail rate {cca_fail_rate_pct:.2f}% "
+                    f"({telemetry.cca_fail}/{telemetry.tx_frames}) >= {thresholds.warn_cca_fail_pct:.1f}%"
+                )
+
+        if (
+            telemetry.tx_aborted is not None
+            and telemetry.tx_frames is not None
+            and telemetry.tx_frames > 0
+        ):
+            tx_abort_rate_pct = (100.0 * telemetry.tx_aborted) / telemetry.tx_frames
+            if tx_abort_rate_pct >= thresholds.warn_tx_abort_pct:
+                warnings.append(
+                    f"MG24 TX abort rate {tx_abort_rate_pct:.2f}% "
+                    f"({telemetry.tx_aborted}/{telemetry.tx_frames}) >= {thresholds.warn_tx_abort_pct:.1f}%"
+                )
+
+    # 3. p99 latency split trigger
+    if effective_p99 is not None:
+        if effective_p99 > thresholds.split_p99_latency_ms:
+            split_triggers.append(
+                f"p99 latency {effective_p99:.2f} ms > {thresholds.split_p99_latency_ms:.1f} ms"
+            )
+        elif effective_p99 > thresholds.warn_p99_latency_ms:
+            warnings.append(
+                f"Elevated p99 latency {effective_p99:.2f} ms > {thresholds.warn_p99_latency_ms:.1f} ms"
+            )
+
+    # 4. UART / FIFO / USB backpressure health
+    eusart_rxof = telemetry.eusart_rxof or 0
+    rx_fifo_ovf = telemetry.rx_fifo_ovf or 0
+    uart_rx_ovf = telemetry.uart_rx_ovf or 0
+    uart_frame_err = telemetry.uart_frame_err or 0
+    uart_tx_drops = telemetry.uart_tx_drops or 0
+    usb_tx_drops_total = (telemetry.usb_tx_drops_if00 or 0) + (telemetry.usb_tx_drops_if02 or 0)
+    uart_overflow_total = eusart_rxof + rx_fifo_ovf + uart_rx_ovf
+
+    if uart_overflow_total >= thresholds.split_uart_ovf_count:
+        split_triggers.append(
+            f"Persistent UART/FIFO overflows {uart_overflow_total} "
+            f"(eusart_rxof={eusart_rxof}, rx_fifo_ovf={rx_fifo_ovf}, uart_rx_ovf={uart_rx_ovf}) "
+            f">= {thresholds.split_uart_ovf_count}"
+        )
+    elif uart_overflow_total > 0:
+        warnings.append(
+            f"Transient UART/FIFO overflows {uart_overflow_total} "
+            f"(eusart_rxof={eusart_rxof}, rx_fifo_ovf={rx_fifo_ovf}, uart_rx_ovf={uart_rx_ovf})"
+        )
+
+    if uart_frame_err > 0:
+        warnings.append(f"UART RX frame errors detected: uart_frame_err={uart_frame_err}")
+    if uart_tx_drops > 0:
+        warnings.append(f"UART TX drops detected: uart_tx_drops={uart_tx_drops}")
+    if usb_tx_drops_total > 0:
+        warnings.append(
+            f"USB TX drops detected: total={usb_tx_drops_total} "
+            f"(if00={telemetry.usb_tx_drops_if00 or 0}, if02={telemetry.usb_tx_drops_if02 or 0})"
+        )
+    if (telemetry.acks_dropped or 0) > 0:
+        warnings.append(f"MG24 ACKs dropped: acks_dropped={telemetry.acks_dropped}")
+
+    # 5. Home-channel consensus & probe timeouts
+    channel_mismatch = (
+        telemetry.req_thread is not None
+        and telemetry.req_zigbee is not None
+        and telemetry.req_thread > 0
+        and telemetry.req_zigbee > 0
+        and telemetry.req_thread != telemetry.req_zigbee
+    )
+    if channel_mismatch:
+        warnings.append(
+            f"Home channel mismatch: req_thread={telemetry.req_thread}, "
+            f"req_zigbee={telemetry.req_zigbee}, active_ch={telemetry.active_ch}"
+        )
+    if telemetry.mg24_telem_timeout:
+        warnings.append("MG24 telemetry query timed out (mg24_telem=timeout)")
+    if telemetry.chan_query_timeout:
+        warnings.append("Home channel query timed out (chan_query=timeout)")
+
+    reasons.extend(split_triggers)
+
+    if telemetry.parse_errors:
+        split_verdict = "ERROR"
+    elif split_triggers:
+        split_verdict = "SPLIT_RECOMMENDED"
+    elif warnings:
+        split_verdict = "WARN"
+    else:
+        split_verdict = "OK"
+
+    go = split_verdict not in ("SPLIT_RECOMMENDED", "ERROR") and not telemetry.parse_errors
+    if effective_p99 != telemetry.p99_rtt_ms or notes != telemetry.notes:
+        telemetry = dataclasses.replace(telemetry, p99_rtt_ms=effective_p99, notes=notes)
+
+    return BridgeGuardrailResult(
+        telemetry=telemetry,
+        fcs_drop_rate_pct=fcs_drop_rate_pct,
+        cca_fail_rate_pct=cca_fail_rate_pct,
+        tx_abort_rate_pct=tx_abort_rate_pct,
+        uart_overflow_total=uart_overflow_total,
+        usb_tx_drops_total=usb_tx_drops_total,
+        channel_mismatch=channel_mismatch,
+        blind_spot_detected=blind_spot_detected,
+        split_verdict=split_verdict,
+        go=go,
+        warnings=warnings,
+        split_triggers=split_triggers,
+        reasons=reasons,
+    )
+
+
+def format_bridge_markdown_section(
+    result: BridgeGuardrailResult,
+    thresholds: Thresholds = Thresholds(),
+) -> str:
+    """Render the Bridge/MG24 Telemetry & Split-to-Dual-Radios Guardrail Markdown section."""
+    t = result.telemetry
+    fcs_str = (
+        f"{result.fcs_drop_rate_pct:.2f}% ({t.fcs_drops}/{t.rx_frames})"
+        if result.fcs_drop_rate_pct is not None
+        else "N/A"
+    )
+    if t.mg24_ver == 1:
+        cca_str = "N/A (MG24 V1)"
+        abort_str = "N/A (MG24 V1)"
+    else:
+        cca_str = (
+            f"{result.cca_fail_rate_pct:.2f}% ({t.cca_fail}/{t.tx_frames})"
+            if result.cca_fail_rate_pct is not None
+            else "N/A"
+        )
+        abort_str = (
+            f"{result.tx_abort_rate_pct:.2f}% ({t.tx_aborted}/{t.tx_frames})"
+            if result.tx_abort_rate_pct is not None
+            else "N/A"
+        )
+    p99_str = f"{t.p99_rtt_ms:.2f} ms" if t.p99_rtt_ms is not None else "N/A"
+    ovf_str = (
+        f"{result.uart_overflow_total} "
+        f"(eusart={t.eusart_rxof if t.eusart_rxof is not None else 'n/a'}, "
+        f"fifo={t.rx_fifo_ovf if t.rx_fifo_ovf is not None else 'n/a'}, "
+        f"uart_rx={t.uart_rx_ovf if t.uart_rx_ovf is not None else 'n/a'})"
+    )
+    frame_err_str = str(t.uart_frame_err) if t.uart_frame_err is not None else "N/A"
+    usb_drop_str = (
+        f"{result.usb_tx_drops_total} "
+        f"(if00={t.usb_tx_drops_if00 if t.usb_tx_drops_if00 is not None else 'n/a'}, "
+        f"if02={t.usb_tx_drops_if02 if t.usb_tx_drops_if02 is not None else 'n/a'})"
+    )
+
+    lines = [
+        "## Bridge & MG24 Telemetry Guardrail",
+        "",
+        f"- **Source:** `{t.source}` (samples={t.sample_count}, mg24_ver={t.mg24_ver if t.mg24_ver is not None else 'n/a'})",
+        f"- **Split-to-Dual-Radios Verdict:** **{result.split_verdict}**",
+        "",
+        "| Metric | Observed | Guardrail |",
+        "| --- | --- | --- |",
+        f"| MG24 FCS drop rate | `{fcs_str}` | WARN `>= {thresholds.warn_fcs_drop_pct:.1f}%` (closes `RxErrFcs: 0` blind spot) |",
+        f"| MG24 CCA fail rate | `{cca_str}` | WARN `>= {thresholds.warn_cca_fail_pct:.1f}%`, SPLIT `>= {thresholds.split_cca_fail_pct:.1f}%` |",
+        f"| MG24 TX abort rate | `{abort_str}` | WARN `>= {thresholds.warn_tx_abort_pct:.1f}%` |",
+        f"| p99 latency | `{p99_str}` | WARN `> {thresholds.warn_p99_latency_ms:.1f} ms`, SPLIT `> {thresholds.split_p99_latency_ms:.1f} ms` |",
+        f"| UART/FIFO overflows | `{ovf_str}` | WARN `> 0`, SPLIT `>= {thresholds.split_uart_ovf_count}` |",
+        f"| UART RX frame errors | `{frame_err_str}` | WARN `> 0` |",
+        f"| USB TX drops | `{usb_drop_str}` | WARN `> 0` |",
+    ]
+    if t.active_ch is not None or t.req_thread is not None or t.req_zigbee is not None:
+        ch_state = "mismatch" if result.channel_mismatch else "aligned"
+        lines.append(
+            f"| Home channel | `active={t.active_ch}, req_thread={t.req_thread}, req_zigbee={t.req_zigbee}` | `{ch_state}` |"
+        )
+    if t.notes:
+        lines.extend(["", "### Notes", ""])
+        for note in t.notes:
+            lines.append(f"- {note}")
+    if result.warnings:
+        lines.extend(["", "### Warnings", ""])
+        for w in result.warnings:
+            lines.append(f"- {w}")
+    if result.split_triggers:
+        lines.extend(["", "### Split-to-Dual-Radios Triggers", ""])
+        for trig in result.split_triggers:
+            lines.append(f"- {trig}")
+    if t.parse_errors:
+        lines.extend(["", "### Parse Errors", ""])
+        for err in t.parse_errors:
+            lines.append(f"- {err}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def format_bridge_markdown_report(
+    result: BridgeGuardrailResult,
+    thresholds: Thresholds = Thresholds(),
+) -> str:
+    """Render a standalone Markdown report for --bridge-telem evaluations."""
+    header = (
+        f"# ZBT-2 Bridge/MG24 Guardrail Report: {result.split_verdict}\n\n"
+    )
+    return header + format_bridge_markdown_section(result, thresholds)
+
+
+def _read_bridge_telem_source(spec: str) -> BridgeTelemetry:
+    if spec == "-":
+        return parse_bridge_telem_input(sys.stdin.read(), source="<stdin>")
+    path = pathlib.Path(spec)
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        return BridgeTelemetry(
+            source=spec,
+            sample_count=0,
+            parse_errors=[f"failed to read bridge telemetry file {spec}: {exc}"],
+        )
+    return parse_bridge_telem_input(text, source=spec)
+
+
 def run_self_test() -> int:
     """Exercise GO, NO-GO, boundary, and malformed-input cases offline."""
     failures: List[str] = []
@@ -1919,6 +2497,190 @@ def run_self_test() -> int:
             "leading-dash or malformed --ssh target was not rejected",
         )
 
+        # 34. Bridge/MG24 guardrail: OK verdict (zbt2_flash status --json shape, V2)
+        br_ok_json = json.dumps(
+            {
+                "mode": "open-multipan",
+                "variant": "ncp",
+                "telemetry": {
+                    "mg24_ver": 2,
+                    "rx_frames": 2000,
+                    "tx_frames": 1000,
+                    "fcs_drops": 2,
+                    "cca_fail": 5,
+                    "tx_aborted": 1,
+                    "acks_dropped": 0,
+                    "eusart_rxof": 0,
+                    "rx_fifo_ovf": 0,
+                    "uart_tx_drops": 0,
+                    "uart_rx_ovf": 0,
+                    "uart_frame_err": 0,
+                    "usb_tx_drops_if00": 0,
+                    "usb_tx_drops_if02": 0,
+                    "active_ch": 15,
+                    "req_thread": 15,
+                    "req_zigbee": 15,
+                },
+            }
+        )
+        br_ok_res = evaluate_bridge_telemetry(
+            parse_bridge_telem_input(br_ok_json, source="ok.json"),
+            p99_rtt_ms=42.0,
+            ot_rx_err_fcs=0,
+        )
+        br_ok_md = format_bridge_markdown_report(br_ok_res)
+        check(
+            "bridge_guardrail_ok",
+            br_ok_res.split_verdict == "OK"
+            and br_ok_res.go is True
+            and br_ok_res.fcs_drop_rate_pct == 0.1
+            and br_ok_res.cca_fail_rate_pct == 0.5
+            and br_ok_res.tx_abort_rate_pct == 0.1
+            and br_ok_res.blind_spot_detected is True
+            and any("blind spot closed" in n for n in br_ok_res.telemetry.notes)
+            and "Guardrail Report: OK\n\n## Bridge" in br_ok_md,
+            f"verdict={br_ok_res.split_verdict}, warnings={br_ok_res.warnings}, reasons={br_ok_res.reasons}",
+        )
+
+        # 35. Bridge/MG24 guardrail: WARN (elevated CCA, transient overflow, frame err, blind spot, mismatch)
+        br_warn_raw = (
+            "usb_tx_drops=1,0 uart_tx_drops=0 uart_rx_ovf=0 uart_frame_err=3 variant=ncp\r\n"
+            "mg24_ver=2 rx_frames=1000 tx_frames=1000 fcs_drops=15 cca_fail=32 "
+            "tx_aborted=2 acks_dropped=0 eusart_rxof=2 rx_fifo_ovf=0 active_ch=15 req_ch=15,20\r\n"
+        )
+        br_warn_res = evaluate_bridge_telemetry(
+            parse_bridge_telem_input(br_warn_raw, source="warn.txt"),
+            p99_rtt_ms=250.0,  # exact boundary -> WARN (split is strictly > 250.0)
+            ot_rx_err_fcs=0,
+        )
+        check(
+            "bridge_guardrail_warn_raw_and_blind_spot",
+            br_warn_res.split_verdict == "WARN"
+            and br_warn_res.go is True
+            and br_warn_res.blind_spot_detected is True
+            and br_warn_res.channel_mismatch is True
+            and br_warn_res.fcs_drop_rate_pct == 1.5
+            and br_warn_res.cca_fail_rate_pct == 3.2
+            and br_warn_res.uart_overflow_total == 2
+            and br_warn_res.usb_tx_drops_total == 1,
+            f"verdict={br_warn_res.split_verdict}, warnings={br_warn_res.warnings}",
+        )
+
+        # 36. Bridge/MG24 guardrail: V1 does not fabricate cca_fail/tx_aborted rates
+        br_v1_raw = (
+            "mg24_ver=1 rx_frames=1000 tx_frames=500 fcs_drops=0 cca_fail=0 tx_aborted=0 "
+            "acks_dropped=0 eusart_rxof=0 rx_fifo_ovf=0 active_ch=0 req_ch=0,0\r\n"
+        )
+        br_v1_res = evaluate_bridge_telemetry(parse_bridge_telem_input(br_v1_raw, source="v1.txt"))
+        check(
+            "bridge_guardrail_v1_na_cca_abort",
+            br_v1_res.split_verdict == "OK"
+            and br_v1_res.cca_fail_rate_pct is None
+            and br_v1_res.tx_abort_rate_pct is None
+            and "N/A (MG24 V1)" in format_bridge_markdown_section(br_v1_res),
+            f"cca={br_v1_res.cca_fail_rate_pct}, abort={br_v1_res.tx_abort_rate_pct}",
+        )
+
+        # 37. Bridge/MG24 guardrail: SPLIT_RECOMMENDED triggers (CCA >= 5%, p99 > 250ms, persistent ovf >= 10)
+        br_split_cca = evaluate_bridge_telemetry(
+            parse_bridge_telem_input(
+                json.dumps(
+                    {"mg24_ver": 2, "rx_frames": 1000, "tx_frames": 1000, "fcs_drops": 0, "cca_fail": 50, "tx_aborted": 0}
+                )
+            )
+        )
+        check(
+            "bridge_guardrail_split_cca_5pct",
+            br_split_cca.split_verdict == "SPLIT_RECOMMENDED"
+            and br_split_cca.go is False
+            and br_split_cca.cca_fail_rate_pct == 5.0,
+            f"verdict={br_split_cca.split_verdict}, triggers={br_split_cca.split_triggers}",
+        )
+
+        br_split_p99 = evaluate_bridge_telemetry(
+            parse_bridge_telem_input(br_ok_json),
+            p99_rtt_ms=250.1,
+        )
+        check(
+            "bridge_guardrail_split_p99_gt_250",
+            br_split_p99.split_verdict == "SPLIT_RECOMMENDED" and br_split_p99.go is False,
+            f"verdict={br_split_p99.split_verdict}, triggers={br_split_p99.split_triggers}",
+        )
+
+        br_split_ovf = evaluate_bridge_telemetry(
+            parse_bridge_telem_input(
+                json.dumps(
+                    {
+                        "mg24_ver": 2,
+                        "rx_frames": 1000,
+                        "tx_frames": 1000,
+                        "fcs_drops": 0,
+                        "cca_fail": 0,
+                        "tx_aborted": 0,
+                        "eusart_rxof": 4,
+                        "rx_fifo_ovf": 4,
+                        "uart_rx_ovf": 2,
+                    }
+                )
+            )
+        )
+        check(
+            "bridge_guardrail_split_persistent_uart_ovf",
+            br_split_ovf.split_verdict == "SPLIT_RECOMMENDED"
+            and br_split_ovf.go is False
+            and br_split_ovf.uart_overflow_total == 10,
+            f"verdict={br_split_ovf.split_verdict}, ovf={br_split_ovf.uart_overflow_total}",
+        )
+
+        # 38. Bridge/MG24 guardrail: multi-sample JSON delta (sustained window) & counter reset fallback
+        br_delta_json = json.dumps(
+            [
+                {"mg24_ver": 2, "rx_frames": 1000, "tx_frames": 1000, "fcs_drops": 10, "cca_fail": 10, "eusart_rxof": 0},
+                {"mg24_ver": 2, "rx_frames": 2000, "tx_frames": 1200, "fcs_drops": 12, "cca_fail": 22, "eusart_rxof": 0},
+            ]
+        )
+        # Delta: tx=200, cca=12 -> 6.0% -> SPLIT_RECOMMENDED
+        br_delta_res = evaluate_bridge_telemetry(parse_bridge_telem_input(br_delta_json, source="delta.json"))
+        check(
+            "bridge_guardrail_multisample_delta_split",
+            br_delta_res.split_verdict == "SPLIT_RECOMMENDED"
+            and br_delta_res.telemetry.tx_frames == 200
+            and br_delta_res.telemetry.cca_fail == 12
+            and br_delta_res.cca_fail_rate_pct is not None
+            and abs(br_delta_res.cca_fail_rate_pct - 6.0) < 0.001,
+            f"verdict={br_delta_res.split_verdict}, cca={br_delta_res.cca_fail_rate_pct}",
+        )
+
+        # 39. Bridge/MG24 guardrail: timeout & CLI standalone + combined CSV integration
+        br_to_res = evaluate_bridge_telemetry(
+            parse_bridge_telem_input("mg24_telem=timeout\r\nchan_query=timeout\r\n")
+        )
+        check(
+            "bridge_guardrail_timeout_warn_no_crash",
+            br_to_res.split_verdict == "WARN" and br_to_res.go is True,
+            f"verdict={br_to_res.split_verdict}, warnings={br_to_res.warnings}",
+        )
+
+        ok_file = root / "bridge_ok.json"
+        ok_file.write_text(br_ok_json, encoding="utf-8")
+        split_file = root / "bridge_split.json"
+        split_file.write_text(br_delta_json, encoding="utf-8")
+        rc_br_ok = main(["--bridge-telem", str(ok_file)])
+        rc_br_split = main(["--bridge-telem", str(split_file)])
+        rc_combo = main([str(go_csv), "--bridge-telem", str(ok_file)])
+        rc_missing = main(["--bridge-telem", str(root / "does_not_exist.json")])
+        err_res = evaluate_bridge_telemetry(_read_bridge_telem_source(str(root / "does_not_exist.json")))
+        check(
+            "bridge_guardrail_cli_exit_codes",
+            rc_br_ok == 0
+            and rc_br_split == 1
+            and rc_combo == 0
+            and rc_missing == 1
+            and err_res.split_verdict == "ERROR"
+            and err_res.go is False,
+            f"rc_ok={rc_br_ok}, rc_split={rc_br_split}, rc_combo={rc_combo}, rc_missing={rc_missing}, err_verdict={err_res.split_verdict}",
+        )
+
     if failures:
         print(f"\nSelf-test FAILED ({len(failures)} failure(s)).", file=sys.stderr)
         return 1
@@ -2062,9 +2824,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Allow Thread `child` state in --live-otbr mode (default requires `leader` or `router`).",
     )
     parser.add_argument(
+        "--bridge-telem",
+        default=None,
+        help="Path to bridge/MG24 telemetry JSON (or raw 's'/'t'/'c' key=value lines), or '-' for stdin.",
+    )
+    parser.add_argument(
+        "--p99-rtt-ms",
+        type=float,
+        default=None,
+        help="Optional observed p99 RTT in ms for --bridge-telem guardrail evaluation (defaults to CSV p99 if provided).",
+    )
+    parser.add_argument(
+        "--split-cca-fail-pct",
+        type=float,
+        default=DEFAULT_SPLIT_CCA_FAIL_PCT,
+        help=f"Sustained MG24 CCA fail %% triggering SPLIT_RECOMMENDED (default: {DEFAULT_SPLIT_CCA_FAIL_PCT}).",
+    )
+    parser.add_argument(
+        "--split-p99-latency-ms",
+        type=float,
+        default=DEFAULT_SPLIT_P99_LATENCY_MS,
+        help=f"p99 latency ms triggering SPLIT_RECOMMENDED (default: {DEFAULT_SPLIT_P99_LATENCY_MS}).",
+    )
+    parser.add_argument(
+        "--split-uart-ovf",
+        type=int,
+        default=DEFAULT_SPLIT_UART_OVF_COUNT,
+        help=f"Persistent UART/FIFO overflow count triggering SPLIT_RECOMMENDED (default: {DEFAULT_SPLIT_UART_OVF_COUNT}).",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run built-in self-tests against synthetic GO/NO-GO CSV logs and OTBR snapshots and exit.",
+        help="Run built-in self-tests against synthetic GO/NO-GO CSV logs, OTBR snapshots, and bridge telemetry and exit.",
     )
     return parser
 
@@ -2091,6 +2882,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_otbr_restarts=args.max_otbr_restarts,
         max_spinel_timeouts=args.max_spinel_timeouts,
         min_mac_ack_rate_pct=args.min_mac_ack_rate,
+        split_cca_fail_pct=args.split_cca_fail_pct,
+        split_p99_latency_ms=args.split_p99_latency_ms,
+        split_uart_ovf_count=args.split_uart_ovf,
     )
 
     if args.live_otbr:
@@ -2115,25 +2909,63 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         report = format_otbr_markdown_report(
             live_result, thresholds=thresholds, allow_child=args.allow_child
         )
+        overall_go = live_result.go
+        if args.bridge_telem is not None:
+            br_telem = _read_bridge_telem_source(args.bridge_telem)
+            br_result = evaluate_bridge_telemetry(
+                br_telem,
+                thresholds=thresholds,
+                p99_rtt_ms=args.p99_rtt_ms,
+                ot_rx_err_fcs=snapshot.mac_rx_err_fcs,
+            )
+            report += "\n" + format_bridge_markdown_section(br_result, thresholds=thresholds)
+            overall_go = overall_go and br_result.go
         sys.stdout.write(report)
         if args.output is not None:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             with args.output.open("w", encoding="utf-8", newline="\n") as handle:
                 handle.write(report)
-        return 0 if live_result.go else 1
+        return 0 if overall_go else 1
 
     if args.csv_file is None:
-        parser.error("csv_file is required unless --self-test or --live-otbr is specified")
+        if args.bridge_telem is None:
+            parser.error(
+                "csv_file is required unless --self-test, --live-otbr, or --bridge-telem is specified"
+            )
+        br_telem = _read_bridge_telem_source(args.bridge_telem)
+        br_result = evaluate_bridge_telemetry(
+            br_telem,
+            thresholds=thresholds,
+            p99_rtt_ms=args.p99_rtt_ms,
+        )
+        report = format_bridge_markdown_report(br_result, thresholds=thresholds)
+        sys.stdout.write(report)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            with args.output.open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write(report)
+        return 0 if br_result.go else 1
 
     result = evaluate_csv(args.csv_file, thresholds)
     report = format_markdown_report(result, thresholds)
+    overall_go = result.go
+    if args.bridge_telem is not None:
+        br_telem = _read_bridge_telem_source(args.bridge_telem)
+        br_result = evaluate_bridge_telemetry(
+            br_telem,
+            thresholds=thresholds,
+            p99_rtt_ms=(args.p99_rtt_ms if args.p99_rtt_ms is not None else result.rtt_p99_ms),
+            ot_rx_err_fcs=result.rx_err_fcs,
+        )
+        report += "\n" + format_bridge_markdown_section(br_result, thresholds=thresholds)
+        overall_go = overall_go and br_result.go
     sys.stdout.write(report)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open("w", encoding="utf-8", newline="\n") as handle:
             handle.write(report)
 
-    return 0 if result.go else 1
+    return 0 if overall_go else 1
 
 
 if __name__ == "__main__":
