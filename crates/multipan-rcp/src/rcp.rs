@@ -14871,7 +14871,9 @@ mod tests {
         let dg1 = decode_spinel_frame(g1.as_bytes()).unwrap();
         assert_eq!(
             dg1.prop,
-            Some(SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL))
+            Some(SpinelProp::Unknown(
+                SPINEL_PROP_VENDOR_MULTIPAN_HOME_CHANNEL
+            ))
         );
         assert_eq!(dg1.payload, &[15, 0, 0, 0b001]);
 
@@ -15013,9 +15015,14 @@ mod tests {
         assert_eq!(rcp.telemetry().fcs_drops, 1);
 
         // 2. Trigger a real CCA failure via poll_tx().
-        let req1 =
-            TxRequest::new(Iid::Thread, TxPriority::Normal, &[0x01, 0x02, 0x03, 0x04], None, 1)
-                .unwrap();
+        let req1 = TxRequest::new(
+            Iid::Thread,
+            TxPriority::Normal,
+            &[0x01, 0x02, 0x03, 0x04],
+            None,
+            1,
+        )
+        .unwrap();
         rcp.arbiter.enqueue(req1).unwrap();
         assert!(matches!(
             rcp.poll_tx(),
@@ -15026,9 +15033,14 @@ mod tests {
         // 3. Trigger a terminal TX abort via HardwareFault.
         rcp.arbiter.clear_iid(Iid::Thread);
         rcp.hal_mut().tx_err = Some(HalError::HardwareFault);
-        let req2 =
-            TxRequest::new(Iid::Thread, TxPriority::Normal, &[0x01, 0x02, 0x03, 0x04], None, 2)
-                .unwrap();
+        let req2 = TxRequest::new(
+            Iid::Thread,
+            TxPriority::Normal,
+            &[0x01, 0x02, 0x03, 0x04],
+            None,
+            2,
+        )
+        .unwrap();
         rcp.arbiter.enqueue(req2).unwrap();
         assert!(matches!(
             rcp.poll_tx(),
@@ -15061,7 +15073,9 @@ mod tests {
         let dec_v2 = decode_spinel_frame(v2_resp.as_bytes()).unwrap();
         assert_eq!(
             dec_v2.prop,
-            Some(SpinelProp::Unknown(SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY_V2))
+            Some(SpinelProp::Unknown(
+                SPINEL_PROP_VENDOR_MULTIPAN_TELEMETRY_V2
+            ))
         );
         assert_eq!(dec_v2.payload.len(), TELEMETRY_V2_LEN);
         let (rcp_t, rail_t, ch_state) = decode_telemetry_v2(dec_v2.payload).unwrap();
