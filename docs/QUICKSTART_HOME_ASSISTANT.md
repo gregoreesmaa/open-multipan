@@ -4,7 +4,7 @@ This guide walks you through installing **Open-MultiPAN** on a **Home Assistant 
 
 ## Before You Start
 
-- **One shared wireless channel:** Thread and Zigbee must use the same 2.4 GHz channel (**15, 20, or 25** are best; **avoid 26**). Do not change your Thread channel if an **Apple HomePod** or **Google Nest** shares your Thread network.
+- **One shared wireless channel (`11..=26`):** Open-MultiPAN is **channel-agnostic** — pick **any** IEEE 802.15.4 channel `11..=26` that matches your Wi-Fi and existing hubs (e.g., Ch 12, **15, 20, or 25**; **avoid 26** due to lower regional TX power / older Zigbee device support). Both Thread and Zigbee just need to share that chosen channel. Do not change your Thread channel if an **Apple HomePod** or **Google Nest** shares your Thread network.
 - **Use a USB 2.0 extension cable:** Plug your ZBT-2 into a **black USB 2.0 port** using a **1–2 m USB 2.0 extension cable** to avoid USB 3.0 wireless interference.
 - **Unofficial & experimental (voids FCC/CE certification):** Not affiliated with Nabu Casa – switch back to stock firmware before asking Nabu Casa for support. Normally reversible to stock in `< 60 s` over USB (unless power is lost mid-install) via the [Revert to Stock Guide](REVERT_TO_STOCK.md).
 
@@ -181,7 +181,7 @@ Run **either** ZHA **or** Zigbee2MQTT – never both at the same time.
    zha:
      zigpy_config:
        network:
-         channel: 15
+         channel: 15       # Example: replace with any channel 11-26 matching Thread
          channels: [15]
        max_concurrent_requests: 8
        znp_config:
@@ -207,7 +207,7 @@ Keep the **Add-on UI `serial:` box** separate from `configuration.yaml`'s `advan
 - **`configuration.yaml` → `advanced:`:**
   ```yaml
   advanced:
-    channel: 15         # Must match your Thread channel
+    channel: 15         # Example: replace with any channel 11-26 matching Thread
     transmit_power: 6   # EU/ETSI: 6 dBm; FCC/US: up to 8 dBm
   ```
 - **Migrating from existing Zigbee2MQTT:** Copy your backed-up `coordinator_backup.json` and `database.db` into Zigbee2MQTT's data directory and start the add-on – your devices restore automatically with no re-pairing. See [Restoring Zigbee in Zigbee2MQTT](BACKUP_AND_RESTORE.md#restoring-zigbee-in-zigbee2mqtt), then return to [Step 6](#step-6--2-minute-check).
@@ -225,7 +225,7 @@ If you specifically want host-side Zigbee (`adapter: zoh`) instead of the onboar
     baudrate: 460800
     rtscts: false
   advanced:
-    channel: 15
+    channel: 15         # Example: replace with any channel 11-26 matching Thread
     adapter_concurrent: 2
     adapter_delay: 25
     transmit_power: 6

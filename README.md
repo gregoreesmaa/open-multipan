@@ -10,7 +10,7 @@ Run **Thread (Matter)** and **Zigbee (ZHA or Zigbee2MQTT 2.x)** together on **on
 
 | Option | Hardware | Protocols | Why pick it | Trade-off |
 | :--- | :--- | :--- | :--- | :--- |
-| **Open-MultiPAN (`v1.0.1`)** | **1x ZBT-2** | **Thread + Zigbee** | Uses your ZBT-2; zero extra add-ons; independent restarts; zero-re-pair migration | Shared channel; single stick; unofficial firmware |
+| **Open-MultiPAN (`v1.0.1`)** | **1x ZBT-2** | **Thread + Zigbee** | Uses your ZBT-2; zero extra add-ons; independent restarts; zero-re-pair migration; any shared ch `11..=26` | Single shared channel; single stick; unofficial firmware |
 | **Two-Dongle Setup** | 2x USB sticks | Thread + Zigbee | Separate channels & radios; official HA recommendation | Extra stick (~$25-40) & 2 USB ports |
 | **Dual-Radio Box** (SLZB-MR1-MR3) | 1x PoE/USB box | Thread + Zigbee | Separate channels; PoE placement; no USB passthrough (great for VMs) | New hardware to buy; extra web UI |
 | **Retired HA MultiPAN add-on** | 1x ZBT-1/Sonoff/Yellow | Thread + Zigbee | Works on older single-chip sticks | **Retired by HA** (fork is Z2M-only); restarts drop both networks |
@@ -33,7 +33,7 @@ Measured on a **Connect ZBT-2** + Pi 5 (Channel 15, after a 20 s post-`router` s
 
 ## Install in 3 Steps
 
-1. **Align channels & back up (don't skip!):** Put Thread and Zigbee on the **same 2.4 GHz channel** ([Channel Guide](docs/CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier) / [`scripts/zbt2_channel.py`](scripts/zbt2_channel.py) - if Apple/Google shares Thread, move Zigbee) and take a 2-minute [Backup](docs/BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes) so existing devices migrate with zero re-pairing.
+1. **Align channels & back up (don't skip!):** Open-MultiPAN is **channel-agnostic across `11..=26`** — put Thread and Zigbee on **any** shared 2.4 GHz channel that fits your Wi-Fi and existing hubs (e.g., Ch 12, 15, 20, or 25; [Channel Guide](docs/CHANNEL_ALIGNMENT.md#which-one-should-i-move-which-is-easier) / [`scripts/zbt2_channel.py`](scripts/zbt2_channel.py), with zero-downtime two-party consensus — if Apple/Google shares Thread, move Zigbee) and take a 2-minute [Backup](docs/BACKUP_AND_RESTORE.md#step-1--take-a-full-home-assistant-backup-2-minutes) so existing devices migrate with zero re-pairing.
 2. **Flash in Chrome / Edge:** Stop the Thread add-on & Zigbee2MQTT (disable ZHA), then run the **[Web Flasher](https://gregoreesmaa.github.io/open-multipan/)** (or `python3 scripts/zbt2_flash.py install`).
 3. **Plug in & verify:** Use a **USB 2.0 port + extension cable**; point Thread to **`-if00`** and ZHA (`ZNP`, `460800`) or Zigbee2MQTT (`zstack`) to **`-if02`** (*ignore HA's ZHA popup on `-if00`*). Run the [2-minute check](docs/QUICKSTART_HOME_ASSISTANT.md#step-6--2-minute-check) or [Revert to Stock](docs/REVERT_TO_STOCK.md) anytime.
 

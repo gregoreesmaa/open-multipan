@@ -1,6 +1,6 @@
 # Aligning Thread and Zigbee Channels
 
-Open-MultiPAN shares your Connect ZBT-2's single 2.4 GHz radio between Thread (Matter) and Zigbee, so both networks need to use the same wireless channel. The good news is that moving one of them usually takes just a few minutes in the Home Assistant UI, with no need to re-pair your smart home from scratch.
+Open-MultiPAN is **completely channel-agnostic across all IEEE 802.15.4 channels (`11..=26`)**. You can pick **any** channel that fits your Wi-Fi and existing hubs (e.g., Ch 12, 15, 20, 25) — the only requirement is that Thread (Matter) and Zigbee share that same channel on your Connect ZBT-2's single 2.4 GHz radio. The good news is that moving one of them usually takes just a few minutes in the Home Assistant UI, with no need to re-pair your smart home from scratch.
 
 > [!NOTE]
 > **Already on the same channel?** Check before moving anything:
@@ -32,7 +32,7 @@ If you aren't sure whether to move Thread or Zigbee, start with the table below.
 
 ## Picking a Clean Channel (Wi-Fi Overlap)
 
-Thread and Zigbee both share the 2.4 GHz band with Wi-Fi, so if you have a choice, pick a channel that sits cleanly between standard 20 MHz Wi-Fi channels (**1, 6, and 11**):
+Open-MultiPAN supports **every** IEEE 802.15.4 channel from **`11` through `26`** (it is not locked to Ch 15 or Ch 25). Because Thread and Zigbee share the 2.4 GHz band with Wi-Fi, if you have a choice, pick a channel that sits cleanly between standard 20 MHz Wi-Fi channels (**1, 6, and 11**):
 
 | Zigbee / Thread Channel | 2.4 GHz Wi-Fi Overlap (20 MHz) | Recommendation |
 | :--- | :--- | :--- |
@@ -132,9 +132,9 @@ docker exec app_core_openthread_border_router ot-ctl neighbor table
 
 ---
 
-## Walkthrough: Aligning Both Protocols to Apple HomePod Mini (Channel 25)
+## Example Walkthrough: Aligning Both Protocols (e.g., Apple HomePod Mini on Channel 25)
 
-Apple HomePod Mini / Apple TV border routers commonly pin Thread to **Channel 25**. With two-party channel consensus, you can align your ZBT-2 from **Channel 15 → Channel 25** without disabling either integration:
+The steps below work for **any** target channel `11..=26` — just replace `25` with the channel you want to use. As one common example, Apple HomePod Mini / Apple TV border routers often pin Thread to **Channel 25**. With two-party channel consensus, you can align your ZBT-2 from **Channel 15 → Channel 25** (or any other pair of channels) without disabling either integration:
 
 1. **Check Wi-Fi overlap first.** Channel 25 sits above 20 MHz Wi-Fi Ch 11. Move nearby 2.4 GHz APs to **Ch 1 or Ch 6 (20 MHz width)** if possible so Ch 25 stays quiet.
 2. **Inspect current state** (stop OTBR briefly first; closing `-if00` after `>= 250 ms` drops DTR and triggers Thread `RESET_STACK`):
